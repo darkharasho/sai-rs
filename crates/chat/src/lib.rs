@@ -3,6 +3,7 @@
 //! append-only chat log. No UI code.
 
 pub mod auth;
+pub mod comments;
 pub mod event;
 pub mod log;
 pub mod process;

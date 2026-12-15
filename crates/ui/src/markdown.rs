@@ -306,6 +306,58 @@ impl<'a> Builder<'a> {
     }
 }
 
+/// One commentable unit of a message: a top-level block, or one item of a
+/// top-level list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Block {
+    pub range: Range<usize>,
+    /// Part of a list (consecutive items sit closer together).
+    pub list_item: bool,
+}
+
+/// Split `text` into [`Block`]s. Each block's source renders on its own
+/// with [`render`] (an ordered item keeps its number).
+pub fn blocks(text: &str) -> Vec<Block> {
+    let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut in_list = false;
+    let trim = |r: Range<usize>| {
+        let slice = &text[r.clone()];
+        let end = r.start + slice.trim_end().len();
+        r.start..end
+    };
+    for (ev, range) in Parser::new_ext(text, opts).into_offset_iter() {
+        match ev {
+            Event::Start(tag) => {
+                if depth == 0 {
+                    if matches!(tag, Tag::List(_)) {
+                        in_list = true;
+                    } else {
+                        out.push(Block { range: trim(range), list_item: false });
+                    }
+                } else if depth == 1 && in_list && matches!(tag, Tag::Item) {
+                    out.push(Block { range: trim(range), list_item: true });
+                }
+                depth += 1;
+            }
+            Event::End(_) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    in_list = false;
+                }
+            }
+            Event::Rule if depth == 0 => out.push(Block { range: trim(range), list_item: false }),
+            _ => {}
+        }
+    }
+    out.retain(|b| !text[b.range.clone()].trim().is_empty());
+    if out.is_empty() && !text.trim().is_empty() {
+        out.push(Block { range: 0..text.len(), list_item: false });
+    }
+    out
+}
+
 /// Render `text` as markdown. `id_prefix` must be unique among siblings
 /// (it scopes element ids for scroll state and link hit-testing).
 pub fn render(text: &str, id_prefix: impl Into<SharedString>, base_size: f32, t: &Theme) -> Div {
@@ -454,4 +506,38 @@ pub fn render_interactive(
         .text_color(t.fg)
         .children(children)
         .font_weight(FontWeight::NORMAL)
+}
+
+#[cfg(test)]
+mod block_tests {
+    use super::*;
+
+    fn texts(src: &str) -> Vec<&str> {
+        blocks(src).into_iter().map(|b| &src[b.range]).collect()
+    }
+
+    #[test]
+    fn splits_paragraphs_lists_and_code() {
+        let src = "Intro line\nstill intro\n\n- one\n- two\n  - nested\n\n```rs\nfn a() {}\n\nfn b() {}\n```\n\n# Head\n\n2. second\n3. third\n";
+        assert_eq!(
+            texts(src),
+            vec![
+                "Intro line\nstill intro",
+                "- one",
+                "- two\n  - nested",
+                "```rs\nfn a() {}\n\nfn b() {}\n```",
+                "# Head",
+                "2. second",
+                "3. third",
+            ]
+        );
+        assert!(blocks(src)[1].list_item);
+        assert!(!blocks(src)[0].list_item);
+    }
+
+    #[test]
+    fn plain_text_is_one_block() {
+        assert_eq!(texts("just words"), vec!["just words"]);
+        assert!(blocks("   ").is_empty());
+    }
 }

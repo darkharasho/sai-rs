@@ -24,6 +24,24 @@ use crate::{actions::FocusChat, app_settings::AppSettings};
 
 gpui::actions!(chat, [StopTurn, CycleProvider]);
 
+struct Comment {
+    /// Transcript item and block (see `markdown::blocks`) it's about.
+    item: usize,
+    block: usize,
+    quote: String,
+    text: String,
+    /// Index of the user message that carried it, once sent.
+    sent_in: Option<usize>,
+}
+
+struct Draft {
+    item: usize,
+    block: usize,
+    quote: String,
+    input: Entity<TextInput>,
+    _sub: Subscription,
+}
+
 pub struct ChatView {
     focus: FocusHandle,
     provider: ProviderKind,
@@ -41,6 +59,10 @@ pub struct ChatView {
     window_id: u64,
     /// Messages typed while a turn was running; sent in order afterwards.
     queued: Vec<String>,
+    /// Comments on the agent's output, pending or already sent.
+    comments: Vec<Comment>,
+    /// The comment being written, if any.
+    draft: Option<Draft>,
     _events: Option<Task<()>>,
     _ticker: Option<Task<()>>,
     _subs: Vec<Subscription>,
@@ -72,6 +94,31 @@ fn bridge_args(provider: ProviderKind, window: u64, cx: &App) -> Vec<String> {
         // agy only supports persistent `agy mcp add`; don't touch the user's config.
         ProviderKind::Antigravity => Vec::new(),
     }
+}
+
+/// Width of the speaker column left of each message.
+const GUTTER: f32 = 64.;
+
+fn is_activity(item: &Item) -> bool {
+    matches!(item, Item::Tool { .. } | Item::Thinking(_))
+}
+
+/// First item of the activity run containing `ix`.
+fn run_start(items: &[Item], ix: usize) -> usize {
+    let mut i = ix;
+    while i > 0 && is_activity(&items[i - 1]) {
+        i -= 1;
+    }
+    i
+}
+
+/// One past the last item of the activity run starting at `head`.
+fn run_end(items: &[Item], head: usize) -> usize {
+    let mut i = head;
+    while i < items.len() && is_activity(&items[i]) {
+        i += 1;
+    }
+    i
 }
 
 fn fmt_tokens(n: u64) -> String {
@@ -112,6 +159,8 @@ impl ChatView {
             turn_started: None,
             window_id: window.window_handle().window_id().as_u64(),
             queued: Vec::new(),
+            comments: Vec::new(),
+            draft: None,
             _events: None,
             _ticker: None,
             _subs: subs,
@@ -134,6 +183,8 @@ impl ChatView {
         self.log_path = None;
         self.chat_id = uuid::Uuid::new_v4().to_string();
         self.expanded.clear();
+        self.comments.clear();
+        self.draft = None;
         self.list.reset(0);
         self.provider = ProviderKind::from_id(&AppSettings::get(cx).chat.provider)
             .unwrap_or(ProviderKind::Claude);
@@ -153,6 +204,8 @@ impl ChatView {
                 self.log = ChatLog::append_to(path).ok();
                 self.log_path = Some(path.to_path_buf());
                 self.expanded.clear();
+                self.comments.clear();
+                self.draft = None;
                 self.list.scroll_to_end();
             }
             Err(e) => self.push_local(ChatEvent::Error { message: format!("Can't open chat: {e}") }, cx),
@@ -247,7 +300,7 @@ impl ChatView {
 
     fn submit(&mut self, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).text().trim().to_string();
-        if text.is_empty() {
+        if text.is_empty() && !self.has_pending_comments() {
             return;
         }
         self.composer.update(cx, |c, cx| c.set_text("", cx));
@@ -264,6 +317,10 @@ impl ChatView {
             return;
         }
         self.ensure_log();
+        let text = self.attach_comments(text, cx);
+        if text.trim().is_empty() {
+            return;
+        }
         self.push_local(ChatEvent::User { text: text.clone() }, cx);
         if let Some(s) = self.session.as_mut()
             && let Err(e) = s.send(&text)
@@ -288,7 +345,11 @@ impl ChatView {
         }));
     }
 
-    fn stop_turn(&mut self, _: &StopTurn, _: &mut Window, cx: &mut Context<Self>) {
+    fn stop_turn(&mut self, _: &StopTurn, window: &mut Window, cx: &mut Context<Self>) {
+        if self.draft.is_some() {
+            self.cancel_draft(window, cx);
+            return;
+        }
         if self.transcript.busy
             && let Some(s) = self.session.as_mut()
         {
@@ -368,7 +429,10 @@ impl ChatView {
             }
         }
         let new_len = self.transcript.items.len();
-        let from = first_changed.min(old_len);
+        let mut from = first_changed.min(old_len);
+        if from < new_len && self.transcript.items.get(from).is_some_and(is_activity) {
+            from = run_start(&self.transcript.items, from);
+        }
         self.list.splice(from..old_len, new_len - from);
         cx.notify();
         if send_next {
@@ -377,17 +441,434 @@ impl ChatView {
         }
     }
 
+    // ---- comments ------------------------------------------------------
+
+    fn has_pending_comments(&self) -> bool {
+        self.comments.iter().any(|c| c.sent_in.is_none())
+    }
+
+    /// Put pending comments ahead of `text` and mark them sent with the
+    /// user message about to be added.
+    fn attach_comments(&mut self, text: String, cx: &mut Context<Self>) -> String {
+        let at = self.transcript.items.len();
+        let mut sent = Vec::new();
+        let mut touched = Vec::new();
+        for c in self.comments.iter_mut().filter(|c| c.sent_in.is_none()) {
+            sent.push(sai_chat::comments::Sent { quote: c.quote.clone(), text: c.text.clone() });
+            c.sent_in = Some(at);
+            touched.push(c.item);
+        }
+        for ix in touched {
+            self.list.splice(ix..ix + 1, 1);
+        }
+        cx.notify();
+        sai_chat::comments::compose(&sent, &text)
+    }
+
+    fn start_comment(&mut self, item: usize, block: usize, quote: String, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| TextInput::new("Comment…  (Enter to add, Esc to cancel)", cx).multiline());
+        let sub = cx.subscribe_in(&input, window, |this, _, ev, window, cx| {
+            if let InputEvent::Submit = ev {
+                this.save_draft(window, cx);
+            }
+        });
+        let old = self.draft.take().map(|d| d.item);
+        self.draft = Some(Draft { item, block, quote, input: input.clone(), _sub: sub });
+        for ix in old.into_iter().chain([item]) {
+            self.list.splice(ix..ix + 1, 1);
+        }
+        let handle = input.focus_handle(cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    fn save_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = self.draft.take() else { return };
+        let text = d.input.read(cx).text().trim().to_string();
+        if !text.is_empty() {
+            self.comments.push(Comment { item: d.item, block: d.block, quote: d.quote, text, sent_in: None });
+        }
+        self.list.splice(d.item..d.item + 1, 1);
+        let handle = self.composer.focus_handle(cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    fn cancel_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(d) = self.draft.take() {
+            self.list.splice(d.item..d.item + 1, 1);
+        }
+        let handle = self.composer.focus_handle(cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    fn delete_comment(&mut self, i: usize, cx: &mut Context<Self>) {
+        if i < self.comments.len() && self.comments[i].sent_in.is_none() {
+            let c = self.comments.remove(i);
+            self.list.splice(c.item..c.item + 1, 1);
+            cx.notify();
+        }
+    }
+
+    /// Send pending comments now, without a message.
+    fn send_comments(&mut self, cx: &mut Context<Self>) {
+        if !self.has_pending_comments() {
+            return;
+        }
+        if self.transcript.busy {
+            self.queued.push(String::new());
+            cx.notify();
+            return;
+        }
+        self.send_text(String::new(), cx);
+    }
+
+    /// The agent reply to the user message at `user_ix`.
+    fn reply_to(&self, user_ix: usize) -> Option<usize> {
+        self.transcript.items.iter().enumerate().skip(user_ix + 1).find_map(|(i, it)| match it {
+            Item::Assistant(_) => Some(i),
+            Item::User(_) => Some(usize::MAX),
+            _ => None,
+        })
+        .filter(|i| *i != usize::MAX)
+    }
+
+    fn user_body(&self, text: &str, t: &Theme, font_size: f32) -> AnyElement {
+        let (sent, rest) = sai_chat::comments::split(text);
+        div()
+            .pl(px(10.))
+            .border_l_2()
+            .border_color(t.line_strong)
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .font_family(FONT_SANS)
+            .text_size(px(font_size))
+            .text_color(t.fg)
+            .when(!sent.is_empty(), |d| {
+                d.child(label(
+                    if sent.len() == 1 { "1 comment".to_string() } else { format!("{} comments", sent.len()) },
+                    t.accent,
+                ))
+                .children(sent.into_iter().map(|c| {
+                    let first = c.quote.lines().next().unwrap_or("").trim_start();
+                    // Drop list and heading markers: "- x", "2. x", "## x".
+                    let first = first
+                        .strip_prefix("- ")
+                        .or_else(|| first.strip_prefix("* "))
+                        .or_else(|| first.split_once(". ").filter(|(n, _)| n.parse::<u32>().is_ok()).map(|(_, r)| r))
+                        .unwrap_or_else(|| first.trim_start_matches('#').trim_start());
+                    let first = first.chars().take(90).collect::<String>();
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(11.))
+                                .text_color(t.faint)
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child(format!("› {first}")),
+                        )
+                        .child(c.text)
+                }))
+            })
+            .when(!rest.trim().is_empty(), |d| d.child(rest.to_string()))
+            .into_any_element()
+    }
+
+    fn assistant_body(&mut self, ix: usize, text: &str, t: &Theme, font_size: f32, cx: &mut Context<Self>) -> AnyElement {
+        let blocks = markdown::blocks(text);
+        let mut col = div().w_full().flex().flex_col();
+        for (bi, b) in blocks.iter().enumerate() {
+            let src = text[b.range.clone()].to_string();
+            let gap = match bi {
+                0 => 0.,
+                _ if b.list_item && blocks[bi - 1].list_item => 3.,
+                _ => 10.,
+            };
+            let group: SharedString = format!("blk-{ix}-{bi}").into();
+            let quote = src.clone();
+            let has_comments = self.comments.iter().any(|c| c.item == ix && c.block == bi);
+            col = col.child(
+                div()
+                    .group(group.clone())
+                    .relative()
+                    // Reach into the gutter so the + stays hovered.
+                    .ml(px(-30.))
+                    .pl(px(30.))
+                    .mt(px(gap))
+                    .child(markdown::render(&src, format!("m{ix}-{bi}"), font_size, t))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("add-cmt-{ix}-{bi}")))
+                            .absolute()
+                            .left(px(4.))
+                            .top(px(1.))
+                            .size(px(18.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .border_1()
+                            .border_color(t.line_strong)
+                            .bg(t.surface)
+                            .font_family(FONT_MONO)
+                            .text_size(px(12.))
+                            .text_color(t.accent)
+                            .cursor_pointer()
+                            .opacity(if has_comments { 0.6 } else { 0. })
+                            .group_hover(group, |s| s.opacity(1.))
+                            .hover(|d| d.bg(t.highlight))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.start_comment(ix, bi, quote.clone(), window, cx)
+                            }))
+                            .child("+"),
+                    ),
+            );
+            for (ci, c) in self.comments.iter().enumerate().filter(|(_, c)| c.item == ix && c.block == bi) {
+                col = col.child(self.comment_card(ci, c, t, font_size, cx));
+            }
+            if let Some(d) = self.draft.as_ref().filter(|d| d.item == ix && d.block == bi) {
+                col = col.child(
+                    div()
+                        .mt(px(6.))
+                        .px(px(10.))
+                        .py(px(6.))
+                        .border_l_2()
+                        .border_color(t.accent)
+                        .bg(t.surface)
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(label("Comment", t.accent))
+                        .child(
+                            div()
+                                .font_family(FONT_SANS)
+                                .text_size(px(font_size * 0.95))
+                                .text_color(t.fg)
+                                .child(d.input.clone()),
+                        ),
+                );
+            }
+        }
+        col.into_any_element()
+    }
+
+    fn comment_card(&self, ci: usize, c: &Comment, t: &Theme, font_size: f32, cx: &mut Context<Self>) -> AnyElement {
+        let reply = c.sent_in.and_then(|u| self.reply_to(u));
+        div()
+            .mt(px(6.))
+            .px(px(10.))
+            .py(px(6.))
+            .border_l_2()
+            .border_color(if c.sent_in.is_some() { t.line_strong } else { t.accent })
+            .bg(t.surface)
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .font_family(FONT_MONO)
+                    .text_size(px(10.5))
+                    .child(label("Comment", if c.sent_in.is_some() { t.muted } else { t.accent }))
+                    .child(div().text_color(t.faint).child(match (c.sent_in, reply) {
+                        (None, _) => "pending · goes with your next message",
+                        (Some(_), None) => "sent",
+                        (Some(_), Some(_)) => "sent ·",
+                    }))
+                    .when_some(reply, |d, r| {
+                        d.child(
+                            div()
+                                .id(("cmt-reply", ci))
+                                .text_color(t.accent)
+                                .cursor_pointer()
+                                .hover(|d| d.underline())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.list.scroll_to_reveal_item(r);
+                                    cx.notify();
+                                }))
+                                .child("reply ↓"),
+                        )
+                    })
+                    .child(div().flex_1())
+                    .when(c.sent_in.is_none(), |d| {
+                        d.child(
+                            div()
+                                .id(("cmt-del", ci))
+                                .px(px(4.))
+                                .text_color(t.faint)
+                                .cursor_pointer()
+                                .hover(|d| d.text_color(t.red))
+                                .on_click(cx.listener(move |this, _, _, cx| this.delete_comment(ci, cx)))
+                                .child("✕"),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .font_family(FONT_SANS)
+                    .text_size(px(font_size * 0.95))
+                    .text_color(t.fg)
+                    .child(c.text.clone()),
+            )
+            .into_any_element()
+    }
+
+    /// "2 comments pending · Send now" above the composer.
+    fn comments_bar(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let n = self.comments.iter().filter(|c| c.sent_in.is_none()).count();
+        (n > 0).then(|| {
+            div()
+                .px(px(12.))
+                .h(px(28.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .border_b_1()
+                .border_color(t.line)
+                .font_family(FONT_MONO)
+                .text_size(px(11.))
+                .child(div().text_color(t.accent).child("●"))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_color(t.muted)
+                        .child(format!(
+                            "{} pending · sent with your next message",
+                            if n == 1 { "1 comment".to_string() } else { format!("{n} comments") }
+                        )),
+                )
+                .child(
+                    div()
+                        .id("send-comments")
+                        .h(px(20.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .border_1()
+                        .border_color(t.line)
+                        .cursor_pointer()
+                        .hover(|d| d.bg(t.highlight))
+                        .on_click(cx.listener(|this, _, _, cx| this.send_comments(cx)))
+                        .child(label("Send now", t.muted)),
+                )
+                .into_any_element()
+        })
+    }
+
     // ---- rendering -----------------------------------------------------
 
     fn toggle(&mut self, ix: usize, cx: &mut Context<Self>) {
         if !self.expanded.remove(&ix) {
             self.expanded.insert(ix);
         }
-        self.list.splice(ix..ix + 1, 1);
+        // Items inside a run draw from the run's first item.
+        let head = if self.transcript.items.get(ix).is_some_and(is_activity) {
+            run_start(&self.transcript.items, ix)
+        } else {
+            ix
+        };
+        self.list.splice(head..head + 1, 1);
         cx.notify();
     }
 
     fn render_item(&mut self, ix: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = *cx.global::<Theme>();
+        let Some(item) = self.transcript.items.get(ix) else {
+            return div().into_any_element();
+        };
+        let (speaker, body): (Option<(SharedString, gpui::Rgba)>, AnyElement) = if is_activity(item) {
+            // A run of thinking and tool calls draws once, from its first item.
+            if run_start(&self.transcript.items, ix) != ix {
+                return div().into_any_element();
+            }
+            (None, self.activity(ix, &t, cx))
+        } else {
+            match item {
+                Item::User(_) => (Some(("You".into(), t.fg)), self.item_body(ix, cx)),
+                Item::Assistant(_) => (Some((self.provider.label().into(), t.accent)), self.item_body(ix, cx)),
+                _ => (None, self.item_body(ix, cx)),
+            }
+        };
+        div()
+            .w_full()
+            .px(px(22.))
+            .pt(px(if ix == 0 { 18. } else { 12. }))
+            .flex()
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(GUTTER))
+                    .pt(px(2.))
+                    .children(speaker.map(|(name, color)| label(name, color))),
+            )
+            .child(div().flex_1().min_w(px(0.)).child(body))
+            .into_any_element()
+    }
+
+    /// The collapsed line for a run of thinking and tool calls, plus the
+    /// items themselves when it's open.
+    fn activity(&mut self, head: usize, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let items = &self.transcript.items;
+        let end = run_end(items, head);
+        let open = self.expanded.contains(&head);
+        let run = &items[head..end];
+        let summary = sai_chat::comments::activity_summary(run);
+        let running = run.iter().rev().find_map(|i| match i {
+            Item::Tool { name, input, status: ToolStatus::Running, .. } => {
+                Some(format!("{name} {}", providers::summarize_input(name, input)))
+            }
+            _ => None,
+        });
+        let failed = run.iter().filter(|i| matches!(i, Item::Tool { status: ToolStatus::Failed, .. })).count();
+        let thinking_now = running.is_none()
+            && self.transcript.busy
+            && end == items.len()
+            && matches!(run.last(), Some(Item::Thinking(_)));
+        let line = div()
+            .id(("activity", head))
+            .min_h(px(22.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .cursor_pointer()
+            .font_family(FONT_MONO)
+            .text_size(px(11.))
+            .text_color(t.muted)
+            .hover(|d| d.text_color(t.fg))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle(head, cx)))
+            .child(div().text_color(t.faint).child(if open { "▾" } else { "▸" }))
+            .child(if summary.is_empty() { "Working".to_string() } else { summary })
+            .when(failed > 0, |d| d.child(div().text_color(t.red).child(format!("· {failed} failed"))))
+            .when_some(running, |d, r| {
+                d.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_color(t.accent)
+                        .child(format!("● {r}")),
+                )
+            })
+            .when(thinking_now, |d| d.child(div().text_color(t.accent).child("● thinking")));
+        let mut col = div().flex().flex_col().gap(px(6.)).child(line);
+        if open {
+            for j in head..end {
+                let body = self.item_body(j, cx);
+                col = col.child(body);
+            }
+        }
+        col.into_any_element()
+    }
+
+    fn item_body(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.global::<Theme>();
         let font_size = AppSettings::get(cx).ui.font_size;
         let Some(item) = self.transcript.items.get(ix) else {
@@ -395,21 +876,11 @@ impl ChatView {
         };
         let expanded = self.expanded.contains(&ix);
         let body = match item {
-            Item::User(text) => div()
-                .p(px(12.))
-                .bg(t.raised)
-                .border_1()
-                .border_color(t.line)
-                .text_color(t.fg)
-                .font_family(FONT_SANS)
-                .text_size(px(font_size))
-                .child(label("You", t.fg).mb(px(6.)))
-                .child(text.clone())
-                .into_any_element(),
-            Item::Assistant(text) => div()
-                .child(label(self.provider.label(), t.accent).mb(px(6.)))
-                .child(markdown::render(text, format!("m{ix}"), font_size, &t))
-                .into_any_element(),
+            Item::User(text) => self.user_body(text, &t, font_size),
+            Item::Assistant(text) => {
+                let text = text.clone();
+                self.assistant_body(ix, &text, &t, font_size, cx)
+            }
             Item::Thinking(text) if text.trim().is_empty() => return div().into_any_element(),
             Item::Thinking(text) => {
                 let shown: String = if expanded {
@@ -576,7 +1047,7 @@ impl ChatView {
                 .child(text.clone())
                 .into_any_element(),
         };
-        div().px(px(22.)).pt(px(if ix == 0 { 18. } else { 12. })).child(body).into_any_element()
+        body
     }
 
     /// Shown while the current provider isn't signed in, or is signing in.
@@ -645,6 +1116,7 @@ impl ChatView {
     }
 
     fn footer(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let comments_bar = self.comments_bar(t, cx);
         let s = AppSettings::get(cx);
         let ui = &s.ui;
         let approvals = approval_mode(&s.chat.approvals);
@@ -673,6 +1145,7 @@ impl ChatView {
             .flex()
             .flex_col()
             .children(self.auth_bar(t, cx))
+            .children(comments_bar)
             .children(self.queued.iter().enumerate().map(|(i, q)| {
                 div()
                     .px(px(12.))
