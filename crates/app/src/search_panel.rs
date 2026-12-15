@@ -211,8 +211,10 @@ fn rel(roots: &[PathBuf], p: &Path) -> String {
     let Some(root) = roots.iter().filter(|r| p.starts_with(r)).max_by_key(|r| r.components().count()) else {
         return p.to_string_lossy().into_owned();
     };
-    let r = p.strip_prefix(root).unwrap_or(p).to_string_lossy().into_owned();
-    if roots.len() > 1 { format!("{}/{r}", crate::file_tree::folder_name(root)) } else { r }
+    let r = p.strip_prefix(root).unwrap_or(p);
+    if roots.len() > 1 { Path::new(&crate::file_tree::folder_name(root)).join(r) } else { r.to_path_buf() }
+        .to_string_lossy()
+        .into_owned()
 }
 
 impl Render for SearchPanel {

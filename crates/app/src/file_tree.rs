@@ -172,7 +172,7 @@ pub fn workspace_files(folders: &[PathBuf]) -> Vec<(PathBuf, String)> {
             if out.len() >= MAX_PROJECT_FILES {
                 return out;
             }
-            let label = if multi { format!("{name}/{}", rel.to_string_lossy()) } else { rel.to_string_lossy().into_owned() };
+            let label = if multi { Path::new(&name).join(&rel) } else { rel.clone() }.to_string_lossy().into_owned();
             out.push((f.join(rel), label));
         }
     }
@@ -236,8 +236,9 @@ mod tests {
         t.reveal(&a.join("src/x.rs"));
         assert!(t.rows().iter().any(|r| r.name == "x.rs" && r.depth == 2));
         let files = workspace_files(&t.all_folders());
-        assert!(files.contains(&(a.join("src/x.rs"), "alpha/src/x.rs".into())));
-        assert!(files.contains(&(b.join("y.txt"), "beta/y.txt".into())));
+        let label = |p: &str| Path::new(p).to_string_lossy().into_owned();
+        assert!(files.contains(&(a.join("src").join("x.rs"), label(&format!("alpha{0}src{0}x.rs", std::path::MAIN_SEPARATOR)))));
+        assert!(files.contains(&(b.join("y.txt"), label(&format!("beta{}y.txt", std::path::MAIN_SEPARATOR)))));
         std::fs::remove_dir_all(base).unwrap();
     }
 }
