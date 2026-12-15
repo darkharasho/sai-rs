@@ -10,6 +10,7 @@ mod git_panel;
 mod onboarding;
 mod palette;
 mod provider_auth;
+mod session;
 mod search_panel;
 mod shell;
 mod terminal_view;
@@ -42,6 +43,13 @@ fn rss_mib() -> f64 {
         .and_then(|s| s.split_whitespace().nth(1)?.parse::<f64>().ok())
         .map(|pages| pages * 4096. / (1024. * 1024.))
         .unwrap_or(0.)
+}
+
+/// No project was named and the working directory isn't one either.
+fn launched_from_desktop(cwd: &std::path::Path) -> bool {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
+    let canon = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    cwd.parent().is_none() || home.is_some_and(|h| canon(&h) == canon(cwd))
 }
 
 /// The running bridge, for chat sessions to hand to provider CLIs.
@@ -77,6 +85,11 @@ fn main() {
             let p = PathBuf::from(arg);
             let root = p.parent().map(PathBuf::from).filter(|d| !d.as_os_str().is_empty()).unwrap_or(cwd.clone());
             (Mode::Open { path: arg.to_string(), bench: false }, root)
+        }
+        // Launched from a desktop entry (cwd is home or /): reopen the last project.
+        None if launched_from_desktop(&cwd) => {
+            let last = workspace::recent().into_iter().next().unwrap_or(cwd.clone());
+            (Mode::Project, last)
         }
         _ => (Mode::Project, cwd.clone()),
     };

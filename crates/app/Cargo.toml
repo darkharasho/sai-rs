@@ -27,6 +27,7 @@ sai-terminal.workspace = true
 sai-git.workspace = true
 sai-search.workspace = true
 sai-github.workspace = true
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [target.'cfg(windows)'.build-dependencies]

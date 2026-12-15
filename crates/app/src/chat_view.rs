@@ -203,6 +203,11 @@ impl ChatView {
         self.composer.focus_handle(cx)
     }
 
+    /// The chat has messages saved in the log (worth reopening).
+    pub fn has_history(&self) -> bool {
+        !self.transcript.items.is_empty() && self.log_path.is_some()
+    }
+
     pub fn chat_id(&self) -> &str {
         &self.chat_id
     }

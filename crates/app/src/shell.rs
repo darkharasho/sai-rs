@@ -101,6 +101,21 @@ impl SidebarView {
     const ALL: [SidebarView; 5] =
         [Self::Chats, Self::Files, Self::Git, Self::Search, Self::Terminal];
 
+    /// Stable name for the session file.
+    fn id(self) -> &'static str {
+        match self {
+            Self::Chats => "chats",
+            Self::Files => "files",
+            Self::Git => "git",
+            Self::Search => "search",
+            Self::Terminal => "terminal",
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.id() == id)
+    }
+
     fn number(self) -> &'static str {
         match self {
             Self::Chats => "01",
@@ -168,6 +183,9 @@ pub struct Shell {
     search: Entity<SearchPanel>,
     palette: Option<(Entity<CommandPalette>, Subscription, PickerKind)>,
     prev_focus: Option<FocusHandle>,
+    /// Last session written to disk, to skip unchanged saves.
+    saved_session: Option<crate::session::Session>,
+    _session_task: Option<gpui::Task<()>>,
     _subs: Vec<Subscription>,
 }
 
@@ -216,11 +234,89 @@ impl Shell {
             search,
             palette: None,
             prev_focus: None,
+            saved_session: None,
+            _session_task: None,
             _subs: subs,
         };
         this.load_layout(cx);
+        this.restore_session(window, cx);
         window.focus(&this.focus, cx);
         this
+    }
+
+    // ---- session ---------------------------------------------------------
+
+    fn session(&self, cx: &App) -> crate::session::Session {
+        let files: Vec<PathBuf> = self.tabs.iter().filter_map(|t| t.path(cx)).collect();
+        let active = self
+            .tabs
+            .get(self.active)
+            .and_then(|t| t.path(cx))
+            .and_then(|p| files.iter().position(|f| *f == p));
+        let chat = self.chat.read(cx);
+        crate::session::Session {
+            files,
+            active,
+            chat: chat.has_history().then(|| chat.chat_id().to_string()),
+            sidebar_visible: Some(self.sidebar_visible),
+            sidebar: Some(self.sidebar.id().into()),
+            sidebar_width: Some(self.sidebar_width),
+            chat_share: Some(self.chat_share),
+            right_visible: Some(self.right_visible),
+        }
+    }
+
+    /// Reopen what was open last time, then keep the session file current.
+    fn restore_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(s) = crate::session::load(&self.root) {
+            self.sidebar_visible = s.sidebar_visible.unwrap_or(self.sidebar_visible);
+            if let Some(v) = s.sidebar.as_deref().and_then(SidebarView::from_id) {
+                self.sidebar = v;
+            }
+            let git_on = self.sidebar_visible && self.sidebar == SidebarView::Git;
+            self.git.update(cx, |g, cx| {
+                g.visible = git_on;
+                if git_on {
+                    g.refresh(cx);
+                }
+            });
+            self.sidebar_width = s.sidebar_width.unwrap_or(self.sidebar_width).clamp(120., 800.);
+            self.chat_share = s.chat_share.unwrap_or(self.chat_share).clamp(0.2, 0.8);
+            let right_visible = s.right_visible.unwrap_or(self.right_visible);
+            for f in s.files.iter().filter(|f| f.is_file()) {
+                self.open_file(f, window, cx);
+            }
+            if let Some(f) = s.active.and_then(|i| s.files.get(i))
+                && let Some(ix) = self.tabs.iter().position(|t| t.path(cx).as_deref() == Some(f.as_path()))
+            {
+                self.activate(ix, window, cx);
+            }
+            // Opening tabs shows the pane; put it back the way it was.
+            self.right_visible = right_visible;
+            self.sync_webviews(cx);
+            if let Some(id) = &s.chat {
+                let path = sai_chat::log::chats_dir().join(format!("{id}.jsonl"));
+                if path.is_file() {
+                    self.chat.update(cx, |c, cx| c.open_saved(&path, cx));
+                }
+            }
+            self.saved_session = Some(s);
+        }
+        self._session_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+                let alive = this.update(cx, |this, cx| {
+                    let now = this.session(cx);
+                    if this.saved_session.as_ref() != Some(&now) {
+                        crate::session::save(&this.root, &now);
+                        this.saved_session = Some(now);
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        }));
     }
 
     fn load_layout(&mut self, cx: &App) {

@@ -5146,6 +5146,7 @@ dependencies = [
  "sai-theme",
  "sai-ui",
  "sai-webview",
+ "serde",
  "serde_json",
  "uuid",
  "winresource",
