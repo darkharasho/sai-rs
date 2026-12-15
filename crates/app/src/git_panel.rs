@@ -27,6 +27,8 @@ pub struct GitPanel {
     focus: FocusHandle,
     cwd: PathBuf,
     root: Option<PathBuf>,
+    /// Repos of the workspace's folders, when there are several.
+    repos: Vec<PathBuf>,
     status: Status,
     message: Entity<TextInput>,
     busy: Option<SharedString>,
@@ -69,6 +71,7 @@ impl GitPanel {
         let mut this = Self {
             focus: cx.focus_handle(),
             root: sai_git::repo_root(&cwd),
+            repos: Vec::new(),
             cwd,
             status: Status::default(),
             message,
@@ -90,12 +93,45 @@ impl GitPanel {
         self.root.as_deref()
     }
 
+    /// The workspace's folders changed: offer each one's repo.
+    pub fn set_folders(&mut self, folders: &[PathBuf], cx: &mut Context<Self>) {
+        let mut repos: Vec<PathBuf> = Vec::new();
+        for f in folders {
+            if let Some(r) = sai_git::repo_root(f)
+                && !repos.contains(&r)
+            {
+                repos.push(r);
+            }
+        }
+        if self.root.as_ref().is_none_or(|r| !repos.contains(r)) {
+            let first = repos.first().cloned();
+            if first != self.root {
+                self.select_repo(first, cx);
+            }
+        }
+        self.repos = repos;
+        cx.notify();
+    }
+
+    fn select_repo(&mut self, root: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.root = root;
+        self.status = Status::default();
+        self.notice = None;
+        self.refresh(cx);
+        cx.notify();
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone().or_else(|| sai_git::repo_root(&self.cwd)) else { return };
         self.root = Some(root.clone());
         cx.spawn(async move |this, cx| {
-            let st = cx.background_executor().spawn(async move { sai_git::status(&root) }).await;
+            let dir = root.clone();
+            let st = cx.background_executor().spawn(async move { sai_git::status(&dir) }).await;
             let _ = this.update(cx, |this, cx| {
+                // The user switched repos while this ran.
+                if this.root.as_ref() != Some(&root) {
+                    return;
+                }
                 match st {
                     Ok(s) => this.status = s,
                     Err(e) => this.notice = Some((e.to_string().into(), true)),
@@ -324,12 +360,42 @@ impl Render for GitPanel {
             (0, 0) => String::new(),
             (a, b) => format!("↑{a} ↓{b}"),
         };
+        let current = self.root.clone();
+        let repo_tabs = (self.repos.len() > 1).then(|| {
+            div()
+                .px(px(8.))
+                .py(px(4.))
+                .flex()
+                .flex_wrap()
+                .gap(px(4.))
+                .border_b_1()
+                .border_color(t.line)
+                .children(self.repos.iter().enumerate().map(|(i, repo)| {
+                    let on = current.as_ref() == Some(repo);
+                    let repo = repo.clone();
+                    div()
+                        .id(("repo", i))
+                        .px(px(6.))
+                        .border_1()
+                        .border_color(if on { t.accent } else { t.line })
+                        .text_color(if on { t.accent } else { t.muted })
+                        .cursor_pointer()
+                        .hover(|d| d.text_color(t.fg))
+                        .child(crate::file_tree::folder_name(&repo))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.root.as_ref() != Some(&repo) {
+                                this.select_repo(Some(repo.clone()), cx);
+                            }
+                        }))
+                }))
+        });
         div()
             .key_context("GitPanel")
             .track_focus(&self.focus)
             .flex()
             .flex_col()
             .size_full()
+            .children(repo_tabs)
             .child(
                 div()
                     .px(px(12.))

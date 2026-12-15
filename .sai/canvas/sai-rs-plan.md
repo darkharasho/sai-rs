@@ -97,7 +97,7 @@ Drawn from artcraft, delta.dev and zed.dev:
   - [x] Settings sync to private `sai-rs-config`: pull on new machines, push on edits, conflict keeps local
   - [ ] Not exercised live yet: sign-in and the first sync create/touch your GitHub repo, so that's yours to click
   - [x] Meta workspaces: add/remove folders per window; tree, quick open, search and the agent span them all; kept in the session
-  - [ ] Git panel still follows the project folder only (not the added ones)
+  - [x] Git panel: one tab per repo when the workspace's folders span several
   - [ ] Plugin management
 - [ ] **8. Release:** `release.yml` on `v*` tags; publishes only after every platform builds and passes its signing check
   - [x] Windows zip, exe signed via Azure Artifact Signing (verify prints status only); icon + version info embedded

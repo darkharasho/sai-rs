@@ -49,7 +49,7 @@ Rebind or add keys with `[[keymap]]` entries in settings.toml; the palette shows
 
 ## Workspaces
 
-A window can hold several folders: **Add folder to workspace** in the palette adds one, and the × on its row in Files (or **Remove folder from workspace**) takes it out. The file tree, `ctrl-p` and project search cover every folder, and the agent may read and write them all (`--add-dir` for Claude and Antigravity, a writable root for Codex). The project's session remembers the folders.
+A window can hold several folders: **Add folder to workspace** in the palette adds one, and the × on its row in Files (or **Remove folder from workspace**) takes it out. The file tree, `ctrl-p` and project search cover every folder, and the agent may read and write them all (`--add-dir` for Claude and Antigravity, a writable root for Codex). When the folders are in different repos, the Git panel shows a tab for each. The project's session remembers the folders.
 
 ## Signing in
 

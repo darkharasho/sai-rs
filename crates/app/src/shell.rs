@@ -415,6 +415,7 @@ impl Shell {
     fn set_folders(&mut self, folders: Vec<PathBuf>, cx: &mut Context<Self>) {
         self.tree.folders = folders.clone();
         let all = self.tree.all_folders();
+        self.git.update(cx, |g, cx| g.set_folders(&all, cx));
         self.search.update(cx, |s, cx| s.set_roots(all, cx));
         self.chat.update(cx, |c, _| c.set_extra_dirs(folders));
         cx.notify();
