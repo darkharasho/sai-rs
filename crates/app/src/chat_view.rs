@@ -868,7 +868,17 @@ impl ChatView {
         } else {
             match item {
                 Item::User(_) => (Some(("You".into(), t.fg)), self.item_body(ix, cx)),
-                Item::Assistant(_) => (Some((self.provider.label().into(), t.accent)), self.item_body(ix, cx)),
+                Item::Assistant(_) => {
+                    // Name the speaker once per turn: not again after another
+                    // reply with only tool activity in between.
+                    let again = self.transcript.items[..ix]
+                        .iter()
+                        .rev()
+                        .find(|i| !is_activity(i))
+                        .is_some_and(|i| matches!(i, Item::Assistant(_)));
+                    let speaker = (!again).then(|| (SharedString::from(self.provider.label()), t.accent));
+                    (speaker, self.item_body(ix, cx))
+                }
                 _ => (None, self.item_body(ix, cx)),
             }
         };
