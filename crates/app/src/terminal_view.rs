@@ -7,7 +7,7 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, Pixels, Rgba, ScrollEvent, SharedString, StyledText, Task,
     TextRun, UnderlineStyle, Window, actions, canvas, div, font, prelude::*, px, rgb,
 };
-use sai_terminal::{Palette, Snapshot, TermEvent, TermMode, Terminal};
+use sai_terminal::{MouseEvent, Palette, Snapshot, TermEvent, TermMode, Terminal, mouse_report, wants_mouse};
 use sai_theme::{FONT_MONO, Theme};
 
 use crate::app_settings::AppSettings;
@@ -36,6 +36,9 @@ pub struct TerminalView {
     cell: (f32, f32),
     selecting: bool,
     scroll_accum: f32,
+    /// Button held while the app gets mouse reports, and the last cell sent.
+    report_held: Option<u8>,
+    report_cell: Option<(usize, usize)>,
     _events: Option<Task<()>>,
 }
 
@@ -70,6 +73,8 @@ impl TerminalView {
             cell: (8., 18.),
             selecting: false,
             scroll_accum: 0.,
+            report_held: None,
+            report_cell: None,
             _events: None,
         };
         match Terminal::spawn(cwd, None, 80, 24) {
@@ -153,8 +158,50 @@ impl TerminalView {
         }
     }
 
+    /// The cell under `pos` (no rounding, unlike selection's `cell_at`).
+    fn report_cell_at(&self, pos: gpui::Point<Pixels>) -> (usize, usize) {
+        let Some(b) = self.bounds.get() else { return (0, 0) };
+        let x = f32::from(pos.x - b.left()).max(0.);
+        let y = f32::from(pos.y - b.top()).max(0.);
+        ((x / self.cell.0) as usize, (y / self.cell.1) as usize)
+    }
+
+    /// Send a mouse report if the app asked for them. Shift bypasses
+    /// reporting so text can still be selected. Returns whether it was sent.
+    fn report(&mut self, ev: MouseEvent, pos: gpui::Point<Pixels>, m: gpui::Modifiers) -> bool {
+        let Some(term) = self.term.as_ref() else { return false };
+        let mode = term.mode();
+        if m.shift || !wants_mouse(mode) {
+            return false;
+        }
+        let (col, row) = self.report_cell_at(pos);
+        if let Some(bytes) = mouse_report(mode, ev, col, row, false, m.alt, m.control) {
+            term.write(bytes);
+        }
+        self.report_cell = Some((col, row));
+        true
+    }
+
+    fn other_down(&mut self, button: u8, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        if self.report(MouseEvent::Press(button), ev.position, ev.modifiers) {
+            self.report_held = Some(button);
+        }
+    }
+
+    fn mouse_up(&mut self, ev: &gpui::MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.selecting = false;
+        if let Some(b) = self.report_held.take() {
+            self.report(MouseEvent::Release(b), ev.position, ev.modifiers);
+        }
+    }
+
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        if self.report(MouseEvent::Press(0), ev.position, ev.modifiers) {
+            self.report_held = Some(0);
+            return;
+        }
         let (row, col) = self.cell_at(ev.position);
         if let Some(term) = self.term.as_ref() {
             if ev.click_count == 1 && !ev.modifiers.shift {
@@ -167,6 +214,14 @@ impl TerminalView {
     }
 
     fn mouse_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let wants = self.term.as_ref().is_some_and(|t| wants_mouse(t.mode()));
+        if wants && !ev.modifiers.shift {
+            // Only report when the pointer reaches a new cell.
+            if Some(self.report_cell_at(ev.position)) != self.report_cell {
+                self.report(MouseEvent::Move(self.report_held), ev.position, ev.modifiers);
+            }
+            return;
+        }
         if !self.selecting || ev.pressed_button != Some(MouseButton::Left) {
             self.selecting = false;
             return;
@@ -188,6 +243,13 @@ impl TerminalView {
         }
         self.scroll_accum -= lines as f32;
         let mode = term.mode();
+        if wants_mouse(mode) && !ev.modifiers.shift {
+            let wheel = if lines > 0 { MouseEvent::WheelUp } else { MouseEvent::WheelDown };
+            for _ in 0..lines.unsigned_abs() {
+                self.report(wheel, ev.position, ev.modifiers);
+            }
+            return;
+        }
         if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) {
             // Full-screen apps (less, vim) get arrow keys instead.
             let key: &[u8] = if lines > 0 { b"\x1b[A" } else { b"\x1b[B" };
@@ -324,8 +386,12 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::clear))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(|this, ev, w, cx| this.other_down(1, ev, w, cx)))
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, ev, w, cx| this.other_down(2, ev, w, cx)))
             .on_mouse_move(cx.listener(Self::mouse_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.selecting = false))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::mouse_up))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::mouse_up))
             .on_scroll(cx.listener(Self::scroll))
             .size_full()
             .bg(t.bg)
@@ -341,6 +407,8 @@ impl Render for TerminalView {
                     .child(
                         canvas(move |b, _, _| bounds_cell.set(Some(b)), |_, _, _, _| {})
                             .absolute()
+                            .top_0()
+                            .left_0()
                             .size_full(),
                     ),
             )

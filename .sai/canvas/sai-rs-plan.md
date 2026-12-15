@@ -65,7 +65,8 @@ Drawn from artcraft, delta.dev and zed.dev:
   - [x] Tabs with dirty markers and save prompt, gitignore-aware file tree, quick open (ctrl-p)
   - [x] Multi-line chat composer (wraps, Shift+Enter)
   - [ ] Diff view → moved to phase 6 (needs git)
-  - [ ] Multi-cursor, find/replace in file, soft wrap
+  - [x] Find/replace in file (ctrl-F / ctrl-H): highlights, count, case toggle, replace one/all as one undo step
+  - [ ] Multi-cursor, soft wrap
   - [ ] Recheck the 100 MB bench: this run showed 60 fps, but the app's own row work is 0.01–0.1 ms/frame and Sunshine was capturing the screen
 - [x] **4. Webview panes:** render_html / mermaid / canvas / browser tabs, plus the MCP tool bridge that feeds them
   - [x] MCP bridge: app listens on localhost with a token; providers run `sai-rs mcp-bridge` (Claude via --mcp-config, Codex via -c overrides)
@@ -73,7 +74,8 @@ Drawn from artcraft, delta.dev and zed.dev:
   - [x] Canvas tabs: live Markdown in .sai/canvas (compatible with sai), clickable checkboxes write back
   - [x] Web tabs hide while inactive or under the palette (native webviews draw on top)
   - [ ] Antigravity: needs `agy mcp add` (persistent), not wired yet
-  - [ ] Address bar for browser tabs; "[Canvas update]" messages back to the chat
+  - [x] Address bar for browser tabs: back/forward/reload, URL or search, follows page navigation
+  - [ ] "[Canvas update]" messages back to the chat
 - [x] **5. Terminal:** alacritty_terminal PTY + grid, colours (16/256/truecolor), bold/italic/inverse/dim, alt screen (less/vim), scrollback, selection + copy/paste (ctrl-shift-c/v), bracketed paste, resize-to-fit, shell keys (ctrl-w/l/p…) go to the shell
   - [ ] Mouse reporting for TUI apps, hyperlinks, search in scrollback
 - [x] **6. Git + search:** stage/commit/push, AI commit messages, project search and replace
@@ -81,7 +83,8 @@ Drawn from artcraft, delta.dev and zed.dev:
   - [x] Diff tabs: unified and side-by-side
   - [x] "Write message": Claude (haiku) drafts a commit message from the staged diff
   - [x] Project search on ripgrep's libraries: streaming, smart case, regex, whole word, gitignore-aware; click to jump; replace all
-  - [ ] Gutter change markers in the editor, hunk staging, branch switching, blame
+  - [x] Gutter change marks vs HEAD (live, unsaved edits included)
+  - [ ] Hunk staging, branch switching, blame
 - [x] **7. Workspaces:** multiple projects, GitHub sign-in + settings sync
   - [x] One window per project: `sai-rs <dir|file>`, Open Folder (ctrl-o), Open Recent (ctrl-shift-o), New Window; window titles per project
   - [x] Agent tool calls open tabs in the window whose chat made them
@@ -96,11 +99,15 @@ Drawn from artcraft, delta.dev and zed.dev:
   - [x] Auto-update: checks GitHub releases on start and every 6 h, sha256-verified download, in-place swap, "restart to update" chip; `[update] check = false` turns it off
   - [x] Repo secrets: Azure + Apple signing secrets on `sai-rs`
   - [x] Dry run of `release.yml`: Windows signature `Valid`; macOS app + dmg notarized, stapled, Gatekeeper accepted
-  - [ ] Tag v0.1.0
-  - [ ] Live update test against v0.1.0 (`SAI_RS_UPDATE_FROM=0.0.1`)
+  - [x] Tag v0.1.0: published with all six assets
+  - [x] Live update test (Linux tarball): download, sha256 check, swap, restart into the new binary
+  - [x] Updater fix: an inherited `$APPIMAGE` no longer points it at another app's AppImage (fixed in v0.1.1)
+  - [ ] Tag v0.1.1
   - [ ] Flatpak (not started; the AppImage covers Linux for now)
   - [ ] Final logo (icons are generated from the placeholder `S/`)
 - [x] **Sign-in gate:** first launch requires GitHub, then at least one AI provider; each provider signs in through its own CLI's OAuth (no terminal), with status dots and a sign-in bar in chat
+- [x] **Layout:** collapsible right pane (ctrl-J, » / «); project switcher on the title-bar project name (ctrl-shift-O)
+- [x] **Conversation:** speaker gutter, tool runs fold into one activity line, comment on any block of a reply (pending until sent, linked to the answer)
 
 ## Spike findings
 - **Linux build:** happens in the `fedora44-build` distrobox (WebKitGTK and xkbcommon-x11 headers). The binary runs on the host.

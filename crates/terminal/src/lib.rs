@@ -457,6 +457,83 @@ pub fn key_bytes(key: &str, ctrl: bool, alt: bool, shift: bool, app_cursor: bool
     Some(out)
 }
 
+/// A mouse event for an app that asked for mouse reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseEvent {
+    /// Button 0 left, 1 middle, 2 right.
+    Press(u8),
+    Release(u8),
+    /// Motion, with the button held if any.
+    Move(Option<u8>),
+    WheelUp,
+    WheelDown,
+}
+
+/// Whether the app in the terminal wants mouse events.
+pub fn wants_mouse(mode: TermMode) -> bool {
+    mode.intersects(TermMode::MOUSE_MODE)
+}
+
+/// Encode a mouse report (xterm protocol, SGR or UTF-8 or legacy as the
+/// app asked). `col`/`row` are 0-based cells. `None` when the mode doesn't
+/// want this event.
+pub fn mouse_report(
+    mode: TermMode,
+    ev: MouseEvent,
+    col: usize,
+    row: usize,
+    shift: bool,
+    alt: bool,
+    ctrl: bool,
+) -> Option<Vec<u8>> {
+    if !wants_mouse(mode) {
+        return None;
+    }
+    let (mut cb, release) = match ev {
+        MouseEvent::Press(b) => (b as u32, false),
+        MouseEvent::Release(b) => (b as u32, true),
+        MouseEvent::Move(held) => {
+            match held {
+                Some(_) if mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) => {}
+                None if mode.contains(TermMode::MOUSE_MOTION) => {}
+                _ => return None,
+            }
+            (32 + held.map(u32::from).unwrap_or(3), false)
+        }
+        MouseEvent::WheelUp => (64, false),
+        MouseEvent::WheelDown => (65, false),
+    };
+    if shift {
+        cb += 4;
+    }
+    if alt {
+        cb += 8;
+    }
+    if ctrl {
+        cb += 16;
+    }
+    let (x, y) = (col as u32 + 1, row as u32 + 1);
+    if mode.contains(TermMode::SGR_MOUSE) {
+        return Some(format!("\x1b[<{cb};{x};{y}{}", if release { 'm' } else { 'M' }).into_bytes());
+    }
+    // Legacy encodings can't say which button was released.
+    let cb = if release { 3 + (cb & !3) } else { cb };
+    let mut out = b"\x1b[M".to_vec();
+    if mode.contains(TermMode::UTF8_MOUSE) {
+        for v in [32 + cb, 32 + x, 32 + y] {
+            let c = char::from_u32(v)?;
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        }
+    } else {
+        if x > 223 || y > 223 {
+            return None; // Too far for the one-byte encoding.
+        }
+        out.extend([(32 + cb) as u8, (32 + x) as u8, (32 + y) as u8]);
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -502,5 +579,24 @@ mod tests {
             assert!(Instant::now() < deadline, "no output:\n{text}");
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    #[test]
+    fn mouse_reports() {
+        use super::{MouseEvent::*, TermMode, mouse_report};
+        let sgr = TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE;
+        assert_eq!(mouse_report(sgr, Press(0), 4, 9, false, false, false).unwrap(), b"\x1b[<0;5;10M");
+        assert_eq!(mouse_report(sgr, Release(0), 4, 9, false, false, false).unwrap(), b"\x1b[<0;5;10m");
+        assert_eq!(mouse_report(sgr, WheelUp, 0, 0, false, false, true).unwrap(), b"\x1b[<80;1;1M");
+        // Click-only mode ignores motion; drag mode reports it with a button held.
+        assert_eq!(mouse_report(sgr, Move(Some(0)), 1, 1, false, false, false), None);
+        let drag = sgr | TermMode::MOUSE_DRAG;
+        assert_eq!(mouse_report(drag, Move(Some(0)), 1, 1, false, false, false).unwrap(), b"\x1b[<32;2;2M");
+        assert_eq!(mouse_report(drag, Move(None), 1, 1, false, false, false), None);
+        // Legacy X10-style bytes.
+        let legacy = TermMode::MOUSE_REPORT_CLICK;
+        assert_eq!(mouse_report(legacy, Press(2), 0, 0, false, false, false).unwrap(), vec![0x1b, b'[', b'M', 34, 33, 33]);
+        assert_eq!(mouse_report(legacy, Release(2), 0, 0, false, false, false).unwrap(), vec![0x1b, b'[', b'M', 35, 33, 33]);
+        assert_eq!(mouse_report(TermMode::empty(), Press(0), 0, 0, false, false, false), None);
     }
 }
