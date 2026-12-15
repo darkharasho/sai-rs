@@ -89,11 +89,18 @@ Drawn from artcraft, delta.dev and zed.dev:
   - [x] Settings sync to private `sai-rs-config`: pull on new machines, push on edits, conflict keeps local
   - [ ] Not exercised live yet: sign-in and the first sync create/touch your GitHub repo, so that's yours to click
   - [ ] Meta workspaces (several folders in one window), plugin management
-- [ ] **8. Release:**
-  - Azure-signed Windows build
-  - Notarized macOS build
-  - Linux AppImage/Flatpak
-  - Auto-update
+- [ ] **8. Release:** `release.yml` on `v*` tags; publishes only after every platform builds and passes its signing check
+  - [x] Windows zip, exe signed via Azure Artifact Signing (verify prints status only); icon + version info embedded
+  - [x] macOS universal `.app` (x86_64 + arm64), Developer ID signed, notarized, stapled; `.dmg` + `.zip`
+  - [x] Linux AppImage + tarball (uses the system's GTK/WebKitGTK); `.desktop` file and icons
+  - [x] Auto-update: checks GitHub releases on start and every 6 h, sha256-verified download, in-place swap, "restart to update" chip; `[update] check = false` turns it off
+  - [x] Repo secrets: Azure + Apple signing secrets on `sai-rs`
+  - [x] Dry run of `release.yml`: Windows signature `Valid`; macOS app + dmg notarized, stapled, Gatekeeper accepted
+  - [ ] Tag v0.1.0
+  - [ ] Live update test against v0.1.0 (`SAI_RS_UPDATE_FROM=0.0.1`)
+  - [ ] Flatpak (not started; the AppImage covers Linux for now)
+  - [ ] Final logo (icons are generated from the placeholder `S/`)
+- [x] **Sign-in gate:** first launch requires GitHub, then at least one AI provider; each provider signs in through its own CLI's OAuth (no terminal), with status dots and a sign-in bar in chat
 
 ## Spike findings
 - **Linux build:** happens in the `fedora44-build` distrobox (WebKitGTK and xkbcommon-x11 headers). The binary runs on the host.

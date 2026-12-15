@@ -11,6 +11,7 @@ use gpui::{
     ListState, MouseButton, SharedString, Subscription, Task, Window, div, list, prelude::*, px,
 };
 use sai_chat::{
+    auth::AuthStatus,
     ApprovalMode, ApprovalState, ChatEvent, Item, ProviderKind, Session, StartOptions, ToolStatus,
     Transcript,
     log::{self, ChatLog, Header},
@@ -309,6 +310,10 @@ impl ChatView {
     fn on_events(&mut self, events: Vec<ChatEvent>, cx: &mut Context<Self>) {
         let old_len = self.transcript.items.len();
         let mut first_changed = old_len.saturating_sub(1);
+        if events.iter().any(|e| matches!(e, ChatEvent::Error { .. })) {
+            // Errors are often an expired login; the sign-in bar shows if so.
+            crate::provider_auth::refresh(self.provider, cx);
+        }
         for ev in &events {
             // Auto-allowed sai-rs tools don't need a card (answered below).
             if let ChatEvent::Approval { tool, .. } = ev
@@ -569,6 +574,71 @@ impl ChatView {
         div().px(px(22.)).pt(px(if ix == 0 { 18. } else { 12. })).child(body).into_any_element()
     }
 
+    /// Shown while the current provider isn't signed in, or is signing in.
+    fn auth_bar(&self, t: &Theme, cx: &App) -> Option<AnyElement> {
+        use crate::provider_auth::{
+            CancelSignIn, OpenSignInPage, PasteSignInCode, ProviderAuth, sign_in_action,
+        };
+        let auth = cx.try_global::<ProviderAuth>()?;
+        let kind = self.provider;
+        let pending = auth.pending_for(kind);
+        let status = auth.status(kind);
+        if pending.is_none() && !matches!(status, Some(AuthStatus::SignedOut)) {
+            return None;
+        }
+        let message = auth.message.get(&kind).cloned();
+        let button = |id: &'static str, text: &'static str, primary: bool, action: Box<dyn gpui::Action>| {
+            div()
+                .id(id)
+                .h(px(20.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .when(primary, |d| d.bg(t.accent))
+                .when(!primary, |d| d.border_1().border_color(t.line).hover(|d| d.bg(t.highlight)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+                .child(label(text, if primary { t.accent_ink } else { t.muted }))
+        };
+        let mut bar = div()
+            .px(px(12.))
+            .min_h(px(30.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .border_b_1()
+            .border_color(t.line)
+            .font_family(FONT_MONO)
+            .text_size(px(11.));
+        if let Some(p) = pending {
+            bar = bar
+                .child(div().text_color(t.accent).child("●"))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_color(t.muted)
+                        .child(message.unwrap_or_else(|| "Finish signing in in your browser".into())),
+                )
+                .when(p.url.is_some(), |d| {
+                    d.child(button("auth-open", "Open page", false, Box::new(OpenSignInPage)))
+                })
+                .when(kind == ProviderKind::Claude, |d| {
+                    d.child(button("auth-paste", "Paste code", false, Box::new(PasteSignInCode)))
+                })
+                .child(button("auth-cancel", "Cancel", false, Box::new(CancelSignIn)));
+        } else {
+            let text = message
+                .filter(|m| m.starts_with("Sign"))
+                .unwrap_or_else(|| format!("Not signed in to {}", kind.label()).into());
+            bar = bar
+                .child(div().text_color(t.red).child("●"))
+                .child(div().flex_1().text_color(t.muted).child(text))
+                .child(button("auth-sign-in", "Sign in", true, sign_in_action(kind)));
+        }
+        Some(bar.into_any_element())
+    }
+
     fn footer(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let s = AppSettings::get(cx);
         let ui = &s.ui;
@@ -582,6 +652,14 @@ impl ChatView {
             u.context_window.map(|w| (used, w))
         });
         let elapsed = self.turn_started.map(|s| s.elapsed().as_secs_f32());
+        let auth_color = match cx
+            .try_global::<crate::provider_auth::ProviderAuth>()
+            .and_then(|a| a.status(self.provider))
+        {
+            Some(AuthStatus::SignedIn { .. }) => t.green,
+            Some(AuthStatus::SignedOut) => t.red,
+            _ => t.faint,
+        };
         div()
             .flex_none()
             .border_t_1()
@@ -589,6 +667,7 @@ impl ChatView {
             .bg(t.surface)
             .flex()
             .flex_col()
+            .children(self.auth_bar(t, cx))
             .children(self.queued.iter().enumerate().map(|(i, q)| {
                 div()
                     .px(px(12.))
@@ -662,6 +741,7 @@ impl ChatView {
                                         this.cycle_provider(&CycleProvider, window, cx)
                                     }))
                             })
+                            .child(div().text_color(auth_color).child("●"))
                             .child(label(self.provider.label(), t.fg))
                             .when(can_switch, |d| d.child(div().text_color(t.faint).child("⇄"))),
                     )

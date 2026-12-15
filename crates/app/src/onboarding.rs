@@ -1,0 +1,386 @@
+//! The sign-in gate shown before the workspace: first GitHub (settings
+//! sync), then at least one chat provider. Both are required.
+
+use gpui::{
+    AnyElement, App, Div, Global, KeyDownEvent, MouseButton, SharedString, Window, div, prelude::*,
+    px,
+};
+use sai_chat::{ProviderKind, auth::AuthStatus};
+use sai_theme::{FONT_MONO, FONT_SANS, Theme};
+use sai_ui::{keycap, label};
+
+use crate::{
+    account::{GithubState, SignIn},
+    provider_auth::{CancelSignIn, OpenSignInPage, PasteSignInCode, ProviderAuth, sign_in_action},
+    titlebar,
+};
+
+/// Set once the gate has been passed; it doesn't come back mid-session.
+#[derive(Default)]
+pub struct Onboarding {
+    pub passed: bool,
+}
+
+impl Global for Onboarding {}
+
+pub fn init(cx: &mut App) {
+    cx.set_global(Onboarding::default());
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Gate {
+    /// Still asking the CLIs whether they're signed in.
+    Checking,
+    /// Something's missing; show the sign-in screen.
+    Needed,
+    Open,
+}
+
+fn github_done(cx: &App) -> bool {
+    cx.try_global::<GithubState>().is_some_and(|g| g.account.is_some())
+}
+
+fn any_provider(cx: &App) -> bool {
+    cx.try_global::<ProviderAuth>()
+        .is_some_and(|a| ProviderKind::ALL.iter().any(|k| a.status(*k).is_some_and(AuthStatus::signed_in)))
+}
+
+pub fn gate(cx: &mut App) -> Gate {
+    if cx.try_global::<Onboarding>().is_none_or(|o| o.passed) {
+        return Gate::Open;
+    }
+    let checked = cx
+        .try_global::<ProviderAuth>()
+        .is_some_and(|a| ProviderKind::ALL.iter().all(|k| a.status(*k).is_some()));
+    let done = github_done(cx) && any_provider(cx);
+    if done && !checked_shown(cx) {
+        // Everything was already signed in at launch: go straight in.
+        cx.global_mut::<Onboarding>().passed = true;
+        return Gate::Open;
+    }
+    if !checked && !github_done(cx) {
+        return Gate::Needed; // GitHub is missing either way.
+    }
+    if !checked {
+        return Gate::Checking;
+    }
+    Gate::Needed
+}
+
+/// Whether the sign-in screen has been on screen (so finishing sign-in
+/// there waits for Continue instead of vanishing).
+fn checked_shown(cx: &App) -> bool {
+    cx.try_global::<Shown>().is_some()
+}
+
+struct Shown;
+impl Global for Shown {}
+
+fn continue_(cx: &mut App) {
+    if github_done(cx) && any_provider(cx) {
+        cx.global_mut::<Onboarding>().passed = true;
+        cx.refresh_windows();
+    }
+}
+
+fn button(t: &Theme, id: SharedString, text: &'static str, primary: bool) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(24.))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .cursor_pointer()
+        .font_family(FONT_MONO)
+        .text_size(px(11.))
+        .when(primary, |d| d.bg(t.accent).text_color(t.accent_ink))
+        .when(!primary, |d| d.border_1().border_color(t.line).text_color(t.muted).hover(|d| d.bg(t.highlight)))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(text.to_uppercase())
+}
+
+fn action_button(
+    t: &Theme,
+    id: impl Into<SharedString>,
+    text: &'static str,
+    key: Option<&'static str>,
+    primary: bool,
+    action: Box<dyn gpui::Action>,
+) -> AnyElement {
+    button(t, id.into(), text, primary)
+        .children(key.map(|k| {
+            if primary {
+                // The usual keycap vanishes on amber; outline it in ink.
+                div()
+                    .px(px(4.))
+                    .border_1()
+                    .border_color(t.accent_ink)
+                    .text_size(px(10.))
+                    .line_height(px(14.))
+                    .child(k)
+                    .into_any_element()
+            } else {
+                keycap(t, k).into_any_element()
+            }
+        }))
+        .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+        .into_any_element()
+}
+
+fn step_header(t: &Theme, n: &str, title: &str, done: bool, active: bool) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .font_family(FONT_MONO)
+        .text_size(px(11.))
+        .child(div().text_color(if active { t.accent } else { t.faint }).child(format!("{n}/")))
+        .child(div().text_color(if active { t.fg } else { t.faint }).child(title.to_uppercase()))
+        .child(div().flex_1().h(px(1.)).bg(t.line))
+        .child(if done {
+            div().text_color(t.green).child("DONE")
+        } else if active {
+            div().text_color(t.accent).child("REQUIRED")
+        } else {
+            div().text_color(t.faint).child("LOCKED")
+        })
+}
+
+fn row(t: &Theme) -> Div {
+    div()
+        .min_h(px(40.))
+        .px(px(12.))
+        .py(px(8.))
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .border_1()
+        .border_color(t.line)
+        .bg(t.surface)
+}
+
+fn dot(color: gpui::Rgba) -> Div {
+    div().font_family(FONT_MONO).text_size(px(11.)).text_color(color).child("●")
+}
+
+fn github_step(t: &Theme, cx: &App) -> Div {
+    let gh = cx.try_global::<GithubState>();
+    let login = gh.and_then(|g| g.account.as_ref().map(|a| a.login.clone()));
+    let pending = gh.and_then(|g| g.pending.clone());
+    let status = gh.and_then(|g| g.status.clone());
+    let mut r = row(t).child(dot(if login.is_some() { t.green } else if pending.is_some() { t.accent } else { t.red }));
+    r = r.child(
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(label("GitHub", t.fg))
+            .child(
+                div().text_size(px(12.)).font_family(FONT_SANS).text_color(t.muted).child(match (&login, &pending) {
+                    (Some(l), _) => SharedString::from(format!("Signed in as @{l}. Settings sync to your private sai-rs-config repo.")),
+                    (None, Some(_)) => status.unwrap_or_else(|| "Waiting for GitHub…".into()),
+                    (None, None) => status
+                        .filter(|s| s.contains("failed") || s.contains("expired"))
+                        .unwrap_or_else(|| "Keeps your settings in a private sai-rs-config repo.".into()),
+                }),
+            ),
+    );
+    if let Some(code) = pending.filter(|_| login.is_none()) {
+        let uri = code.verification_uri.clone();
+        r = r
+            .child(
+                div()
+                    .px(px(10.))
+                    .h(px(28.))
+                    .flex()
+                    .items_center()
+                    .border_1()
+                    .border_color(t.accent)
+                    .font_family(FONT_MONO)
+                    .text_size(px(15.))
+                    .text_color(t.fg)
+                    .child(code.user_code.clone()),
+            )
+            .child(button(t, "gh-open".into(), "Open page", false).on_click(move |_, _, cx| cx.open_url(&uri)));
+    } else if login.is_none() {
+        r = r.child(action_button(t, "gh-sign-in", "Sign in", Some("G"), true, Box::new(SignIn)));
+    }
+    div().flex().flex_col().gap(px(10.)).child(step_header(t, "01", "GitHub", login.is_some(), true)).child(r)
+}
+
+fn provider_step(t: &Theme, unlocked: bool, cx: &App) -> Div {
+    let auth = cx.try_global::<ProviderAuth>();
+    let any = any_provider(cx);
+    let mut col = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .child(step_header(t, "02", "AI provider · at least one", any, unlocked));
+    let mut rows = div().flex().flex_col().gap(px(6.)).when(!unlocked, |d| d.opacity(0.45));
+    for (i, kind) in ProviderKind::ALL.into_iter().enumerate() {
+        let status = auth.and_then(|a| a.status(kind).cloned());
+        let pending = auth.and_then(|a| a.pending_for(kind)).map(|p| p.url.is_some());
+        let message = auth.and_then(|a| a.message.get(&kind).cloned());
+        let (color, text): (gpui::Rgba, SharedString) = match (&status, pending) {
+            (_, Some(_)) => (t.accent, message.unwrap_or_else(|| "Finish signing in in your browser".into())),
+            (Some(AuthStatus::SignedIn { method }), _) => (
+                t.green,
+                match method {
+                    Some(m) => format!("Signed in ({m})").into(),
+                    None => "Signed in".into(),
+                },
+            ),
+            (Some(AuthStatus::SignedOut), _) => (
+                t.red,
+                message.filter(|m| m.contains("failed") || m.contains("nvalid")).unwrap_or_else(|| "Not signed in".into()),
+            ),
+            (Some(AuthStatus::Missing), _) => (t.faint, kind.install_hint().into()),
+            (Some(AuthStatus::Unknown(e)), _) => (t.yellow, format!("Couldn't check: {e}").into()),
+            (None, _) => (t.faint, "Checking…".into()),
+        };
+        let what = match kind {
+            ProviderKind::Claude => "Claude subscription or Console account",
+            ProviderKind::Codex => "ChatGPT account",
+            ProviderKind::Antigravity => "Google account",
+        };
+        let key = ["1", "2", "3"][i];
+        let mut r = row(t)
+            .child(dot(color))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .items_baseline()
+                            .child(label(kind.label(), t.fg))
+                            .child(div().font_family(FONT_MONO).text_size(px(10.)).text_color(t.faint).child(what)),
+                    )
+                    .child(div().text_size(px(12.)).font_family(FONT_SANS).text_color(t.muted).child(text)),
+            );
+        if unlocked {
+            match (&status, pending) {
+                (_, Some(has_url)) => {
+                    if has_url {
+                        r = r.child(action_button(t, format!("open-{key}"), "Open page", None, false, Box::new(OpenSignInPage)));
+                    }
+                    if kind == ProviderKind::Claude {
+                        r = r.child(action_button(t, "paste", "Paste code", None, false, Box::new(PasteSignInCode)));
+                    }
+                    r = r.child(action_button(t, "cancel", "Cancel", None, false, Box::new(CancelSignIn)));
+                }
+                (Some(AuthStatus::SignedOut | AuthStatus::Unknown(_)), None) => {
+                    r = r.child(action_button(t, format!("sign-in-{key}"), "Sign in", Some(key), !any, sign_in_action(kind)));
+                }
+                _ => {}
+            }
+        }
+        rows = rows.child(r);
+    }
+    col = col.child(rows);
+    col
+}
+
+/// Keys for the sign-in screen; the workspace root installs this while
+/// the gate is up (it holds focus then).
+pub fn on_key(ev: &KeyDownEvent, window: &mut Window, cx: &mut App) {
+    let key = ev.keystroke.key.as_str();
+    let m = &ev.keystroke.modifiers;
+    if m.control || m.alt || m.platform {
+        return;
+    }
+    let action: Option<Box<dyn gpui::Action>> = match key {
+        "g" if !github_done(cx) => Some(Box::new(SignIn)),
+        "1" if github_done(cx) => Some(sign_in_action(ProviderKind::Claude)),
+        "2" if github_done(cx) => Some(sign_in_action(ProviderKind::Codex)),
+        "3" if github_done(cx) => Some(sign_in_action(ProviderKind::Antigravity)),
+        "enter" => {
+            continue_(cx);
+            None
+        }
+        _ => None,
+    };
+    if let Some(a) = action {
+        window.dispatch_action(a, cx);
+    }
+}
+
+/// The full-window sign-in screen.
+pub fn render(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
+    cx.set_global(Shown);
+    let gh = github_done(cx);
+    let ready = gh && any_provider(cx);
+    let version = env!("CARGO_PKG_VERSION");
+    let _ = window;
+    div()
+        .id("onboarding")
+        .flex_1()
+        .min_h(px(0.))
+        .overflow_y_scroll()
+        .flex()
+        .justify_center()
+        .bg(t.bg)
+        .child(
+            div()
+                .w(px(560.))
+                .pt(px(72.))
+                .pb(px(40.))
+                .flex()
+                .flex_col()
+                .gap(px(28.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(14.))
+                        .child(titlebar::logo(t, 44.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(8.))
+                                        .items_baseline()
+                                        .font_family(FONT_MONO)
+                                        .child(div().text_size(px(18.)).text_color(t.fg).child("sai-rs"))
+                                        .child(div().text_size(px(11.)).text_color(t.faint).child(format!("v{version}"))),
+                                )
+                                .child(label("Sign in to start", t.muted)),
+                        ),
+                )
+                .child(github_step(t, cx))
+                .child(provider_step(t, gh, cx))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .font_family(FONT_SANS)
+                                .text_size(px(12.))
+                                .text_color(t.faint)
+                                .child("Each provider signs in with its own CLI; sai-rs never sees the token."),
+                        )
+                        .child(if ready {
+                            button(t, "continue".into(), "Continue", true)
+                                .child(keycap(t, "enter"))
+                                .on_click(|_, _, cx| continue_(cx))
+                                .into_any_element()
+                        } else {
+                            button(t, "continue".into(), "Continue", false).opacity(0.45).cursor_default().into_any_element()
+                        }),
+                ),
+        )
+        .into_any_element()
+}

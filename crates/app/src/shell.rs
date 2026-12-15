@@ -1214,6 +1214,10 @@ impl Render for Shell {
         crate::editor_view::sync_settings(cx);
         let t = *cx.global::<Theme>();
         let sidebar_x = RAIL_W + self.sidebar_width;
+        let gate = crate::onboarding::gate(cx);
+        if gate == crate::onboarding::Gate::Needed && !self.focus.contains_focused(window, cx) {
+            window.focus(&self.focus, cx);
+        }
         div()
             .id("workspace")
             .key_context("Workspace")
@@ -1255,8 +1259,11 @@ impl Render for Shell {
             .bg(t.bg)
             .text_color(t.fg)
             .child(self.title_bar(&t, window, cx))
-            .child(
-                div()
+            .when(gate == crate::onboarding::Gate::Needed, |d| {
+                d.on_key_down(|ev, window, cx| crate::onboarding::on_key(ev, window, cx))
+            })
+            .child(match gate {
+                crate::onboarding::Gate::Open => div()
                     .flex_1()
                     .min_h(px(0.))
                     .flex()
@@ -1274,12 +1281,14 @@ impl Render for Shell {
                             .child(self.chat())
                             .child(self.handle(&t, Drag::Split, cx))
                             .child(self.right_pane(&t, window, cx)),
-                    ),
-            )
+                    ).into_any_element(),
+                crate::onboarding::Gate::Needed => crate::onboarding::render(&t, window, cx),
+                crate::onboarding::Gate::Checking => div().flex_1().into_any_element(),
+            })
             .child(self.status_bar(&t, cx))
             // Grid crosshairs where the title bar meets the vertical hairlines.
             .child(crosshair(&t).left(titlebar::leading_inset() + px(RAIL_W - 4.5)).top(px(32. - 4.5)))
-            .when(self.sidebar_visible, |d| {
+            .when(self.sidebar_visible && gate == crate::onboarding::Gate::Open, |d| {
                 d.child(crosshair(&t).left(px(sidebar_x + HANDLE_W / 2. - 4.5)).top(px(32. - 4.5)))
             })
             .children(titlebar::resize_edges(window))

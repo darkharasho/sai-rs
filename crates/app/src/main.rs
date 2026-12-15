@@ -7,7 +7,9 @@ mod diff_view;
 mod editor_view;
 mod file_tree;
 mod git_panel;
+mod onboarding;
 mod palette;
+mod provider_auth;
 mod search_panel;
 mod shell;
 mod terminal_view;
@@ -91,6 +93,8 @@ fn main() {
             app_settings::init(settings, cx);
             account::init(cx);
             updater::init(cx);
+            provider_auth::init(cx);
+            onboarding::init(cx);
             cx.on_action(|_: &actions::Quit, cx| cx.quit());
             cx.on_action(|_: &actions::OpenFolder, cx| workspace::prompt_open_folder(cx));
             cx.on_action(|_: &actions::NewWindow, cx| {
