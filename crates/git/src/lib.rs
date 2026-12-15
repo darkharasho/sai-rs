@@ -213,6 +213,56 @@ pub fn apply_to_index(root: &Path, patch: &str, reverse: bool) -> io::Result<()>
     checked(child.wait_with_output()?).map(|_| ())
 }
 
+/// Who last changed a line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Blame {
+    pub author: String,
+    /// Seconds since the Unix epoch.
+    pub time: i64,
+    pub summary: String,
+    /// The line has edits that aren't committed yet.
+    pub uncommitted: bool,
+}
+
+/// Blame one line (1-based) of `rel` as it reads in `contents` (the live
+/// buffer, so unsaved edits don't shift line numbers).
+pub fn blame_line(root: &Path, rel: &str, line: usize, contents: &str) -> io::Result<Blame> {
+    use std::io::Write;
+    let range = format!("{line},{line}");
+    let mut child = git(root)
+        .args(["blame", "--porcelain", "--contents", "-", "-L", &range, "--", rel])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let body = contents.to_string();
+    // Write on a thread: git may fill stdout before it finishes reading.
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(body.as_bytes());
+    });
+    let out = checked(child.wait_with_output()?)?;
+    let _ = writer.join();
+    parse_blame(&out).ok_or_else(|| io::Error::other("no blame for that line"))
+}
+
+fn parse_blame(porcelain: &str) -> Option<Blame> {
+    let mut lines = porcelain.lines();
+    let sha = lines.next()?.split(' ').next()?;
+    let uncommitted = sha.chars().all(|c| c == '0');
+    let (mut author, mut time, mut summary) = (String::new(), 0, String::new());
+    for l in lines {
+        if let Some(v) = l.strip_prefix("author ") {
+            author = v.to_string();
+        } else if let Some(v) = l.strip_prefix("author-time ") {
+            time = v.parse().unwrap_or(0);
+        } else if let Some(v) = l.strip_prefix("summary ") {
+            summary = v.to_string();
+        }
+    }
+    Some(Blame { author, time, summary, uncommitted })
+}
+
 /// Local branch names, most recently committed first.
 pub fn branches(root: &Path) -> io::Result<Vec<String>> {
     let out = checked(run(root, &["branch", "--format=%(refname:short)", "--sort=-committerdate"])?)?;
@@ -491,5 +541,16 @@ mod tests {
         apply_to_index(&dir, &(h2 + &hunks2[0]), true).unwrap();
         assert!(staged_diff(&dir).unwrap().trim().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blame_porcelain() {
+        let text = "1234abcd 2 2 1\nauthor Someone\nauthor-mail <s@x>\nauthor-time 1700000000\nsummary Fix the thing\nfilename f\n\tline\n";
+        let b = super::parse_blame(text).unwrap();
+        assert_eq!(b.author, "Someone");
+        assert_eq!(b.time, 1_700_000_000);
+        assert_eq!(b.summary, "Fix the thing");
+        assert!(!b.uncommitted);
+        assert!(super::parse_blame("0000000000000000000000000000000000000000 1 1 1\nauthor External file (--contents)\n").unwrap().uncommitted);
     }
 }

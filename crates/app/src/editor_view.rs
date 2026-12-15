@@ -83,6 +83,8 @@ actions!(
         CloseFind,
         /// Wrap long lines to the pane width.
         ToggleSoftWrap,
+        /// Show who last changed the cursor line.
+        ToggleInlineBlame,
     ]
 );
 
@@ -193,6 +195,12 @@ pub struct Editor {
     marks_task: Option<Task<()>>,
     soft_wrap: bool,
     wrap: wrap::WrapMap,
+    /// Inline blame for the cursor line: (line, buffer version, blame).
+    blame: Option<(usize, u64, sai_git::Blame)>,
+    /// The (line, version) a blame is running or done for.
+    blame_for: Option<(usize, u64)>,
+    blame_task: Option<Task<()>>,
+    blame_on: bool,
     _watch: Option<Task<()>>,
 }
 
@@ -274,6 +282,10 @@ impl Editor {
             marks_task: None,
             soft_wrap: false,
             wrap: wrap::WrapMap::default(),
+            blame: None,
+            blame_for: None,
+            blame_task: None,
+            blame_on: true,
             _watch: None,
         };
         this.watch_disk(cx);
@@ -1050,6 +1062,10 @@ impl Editor {
         });
         let is_current = self.row(cursor_row).line == ix;
         let first_piece = row.start == 0;
+        let blame = (r == cursor_row && row.last && sel.is_empty())
+            .then(|| self.blame_text(ix))
+            .flatten()
+            .map(|text| (map.last().copied().unwrap_or(0) as f32, text));
         // Keep rects on this row's span of the line.
         let lo = row.start as f32;
         let hi = if row.last { f32::INFINITY } else { row.end as f32 };
@@ -1146,6 +1162,17 @@ impl Editor {
                                     .child(text),
                             ),
                     )
+                    .children(blame.map(|(end_col, text)| {
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left(px(PAD_LEFT + (end_col + 3.) * cw - sx))
+                            .whitespace_nowrap()
+                            .text_size(px(font_size * 0.92))
+                            .line_height(px(row_h))
+                            .text_color(t.faint)
+                            .child(text)
+                    }))
                     .children(cursor_col.filter(|_| focused).map(|c| {
                         div()
                             .absolute()
@@ -1296,6 +1323,7 @@ impl Render for Editor {
         // Keep match highlights and change marks current as the text changes.
         self.refresh_matches(false);
         self.schedule_marks(cx);
+        self.schedule_blame(cx);
         let find_bar = self.find_bar(&t, cx);
         let bounds_cell = self.text_bounds.clone();
         let entity = cx.entity();
@@ -1356,6 +1384,10 @@ impl Render for Editor {
                 }
             }))
             .on_action(cx.listener(|this, _: &CloseFind, window, cx| this.close_find(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleInlineBlame, _, cx| {
+                this.blame_on = !this.blame_on;
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &ToggleSoftWrap, _, cx| {
                 this.soft_wrap = !this.soft_wrap;
                 if this.soft_wrap && this.buffer.line_count() > wrap::MAX_WRAP_LINES {

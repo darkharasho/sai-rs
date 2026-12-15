@@ -89,7 +89,7 @@ Drawn from artcraft, delta.dev and zed.dev:
   - [x] Gutter change marks vs HEAD (live, unsaved edits included)
   - [x] Branch switching: click the branch in the git panel or "Switch Branch"
   - [x] Hunk staging: Stage / Unstage hunk buttons in diff tabs (git apply --cached)
-  - [ ] Blame
+  - [x] Inline blame for the cursor line (author, age, summary; live buffer via git blame --contents)
 - [x] **7. Workspaces:** multiple projects, GitHub sign-in + settings sync
   - [x] One window per project: `sai-rs <dir|file>`, Open Folder (ctrl-o), Open Recent (ctrl-shift-o), New Window; window titles per project
   - [x] Agent tool calls open tabs in the window whose chat made them
