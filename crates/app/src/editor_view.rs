@@ -27,6 +27,8 @@ use sai_theme::{FONT_MONO, Theme};
 
 use crate::app_settings::AppSettings;
 
+mod find;
+
 actions!(
     editor,
     [
@@ -70,6 +72,13 @@ actions!(
         ToggleComment,
         /// Save the file.
         Save,
+        /// Find in this file.
+        Find,
+        /// Find and replace in this file.
+        FindReplace,
+        FindNext,
+        FindPrev,
+        CloseFind,
     ]
 );
 
@@ -129,6 +138,11 @@ pub fn key_bindings() -> Vec<(&'static str, Box<dyn gpui::Action>)> {
         ("secondary-shift-k", Box::new(DeleteLine)),
         ("secondary-/", Box::new(ToggleComment)),
         ("secondary-s", Box::new(Save)),
+        ("secondary-f", Box::new(Find)),
+        (if cfg!(target_os = "macos") { "cmd-alt-f" } else { "ctrl-h" }, Box::new(FindReplace)),
+        ("f3", Box::new(FindNext)),
+        ("shift-f3", Box::new(FindPrev)),
+        ("escape", Box::new(CloseFind)),
     ]
 }
 
@@ -165,6 +179,7 @@ pub struct Editor {
     disk_mtime: Option<SystemTime>,
     pub status: Option<SharedString>,
     bench: Option<Bench>,
+    find: Option<find::Find>,
     _watch: Option<Task<()>>,
 }
 
@@ -239,6 +254,7 @@ impl Editor {
             disk_mtime,
             status: None,
             bench,
+            find: None,
             _watch: None,
         };
         this.watch_disk(cx);
@@ -990,6 +1006,7 @@ impl Editor {
             map.get(col).copied().unwrap_or(0) as f32
         });
         let is_current = ix == cursor_line;
+        let hits = self.match_cols(line_start, line_len, &map);
         let text = StyledText::new(SharedString::from(disp)).with_runs(runs);
         div()
             .id(ix)
@@ -1021,6 +1038,16 @@ impl Editor {
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.mouse_down(ix, ev, window, cx)),
                     )
                     .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| this.mouse_move(ix, ev, cx)))
+                    .children(hits.into_iter().map(|(a, b, current)| {
+                        div()
+                            .absolute()
+                            .top(px(1.))
+                            .h(px(row_h - 2.))
+                            .left(px(PAD_LEFT + a * cw - sx))
+                            .w(px(((b - a) * cw).max(2.)))
+                            .bg(gpui::Rgba { a: if current { 0.45 } else { 0.18 }, ..t.accent })
+                            .when(current, |d| d.border_1().border_color(t.accent))
+                    }))
                     .children(sel_rect.map(|(a, b)| {
                         div()
                             .absolute()
@@ -1180,6 +1207,9 @@ impl Render for Editor {
             }
         }
 
+        // Keep match highlights current as the text changes.
+        self.refresh_matches(false);
+        let find_bar = self.find_bar(&t, cx);
         let bounds_cell = self.text_bounds.clone();
         let entity = cx.entity();
         let focus = self.focus.clone();
@@ -1226,6 +1256,19 @@ impl Render for Editor {
             .on_action(cx.listener(Self::delete_line))
             .on_action(cx.listener(Self::toggle_comment))
             .on_action(cx.listener(Self::save))
+            .on_action(cx.listener(|this, _: &Find, window, cx| this.open_find(false, window, cx)))
+            .on_action(cx.listener(|this, _: &FindReplace, window, cx| this.open_find(true, window, cx)))
+            .on_action(cx.listener(|this, _: &FindNext, _, cx| {
+                if this.find.is_some() {
+                    this.step(true, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FindPrev, _, cx| {
+                if this.find.is_some() {
+                    this.step(false, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CloseFind, window, cx| this.close_find(window, cx)))
             .on_scroll(cx.listener(Self::scroll_wheel))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.selecting = false))
             .size_full()
@@ -1236,6 +1279,7 @@ impl Render for Editor {
             .font_family(FONT_MONO)
             .text_size(px(font_size))
             .line_height(px(row_h))
+            .children(find_bar)
             .child(
                 uniform_list(
                     "editor-lines",

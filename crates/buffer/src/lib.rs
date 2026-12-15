@@ -251,6 +251,34 @@ impl Buffer {
         }
     }
 
+    /// Char ranges of `query` in the text, in order, up to `limit`.
+    /// Matches don't span lines. Case-insensitive folds ASCII only, so
+    /// offsets stay exact.
+    pub fn find_all(&self, query: &str, case_sensitive: bool, limit: usize) -> Vec<Range<usize>> {
+        let mut out = Vec::new();
+        if query.is_empty() || query.contains('\n') {
+            return out;
+        }
+        let needle = if case_sensitive { query.to_string() } else { query.to_ascii_lowercase() };
+        let qlen = query.chars().count();
+        for (i, line) in self.rope.lines().enumerate() {
+            let line: Cow<'_, str> = line.into();
+            let hay: Cow<'_, str> = if case_sensitive { line.clone() } else { Cow::Owned(line.to_ascii_lowercase()) };
+            let start = self.rope.line_to_char(i);
+            let mut from = 0;
+            while let Some(b) = hay[from..].find(&needle) {
+                let at = from + b;
+                let ch = start + hay[..at].chars().count();
+                out.push(ch..ch + qlen);
+                if out.len() >= limit {
+                    return out;
+                }
+                from = at + needle.len().max(1);
+            }
+        }
+        out
+    }
+
     /// Replace `range` (chars) with `text`, recording undo history.
     /// `cursor_before`/`cursor_after` are restored by undo/redo.
     pub fn edit(
@@ -466,5 +494,20 @@ mod tests {
         assert_eq!(b.char_to_line_col(4), (1, 1));
         assert_eq!(b.line_col_to_char(1, 99), 6);
         assert_eq!(b.line_col_to_char(9, 0), b.line_to_char(2));
+    }
+}
+
+#[cfg(test)]
+mod find_tests {
+    use super::Buffer;
+
+    #[test]
+    fn finds_across_lines_with_char_offsets() {
+        let b = Buffer::from_text("héllo world\nWorld wide\nnone\n");
+        assert_eq!(b.find_all("world", false, 100), vec![6..11, 12..17]);
+        assert_eq!(b.find_all("world", true, 100), vec![6..11]);
+        assert_eq!(b.find_all("o", true, 2).len(), 2);
+        assert!(b.find_all("", false, 10).is_empty());
+        assert!(b.find_all("a\nb", false, 10).is_empty());
     }
 }

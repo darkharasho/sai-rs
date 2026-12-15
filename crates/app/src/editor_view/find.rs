@@ -1,0 +1,334 @@
+//! Find and replace within one file: a bar at the top of the editor,
+//! match highlights, and next/previous/replace/replace-all.
+
+use std::ops::Range;
+
+use gpui::{AnyElement, Context, Entity, Focusable, MouseButton, SharedString, Subscription, Window, div, prelude::*, px};
+use sai_theme::{FONT_MONO, Theme};
+use sai_ui::{InputEvent, TextInput, keycap, label};
+
+use super::Editor;
+
+/// Stop counting after this many matches.
+const LIMIT: usize = 10_000;
+/// Above this size, matches refresh on navigation instead of every edit.
+const LIVE_REFRESH_MAX_CHARS: usize = 5_000_000;
+
+pub struct Find {
+    query: Entity<TextInput>,
+    replace: Entity<TextInput>,
+    pub show_replace: bool,
+    case_sensitive: bool,
+    pub matches: Vec<Range<usize>>,
+    pub current: Option<usize>,
+    /// Copy of the query input's text.
+    query_text: String,
+    /// Where the search started, for incremental matching while typing.
+    origin: usize,
+    /// (buffer version, query, case) the matches belong to.
+    computed: Option<(u64, String, bool)>,
+    _subs: Vec<Subscription>,
+}
+
+impl Editor {
+    pub(super) fn open_find(&mut self, with_replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let sel = self.selection();
+        let prefill = (!sel.is_empty() && sel.len() <= 200)
+            .then(|| self.buffer.slice_string(sel.clone()))
+            .filter(|s| !s.contains('\n'));
+        if self.find.is_none() {
+            let query = cx.new(|cx| TextInput::new("Find", cx));
+            let replace = cx.new(|cx| TextInput::new("Replace", cx));
+            let subs = vec![
+                cx.subscribe(&query, |this, _, ev: &InputEvent, cx| match ev {
+                    InputEvent::Changed => {
+                        this.sync_query(cx);
+                        this.refresh_matches(true);
+                        let origin = this.find.as_ref().map(|f| f.origin).unwrap_or(0);
+                        this.jump_from(origin, true, false, cx);
+                    }
+                    InputEvent::Submit => this.step(true, cx),
+                }),
+                cx.subscribe(&replace, |this, _, ev: &InputEvent, cx| {
+                    if let InputEvent::Submit = ev {
+                        this.replace_current(cx);
+                    }
+                }),
+            ];
+            self.find = Some(Find {
+                query,
+                replace,
+                show_replace: false,
+                case_sensitive: false,
+                matches: Vec::new(),
+                current: None,
+                query_text: String::new(),
+                origin: sel.start,
+                computed: None,
+                _subs: subs,
+            });
+        }
+        let f = self.find.as_mut().expect("set above");
+        f.origin = sel.start;
+        f.show_replace |= with_replace;
+        if let Some(p) = prefill {
+            f.query.update(cx, |q, cx| q.set_text(p, cx));
+        }
+        let target = if with_replace && !f.query.read(cx).text().is_empty() { &f.replace } else { &f.query };
+        let handle = target.focus_handle(cx);
+        window.focus(&handle, cx);
+        self.sync_query(cx);
+        self.refresh_matches(true);
+        self.jump_from(sel.start, true, false, cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find.take().is_some() {
+            window.focus(&self.focus, cx);
+            cx.notify();
+        }
+    }
+
+    /// Recompute matches if the query or text changed. `force` ignores the
+    /// size limit on live refresh.
+    pub(super) fn refresh_matches(&mut self, force: bool) {
+        let version = self.buffer.version();
+        let big = self.buffer.len_chars() > LIVE_REFRESH_MAX_CHARS;
+        let Some(f) = self.find.as_mut() else { return };
+        let key = (version, f.query_text.clone(), f.case_sensitive);
+        if f.computed.as_ref() == Some(&key) || (big && !force) {
+            return;
+        }
+        f.matches = self.buffer.find_all(&key.1, key.2, LIMIT);
+        f.current = f.current.filter(|i| *i < f.matches.len());
+        f.computed = Some(key);
+    }
+
+    /// Select the first match at/after `pos` (or before, going back).
+    fn jump_from(&mut self, pos: usize, forward: bool, strictly: bool, cx: &mut Context<Self>) {
+        let Some(f) = self.find.as_ref() else { return };
+        if f.matches.is_empty() {
+            if let Some(f) = self.find.as_mut() {
+                f.current = None;
+            }
+            cx.notify();
+            return;
+        }
+        let n = f.matches.len();
+        let i = if forward {
+            let i = f.matches.partition_point(|m| if strictly { m.start <= pos } else { m.start < pos });
+            if i == n { 0 } else { i }
+        } else {
+            let i = f.matches.partition_point(|m| m.start < pos);
+            if i == 0 { n - 1 } else { i - 1 }
+        };
+        self.select_match(i, cx);
+    }
+
+    fn select_match(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(f) = self.find.as_mut() else { return };
+        let Some(m) = f.matches.get(i).cloned() else { return };
+        f.current = Some(i);
+        self.anchor = m.start;
+        self.cursor = m.end;
+        self.goal_col = None;
+        self.autoscroll = true;
+        cx.notify();
+    }
+
+    pub(super) fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.sync_query(cx);
+        self.refresh_matches(true);
+        let sel = self.selection();
+        if forward {
+            self.jump_from(sel.start, true, true, cx);
+        } else {
+            self.jump_from(sel.start, false, false, cx);
+        }
+    }
+
+    /// Copy the query text out of its input (rendering and handlers that
+    /// can't borrow the input call this first).
+    pub(super) fn sync_query(&mut self, cx: &mut Context<Self>) {
+        if let Some(f) = self.find.as_mut() {
+            f.query_text = f.query.read(cx).text().to_string();
+        }
+    }
+
+    pub(super) fn replace_current(&mut self, cx: &mut Context<Self>) {
+        self.sync_query(cx);
+        self.refresh_matches(true);
+        let Some(f) = self.find.as_ref() else { return };
+        let with = f.replace.read(cx).text().to_string();
+        let sel = self.selection();
+        let on_match = f.matches.iter().any(|m| *m == sel);
+        if !on_match {
+            // First press just moves to the next match.
+            self.jump_from(sel.start, true, false, cx);
+            return;
+        }
+        self.buffer.break_undo_group();
+        self.replace(sel.clone(), &with, cx);
+        self.refresh_matches(true);
+        let after = sel.start + with.chars().count();
+        self.jump_from(after, true, false, cx);
+    }
+
+    pub(super) fn replace_all(&mut self, cx: &mut Context<Self>) {
+        self.sync_query(cx);
+        self.refresh_matches(true);
+        let Some(f) = self.find.as_ref() else { return };
+        let with = f.replace.read(cx).text().to_string();
+        let matches = f.matches.clone();
+        if matches.is_empty() {
+            return;
+        }
+        // One undo step: same cursor before and after every edit.
+        self.buffer.break_undo_group();
+        let keep = self.cursor;
+        for m in matches.iter().rev() {
+            let info = self.buffer.edit(m.clone(), &with, keep, keep);
+            self.note_edit(&info);
+        }
+        let first = matches[0].start;
+        self.cursor = first;
+        self.anchor = first;
+        self.autoscroll = true;
+        self.refresh_matches(true);
+        self.status = Some(format!("Replaced {}", matches.len()).into());
+        cx.notify();
+    }
+
+    pub(super) fn toggle_case(&mut self, cx: &mut Context<Self>) {
+        if let Some(f) = self.find.as_mut() {
+            f.case_sensitive = !f.case_sensitive;
+        }
+        self.sync_query(cx);
+        self.refresh_matches(true);
+        let origin = self.selection().start;
+        self.jump_from(origin, true, false, cx);
+    }
+
+    pub(super) fn find_bar(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let f = self.find.as_ref()?;
+        let count = match (f.matches.len(), f.current) {
+            (0, _) if f.query_text.is_empty() => String::new(),
+            (0, _) => "no matches".into(),
+            (n, Some(i)) => format!("{}/{}{}", i + 1, n, if n >= LIMIT { "+" } else { "" }),
+            (n, None) => format!("{n}{}", if n >= LIMIT { "+" } else { "" }),
+        };
+        let field = |input: &Entity<TextInput>| {
+            div()
+                .w(px(260.))
+                .h(px(22.))
+                .px(px(6.))
+                .flex()
+                .items_center()
+                .border_1()
+                .border_color(t.line_strong)
+                .bg(t.bg)
+                .text_color(t.fg)
+                .child(input.clone())
+        };
+        let button = |id: &'static str, text: SharedString, on: bool| {
+            div()
+                .id(id)
+                .h(px(22.))
+                .min_w(px(22.))
+                .px(px(6.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_color(if on { t.accent_ink } else { t.muted })
+                .when(on, |d| d.bg(t.accent))
+                .when(!on, |d| d.hover(|d| d.bg(t.highlight)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(text)
+        };
+        let no_match = !f.query_text.is_empty() && f.matches.is_empty();
+        Some(
+            div()
+                .key_context("FindBar")
+                .flex_none()
+                .px(px(10.))
+                .py(px(5.))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .bg(t.surface)
+                .border_b_1()
+                .border_color(t.line)
+                .font_family(FONT_MONO)
+                .text_size(px(11.5))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(button("find-toggle-replace", if f.show_replace { "▾" } else { "▸" }.into(), false).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                if let Some(f) = this.find.as_mut() {
+                                    f.show_replace = !f.show_replace;
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                        .child(field(&f.query).when(no_match, |d| d.border_color(t.red)))
+                        .child(
+                            button("find-case", "Aa".into(), f.case_sensitive)
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_case(cx))),
+                        )
+                        .child(button("find-prev", "↑".into(), false).on_click(cx.listener(|this, _, _, cx| this.step(false, cx))))
+                        .child(button("find-next", "↓".into(), false).on_click(cx.listener(|this, _, _, cx| this.step(true, cx))))
+                        .child(div().min_w(px(70.)).text_color(if no_match { t.red } else { t.faint }).child(count))
+                        .child(div().flex_1())
+                        .child(keycap(t, "esc"))
+                        .child(button("find-close", "✕".into(), false).on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx)))),
+                )
+                .when(f.show_replace, |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .pl(px(28.))
+                            .child(field(&f.replace))
+                            .child(
+                                button("replace-one", "Replace".into(), false)
+                                    .border_1()
+                                    .border_color(t.line)
+                                    .on_click(cx.listener(|this, _, _, cx| this.replace_current(cx))),
+                            )
+                            .child(
+                                button("replace-all", "All".into(), false)
+                                    .border_1()
+                                    .border_color(t.line)
+                                    .on_click(cx.listener(|this, _, _, cx| this.replace_all(cx))),
+                            )
+                            .child(label("Enter replaces one", t.faint)),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
+    /// Match highlights on one line: (start col, end col, current) in
+    /// display columns, using the line's char→column `map`.
+    pub(super) fn match_cols(&self, line_start: usize, line_len: usize, map: &[usize]) -> Vec<(f32, f32, bool)> {
+        let Some(f) = self.find.as_ref() else { return Vec::new() };
+        let line_end = line_start + line_len;
+        let first = f.matches.partition_point(|m| m.end <= line_start);
+        f.matches[first..]
+            .iter()
+            .enumerate()
+            .take_while(|(_, m)| m.start < line_end)
+            .map(|(k, m)| {
+                let a = map.get(m.start.saturating_sub(line_start)).copied().unwrap_or(0) as f32;
+                let b = map.get(m.end.min(line_end) - line_start).copied().unwrap_or(0) as f32;
+                (a, b, f.current == Some(first + k))
+            })
+            .collect()
+    }
+}
