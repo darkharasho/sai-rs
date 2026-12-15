@@ -160,6 +160,7 @@ pub struct Shell {
     sidebar_visible: bool,
     sidebar_width: f32,
     chat_share: f32,
+    right_visible: bool,
     drag: Option<Drag>,
     chat: Entity<ChatView>,
     git: Entity<GitPanel>,
@@ -207,6 +208,7 @@ impl Shell {
             sidebar_visible: true,
             sidebar_width: 220.,
             chat_share: 0.5,
+            right_visible: true,
             drag: None,
             chat,
             git,
@@ -225,6 +227,7 @@ impl Shell {
         self.sidebar_visible = l.sidebar_visible;
         self.sidebar_width = l.sidebar_width;
         self.chat_share = l.chat_share;
+        self.right_visible = l.right_visible;
     }
 
     // ---- actions -------------------------------------------------------
@@ -533,7 +536,7 @@ impl Shell {
         let overlay = self.palette.is_some();
         for (i, tab) in self.tabs.iter().enumerate() {
             if let Tab::Web { view, .. } = tab {
-                let show = i == self.active && !overlay;
+                let show = i == self.active && !overlay && self.right_visible;
                 view.update(cx, |v, _| v.set_visible(show));
             }
         }
@@ -541,6 +544,7 @@ impl Shell {
 
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.active = ix.min(self.tabs.len().saturating_sub(1));
+        self.right_visible = true; // Opening anything brings the pane back.
         self.sync_webviews(cx);
         if let Some(t) = self.tabs.get(self.active) {
             t.focus(window, cx);
@@ -622,6 +626,17 @@ impl Shell {
         if let Some(t) = self.tabs.get(self.active) {
             t.focus(window, cx);
         }
+    }
+
+    fn toggle_right_pane(&mut self, _: &ToggleRightPane, window: &mut Window, cx: &mut Context<Self>) {
+        self.right_visible = !self.right_visible;
+        self.sync_webviews(cx);
+        if !self.right_visible {
+            // Keep focus out of the hidden pane.
+            let handle = self.chat.read(cx).composer_focus(cx);
+            window.focus(&handle, cx);
+        }
+        cx.notify();
     }
 
     fn toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
@@ -968,8 +983,8 @@ impl Shell {
 
     fn chat(&self) -> impl IntoElement {
         div()
-            .flex_none()
-            .w(relative(self.chat_share))
+            .when(self.right_visible, |d| d.flex_none().w(relative(self.chat_share)))
+            .when(!self.right_visible, |d| d.flex_1().min_w(px(0.)))
             .h_full()
             .child(self.chat.clone())
     }
@@ -1078,6 +1093,33 @@ impl Shell {
             }))
     }
 
+    /// The thin strip left when the right pane is collapsed.
+    fn collapsed_right(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = self.tabs.len();
+        div()
+            .id("expand-right")
+            .flex_none()
+            .w(px(30.))
+            .h_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(10.))
+            .border_l_1()
+            .border_color(t.line)
+            .bg(t.surface)
+            .cursor_pointer()
+            .hover(|d| d.bg(t.highlight))
+            .font_family(FONT_MONO)
+            .text_size(px(10.))
+            .text_color(t.muted)
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_right_pane(&ToggleRightPane, window, cx)))
+            .child(div().h(px(30.)).flex().items_center().text_size(px(12.)).child("«"))
+            .child(div().text_color(t.accent).child("06"))
+            .children(["E", "D", "I", "T"].map(|c| div().line_height(px(11.)).child(c)))
+            .when(count > 0, |d| d.child(div().mt(px(6.)).text_color(t.fg).child(count.to_string())))
+    }
+
     fn right_pane(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let quick = window.keystroke_text_for(&QuickOpen, cx);
         let active = self.tabs.get(self.active).map(Tab::view);
@@ -1088,8 +1130,36 @@ impl Shell {
             .flex()
             .flex_col()
             .bg(t.bg)
-            .when(self.tabs.is_empty(), |d| d.child(panel_header(t, "06", "Editor", None::<gpui::Div>)))
-            .when(!self.tabs.is_empty(), |d| d.child(self.tab_strip(t, cx)))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .when(self.tabs.is_empty(), |d| {
+                        d.child(div().flex_1().child(panel_header(t, "06", "Editor", None::<gpui::Div>)))
+                    })
+                    .when(!self.tabs.is_empty(), |d| d.child(div().flex_1().min_w(px(0.)).child(self.tab_strip(t, cx))))
+                    .child(
+                        div()
+                            .id("collapse-right")
+                            .flex_none()
+                            .w(px(30.))
+                            .h(px(30.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .border_b_1()
+                            .border_l_1()
+                            .border_color(t.line)
+                            .bg(t.surface)
+                            .cursor_pointer()
+                            .hover(|d| d.bg(t.highlight))
+                            .font_family(FONT_MONO)
+                            .text_size(px(12.))
+                            .text_color(t.muted)
+                            .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleRightPane), cx))
+                            .child("»"),
+                    ),
+            )
             .child(
                 div()
                     .flex_1()
@@ -1224,6 +1294,7 @@ impl Render for Shell {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::command_palette))
             .on_action(cx.listener(Self::toggle_sidebar))
+            .on_action(cx.listener(Self::toggle_right_pane))
             .on_action(cx.listener(|this, _: &ShowChats, _, cx| this.show(SidebarView::Chats, cx)))
             .on_action(cx.listener(|this, _: &ShowFiles, _, cx| this.show(SidebarView::Files, cx)))
             .on_action(cx.listener(|this, _: &ShowGit, _, cx| this.show(SidebarView::Git, cx)))
@@ -1279,8 +1350,10 @@ impl Render for Shell {
                             .h_full()
                             .flex()
                             .child(self.chat())
-                            .child(self.handle(&t, Drag::Split, cx))
-                            .child(self.right_pane(&t, window, cx)),
+                            .when(self.right_visible, |d| {
+                                d.child(self.handle(&t, Drag::Split, cx)).child(self.right_pane(&t, window, cx))
+                            })
+                            .when(!self.right_visible, |d| d.child(self.collapsed_right(&t, cx))),
                     ).into_any_element(),
                 crate::onboarding::Gate::Needed => crate::onboarding::render(&t, window, cx),
                 crate::onboarding::Gate::Checking => div().flex_1().into_any_element(),

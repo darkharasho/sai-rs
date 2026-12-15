@@ -11,6 +11,8 @@ actions!(
         /// Search and run any command.
         CommandPalette,
         ToggleSidebar,
+        /// Show or hide the editor/terminal pane right of chat.
+        ToggleRightPane,
         FocusChat,
         /// Start a new chat (the current one stays in history).
         NewChat,
@@ -61,6 +63,7 @@ fn defaults() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)> {
         ("f1", Box::new(CommandPalette), w),
         ("secondary-shift-p", Box::new(CommandPalette), w),
         ("secondary-b", Box::new(ToggleSidebar), w),
+        ("secondary-j", Box::new(ToggleRightPane), w),
         ("secondary-l", Box::new(FocusChat), w),
         ("secondary-n", Box::new(NewChat), w),
         ("secondary-p", Box::new(QuickOpen), w),

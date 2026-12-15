@@ -66,6 +66,8 @@ pub struct Layout {
     pub sidebar_width: f32,
     /// Share of the space right of the sidebar given to chat (0.2–0.8).
     pub chat_share: f32,
+    /// Whether the editor/terminal pane right of chat is open.
+    pub right_visible: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,7 +129,7 @@ impl Default for Editor {
 
 impl Default for Layout {
     fn default() -> Self {
-        Self { sidebar_visible: true, sidebar_width: 220., chat_share: 0.5 }
+        Self { sidebar_visible: true, sidebar_width: 220., chat_share: 0.5, right_visible: true }
     }
 }
 
@@ -203,6 +205,7 @@ tab_size = 4
 sidebar_visible = true
 sidebar_width = 220
 chat_share = 0.5      # share of the main area given to chat (0.2-0.8)
+right_visible = true  # editor/terminal pane right of chat (toggle: ctrl/cmd-j)
 
 [webview]
 # "auto": native Wayland, web panes open in the browser there.
