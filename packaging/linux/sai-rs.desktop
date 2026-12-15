@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=sai-rs
+GenericName=Code Editor
+Comment=Chat-first code editor
+Exec=sai-rs %F
+Icon=sai-rs
+Terminal=false
+Categories=Development;IDE;TextEditor;
+StartupWMClass=dev.darkharasho.sai-rs
+MimeType=inode/directory;text/plain;

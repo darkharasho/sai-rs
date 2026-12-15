@@ -28,3 +28,6 @@ sai-git.workspace = true
 sai-search.workspace = true
 sai-github.workspace = true
 serde_json = "1"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

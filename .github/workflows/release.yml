@@ -1,0 +1,254 @@
+name: release
+
+# Push a `v<version>` tag (matching the workspace version in Cargo.toml) to build,
+# sign and publish every platform. The builds upload to a workflow artifact; the
+# release is only published once every platform has built and passed its signing
+# check, so an unsigned build can never go out. Manual runs build without publishing.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: v
+        shell: bash
+        run: |
+          version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+          [ -n "$version" ] || { echo "::error::no workspace version in Cargo.toml"; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $version"; exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  linux:
+    needs: version
+    # The oldest supported runner, so the binary runs on older glibc.
+    runs-on: ubuntu-22.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libx11-xcb-dev libxcb1-dev libvulkan-dev \
+            libfontconfig-dev libfreetype-dev libasound2-dev libssl-dev \
+            libfuse2 desktop-file-utils
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p sai-app --locked
+      - name: Package tarball and AppImage
+        run: |
+          mkdir -p dist
+          name="sai-rs-$VERSION-linux-x86_64"
+          mkdir -p "pkg/$name"
+          cp target/release/sai-rs packaging/linux/sai-rs.desktop README.md "pkg/$name/"
+          cp assets/icons/icon_512.png "pkg/$name/sai-rs.png"
+          tar -C pkg -czf "dist/$name.tar.gz" "$name"
+
+          app=AppDir
+          install -Dm755 target/release/sai-rs "$app/usr/bin/sai-rs"
+          install -Dm755 packaging/linux/AppRun "$app/AppRun"
+          install -Dm644 packaging/linux/sai-rs.desktop "$app/sai-rs.desktop"
+          install -Dm644 packaging/linux/sai-rs.desktop "$app/usr/share/applications/sai-rs.desktop"
+          install -Dm644 assets/icons/icon_512.png "$app/sai-rs.png"
+          install -Dm644 assets/icons/icon_512.png "$app/usr/share/icons/hicolor/512x512/apps/sai-rs.png"
+          desktop-file-validate "$app/sai-rs.desktop"
+          curl -fsSLo appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+          ARCH=x86_64 ./appimagetool --no-appstream "$app" "dist/sai-rs-$VERSION-x86_64.AppImage"
+          ls -la dist
+      - uses: actions/upload-artifact@v5
+        with:
+          name: linux
+          path: dist/*
+          if-no-files-found: error
+
+  windows:
+    needs: version
+    runs-on: windows-2022
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check the Windows signing secrets are set
+        shell: bash
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        run: |
+          for v in AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_CLIENT_SECRET; do
+            [ -n "${!v}" ] || { echo "::error::Secret $v is not set (see docs/RELEASING.md)."; exit 1; }
+          done
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p sai-app --locked
+      - name: Sign sai-rs.exe
+        uses: Azure/artifact-signing-action@v2
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: https://eus.codesigning.azure.net/
+          signing-account-name: darkharasho-signing
+          certificate-profile-name: public-trust
+          files: ${{ github.workspace }}\target\release\sai-rs.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      # Report only the status: the signer subject is a personal name and must
+      # not appear in logs.
+      - name: Verify sai-rs.exe is signed
+        shell: pwsh
+        run: |
+          $sig = Get-AuthenticodeSignature target\release\sai-rs.exe
+          Write-Host "sai-rs.exe: $($sig.Status)"
+          if ($sig.Status -ne 'Valid') { Write-Error "sai-rs.exe is not validly signed"; exit 1 }
+      - name: Package zip
+        shell: pwsh
+        run: |
+          $name = "sai-rs-$env:VERSION-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path "pkg\$name", dist | Out-Null
+          Copy-Item target\release\sai-rs.exe, README.md "pkg\$name\"
+          Compress-Archive -Path "pkg\$name" -DestinationPath "dist\$name.zip"
+          Get-ChildItem dist
+      - uses: actions/upload-artifact@v5
+        with:
+          name: windows
+          path: dist/*
+          if-no-files-found: error
+
+  macos:
+    needs: version
+    runs-on: macos-15-intel
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check the macOS signing secrets are set
+        shell: bash
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          for v in CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID; do
+            [ -n "${!v}" ] || { echo "::error::Secret $v is not set (see docs/RELEASING.md)."; exit 1; }
+          done
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build universal binary
+        run: |
+          cargo build --release -p sai-app --locked --target x86_64-apple-darwin
+          cargo build --release -p sai-app --locked --target aarch64-apple-darwin
+          lipo -create -output sai-rs \
+            target/x86_64-apple-darwin/release/sai-rs \
+            target/aarch64-apple-darwin/release/sai-rs
+          lipo -info sai-rs
+      - name: Assemble sai-rs.app
+        run: |
+          app=sai-rs.app
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp sai-rs "$app/Contents/MacOS/sai-rs"
+          sed "s/@VERSION@/$VERSION/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
+          iconset=sai-rs.iconset
+          mkdir -p "$iconset"
+          for s in 16 32 128 256 512; do
+            cp "assets/icons/icon_$s.png" "$iconset/icon_${s}x${s}.png"
+            cp "assets/icons/icon_$((s * 2)).png" "$iconset/icon_${s}x${s}@2x.png"
+          done
+          iconutil -c icns "$iconset" -o "$app/Contents/Resources/sai-rs.icns"
+      - name: Import signing certificate
+        uses: apple-actions/import-codesign-certs@v7
+        with:
+          p12-file-base64: ${{ secrets.CSC_LINK }}
+          p12-password: ${{ secrets.CSC_KEY_PASSWORD }}
+          keychain: signing_temp
+      - name: Sign, notarize and staple
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          kc=signing_temp.keychain
+          identity="$(security find-identity -v -p codesigning "$kc" | grep -o '"Developer ID Application[^"]*"' | head -1 | tr -d '"')"
+          [ -n "$identity" ] || { echo "::error::No Developer ID Application identity in $kc"; exit 1; }
+          sign() { codesign --force --timestamp --options runtime --keychain "$kc" --sign "$identity" "$@"; }
+          notarize() {
+            xcrun notarytool submit "$1" --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+              --team-id "$APPLE_TEAM_ID" --wait --timeout 30m --output-format json | tee notary.json
+            grep -q '"status" *: *"Accepted"' notary.json || { echo "::error::notarization of $1 failed"; exit 1; }
+          }
+
+          sign sai-rs.app
+          codesign --verify --strict --deep sai-rs.app
+          ditto -c -k --keepParent sai-rs.app notarize.zip
+          notarize notarize.zip
+          xcrun stapler staple sai-rs.app
+
+          mkdir -p dist
+          # The zip is what the in-app updater downloads.
+          ditto -c -k --keepParent sai-rs.app "dist/sai-rs-$VERSION-macos-universal.zip"
+
+          dmg="dist/sai-rs-$VERSION-macos-universal.dmg"
+          mkdir dmgroot && cp -R sai-rs.app dmgroot/ && ln -s /Applications dmgroot/Applications
+          hdiutil create -volname sai-rs -srcfolder dmgroot -fs HFS+ -format UDZO "$dmg"
+          sign "$dmg"
+          notarize "$dmg"
+          xcrun stapler staple "$dmg"
+          spctl --assess --type open --context context:primary-signature -v "$dmg"
+          ls -la dist
+      - uses: actions/upload-artifact@v5
+        with:
+          name: macos
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [version, linux, windows, macos]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+      - name: Publish release
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --draft --title "sai-rs $TAG" --generate-notes
+          fi
+          gh release upload "$TAG" dist/* --clobber
+          gh release edit "$TAG" --draft=false --latest

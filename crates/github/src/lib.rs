@@ -16,13 +16,15 @@ use std::{
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use serde::{Deserialize, Serialize};
 
+pub mod update;
+
 /// darkharasho's OAuth app (the same one sai uses).
 const CLIENT_ID: &str = "Ov23lix7TYcz9hm8M874";
 pub const SYNC_REPO: &str = "sai-rs-config";
 const SYNC_FILE: &str = "settings.toml";
-const UA: &str = "sai-rs";
+pub(crate) const UA: &str = "sai-rs";
 
-fn agent() -> ureq::Agent {
+pub(crate) fn agent() -> ureq::Agent {
     static TLS: Once = Once::new();
     TLS.call_once(|| {
         // ring builds everywhere without cmake/NASM; aws-lc (post-quantum)
@@ -37,7 +39,7 @@ fn agent() -> ureq::Agent {
         .into()
 }
 
-fn err(msg: impl Into<String>) -> io::Error {
+pub(crate) fn err(msg: impl Into<String>) -> io::Error {
     io::Error::other(msg.into())
 }
 

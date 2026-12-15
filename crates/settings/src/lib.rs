@@ -22,8 +22,22 @@ pub struct Settings {
     pub layout: Layout,
     pub webview: Webview,
     pub chat: Chat,
+    pub update: Update,
     /// Extra key bindings, applied after the defaults so they win.
     pub keymap: Vec<KeymapEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Update {
+    /// Look for a new release on start and every few hours.
+    pub check: bool,
+}
+
+impl Default for Update {
+    fn default() -> Self {
+        Self { check: true }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -201,6 +215,9 @@ approvals = "ask"     # ask | auto-edits | bypass
 claude_model = ""     # empty = the CLI's default
 codex_model = ""
 antigravity_model = ""
+
+[update]
+check = true          # look for new releases on start and every 6 hours
 
 # Extra key bindings. "secondary" means cmd on macOS and ctrl elsewhere.
 # The command palette shows every action's id.

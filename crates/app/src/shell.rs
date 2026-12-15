@@ -155,7 +155,7 @@ pub struct Shell {
     pub backend: SharedString,
     /// Short-lived notice from an agent (MCP `notify`) or the app.
     notice: Option<SharedString>,
-    root: PathBuf,
+    pub root: PathBuf,
     sidebar: SidebarView,
     sidebar_visible: bool,
     sidebar_width: f32,
@@ -1165,8 +1165,34 @@ impl Shell {
             .children(branch.map(seg))
             .children(note.or_else(|| self.notice.clone()).or_else(|| {
                 cx.try_global::<crate::account::GithubState>().and_then(|g| g.status.clone())
+            }).or_else(|| {
+                cx.try_global::<crate::updater::UpdateState>().and_then(|u| u.status.clone())
             }).map(|n| div().px(px(10.)).text_color(t.accent).child(n)))
             .child(div().flex_1())
+            .children(cx.try_global::<crate::updater::UpdateState>().and_then(|u| {
+                let restart = u.installed.is_some();
+                u.chip().map(|chip| {
+                    div()
+                        .id("update-chip")
+                        .h_full()
+                        .px(px(10.))
+                        .flex()
+                        .items_center()
+                        .border_l_1()
+                        .border_color(t.line)
+                        .text_color(t.accent)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.raised))
+                        .on_click(move |_, window, cx| {
+                            if restart {
+                                window.dispatch_action(Box::new(crate::updater::RestartToUpdate), cx)
+                            } else {
+                                window.dispatch_action(Box::new(crate::updater::InstallUpdate), cx)
+                            }
+                        })
+                        .child(chip)
+                })
+            }))
             .children(pos.map(seg))
             .children(lang.map(seg))
             .child(seg(self.backend.clone()))

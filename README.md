@@ -2,6 +2,16 @@
 
 sai-rs is a native Rust rewrite of the sai code editor that runs in its own desktop window on macOS, Linux and Windows. It puts being lightweight, stable and fast first. The UI is utilitarian and dense, taking cues from Zed, delta and the "art craft" style: function over decoration.
 
+## Install
+
+Download the build for your platform from [Releases](https://github.com/darkharasho/sai-rs/releases/latest):
+
+- **Linux:** the `.AppImage` (`chmod +x` it), or the tarball. Needs GTK 3 and WebKitGTK 4.1 from your distro.
+- **Windows:** unzip and run `sai-rs.exe`. The exe is signed.
+- **macOS:** open the `.dmg` and drag sai-rs to Applications. It's a universal build, notarized by Apple.
+
+sai-rs updates itself. When a new release is out, the status bar shows `update <version> available`; click it, then click `restart to update`. To turn the check off, set `[update] check = false`. See [docs/RELEASING.md](docs/RELEASING.md) for how releases are cut.
+
 ## Development
 
 Requires Rust 1.100 or newer.

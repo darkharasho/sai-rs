@@ -1,0 +1,4 @@
+#!/bin/sh
+# AppImage entry point. GTK/WebKitGTK come from the host system.
+HERE="$(dirname "$(readlink -f "$0")")"
+exec "$HERE/usr/bin/sai-rs" "$@"

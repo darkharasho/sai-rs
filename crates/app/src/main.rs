@@ -12,6 +12,7 @@ mod search_panel;
 mod shell;
 mod terminal_view;
 mod titlebar;
+mod updater;
 mod workspace;
 
 use std::{borrow::Cow, path::PathBuf};
@@ -89,6 +90,7 @@ fn main() {
             sai_webview::init(cx);
             app_settings::init(settings, cx);
             account::init(cx);
+            updater::init(cx);
             cx.on_action(|_: &actions::Quit, cx| cx.quit());
             cx.on_action(|_: &actions::OpenFolder, cx| workspace::prompt_open_folder(cx));
             cx.on_action(|_: &actions::NewWindow, cx| {
