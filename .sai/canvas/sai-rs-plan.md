@@ -58,7 +58,15 @@ Drawn from artcraft, delta.dev and zed.dev:
   - [x] Session history and crash-safe log, resume after restart
   - [ ] Multi-line composer (comes with the editor's text engine in phase 3)
   - [ ] Antigravity live test (needs `agy` signed in on this machine)
-- [ ] **3. Editor:** buffer, undo, tree-sitter, tabs, diff view (unified + side-by-side), file explorer
+- [x] **3. Editor:** buffer, undo, tree-sitter, tabs, file explorer
+  - [x] Rope buffer with grouped undo/redo, atomic save, reload on external change
+  - [x] Tree-sitter: 15 languages, incremental reparse, viewport-only highlight queries
+  - [x] Editing: cursor/selection, word motions, smart home, auto-indent, tab/outdent, comment toggle, duplicate/delete line, clipboard, IME, mouse select (word/line on double/triple click)
+  - [x] Tabs with dirty markers and save prompt, gitignore-aware file tree, quick open (ctrl-p)
+  - [x] Multi-line chat composer (wraps, Shift+Enter)
+  - [ ] Diff view → moved to phase 6 (needs git)
+  - [ ] Multi-cursor, find/replace in file, soft wrap
+  - [ ] Recheck the 100 MB bench: this run showed 60 fps, but the app's own row work is 0.01–0.1 ms/frame and Sunshine was capturing the screen
 - [ ] **4. Webview panes:** render_html / mermaid / canvas / browser tabs, plus the MCP tool bridge that feeds them
 - [ ] **5. Terminal**
 - [ ] **6. Git + search:** stage/commit/push, AI commit messages, project search and replace

@@ -15,6 +15,17 @@ use gpui::{
 use sai_theme::{FONT_MONO, Theme};
 
 pub const HEIGHT: f32 = 32.;
+
+static CUSTOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Set once at startup from `ui.custom_titlebar`.
+pub fn set_custom(on: bool) {
+    CUSTOM.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn custom() -> bool {
+    CUSTOM.load(std::sync::atomic::Ordering::Relaxed)
+}
 /// Width of the invisible resize band along each edge (Linux CSD).
 const EDGE: f32 = 5.;
 
@@ -24,7 +35,7 @@ fn is_macos() -> bool {
 
 /// Space the traffic lights occupy on macOS.
 pub fn leading_inset() -> Pixels {
-    if is_macos() { px(72.) } else { px(0.) }
+    if is_macos() && custom() { px(72.) } else { px(0.) }
 }
 
 /// The amber logo block: `S/` set in ink on accent, the app's inverted
@@ -48,6 +59,9 @@ pub fn logo(t: &Theme, size: f32) -> Div {
 /// Makes `bar` a drag handle (double-click maximises, right-click opens the
 /// window menu on Linux).
 pub fn draggable(bar: Stateful<Div>) -> Stateful<Div> {
+    if !custom() {
+        return bar;
+    }
     bar.window_control_area(WindowControlArea::Drag)
         .on_mouse_down(MouseButton::Left, |ev, window, _| {
             if cfg!(target_os = "linux") {
@@ -70,7 +84,10 @@ pub fn draggable(bar: Stateful<Div>) -> Stateful<Div> {
 /// Minimise / maximise / close, drawn on Windows and on Linux with
 /// client-side decorations. Nothing on macOS.
 pub fn window_buttons(t: &Theme, window: &Window) -> Option<AnyElement> {
-    if is_macos() || (cfg!(target_os = "linux") && window.window_decorations() == Decorations::Server) {
+    if !custom()
+        || is_macos()
+        || (cfg!(target_os = "linux") && window.window_decorations() == Decorations::Server)
+    {
         return None;
     }
     let controls = window.window_controls();
@@ -122,7 +139,7 @@ pub fn window_buttons(t: &Theme, window: &Window) -> Option<AnyElement> {
 /// Invisible resize bands along the window edges for Linux client-side
 /// decorations. Render last so they sit above the content.
 pub fn resize_edges(window: &Window) -> Option<AnyElement> {
-    if !cfg!(target_os = "linux") {
+    if !cfg!(target_os = "linux") || !custom() {
         return None;
     }
     let Decorations::Client { tiling } = window.window_decorations() else {

@@ -2,6 +2,7 @@ mod actions;
 mod app_settings;
 mod chat_view;
 mod editor_view;
+mod file_tree;
 mod palette;
 mod shell;
 mod titlebar;
@@ -14,7 +15,7 @@ use gpui::{
 };
 use gpui_platform::application;
 use sai_theme::{FONTS, Theme};
-use sai_webview::{WebContent, WebPane};
+use sai_webview::WebContent;
 use shell::Shell;
 
 pub const WEB_SPIKE_HTML: &str = include_str!("../assets/web-spike.html");
@@ -41,6 +42,8 @@ fn main() {
     let want_x11 = std::env::var_os("SAI_RS_X11").is_some_and(|v| v == "1")
         || settings.settings.webview.backend == sai_settings::WebviewBackend::X11;
     let forced_x11 = want_x11 && sai_webview::prefer_x11_for_webviews();
+    let custom_titlebar = settings.settings.ui.custom_titlebar;
+    titlebar::set_custom(custom_titlebar);
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = match args.first().map(String::as_str) {
@@ -70,44 +73,48 @@ fn main() {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
                         title: Some("sai-rs".into()),
-                        appears_transparent: true,
-                        traffic_light_position: Some(point(px(12.), px(10.))),
+                        appears_transparent: custom_titlebar,
+                        traffic_light_position: custom_titlebar.then(|| point(px(12.), px(10.))),
                     }),
-                    window_decorations: Some(WindowDecorations::Client),
+                    window_decorations: Some(if custom_titlebar {
+                        WindowDecorations::Client
+                    } else {
+                        WindowDecorations::Server
+                    }),
                     app_id: Some("dev.darkharasho.sai-rs".into()),
                     ..Default::default()
                 },
                 move |window, cx| {
-                    let mut mode = mode;
-                    let (pane, title) = match std::mem::replace(&mut mode, Mode::Placeholder) {
-                        Mode::Web => (
-                            Some(
-                                cx.new(|_| WebPane::new(WebContent::Html(WEB_SPIKE_HTML.into())))
-                                    .into(),
-                            ),
-                            "Web",
-                        ),
-                        Mode::Open { path, bench } => {
-                            let t0 = std::time::Instant::now();
-                            let buffer = sai_buffer::Buffer::open(&path).expect("open file");
-                            println!(
-                                "open: {} MiB, {} lines in {:.0} ms (rss {:.0} MiB, {:.0} ms since start)",
-                                buffer.len_bytes() / (1024 * 1024),
-                                buffer.line_count(),
-                                t0.elapsed().as_secs_f64() * 1e3,
-                                rss_mib(),
-                                process_start.elapsed().as_secs_f64() * 1e3,
-                            );
-                            (
-                                Some(cx.new(|_| editor_view::EditorView::new(buffer, bench)).into()),
-                                "Editor",
-                            )
-                        }
-                        Mode::Placeholder => (None, "Editor"),
-                    };
                     cx.new(|cx| {
-                        let mut shell = Shell::new(pane, title, window, cx);
+                        let mut shell = Shell::new(window, cx);
                         shell.backend = if forced_x11 { "x11" } else { "native" }.into();
+                        match mode {
+                            Mode::Web => shell.open_web(
+                                WebContent::Html(WEB_SPIKE_HTML.into()),
+                                "Web demo",
+                                window,
+                                cx,
+                            ),
+                            Mode::Open { path, bench } => {
+                                let t0 = std::time::Instant::now();
+                                match sai_buffer::Buffer::open(&path) {
+                                    Ok(buffer) => {
+                                        println!(
+                                            "open: {} MiB, {} lines in {:.0} ms (rss {:.0} MiB, {:.0} ms since start)",
+                                            buffer.len_bytes() / (1024 * 1024),
+                                            buffer.line_count(),
+                                            t0.elapsed().as_secs_f64() * 1e3,
+                                            rss_mib(),
+                                            process_start.elapsed().as_secs_f64() * 1e3,
+                                        );
+                                        let editor = cx.new(|cx| editor_view::Editor::new(buffer, bench, cx));
+                                        shell.add_editor(editor, window, cx);
+                                    }
+                                    Err(e) => eprintln!("can't open {path}: {e}"),
+                                }
+                            }
+                            Mode::Placeholder => {}
+                        }
                         shell
                     })
                 },

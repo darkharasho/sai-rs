@@ -1,12 +1,12 @@
 //! The workspace window: title bar, rail, sidebar, chat, right pane, status
 //! bar, plus the command palette overlay and pane resizing.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui::{
-    BorrowAppContext,
-    AnyView, App, Context, Entity, FocusHandle, Focusable, FontWeight, MouseButton,
-    MouseMoveEvent, SharedString, Subscription, Window, div, prelude::*, px, relative,
+    AnyView, App, BorrowAppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
+    MouseButton, MouseMoveEvent, PromptLevel, SharedString, Subscription, Window, div,
+    prelude::*, px, relative, uniform_list,
 };
 use sai_theme::{FONT_MONO, Theme};
 use sai_ui::{crosshair, keycap, label, panel_header};
@@ -14,11 +14,57 @@ use sai_webview::{WebContent, WebPane};
 
 use crate::{
     actions::*,
-    chat_view::ChatView,
     app_settings::AppSettings,
+    chat_view::ChatView,
+    editor_view::Editor,
+    file_tree::{self, FileTree},
+    palette::{Command, CommandPalette, PaletteEvent},
     titlebar,
-    palette::{CommandPalette, PaletteEvent},
 };
+
+pub enum Tab {
+    Editor(Entity<Editor>),
+    Web { view: Entity<WebPane>, title: SharedString },
+}
+
+impl Tab {
+    fn title(&self, cx: &App) -> SharedString {
+        match self {
+            Tab::Editor(e) => e.read(cx).title().into(),
+            Tab::Web { title, .. } => title.clone(),
+        }
+    }
+
+    fn dirty(&self, cx: &App) -> bool {
+        matches!(self, Tab::Editor(e) if e.read(cx).is_dirty())
+    }
+
+    fn view(&self) -> AnyView {
+        match self {
+            Tab::Editor(e) => e.clone().into(),
+            Tab::Web { view, .. } => view.clone().into(),
+        }
+    }
+
+    fn path(&self, cx: &App) -> Option<PathBuf> {
+        match self {
+            Tab::Editor(e) => e.read(cx).path().map(Path::to_path_buf),
+            Tab::Web { .. } => None,
+        }
+    }
+
+    fn focus(&self, window: &mut Window, cx: &mut App) {
+        if let Tab::Editor(e) = self {
+            let h = e.read(cx).focus_handle(cx);
+            window.focus(&h, cx);
+        }
+    }
+}
+
+enum PickerKind {
+    Commands,
+    Files(Vec<PathBuf>),
+}
 
 const RAIL_W: f32 = 48.;
 const HANDLE_W: f32 = 5.;
@@ -85,8 +131,9 @@ enum Drag {
 
 pub struct Shell {
     focus: FocusHandle,
-    pub right: Option<AnyView>,
-    pub right_title: SharedString,
+    tabs: Vec<Tab>,
+    active: usize,
+    tree: FileTree,
     pub backend: SharedString,
     root: PathBuf,
     sidebar: SidebarView,
@@ -95,18 +142,13 @@ pub struct Shell {
     chat_share: f32,
     drag: Option<Drag>,
     chat: Entity<ChatView>,
-    palette: Option<(Entity<CommandPalette>, Subscription)>,
+    palette: Option<(Entity<CommandPalette>, Subscription, PickerKind)>,
     prev_focus: Option<FocusHandle>,
     _subs: Vec<Subscription>,
 }
 
 impl Shell {
-    pub fn new(
-        right: Option<AnyView>,
-        right_title: impl Into<SharedString>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let root = std::env::current_dir().unwrap_or_default();
         let chat = cx.new(|cx| ChatView::new(root.clone(), window, cx));
         let mut subs = Vec::new();
@@ -116,8 +158,9 @@ impl Shell {
         }));
         let mut this = Self {
             focus: cx.focus_handle(),
-            right,
-            right_title: right_title.into(),
+            tabs: Vec::new(),
+            active: 0,
+            tree: FileTree::new(root.clone()),
             backend: "".into(),
             root,
             sidebar: SidebarView::Chats,
@@ -144,26 +187,64 @@ impl Shell {
 
     // ---- actions -------------------------------------------------------
 
-    fn command_palette(&mut self, _: &CommandPalette_, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_picker(
+        &mut self,
+        items: Vec<Command>,
+        placeholder: &str,
+        kind: PickerKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.palette.is_some() {
             return;
         }
-        let commands = CommandPalette::collect(window, cx);
         self.prev_focus = window.focused(cx);
-        let palette = cx.new(|cx| CommandPalette::new(commands, window, cx));
-        let sub = cx.subscribe_in(&palette, window, |this, _, ev, window, cx| {
-            let action = match ev {
-                PaletteEvent::Confirm(a) => Some(a.boxed_clone()),
+        let palette = cx.new(|cx| CommandPalette::with_placeholder(items, placeholder, window, cx));
+        let sub = cx.subscribe_in(&palette, window, |this, picker, ev, window, cx| {
+            let ix = match ev {
+                PaletteEvent::Confirm(ix) => Some(*ix),
                 PaletteEvent::Dismiss => None,
             };
+            let action = ix.and_then(|ix| picker.read(cx).action(ix));
+            let kind = this.palette.take().map(|(_, _, k)| k);
             this.close_palette(window, cx);
-            if let Some(action) = action {
-                window.defer(cx, move |window, cx| window.dispatch_action(action, cx));
+            match (kind, ix) {
+                (Some(PickerKind::Commands), Some(_)) => {
+                    if let Some(action) = action {
+                        window.defer(cx, move |window, cx| window.dispatch_action(action, cx));
+                    }
+                }
+                (Some(PickerKind::Files(files)), Some(ix)) => {
+                    if let Some(rel) = files.get(ix) {
+                        let path = this.root.join(rel);
+                        this.open_file(&path, window, cx);
+                    }
+                }
+                _ => {}
             }
         });
         window.focus(&palette.focus_handle(cx), cx);
-        self.palette = Some((palette, sub));
+        self.palette = Some((palette, sub, kind));
         cx.notify();
+    }
+
+    fn command_palette(&mut self, _: &CommandPalette_, window: &mut Window, cx: &mut Context<Self>) {
+        let commands = CommandPalette::collect(window, cx);
+        self.open_picker(commands, "Type a command…", PickerKind::Commands, window, cx);
+    }
+
+    fn quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
+        let files = file_tree::project_files(&self.root);
+        let items = files
+            .iter()
+            .map(|f| Command {
+                action: Box::new(QuickOpen),
+                title: f.to_string_lossy().into_owned().into(),
+                id: "".into(),
+                keys: None,
+            })
+            .collect();
+        self.open_picker(items, "Open file…", PickerKind::Files(files), window, cx);
     }
 
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -171,6 +252,127 @@ impl Shell {
         let target = self.prev_focus.take().unwrap_or_else(|| self.focus.clone());
         window.focus(&target, cx);
         cx.notify();
+    }
+
+    // ---- tabs ----------------------------------------------------------
+
+    pub fn open_file(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self
+            .tabs
+            .iter()
+            .position(|t| t.path(cx).is_some_and(|p| crate::editor_view::same_file(&p, path)))
+        {
+            self.activate(ix, window, cx);
+            return;
+        }
+        match sai_buffer::Buffer::open(path) {
+            Ok(buffer) => {
+                let editor = cx.new(|cx| Editor::new(buffer, false, cx));
+                self.add_editor(editor, window, cx);
+            }
+            Err(e) => {
+                self.backend = format!("can't open {}: {e}", path.display()).into();
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn add_editor(&mut self, editor: Entity<Editor>, window: &mut Window, cx: &mut Context<Self>) {
+        cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+        if let Some(p) = editor.read(cx).path() {
+            self.tree.reveal(p);
+        }
+        self.tabs.push(Tab::Editor(editor));
+        let ix = self.tabs.len() - 1;
+        self.activate(ix, window, cx);
+    }
+
+    pub fn open_web(&mut self, content: WebContent, title: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.new(|_| WebPane::new(content));
+        self.tabs.push(Tab::Web { view, title: title.to_string().into() });
+        let ix = self.tabs.len() - 1;
+        self.activate(ix, window, cx);
+    }
+
+    fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.active = ix.min(self.tabs.len().saturating_sub(1));
+        if let Some(t) = self.tabs.get(self.active) {
+            t.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn close_tab_at(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(ix) else { return };
+        if tab.dirty(cx) {
+            let name = tab.title(cx);
+            let answer = window.prompt(
+                PromptLevel::Warning,
+                &format!("Save changes to {name}?"),
+                Some("Your changes will be lost if you don't save them."),
+                &["Save", "Don't Save", "Cancel"],
+                cx,
+            );
+            cx.spawn_in(window, async move |this, cx| {
+                let Ok(choice) = answer.await else { return };
+                let _ = this.update_in(cx, |this, window, cx| match choice {
+                    0 => {
+                        if let Some(Tab::Editor(e)) = this.tabs.get(ix) {
+                            e.update(cx, |e, cx| e.save_now(cx));
+                            if !e.read(cx).is_dirty() {
+                                this.remove_tab(ix, window, cx);
+                            }
+                        }
+                    }
+                    1 => this.remove_tab(ix, window, cx),
+                    _ => {}
+                });
+            })
+            .detach();
+            return;
+        }
+        self.remove_tab(ix, window, cx);
+    }
+
+    fn remove_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix < self.tabs.len() {
+            self.tabs.remove(ix);
+        }
+        if self.active >= ix && self.active > 0 {
+            self.active -= 1;
+        }
+        if self.tabs.is_empty() {
+            window.focus(&self.focus, cx);
+        } else {
+            let a = self.active;
+            self.activate(a, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        let a = self.active;
+        self.close_tab_at(a, window, cx);
+    }
+
+    fn next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tabs.is_empty() {
+            let n = (self.active + 1) % self.tabs.len();
+            self.activate(n, window, cx);
+        }
+    }
+
+    fn prev_tab(&mut self, _: &PrevTab, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tabs.is_empty() {
+            let n = (self.active + self.tabs.len() - 1) % self.tabs.len();
+            self.activate(n, window, cx);
+        }
+    }
+
+    fn focus_pane(&mut self, _: &FocusEditor, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(t) = self.tabs.get(self.active) {
+            t.focus(window, cx);
+        }
     }
 
     fn toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
@@ -201,10 +403,11 @@ impl Shell {
         window.focus(&handle, cx);
     }
 
-    fn open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
+    fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
         let file = &cx.global::<AppSettings>().file;
+        let path = file.path.clone();
         match file.ensure_exists() {
-            Ok(()) => cx.open_with_system(&file.path.clone()),
+            Ok(()) => self.open_file(&path, window, cx),
             Err(e) => self.backend = format!("can't create settings: {e}").into(),
         }
         cx.notify();
@@ -221,12 +424,8 @@ impl Shell {
         cx.open_with_system(&dir);
     }
 
-    fn open_web_demo(&mut self, _: &OpenWebDemo, _: &mut Window, cx: &mut Context<Self>) {
-        self.right = Some(
-            cx.new(|_| WebPane::new(WebContent::Html(crate::WEB_SPIKE_HTML.into()))).into(),
-        );
-        self.right_title = "Web".into();
-        cx.notify();
+    fn open_web_demo(&mut self, _: &OpenWebDemo, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_web(WebContent::Html(crate::WEB_SPIKE_HTML.into()), "Web demo", window, cx);
     }
 
     // ---- resizing ------------------------------------------------------
@@ -318,7 +517,7 @@ impl Shell {
                     .child(div().text_color(t.faint).child("/"))
                     .child(project)
                     .child(div().text_color(t.faint).child("/"))
-                    .child(self.right_title.clone()),
+                    .children(self.tabs.get(self.active).map(|tab| tab.title(cx))),
             )
             .child(div().flex_1())
             .child(
@@ -380,11 +579,11 @@ impl Shell {
             }))
     }
 
-    fn sidebar(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn sidebar(&mut self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let keys = window.keystroke_text_for(self.sidebar.action().as_ref(), cx);
         let mono = AppSettings::get(cx).ui.mono_size;
         let body = match self.sidebar {
-            SidebarView::Files => self.file_list(t).into_any_element(),
+            SidebarView::Files => self.file_list(t, cx).into_any_element(),
             SidebarView::Chats => self.chat_list(t, cx).into_any_element(),
             v => div()
                 .p(px(12.))
@@ -412,26 +611,62 @@ impl Shell {
             .child(body)
     }
 
-    /// Top level of the project folder. The real tree lands with the editor.
-    fn file_list(&self, t: &Theme) -> impl IntoElement {
-        let mut entries: Vec<(bool, String)> = std::fs::read_dir(&self.root)
-            .map(|rd| {
-                rd.filter_map(Result::ok)
-                    .map(|e| {
-                        let dir = e.file_type().map(|f| f.is_dir()).unwrap_or(false);
-                        (dir, e.file_name().to_string_lossy().into_owned())
-                    })
-                    .filter(|(_, n)| n != ".git")
-                    .collect()
-            })
-            .unwrap_or_default();
-        entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
-        div().py(px(6.)).children(entries.into_iter().map(|(dir, name)| {
-            div()
-                .px(px(12.))
-                .text_color(if dir { t.fg } else { t.muted })
-                .child(if dir { format!("▸ {name}") } else { format!("  {name}") })
-        }))
+    fn file_list(&mut self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = self.tree.rows();
+        let active_path = self.tabs.get(self.active).and_then(|tab| tab.path(cx));
+        let t = *t;
+        let count = rows.len();
+        uniform_list("file-tree", count, move |range: std::ops::Range<usize>, _, _| {
+            range
+                .map(|ix| {
+                    let r = &rows[ix];
+                    let on = active_path.as_deref() == Some(r.path.as_path());
+                    let path = r.path.clone();
+                    let is_dir = r.is_dir;
+                    div()
+                        .id(("tree", ix))
+                        .w_full()
+                        .pl(px(10. + r.depth as f32 * 12.))
+                        .pr(px(8.))
+                        .flex()
+                        .gap(px(6.))
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .when(on, |d| d.bg(t.highlight))
+                        .hover(|d| d.bg(t.raised))
+                        .on_click(move |_, window, cx| {
+                            window.dispatch_action(
+                                Box::new(OpenPath { path: path.to_string_lossy().into_owned(), is_dir }),
+                                cx,
+                            )
+                        })
+                        .child(
+                            div()
+                                .w(px(8.))
+                                .text_color(t.faint)
+                                .child(if r.is_dir { if r.expanded { "▾" } else { "▸" } } else { "" }),
+                        )
+                        .child(
+                            div()
+                                .text_color(if r.is_dir || on { t.fg } else { t.muted })
+                                .child(r.name.clone()),
+                        )
+                })
+                .collect()
+        })
+        .py(px(4.))
+        .flex_1()
+    }
+
+    fn open_path(&mut self, a: &OpenPath, window: &mut Window, cx: &mut Context<Self>) {
+        let path = PathBuf::from(&a.path);
+        if a.is_dir {
+            self.tree.toggle(&path);
+            cx.notify();
+        } else {
+            self.open_file(&path, window, cx);
+        }
     }
 
     fn chat(&self) -> impl IntoElement {
@@ -499,7 +734,56 @@ impl Shell {
             }))
     }
 
-    fn right_pane(&self, t: &Theme) -> impl IntoElement {
+    fn tab_strip(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("tabs")
+            .flex_none()
+            .h(px(30.))
+            .flex()
+            .overflow_x_scroll()
+            .border_b_1()
+            .border_color(t.line)
+            .bg(t.surface)
+            .children(self.tabs.iter().enumerate().map(|(ix, tab)| {
+                let on = ix == self.active;
+                let dirty = tab.dirty(cx);
+                div()
+                    .id(("tab", ix))
+                    .h_full()
+                    .px(px(12.))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.))
+                    .border_r_1()
+                    .border_color(t.line)
+                    .font_family(FONT_MONO)
+                    .text_size(px(11.5))
+                    .cursor_pointer()
+                    .when(on, |d| d.bg(t.bg).border_t_2().border_color(t.accent))
+                    .when(!on, |d| d.hover(|d| d.bg(t.raised)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.activate(ix, window, cx)))
+                    .child(div().text_color(if on { t.fg } else { t.muted }).child(tab.title(cx)))
+                    .child(
+                        div()
+                            .id(("tab-close", ix))
+                            .w(px(14.))
+                            .flex()
+                            .justify_center()
+                            .text_color(if dirty { t.accent } else { t.faint })
+                            .hover(|d| d.text_color(t.fg))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.close_tab_at(ix, window, cx);
+                            }))
+                            .child(if dirty { "●" } else { "✕" }),
+                    )
+            }))
+    }
+
+    fn right_pane(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let quick = window.keystroke_text_for(&QuickOpen, cx);
+        let active = self.tabs.get(self.active).map(Tab::view);
         div()
             .flex_1()
             .min_w(px(0.))
@@ -507,23 +791,36 @@ impl Shell {
             .flex()
             .flex_col()
             .bg(t.bg)
-            .child(panel_header(t, "06", &self.right_title, None::<gpui::Div>))
+            .when(self.tabs.is_empty(), |d| d.child(panel_header(t, "06", "Editor", None::<gpui::Div>)))
+            .when(!self.tabs.is_empty(), |d| d.child(self.tab_strip(t, cx)))
             .child(
                 div()
                     .flex_1()
+                    .min_h(px(0.))
                     .overflow_hidden()
-                    .children(self.right.clone())
-                    .when(self.right.is_none(), |d| {
+                    .children(active)
+                    .when(self.tabs.is_empty(), |d| {
                         d.p(px(22.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
                             .font_family(FONT_MONO)
                             .text_size(px(12.))
                             .text_color(t.faint)
-                            .child("Nothing open. Run `sai-rs open <file>` to view a file.")
+                            .child(div().flex().gap(px(8.)).child("Open a file").child(keycap(t, quick)))
+                            .child("or pick one in the Files sidebar.")
                     }),
             )
     }
 
     fn status_bar(&self, t: &Theme, cx: &App) -> impl IntoElement {
+        let editor = match self.tabs.get(self.active) {
+            Some(Tab::Editor(e)) => Some(e.read(cx)),
+            _ => None,
+        };
+        let pos = editor.map(|e| SharedString::from(e.position_label()));
+        let lang = editor.map(|e| SharedString::from(e.language()));
+        let note = editor.and_then(|e| e.status.clone());
         let seg = |s: SharedString| {
             div()
                 .h_full()
@@ -567,7 +864,10 @@ impl Shell {
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSettings), cx))
                     .child(p)
             }))
+            .children(note.map(|n| div().px(px(10.)).text_color(t.accent).child(n)))
             .child(div().flex_1())
+            .children(pos.map(seg))
+            .children(lang.map(seg))
             .child(seg(self.backend.clone()))
             .child(seg(SharedString::from(env!("CARGO_PKG_VERSION"))))
     }
@@ -584,6 +884,7 @@ impl Focusable for Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::editor_view::sync_settings(cx);
         let t = *cx.global::<Theme>();
         let sidebar_x = RAIL_W + self.sidebar_width;
         div()
@@ -601,6 +902,12 @@ impl Render for Shell {
             )
             .on_action(cx.listener(Self::focus_chat))
             .on_action(cx.listener(Self::new_chat))
+            .on_action(cx.listener(Self::quick_open))
+            .on_action(cx.listener(Self::open_path))
+            .on_action(cx.listener(Self::close_tab))
+            .on_action(cx.listener(Self::next_tab))
+            .on_action(cx.listener(Self::prev_tab))
+            .on_action(cx.listener(Self::focus_pane))
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::reload_settings))
             .on_action(cx.listener(Self::reveal_config))
@@ -633,7 +940,7 @@ impl Render for Shell {
                             .flex()
                             .child(self.chat())
                             .child(self.handle(&t, Drag::Split, cx))
-                            .child(self.right_pane(&t)),
+                            .child(self.right_pane(&t, window, cx)),
                     ),
             )
             .child(self.status_bar(&t, cx))
@@ -643,7 +950,7 @@ impl Render for Shell {
                 d.child(crosshair(&t).left(px(sidebar_x + HANDLE_W / 2. - 4.5)).top(px(32. - 4.5)))
             })
             .children(titlebar::resize_edges(window))
-            .children(self.palette.as_ref().map(|(p, _)| {
+            .children(self.palette.as_ref().map(|(p, _, _)| {
                 div()
                     .id("palette-scrim")
                     .absolute()

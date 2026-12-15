@@ -22,6 +22,13 @@ actions!(
         /// Open settings.toml (created from a commented template the first time).
         OpenSettings,
         ReloadSettings,
+        /// Find and open a file in the project.
+        QuickOpen,
+        CloseTab,
+        NextTab,
+        PrevTab,
+        /// Focus the active editor tab.
+        FocusEditor,
         /// Show the embedded web pane demo.
         OpenWebDemo,
         /// Open the config folder in the file manager.
@@ -31,6 +38,14 @@ actions!(
 );
 
 actions!(palette, [SelectPrev, SelectNext, Dismiss]);
+
+/// Open a file or toggle a folder in the tree (dispatched by tree rows).
+#[derive(Clone, PartialEq, Debug, gpui::Action)]
+#[action(namespace = workspace, no_json)]
+pub struct OpenPath {
+    pub path: String,
+    pub is_dir: bool,
+}
 
 /// Default bindings. `secondary` is cmd on macOS and ctrl elsewhere.
 fn defaults() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)> {
@@ -42,6 +57,13 @@ fn defaults() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)> {
         ("secondary-b", Box::new(ToggleSidebar), w),
         ("secondary-l", Box::new(FocusChat), w),
         ("secondary-n", Box::new(NewChat), w),
+        ("secondary-p", Box::new(QuickOpen), w),
+        ("secondary-w", Box::new(CloseTab), w),
+        ("ctrl-tab", Box::new(NextTab), w),
+        ("ctrl-shift-tab", Box::new(PrevTab), w),
+        ("ctrl-pagedown", Box::new(NextTab), w),
+        ("ctrl-pageup", Box::new(PrevTab), w),
+        ("secondary-e", Box::new(FocusEditor), w),
         ("escape", Box::new(crate::chat_view::StopTurn), Some("Chat")),
         ("secondary-shift-.", Box::new(crate::chat_view::CycleProvider), Some("Chat")),
         ("secondary-shift-c", Box::new(ShowChats), w),
@@ -59,6 +81,9 @@ fn defaults() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)> {
     ];
     for (keys, action) in sai_ui::text_input::key_bindings() {
         v.push((keys, action, Some(sai_ui::text_input::CONTEXT)));
+    }
+    for (keys, action) in crate::editor_view::key_bindings() {
+        v.push((keys, action, Some(crate::editor_view::CONTEXT)));
     }
     v
 }

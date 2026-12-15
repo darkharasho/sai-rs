@@ -1,4 +1,4 @@
-//! Command palette: fuzzy search over every action available where focus was.
+//! Fuzzy picker overlay, used for the command palette and quick open.
 
 use gpui::{
     Action, App, Context, Entity, EventEmitter, FocusHandle, Focusable, MouseButton,
@@ -18,13 +18,15 @@ pub struct Command {
 }
 
 pub enum PaletteEvent {
-    Confirm(Box<dyn Action>),
+    /// Index into the items the picker was created with.
+    Confirm(usize),
     Dismiss,
 }
 
 pub struct CommandPalette {
     input: Entity<TextInput>,
     commands: Vec<Command>,
+    max_results: usize,
     /// (index into commands, matched char positions in title)
     matches: Vec<(usize, Vec<usize>)>,
     selected: usize,
@@ -44,6 +46,10 @@ fn hidden(name: &str) -> bool {
 impl CommandPalette {
     /// Collect commands while focus is still where the user was, so key hints
     /// and availability match that context.
+    pub fn action(&self, ix: usize) -> Option<Box<dyn Action>> {
+        self.commands.get(ix).map(|c| c.action.boxed_clone())
+    }
+
     pub fn collect(window: &Window, cx: &App) -> Vec<Command> {
         let os = cx.platform_info().os;
         let mut out: Vec<Command> = window
@@ -71,13 +77,27 @@ impl CommandPalette {
         out
     }
 
-    pub fn new(commands: Vec<Command>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| TextInput::new("Type a command…", cx));
+    /// Generic picker: `items` reuse [`Command`] with a placeholder action.
+    pub fn with_placeholder(
+        commands: Vec<Command>,
+        placeholder: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input = cx.new(|cx| TextInput::new(placeholder.to_string(), cx));
         let sub = cx.subscribe_in(&input, window, |this, _, ev, window, cx| match ev {
             InputEvent::Changed => this.refilter(cx),
             InputEvent::Submit => this.confirm(window, cx),
         });
-        let mut this = Self { input, commands, matches: Vec::new(), selected: 0, scroll: UniformListScrollHandle::new(), _sub: sub };
+        let mut this = Self {
+            input,
+            commands,
+            max_results: 2000,
+            matches: Vec::new(),
+            selected: 0,
+            scroll: UniformListScrollHandle::new(),
+            _sub: sub,
+        };
         this.refilter(cx);
         this
     }
@@ -101,6 +121,7 @@ impl CommandPalette {
         if !q.is_empty() {
             scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         }
+        scored.truncate(self.max_results);
         self.matches = scored.into_iter().map(|(_, i, p)| (i, p)).collect();
         self.selected = 0;
         cx.notify();
@@ -128,7 +149,7 @@ impl CommandPalette {
 
     fn confirm(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         match self.matches.get(self.selected) {
-            Some((i, _)) => cx.emit(PaletteEvent::Confirm(self.commands[*i].action.boxed_clone())),
+            Some((i, _)) => cx.emit(PaletteEvent::Confirm(*i)),
             None => cx.emit(PaletteEvent::Dismiss),
         }
     }

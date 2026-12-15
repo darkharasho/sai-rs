@@ -33,6 +33,8 @@ pub struct Ui {
     pub font_size: f32,
     /// Size of monospace UI text (labels, sidebar, status), in px.
     pub mono_size: f32,
+    /// Draw sai-rs's own title bar. Off uses the system's. Needs a restart.
+    pub custom_titlebar: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -99,7 +101,7 @@ pub struct KeymapEntry {
 
 impl Default for Ui {
     fn default() -> Self {
-        Self { font_size: 13.5, mono_size: 12. }
+        Self { font_size: 13.5, mono_size: 12., custom_titlebar: true }
     }
 }
 
@@ -176,6 +178,7 @@ pub const TEMPLATE: &str = r#"# sai-rs settings. Every key is optional; delete w
 [ui]
 font_size = 13.5      # chat prose, px
 mono_size = 12        # labels, sidebar, status bar, px
+custom_titlebar = true  # false = the system title bar (restart to apply)
 
 [editor]
 font_size = 12.5

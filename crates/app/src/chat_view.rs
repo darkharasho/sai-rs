@@ -63,7 +63,8 @@ fn fmt_tokens(n: u64) -> String {
 
 impl ChatView {
     pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let composer = cx.new(|cx| TextInput::new("Ask anything…  (Enter to send)", cx));
+        let composer =
+            cx.new(|cx| TextInput::new("Ask anything…  (Enter to send, Shift+Enter for a new line)", cx).multiline());
         let subs = vec![cx.subscribe_in(&composer, window, |this, _, ev, _, cx| {
             if let InputEvent::Submit = ev {
                 this.submit(cx);

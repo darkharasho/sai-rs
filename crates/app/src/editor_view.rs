@@ -1,16 +1,138 @@
-//! Read-only editor pane for the rope spike: virtualised lines with a gutter.
+//! Code editor: rope buffer, tree-sitter highlighting, one cursor with a
+//! selection, undo/redo, clipboard, IME, mouse selection, save.
 //!
+//! Layout assumes the monospace UI font: a column is `char_w` wide, so
+//! cursor and hit-testing are arithmetic. Tabs expand to `tab_size` columns.
 //! `Bench` mode scrolls the whole file one viewport per frame and reports
 //! frame-time percentiles, then quits.
 
-use std::time::{Duration, Instant};
+use std::{
+    cell::Cell,
+    ops::Range,
+    path::Path,
+    rc::Rc,
+    time::{Duration, Instant, SystemTime},
+};
 
 use gpui::{
-    Context, IntoElement, ParentElement, Render, ScrollStrategy, SharedString, Styled,
-    UniformListScrollHandle, Window, div, px, uniform_list,
+    App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
+    Focusable, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, ScrollStrategy,
+    ScrollEvent, SharedString, StyledText, Task, TextRun, UTF16Selection,
+    UniformListScrollHandle, Window, actions, canvas, div, font, point, prelude::*, px, size,
+    uniform_list,
 };
-use sai_buffer::Buffer;
+use sai_buffer::{Buffer, EditInfo, is_word_char};
+use sai_syntax::{Highlight, Span, Syntax};
 use sai_theme::{FONT_MONO, Theme};
+
+use crate::app_settings::AppSettings;
+
+actions!(
+    editor,
+    [
+        MoveLeft,
+        MoveRight,
+        MoveUp,
+        MoveDown,
+        SelectLeft,
+        SelectRight,
+        SelectUp,
+        SelectDown,
+        WordLeft,
+        WordRight,
+        SelectWordLeft,
+        SelectWordRight,
+        LineStart,
+        LineEnd,
+        SelectLineStart,
+        SelectLineEnd,
+        PageUp,
+        PageDown,
+        DocStart,
+        DocEnd,
+        SelectDocStart,
+        SelectDocEnd,
+        Backspace,
+        Delete,
+        DeleteWordLeft,
+        DeleteWordRight,
+        Newline,
+        Indent,
+        Outdent,
+        Undo,
+        Redo,
+        Copy,
+        Cut,
+        Paste,
+        SelectAll,
+        DuplicateLine,
+        DeleteLine,
+        ToggleComment,
+        /// Save the file.
+        Save,
+    ]
+);
+
+pub const CONTEXT: &str = "Editor";
+
+pub fn key_bindings() -> Vec<(&'static str, Box<dyn gpui::Action>)> {
+    vec![
+        ("left", Box::new(MoveLeft)),
+        ("right", Box::new(MoveRight)),
+        ("up", Box::new(MoveUp)),
+        ("down", Box::new(MoveDown)),
+        ("shift-left", Box::new(SelectLeft)),
+        ("shift-right", Box::new(SelectRight)),
+        ("shift-up", Box::new(SelectUp)),
+        ("shift-down", Box::new(SelectDown)),
+        ("ctrl-left", Box::new(WordLeft)),
+        ("ctrl-right", Box::new(WordRight)),
+        ("alt-left", Box::new(WordLeft)),
+        ("alt-right", Box::new(WordRight)),
+        ("ctrl-shift-left", Box::new(SelectWordLeft)),
+        ("ctrl-shift-right", Box::new(SelectWordRight)),
+        ("alt-shift-left", Box::new(SelectWordLeft)),
+        ("alt-shift-right", Box::new(SelectWordRight)),
+        ("home", Box::new(LineStart)),
+        ("end", Box::new(LineEnd)),
+        ("cmd-left", Box::new(LineStart)),
+        ("cmd-right", Box::new(LineEnd)),
+        ("shift-home", Box::new(SelectLineStart)),
+        ("shift-end", Box::new(SelectLineEnd)),
+        ("cmd-shift-left", Box::new(SelectLineStart)),
+        ("cmd-shift-right", Box::new(SelectLineEnd)),
+        ("pageup", Box::new(PageUp)),
+        ("pagedown", Box::new(PageDown)),
+        ("ctrl-home", Box::new(DocStart)),
+        ("ctrl-end", Box::new(DocEnd)),
+        ("cmd-up", Box::new(DocStart)),
+        ("cmd-down", Box::new(DocEnd)),
+        ("ctrl-shift-home", Box::new(SelectDocStart)),
+        ("ctrl-shift-end", Box::new(SelectDocEnd)),
+        ("backspace", Box::new(Backspace)),
+        ("shift-backspace", Box::new(Backspace)),
+        ("delete", Box::new(Delete)),
+        ("ctrl-backspace", Box::new(DeleteWordLeft)),
+        ("alt-backspace", Box::new(DeleteWordLeft)),
+        ("ctrl-delete", Box::new(DeleteWordRight)),
+        ("enter", Box::new(Newline)),
+        ("tab", Box::new(Indent)),
+        ("shift-tab", Box::new(Outdent)),
+        ("secondary-z", Box::new(Undo)),
+        ("secondary-shift-z", Box::new(Redo)),
+        ("ctrl-y", Box::new(Redo)),
+        ("secondary-c", Box::new(Copy)),
+        ("secondary-x", Box::new(Cut)),
+        ("secondary-v", Box::new(Paste)),
+        ("secondary-a", Box::new(SelectAll)),
+        ("secondary-shift-d", Box::new(DuplicateLine)),
+        ("secondary-shift-k", Box::new(DeleteLine)),
+        ("secondary-/", Box::new(ToggleComment)),
+        ("secondary-s", Box::new(Save)),
+    ]
+}
+
+const PAD_LEFT: f32 = 14.;
 
 pub struct Bench {
     started: Instant,
@@ -21,26 +143,719 @@ pub struct Bench {
     max_frames: usize,
 }
 
-pub struct EditorView {
+pub struct Editor {
+    focus: FocusHandle,
     buffer: Buffer,
+    syntax: Option<Syntax>,
+    syntax_version: u64,
+    /// Char offsets. The selection is `anchor..cursor` (either order).
+    cursor: usize,
+    anchor: usize,
+    /// Display column to keep when moving vertically.
+    goal_col: Option<usize>,
+    marked: Option<Range<usize>>,
     scroll: UniformListScrollHandle,
-    gutter_chars: usize,
+    scroll_x: f32,
+    autoscroll: bool,
+    selecting: bool,
+    /// Text area bounds from the last paint, for hit-testing.
+    text_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    char_w: f32,
+    uses_tabs: bool,
+    disk_mtime: Option<SystemTime>,
+    pub status: Option<SharedString>,
     bench: Option<Bench>,
+    _watch: Option<Task<()>>,
 }
 
-impl EditorView {
-    pub fn new(buffer: Buffer, bench: bool) -> Self {
-        let gutter_chars = buffer.line_count().to_string().len().max(3);
+/// Expand tabs: display string plus char col → display col (len chars+1).
+fn expand_tabs(line: &str, tab: usize) -> (String, Vec<usize>) {
+    let mut out = String::with_capacity(line.len());
+    let mut map = Vec::with_capacity(line.len() + 1);
+    let mut col = 0;
+    for c in line.chars() {
+        map.push(col);
+        if c == '\t' {
+            let n = tab - (col % tab);
+            out.extend(std::iter::repeat_n(' ', n));
+            col += n;
+        } else {
+            out.push(c);
+            col += 1;
+        }
+    }
+    map.push(col);
+    (out, map)
+}
+
+fn mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+fn line_comment(path: Option<&Path>) -> Option<&'static str> {
+    let ext = path?.extension()?.to_str()?;
+    Some(match ext {
+        "rs" | "js" | "jsx" | "ts" | "tsx" | "go" | "c" | "h" | "cpp" | "java" | "kt" | "swift"
+        | "cs" | "scss" | "jsonc" | "zig" => "//",
+        "py" | "sh" | "bash" | "zsh" | "toml" | "yaml" | "yml" | "rb" | "pl" | "r" | "nix" => "#",
+        "lua" | "sql" | "hs" => "--",
+        _ => return None,
+    })
+}
+
+impl Editor {
+    pub fn new(buffer: Buffer, bench: bool, cx: &mut Context<Self>) -> Self {
+        let syntax = buffer
+            .path()
+            .and_then(sai_syntax::language_for)
+            .and_then(|cfg| Syntax::new(cfg, buffer.rope()));
+        let uses_tabs = (0..buffer.line_count().min(2000))
+            .any(|i| buffer.display_line(i).starts_with('\t'));
         let bench = bench.then(|| Bench {
             started: Instant::now(),
             last: Instant::now(),
             frames: Vec::new(),
             line: 0,
-            step: 37, // ~one viewport per frame
+            step: 37,
             max_frames: 1200,
         });
-        Self { buffer, scroll: UniformListScrollHandle::new(), gutter_chars, bench }
+        let disk_mtime = buffer.path().and_then(mtime);
+        let mut this = Self {
+            focus: cx.focus_handle(),
+            syntax_version: buffer.version(),
+            buffer,
+            syntax,
+            cursor: 0,
+            anchor: 0,
+            goal_col: None,
+            marked: None,
+            scroll: UniformListScrollHandle::new(),
+            scroll_x: 0.,
+            autoscroll: false,
+            selecting: false,
+            text_bounds: Rc::new(Cell::new(None)),
+            char_w: 7.6,
+            uses_tabs,
+            disk_mtime,
+            status: None,
+            bench,
+            _watch: None,
+        };
+        this.watch_disk(cx);
+        this
     }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.buffer.path()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.buffer.is_dirty()
+    }
+
+    pub fn title(&self) -> String {
+        self.path()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "untitled".into())
+    }
+
+    pub fn language(&self) -> String {
+        self.path().map(sai_syntax::language_name).unwrap_or_else(|| "Plain text".into())
+    }
+
+    /// "Ln 12, Col 4" for the status bar.
+    pub fn position_label(&self) -> String {
+        let (l, c) = self.buffer.char_to_line_col(self.cursor);
+        let sel = self.selection();
+        if sel.is_empty() {
+            format!("Ln {}, Col {}", l + 1, c + 1)
+        } else {
+            format!("Ln {}, Col {} ({} selected)", l + 1, c + 1, sel.len())
+        }
+    }
+
+    /// Check the file on disk every 2 s; reload if it changed and there are
+    /// no unsaved edits, otherwise flag the conflict.
+    fn watch_disk(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.buffer.path().map(Path::to_path_buf) else { return };
+        self._watch = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let now = mtime(&path);
+                let alive = this.update(cx, |this, cx| {
+                    if now.is_none() || now == this.disk_mtime {
+                        return;
+                    }
+                    this.disk_mtime = now;
+                    if this.buffer.is_dirty() {
+                        this.status = Some("Changed on disk; save to overwrite".into());
+                    } else if this.buffer.reload().is_ok() {
+                        this.after_bulk_change();
+                        this.status = Some("Reloaded from disk".into());
+                    }
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn after_bulk_change(&mut self) {
+        let len = self.buffer.len_chars();
+        self.cursor = self.cursor.min(len);
+        self.anchor = self.anchor.min(len);
+        if let Some(cfg) = self.buffer.path().and_then(sai_syntax::language_for) {
+            self.syntax = Syntax::new(cfg, self.buffer.rope());
+        }
+        self.syntax_version = self.buffer.version();
+    }
+
+    // ---- selection helpers -------------------------------------------
+
+    fn selection(&self) -> Range<usize> {
+        self.anchor.min(self.cursor)..self.anchor.max(self.cursor)
+    }
+
+    fn set_cursor(&mut self, pos: usize, select: bool, cx: &mut Context<Self>) {
+        let pos = pos.min(self.buffer.len_chars());
+        self.cursor = pos;
+        if !select {
+            self.anchor = pos;
+        }
+        self.autoscroll = true;
+        self.buffer.break_undo_group();
+        cx.notify();
+    }
+
+    fn display_col(&self, ch: usize) -> usize {
+        let (line, col) = self.buffer.char_to_line_col(ch);
+        let tab = AppSettings::tab_size_or(4);
+        let text = self.buffer.display_line(line);
+        let (_, map) = expand_tabs(&text, tab);
+        map.get(col).copied().unwrap_or(*map.last().unwrap_or(&0))
+    }
+
+    fn char_at_display_col(&self, line: usize, dcol: usize) -> usize {
+        let tab = AppSettings::tab_size_or(4);
+        let text = self.buffer.display_line(line);
+        let (_, map) = expand_tabs(&text, tab);
+        let col = map.iter().position(|&d| d >= dcol).unwrap_or(map.len() - 1);
+        self.buffer.line_col_to_char(line, col)
+    }
+
+    fn word_boundary(&self, from: usize, forward: bool) -> usize {
+        let len = self.buffer.len_chars();
+        let mut i = from;
+        let class = |c: char| {
+            if c.is_whitespace() {
+                0
+            } else if is_word_char(c) {
+                1
+            } else {
+                2
+            }
+        };
+        if forward {
+            while i < len && self.buffer.char(i).is_some_and(|c| c.is_whitespace() && c != '\n') {
+                i += 1;
+            }
+            let Some(c0) = self.buffer.char(i) else { return len };
+            if c0 == '\n' {
+                return i + 1;
+            }
+            let k = class(c0);
+            while i < len && self.buffer.char(i).is_some_and(|c| class(c) == k && c != '\n') {
+                i += 1;
+            }
+        } else {
+            while i > 0 && self.buffer.char(i - 1).is_some_and(|c| c.is_whitespace() && c != '\n') {
+                i -= 1;
+            }
+            if i > 0 && self.buffer.char(i - 1) == Some('\n') {
+                return if i == from { i - 1 } else { i };
+            }
+            let Some(c0) = (i > 0).then(|| self.buffer.char(i - 1)).flatten() else { return 0 };
+            let k = class(c0);
+            while i > 0 && self.buffer.char(i - 1).is_some_and(|c| class(c) == k && c != '\n') {
+                i -= 1;
+            }
+        }
+        i
+    }
+
+    fn vertical(&mut self, delta: isize, select: bool, cx: &mut Context<Self>) {
+        let (line, _) = self.buffer.char_to_line_col(self.cursor);
+        let goal = self.goal_col.unwrap_or_else(|| self.display_col(self.cursor));
+        let last = self.buffer.line_count().saturating_sub(1) as isize;
+        let target = (line as isize + delta).clamp(0, last) as usize;
+        let pos = if delta < 0 && line == 0 {
+            0
+        } else if delta > 0 && line as isize == last {
+            self.buffer.len_chars()
+        } else {
+            self.char_at_display_col(target, goal)
+        };
+        self.set_cursor(pos, select, cx);
+        self.goal_col = Some(goal);
+    }
+
+    fn horizontal(&mut self, pos: usize, select: bool, cx: &mut Context<Self>) {
+        self.goal_col = None;
+        self.set_cursor(pos, select, cx);
+    }
+
+    // ---- editing -------------------------------------------------------
+
+    fn replace(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+        let before = self.cursor;
+        let after = range.start + text.chars().count();
+        let info = self.buffer.edit(range, text, before, after);
+        self.note_edit(&info);
+        self.cursor = after;
+        self.anchor = after;
+        self.goal_col = None;
+        self.marked = None;
+        self.autoscroll = true;
+        self.status = None;
+        cx.notify();
+    }
+
+    fn note_edit(&mut self, info: &EditInfo) {
+        if let Some(s) = self.syntax.as_mut() {
+            s.edit(info);
+        }
+    }
+
+    fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
+        let sel = self.selection();
+        self.replace(sel, text, cx);
+    }
+
+    fn indent_unit(&self) -> String {
+        if self.uses_tabs {
+            "\t".into()
+        } else {
+            " ".repeat(AppSettings::tab_size_or(4))
+        }
+    }
+
+    fn selected_lines(&self) -> Range<usize> {
+        let sel = self.selection();
+        let first = self.buffer.char_to_line(sel.start);
+        let mut last = self.buffer.char_to_line(sel.end);
+        if last > first && self.buffer.line_to_char(last) == sel.end {
+            last -= 1;
+        }
+        first..last + 1
+    }
+
+    fn reparse_if_needed(&mut self) {
+        if self.syntax_version != self.buffer.version() {
+            if let Some(s) = self.syntax.as_mut() {
+                s.reparse(self.buffer.rope());
+            }
+            self.syntax_version = self.buffer.version();
+        }
+    }
+
+    // ---- actions -------------------------------------------------------
+
+    fn move_left(&mut self, _: &MoveLeft, _: &mut Window, cx: &mut Context<Self>) {
+        let sel = self.selection();
+        let pos = if sel.is_empty() { self.cursor.saturating_sub(1) } else { sel.start };
+        self.horizontal(pos, false, cx);
+    }
+    fn move_right(&mut self, _: &MoveRight, _: &mut Window, cx: &mut Context<Self>) {
+        let sel = self.selection();
+        let pos = if sel.is_empty() { self.cursor + 1 } else { sel.end };
+        self.horizontal(pos, false, cx);
+    }
+    fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.horizontal(self.cursor.saturating_sub(1), true, cx);
+    }
+    fn select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.horizontal(self.cursor + 1, true, cx);
+    }
+    fn move_up(&mut self, _: &MoveUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.vertical(-1, false, cx);
+    }
+    fn move_down(&mut self, _: &MoveDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.vertical(1, false, cx);
+    }
+    fn select_up(&mut self, _: &SelectUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.vertical(-1, true, cx);
+    }
+    fn select_down(&mut self, _: &SelectDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.vertical(1, true, cx);
+    }
+    fn word_left(&mut self, _: &WordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.horizontal(self.word_boundary(self.cursor, false), false, cx);
+    }
+    fn word_right(&mut self, _: &WordRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.horizontal(self.word_boundary(self.cursor, true), false, cx);
+    }
+    fn select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.horizontal(self.word_boundary(self.cursor, false), true, cx);
+    }
+    fn select_word_right(&mut self, _: &SelectWordRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.horizontal(self.word_boundary(self.cursor, true), true, cx);
+    }
+
+    /// Smart home: first non-blank, then column 0.
+    fn line_start_pos(&self) -> usize {
+        let (line, col) = self.buffer.char_to_line_col(self.cursor);
+        let text = self.buffer.display_line(line);
+        let indent = text.chars().take_while(|c| c.is_whitespace()).count();
+        let start = self.buffer.line_to_char(line);
+        if col == indent { start } else { start + indent }
+    }
+    fn line_end_pos(&self) -> usize {
+        let line = self.buffer.char_to_line(self.cursor);
+        self.buffer.line_to_char(line) + self.buffer.line_len(line)
+    }
+    fn line_start(&mut self, _: &LineStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.horizontal(self.line_start_pos(), false, cx);
+    }
+    fn line_end(&mut self, _: &LineEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.horizontal(self.line_end_pos(), false, cx);
+    }
+    fn select_line_start(&mut self, _: &SelectLineStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.horizontal(self.line_start_pos(), true, cx);
+    }
+    fn select_line_end(&mut self, _: &SelectLineEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.horizontal(self.line_end_pos(), true, cx);
+    }
+    fn page_rows(&self) -> isize {
+        let h = self.text_bounds.get().map(|b| f32::from(b.size.height)).unwrap_or(600.);
+        ((h / AppSettings::line_height_or(20.)) as isize - 2).max(1)
+    }
+    fn page_up(&mut self, _: &PageUp, _: &mut Window, cx: &mut Context<Self>) {
+        let n = self.page_rows();
+        self.vertical(-n, false, cx);
+    }
+    fn page_down(&mut self, _: &PageDown, _: &mut Window, cx: &mut Context<Self>) {
+        let n = self.page_rows();
+        self.vertical(n, false, cx);
+    }
+    fn doc_start(&mut self, _: &DocStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.horizontal(0, false, cx);
+    }
+    fn doc_end(&mut self, _: &DocEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.horizontal(self.buffer.len_chars(), false, cx);
+    }
+    fn select_doc_start(&mut self, _: &SelectDocStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.horizontal(0, true, cx);
+    }
+    fn select_doc_end(&mut self, _: &SelectDocEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.horizontal(self.buffer.len_chars(), true, cx);
+    }
+    fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.anchor = 0;
+        self.cursor = self.buffer.len_chars();
+        cx.notify();
+    }
+
+    fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
+        let sel = self.selection();
+        if !sel.is_empty() {
+            return self.replace(sel, "", cx);
+        }
+        if self.cursor == 0 {
+            return;
+        }
+        // Delete back to the previous tab stop inside leading spaces.
+        let (line, col) = self.buffer.char_to_line_col(self.cursor);
+        let text = self.buffer.display_line(line);
+        let tab = AppSettings::tab_size_or(4);
+        let prefix: String = text.chars().take(col).collect();
+        let n = if !self.uses_tabs && col > 0 && prefix.chars().all(|c| c == ' ') {
+            let rem = col % tab;
+            if rem == 0 { tab } else { rem }
+        } else {
+            1
+        };
+        self.replace(self.cursor - n.min(self.cursor)..self.cursor, "", cx);
+    }
+    fn delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
+        let sel = self.selection();
+        let range = if sel.is_empty() { self.cursor..(self.cursor + 1).min(self.buffer.len_chars()) } else { sel };
+        self.replace(range, "", cx);
+    }
+    fn delete_word_left(&mut self, _: &DeleteWordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        let sel = self.selection();
+        let range = if sel.is_empty() { self.word_boundary(self.cursor, false)..self.cursor } else { sel };
+        self.replace(range, "", cx);
+    }
+    fn delete_word_right(&mut self, _: &DeleteWordRight, _: &mut Window, cx: &mut Context<Self>) {
+        let sel = self.selection();
+        let range = if sel.is_empty() { self.cursor..self.word_boundary(self.cursor, true) } else { sel };
+        self.replace(range, "", cx);
+    }
+
+    fn newline(&mut self, _: &Newline, _: &mut Window, cx: &mut Context<Self>) {
+        let (line, col) = self.buffer.char_to_line_col(self.selection().start);
+        let text = self.buffer.display_line(line);
+        let mut indent: String = text.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+        let before = text.chars().take(col).collect::<String>();
+        if before.trim_end().ends_with(['{', '(', '[', ':']) {
+            indent.push_str(&self.indent_unit());
+        }
+        let nl = self.buffer.line_ending().as_str().to_string();
+        self.buffer.break_undo_group();
+        self.insert(&format!("{nl}{indent}"), cx);
+    }
+
+    fn indent(&mut self, _: &Indent, _: &mut Window, cx: &mut Context<Self>) {
+        let lines = self.selected_lines();
+        if lines.len() > 1 || !self.selection().is_empty() && lines.len() == 1 && self.selection().len() >= self.buffer.line_len(lines.start) {
+            let unit = self.indent_unit();
+            self.buffer.break_undo_group();
+            let (a, c) = (self.anchor, self.cursor);
+            let mut shift = 0;
+            for l in lines.clone() {
+                let at = self.buffer.line_to_char(l);
+                let info = self.buffer.edit(at..at, &unit, c, c);
+                self.note_edit(&info);
+                shift += unit.chars().count();
+            }
+            let first_shift = unit.chars().count();
+            if a <= c {
+                self.anchor = a + first_shift;
+                self.cursor = c + shift;
+            } else {
+                self.cursor = c + first_shift;
+                self.anchor = a + shift;
+            }
+            cx.notify();
+        } else {
+            let unit = if self.uses_tabs {
+                "\t".to_string()
+            } else {
+                let tab = AppSettings::tab_size_or(4);
+                let dcol = self.display_col(self.selection().start);
+                " ".repeat(tab - dcol % tab)
+            };
+            self.insert(&unit, cx);
+        }
+    }
+
+    fn outdent(&mut self, _: &Outdent, _: &mut Window, cx: &mut Context<Self>) {
+        let lines = self.selected_lines();
+        let tab = AppSettings::tab_size_or(4);
+        self.buffer.break_undo_group();
+        let (mut a, mut c) = (self.anchor, self.cursor);
+        for l in lines {
+            let text = self.buffer.display_line(l);
+            let n = if text.starts_with('\t') {
+                1
+            } else {
+                text.chars().take(tab).take_while(|ch| *ch == ' ').count()
+            };
+            if n == 0 {
+                continue;
+            }
+            let at = self.buffer.line_to_char(l);
+            let info = self.buffer.edit(at..at + n, "", c, c);
+            self.note_edit(&info);
+            let adj = |p: usize| if p > at { p - n.min(p - at) } else { p };
+            a = adj(a);
+            c = adj(c);
+        }
+        self.anchor = a;
+        self.cursor = c;
+        cx.notify();
+    }
+
+    fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some((cur, infos)) = self.buffer.undo() {
+            for i in &infos {
+                self.note_edit(i);
+            }
+            self.set_cursor(cur, false, cx);
+        }
+    }
+    fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some((cur, infos)) = self.buffer.redo() {
+            for i in &infos {
+                self.note_edit(i);
+            }
+            self.set_cursor(cur, false, cx);
+        }
+    }
+
+    /// With no selection, copy/cut act on the whole line.
+    fn line_range(&self) -> Range<usize> {
+        let line = self.buffer.char_to_line(self.cursor);
+        self.buffer.line_to_char(line)..self.buffer.line_to_char(line + 1)
+    }
+    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        let sel = self.selection();
+        let range = if sel.is_empty() { self.line_range() } else { sel };
+        cx.write_to_clipboard(ClipboardItem::new_string(self.buffer.slice_string(range)));
+    }
+    fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
+        let sel = self.selection();
+        let range = if sel.is_empty() { self.line_range() } else { sel };
+        cx.write_to_clipboard(ClipboardItem::new_string(self.buffer.slice_string(range.clone())));
+        self.buffer.break_undo_group();
+        self.replace(range, "", cx);
+    }
+    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+            self.buffer.break_undo_group();
+            self.insert(&text, cx);
+            self.buffer.break_undo_group();
+        }
+    }
+    fn duplicate_line(&mut self, _: &DuplicateLine, _: &mut Window, cx: &mut Context<Self>) {
+        let lines = self.selected_lines();
+        let start = self.buffer.line_to_char(lines.start);
+        let end = self.buffer.line_to_char(lines.end);
+        let mut text = self.buffer.slice_string(start..end);
+        if !text.ends_with('\n') {
+            text.insert_str(0, self.buffer.line_ending().as_str());
+        }
+        let at = end;
+        self.buffer.break_undo_group();
+        let (c, a) = (self.cursor, self.anchor);
+        let info = self.buffer.edit(at..at, &text, c, c);
+        self.note_edit(&info);
+        let n = text.chars().count();
+        self.cursor = c + n;
+        self.anchor = a + n;
+        self.autoscroll = true;
+        cx.notify();
+    }
+    fn delete_line(&mut self, _: &DeleteLine, _: &mut Window, cx: &mut Context<Self>) {
+        let lines = self.selected_lines();
+        let start = self.buffer.line_to_char(lines.start);
+        let end = self.buffer.line_to_char(lines.end);
+        self.buffer.break_undo_group();
+        self.replace(start..end, "", cx);
+    }
+    fn toggle_comment(&mut self, _: &ToggleComment, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(token) = line_comment(self.buffer.path()) else { return };
+        let lines = self.selected_lines();
+        let all_commented = lines.clone().all(|l| {
+            let t = self.buffer.display_line(l);
+            t.trim().is_empty() || t.trim_start().starts_with(token)
+        });
+        let indent = lines
+            .clone()
+            .filter(|l| !self.buffer.display_line(*l).trim().is_empty())
+            .map(|l| self.buffer.display_line(l).chars().take_while(|c| c.is_whitespace()).count())
+            .min()
+            .unwrap_or(0);
+        self.buffer.break_undo_group();
+        let c = self.cursor;
+        for l in lines {
+            let text = self.buffer.display_line(l).to_string();
+            if text.trim().is_empty() {
+                continue;
+            }
+            let ls = self.buffer.line_to_char(l);
+            if all_commented {
+                let lead = text.chars().take_while(|c| c.is_whitespace()).count();
+                let rest: String = text.chars().skip(lead).collect();
+                let n = token.chars().count() + usize::from(rest[token.len()..].starts_with(' '));
+                let info = self.buffer.edit(ls + lead..ls + lead + n, "", c, c);
+                self.note_edit(&info);
+            } else {
+                let info = self.buffer.edit(ls + indent..ls + indent, &format!("{token} "), c, c);
+                self.note_edit(&info);
+            }
+        }
+        let len = self.buffer.len_chars();
+        self.cursor = self.cursor.min(len);
+        self.anchor = self.anchor.min(len);
+        cx.notify();
+    }
+
+    fn save(&mut self, _: &Save, _: &mut Window, cx: &mut Context<Self>) {
+        self.save_now(cx);
+    }
+
+    pub fn save_now(&mut self, cx: &mut Context<Self>) {
+        match self.buffer.save() {
+            Ok(()) => {
+                self.disk_mtime = self.buffer.path().and_then(mtime);
+                self.status = Some("Saved".into());
+            }
+            Err(e) => self.status = Some(format!("Save failed: {e}").into()),
+        }
+        cx.notify();
+    }
+
+    // ---- mouse -------------------------------------------------------
+
+    fn hit(&self, line: usize, x: Pixels) -> usize {
+        let Some(b) = self.text_bounds.get() else { return self.cursor };
+        let rel = f32::from(x - b.left()) - PAD_LEFT + self.scroll_x;
+        let dcol = (rel / self.char_w).round().max(0.) as usize;
+        self.char_at_display_col(line, dcol)
+    }
+
+    fn mouse_down(&mut self, line: usize, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        let pos = self.hit(line, ev.position.x);
+        self.goal_col = None;
+        match ev.click_count {
+            2 => {
+                let is_word = |c: char| is_word_char(c);
+                let mut s = pos;
+                let mut e = pos;
+                while s > 0 && self.buffer.char(s - 1).is_some_and(is_word) {
+                    s -= 1;
+                }
+                while self.buffer.char(e).is_some_and(is_word) {
+                    e += 1;
+                }
+                self.anchor = s;
+                self.cursor = e;
+            }
+            3 => {
+                self.anchor = self.buffer.line_to_char(line);
+                self.cursor = self.buffer.line_to_char(line + 1);
+            }
+            _ => {
+                self.cursor = pos;
+                if !ev.modifiers.shift {
+                    self.anchor = pos;
+                }
+                self.selecting = true;
+            }
+        }
+        self.buffer.break_undo_group();
+        cx.notify();
+    }
+
+    fn mouse_move(&mut self, line: usize, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if !self.selecting || ev.pressed_button != Some(MouseButton::Left) {
+            self.selecting = false;
+            return;
+        }
+        let pos = self.hit(line, ev.position.x);
+        if pos != self.cursor {
+            self.cursor = pos;
+            cx.notify();
+        }
+    }
+
+    fn scroll_wheel(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let delta = ev.delta.pixel_delta(window.line_height());
+        let dx = f32::from(delta.x);
+        let dy = f32::from(delta.y);
+        if dx.abs() > dy.abs() && dx != 0. {
+            self.scroll_x = (self.scroll_x - dx).max(0.);
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    // ---- bench -------------------------------------------------------
 
     fn bench_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let line_count = self.buffer.line_count();
@@ -50,7 +865,6 @@ impl EditorView {
         b.last = now;
         b.line = (b.line + b.step) % line_count.max(1);
         self.scroll.scroll_to_item(b.line, ScrollStrategy::Top);
-
         if b.frames.len() >= b.max_frames {
             let mut f: Vec<f64> = b.frames.iter().skip(10).map(|d| d.as_secs_f64() * 1e3).collect();
             f.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -69,22 +883,345 @@ impl EditorView {
         }
         window.request_animation_frame();
     }
+
+    // ---- rendering ---------------------------------------------------
+
+    fn color(t: &Theme, h: Highlight) -> Hsla {
+        match h {
+            Highlight::Keyword => t.violet,
+            Highlight::String => t.green,
+            Highlight::Comment => t.faint,
+            Highlight::Function => t.blue,
+            Highlight::Type => t.yellow,
+            Highlight::Constant | Highlight::Number => t.accent,
+            Highlight::Property => t.fg,
+            Highlight::Variable => t.fg,
+            Highlight::Operator | Highlight::Punctuation => t.muted,
+            Highlight::Attribute => t.yellow,
+            Highlight::Tag => t.blue,
+            Highlight::Heading => t.accent,
+            Highlight::Emphasis => t.yellow,
+            Highlight::Link => t.blue,
+        }
+        .into()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_line(
+        &self,
+        ix: usize,
+        spans: &[Span],
+        t: &Theme,
+        font_size: f32,
+        row_h: f32,
+        gutter_w: f32,
+        cursor_line: usize,
+        focused: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let tab = AppSettings::tab_size_or(4);
+        let raw = self.buffer.display_line(ix);
+        let (disp, map) = expand_tabs(&raw, tab);
+        let fg: Hsla = t.fg.into();
+        // Runs over the display string's bytes.
+        let mono = font(FONT_MONO);
+        let mut runs: Vec<TextRun> = Vec::new();
+        let mut span_i = 0;
+        let mut disp_iter = disp.char_indices().peekable();
+        for (ci, ch) in raw.chars().enumerate() {
+            while span_i < spans.len() && spans[span_i].cols.end <= ci {
+                span_i += 1;
+            }
+            let color = spans
+                .get(span_i)
+                .filter(|s| s.cols.start <= ci && ci < s.cols.end)
+                .map(|s| Self::color(t, s.highlight))
+                .unwrap_or(fg);
+            let width = if ch == '\t' { map[ci + 1] - map[ci] } else { 1 };
+            let mut bytes = 0;
+            for _ in 0..width {
+                if let Some((_, c)) = disp_iter.next() {
+                    bytes += c.len_utf8();
+                }
+            }
+            match runs.last_mut() {
+                Some(r) if r.color == color => r.len += bytes,
+                _ => runs.push(TextRun {
+                    len: bytes,
+                    font: mono.clone(),
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }),
+            }
+        }
+        let cw = self.char_w;
+        let sx = self.scroll_x;
+        let line_start = self.buffer.line_to_char(ix);
+        let line_len = self.buffer.line_len(ix);
+        let sel = self.selection();
+        let sel_rect = (!sel.is_empty())
+            .then(|| {
+                let le = line_start + line_len;
+                let s = sel.start.max(line_start);
+                let e = sel.end.min(le + 1);
+                (s < e || (sel.start <= line_start && sel.end > le)).then(|| {
+                    let c0 = map.get(s - line_start).copied().unwrap_or(0);
+                    let c1 = map.get((e.min(le)) - line_start).copied().unwrap_or(0);
+                    let extra = if sel.end > le { 0.6 } else { 0. };
+                    (c0 as f32, c1 as f32 + extra)
+                })
+            })
+            .flatten();
+        let cursor_col = (ix == cursor_line).then(|| {
+            let col = self.cursor - line_start;
+            map.get(col).copied().unwrap_or(0) as f32
+        });
+        let is_current = ix == cursor_line;
+        let text = StyledText::new(SharedString::from(disp)).with_runs(runs);
+        div()
+            .id(ix)
+            .h(px(row_h))
+            .w_full()
+            .flex()
+            .when(is_current && sel.is_empty(), |d| d.bg(t.surface))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(gutter_w))
+                    .pr(px(10.))
+                    .flex()
+                    .justify_end()
+                    .text_color(if is_current { t.muted } else { t.faint })
+                    .border_r_1()
+                    .border_color(t.line)
+                    .child(SharedString::from((ix + 1).to_string())),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .relative()
+                    .overflow_hidden()
+                    .cursor_text()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.mouse_down(ix, ev, window, cx)),
+                    )
+                    .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| this.mouse_move(ix, ev, cx)))
+                    .children(sel_rect.map(|(a, b)| {
+                        div()
+                            .absolute()
+                            .top_0()
+                            .h_full()
+                            .left(px(PAD_LEFT + a * cw - sx))
+                            .w(px(((b - a) * cw).max(2.)))
+                            .bg(gpui::Rgba { a: 0.28, ..t.accent })
+                    }))
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left(px(PAD_LEFT - sx))
+                            .whitespace_nowrap()
+                            .text_size(px(font_size))
+                            .line_height(px(row_h))
+                            .child(text),
+                    )
+                    .children(cursor_col.filter(|_| focused).map(|c| {
+                        div()
+                            .absolute()
+                            .top(px(1.))
+                            .h(px(row_h - 2.))
+                            .left(px(PAD_LEFT + c * cw - sx - 1.))
+                            .w(px(2.))
+                            .bg(t.accent)
+                    })),
+            )
+    }
 }
 
-impl Render for EditorView {
+impl Focusable for Editor {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl EntityInputHandler for Editor {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        actual: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let rope = self.buffer.rope();
+        let max = rope.len_utf16_cu();
+        let r = range.start.min(max)..range.end.min(max);
+        let chars = rope.utf16_cu_to_char(r.start)..rope.utf16_cu_to_char(r.end);
+        *actual = Some(r);
+        Some(self.buffer.slice_string(chars))
+    }
+
+    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
+        let rope = self.buffer.rope();
+        let sel = self.selection();
+        Some(UTF16Selection {
+            range: rope.char_to_utf16_cu(sel.start)..rope.char_to_utf16_cu(sel.end),
+            reversed: self.cursor < self.anchor,
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        let rope = self.buffer.rope();
+        self.marked.as_ref().map(|m| rope.char_to_utf16_cu(m.start)..rope.char_to_utf16_cu(m.end))
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
+        self.marked = None;
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rope = self.buffer.rope();
+        let r = range
+            .map(|r| rope.utf16_cu_to_char(r.start)..rope.utf16_cu_to_char(r.end))
+            .or(self.marked.clone())
+            .unwrap_or_else(|| self.selection());
+        self.replace(r, text, cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        _new_selected: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rope = self.buffer.rope();
+        let r = range
+            .map(|r| rope.utf16_cu_to_char(r.start)..rope.utf16_cu_to_char(r.end))
+            .or(self.marked.clone())
+            .unwrap_or_else(|| self.selection());
+        let start = r.start;
+        self.replace(r, text, cx);
+        self.marked = (!text.is_empty()).then(|| start..start + text.chars().count());
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let b = self.text_bounds.get()?;
+        let line = self.buffer.char_to_line(self.cursor);
+        let row_h = AppSettings::line_height_or(20.);
+        let offset_y = f32::from(self.scroll.0.borrow().base_handle.offset().y);
+        let y = b.top() + px(line as f32 * row_h + offset_y);
+        let x = b.left() + px(PAD_LEFT + self.display_col(self.cursor) as f32 * self.char_w - self.scroll_x);
+        Some(Bounds::new(point(x, y), size(px(self.char_w), px(row_h))))
+    }
+
+    fn character_index_for_point(&mut self, _: gpui::Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        None
+    }
+}
+
+impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.bench.is_some() {
             self.bench_tick(window, cx);
         }
+        self.reparse_if_needed();
         let t = *cx.global::<Theme>();
-        let ed = &crate::app_settings::AppSettings::get(cx).editor;
+        let ed = &AppSettings::get(cx).editor;
         let (font_size, row_h) = (ed.font_size, ed.line_height);
-        let gutter_w = px(self.gutter_chars as f32 * font_size * 0.61 + 20.);
+        let font_id = window.text_system().resolve_font(&font(FONT_MONO));
+        self.char_w = window
+            .text_system()
+            .advance(font_id, px(font_size), 'm')
+            .map(|s| f32::from(s.width))
+            .unwrap_or(font_size * 0.6);
+        let gutter_w = self.buffer.line_count().to_string().len().max(3) as f32 * self.char_w + 22.;
         let count = self.buffer.line_count();
+        let cursor_line = self.buffer.char_to_line(self.cursor);
+        let focused = self.focus.is_focused(window);
+
+        if std::mem::take(&mut self.autoscroll) {
+            self.scroll.scroll_to_item(cursor_line, ScrollStrategy::Nearest);
+            if let Some(b) = self.text_bounds.get() {
+                let x = PAD_LEFT + self.display_col(self.cursor) as f32 * self.char_w;
+                let w = f32::from(b.size.width);
+                if x - self.scroll_x > w - 3. * self.char_w {
+                    self.scroll_x = x - w + 6. * self.char_w;
+                } else if x - self.scroll_x < PAD_LEFT {
+                    self.scroll_x = (x - PAD_LEFT - 6. * self.char_w).max(0.);
+                }
+            }
+        }
+
+        let bounds_cell = self.text_bounds.clone();
+        let entity = cx.entity();
+        let focus = self.focus.clone();
+        let gw = gutter_w;
         div()
+            .key_context(CONTEXT)
+            .track_focus(&self.focus)
+            .on_action(cx.listener(Self::move_left))
+            .on_action(cx.listener(Self::move_right))
+            .on_action(cx.listener(Self::move_up))
+            .on_action(cx.listener(Self::move_down))
+            .on_action(cx.listener(Self::select_left))
+            .on_action(cx.listener(Self::select_right))
+            .on_action(cx.listener(Self::select_up))
+            .on_action(cx.listener(Self::select_down))
+            .on_action(cx.listener(Self::word_left))
+            .on_action(cx.listener(Self::word_right))
+            .on_action(cx.listener(Self::select_word_left))
+            .on_action(cx.listener(Self::select_word_right))
+            .on_action(cx.listener(Self::line_start))
+            .on_action(cx.listener(Self::line_end))
+            .on_action(cx.listener(Self::select_line_start))
+            .on_action(cx.listener(Self::select_line_end))
+            .on_action(cx.listener(Self::page_up))
+            .on_action(cx.listener(Self::page_down))
+            .on_action(cx.listener(Self::doc_start))
+            .on_action(cx.listener(Self::doc_end))
+            .on_action(cx.listener(Self::select_doc_start))
+            .on_action(cx.listener(Self::select_doc_end))
+            .on_action(cx.listener(Self::select_all))
+            .on_action(cx.listener(Self::backspace))
+            .on_action(cx.listener(Self::delete))
+            .on_action(cx.listener(Self::delete_word_left))
+            .on_action(cx.listener(Self::delete_word_right))
+            .on_action(cx.listener(Self::newline))
+            .on_action(cx.listener(Self::indent))
+            .on_action(cx.listener(Self::outdent))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
+            .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::cut))
+            .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::duplicate_line))
+            .on_action(cx.listener(Self::delete_line))
+            .on_action(cx.listener(Self::toggle_comment))
+            .on_action(cx.listener(Self::save))
+            .on_scroll(cx.listener(Self::scroll_wheel))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.selecting = false))
             .size_full()
+            .relative()
             .flex()
             .flex_col()
+            .bg(t.bg)
             .font_family(FONT_MONO)
             .text_size(px(font_size))
             .line_height(px(row_h))
@@ -92,34 +1229,92 @@ impl Render for EditorView {
                 uniform_list(
                     "editor-lines",
                     count,
-                    cx.processor(move |this, range: std::ops::Range<usize>, _, _| {
+                    cx.processor(move |this, range: Range<usize>, _, cx| {
+                        let _t0 = Instant::now();
+                        let spans = match this.syntax.as_mut() {
+                            Some(s) => s.highlight_lines(this.buffer.rope(), range.clone()),
+                            None => vec![Vec::new(); range.len()],
+                        };
                         range
-                            .map(|ix| {
-                                let text: SharedString =
-                                    this.buffer.display_line(ix).into_owned().into();
-                                div()
-                                    .h(px(row_h))
-                                    .flex()
-                                    .whitespace_nowrap()
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .w(gutter_w)
-                                            .pr(px(10.))
-                                            .flex()
-                                            .justify_end()
-                                            .text_color(t.faint)
-                                            .border_r_1()
-                                            .border_color(t.line)
-                                            .child(SharedString::from((ix + 1).to_string())),
-                                    )
-                                    .child(div().pl(px(14.)).text_color(t.fg).child(text))
+                            .zip(spans)
+                            .map(|(ix, sp)| {
+                                this.render_line(ix, &sp, &t, font_size, row_h, gw, cursor_line, focused, cx)
                             })
-                            .collect()
+                            .collect::<Vec<_>>()
+                            .tap_time(_t0)
                     }),
                 )
                 .track_scroll(&self.scroll)
                 .flex_1(),
             )
+            // Records the text area for hit-testing and registers IME input.
+            .child(
+                canvas(
+                    move |bounds, _, _| bounds,
+                    move |bounds, _, window, cx| {
+                        let text_area = Bounds::new(
+                            point(bounds.left() + px(gw), bounds.top()),
+                            size(bounds.size.width - px(gw), bounds.size.height),
+                        );
+                        bounds_cell.set(Some(text_area));
+                        window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx);
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+    }
+}
+
+/// Small helpers on settings used by the editor.
+impl AppSettings {
+    pub fn tab_size_or(default: usize) -> usize {
+        TAB_SIZE.with(|t| t.get()).unwrap_or(default)
+    }
+    pub fn line_height_or(default: f32) -> f32 {
+        LINE_HEIGHT.with(|t| t.get()).unwrap_or(default)
+    }
+}
+
+thread_local! {
+    /// Mirrors of editor settings for code paths without `cx` (updated on render).
+    static TAB_SIZE: Cell<Option<usize>> = const { Cell::new(None) };
+    static LINE_HEIGHT: Cell<Option<f32>> = const { Cell::new(None) };
+}
+
+/// Refresh the mirrors above; called from the shell each frame.
+pub fn sync_settings(cx: &App) {
+    let e = &AppSettings::get(cx).editor;
+    TAB_SIZE.with(|t| t.set(Some(e.tab_size as usize)));
+    LINE_HEIGHT.with(|t| t.set(Some(e.line_height)));
+}
+
+/// Path helper for tabs.
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok()
+}
+
+trait TapTime {
+    fn tap_time(self, t0: Instant) -> Self;
+}
+
+impl<T> TapTime for T {
+    fn tap_time(self, t0: Instant) -> Self {
+        if std::env::var_os("SAI_RS_FRAME_STATS").is_some() {
+            eprintln!("rows {:.3} ms", t0.elapsed().as_secs_f64() * 1e3);
+        }
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expand_tabs;
+
+    #[test]
+    fn tabs_expand_to_stops() {
+        let (s, map) = expand_tabs("a\tb", 4);
+        assert_eq!(s, "a   b");
+        assert_eq!(map, vec![0, 1, 4, 5]);
     }
 }
