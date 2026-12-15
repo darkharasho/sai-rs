@@ -8,12 +8,13 @@ use gpui::{
     AnyView, App, Context, Entity, FocusHandle, Focusable, FontWeight, MouseButton,
     MouseMoveEvent, SharedString, Subscription, Window, div, prelude::*, px, relative,
 };
-use sai_theme::{FONT_MONO, FONT_SANS, Theme};
-use sai_ui::{InputEvent, TextInput, crosshair, keycap, label, panel_header};
+use sai_theme::{FONT_MONO, Theme};
+use sai_ui::{crosshair, keycap, label, panel_header};
 use sai_webview::{WebContent, WebPane};
 
 use crate::{
     actions::*,
+    chat_view::ChatView,
     app_settings::AppSettings,
     titlebar,
     palette::{CommandPalette, PaletteEvent},
@@ -82,11 +83,6 @@ enum Drag {
     Split,
 }
 
-struct Message {
-    from_user: bool,
-    text: SharedString,
-}
-
 pub struct Shell {
     focus: FocusHandle,
     pub right: Option<AnyView>,
@@ -98,8 +94,7 @@ pub struct Shell {
     sidebar_width: f32,
     chat_share: f32,
     drag: Option<Drag>,
-    composer: Entity<TextInput>,
-    messages: Vec<Message>,
+    chat: Entity<ChatView>,
     palette: Option<(Entity<CommandPalette>, Subscription)>,
     prev_focus: Option<FocusHandle>,
     _subs: Vec<Subscription>,
@@ -112,22 +107,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let composer = cx.new(|cx| TextInput::new("Ask anything…  (Enter to send)", cx));
-        let mut subs = vec![cx.subscribe_in(&composer, window, |this, input, ev, _, cx| {
-            if let InputEvent::Submit = ev {
-                let text = input.read(cx).text().trim().to_string();
-                if text.is_empty() {
-                    return;
-                }
-                this.messages.push(Message { from_user: true, text: text.into() });
-                this.messages.push(Message {
-                    from_user: false,
-                    text: "Providers aren't connected yet (phase 2).".into(),
-                });
-                input.update(cx, |i, cx| i.set_text("", cx));
-                cx.notify();
-            }
-        })];
+        let root = std::env::current_dir().unwrap_or_default();
+        let chat = cx.new(|cx| ChatView::new(root.clone(), window, cx));
+        let mut subs = Vec::new();
         subs.push(cx.observe_global_in::<AppSettings>(window, |this, _, cx| {
             this.load_layout(cx);
             cx.notify();
@@ -137,14 +119,13 @@ impl Shell {
             right,
             right_title: right_title.into(),
             backend: "".into(),
-            root: std::env::current_dir().unwrap_or_default(),
-            sidebar: SidebarView::Files,
+            root,
+            sidebar: SidebarView::Chats,
             sidebar_visible: true,
             sidebar_width: 220.,
             chat_share: 0.5,
             drag: None,
-            composer,
-            messages: Vec::new(),
+            chat,
             palette: None,
             prev_focus: None,
             _subs: subs,
@@ -207,8 +188,17 @@ impl Shell {
         cx.notify();
     }
 
+    fn new_chat(&mut self, _: &NewChat, window: &mut Window, cx: &mut Context<Self>) {
+        self.chat.update(cx, |chat, cx| chat.new_chat(cx));
+        self.sidebar_visible = self.sidebar_visible || self.sidebar == SidebarView::Chats;
+        let handle = self.chat.read(cx).composer_focus(cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
     fn focus_chat(&mut self, _: &FocusChat, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.composer.focus_handle(cx), cx);
+        let handle = self.chat.read(cx).composer_focus(cx);
+        window.focus(&handle, cx);
     }
 
     fn open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
@@ -390,20 +380,20 @@ impl Shell {
             }))
     }
 
-    fn sidebar(&self, t: &Theme, window: &Window, cx: &App) -> impl IntoElement {
+    fn sidebar(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let keys = window.keystroke_text_for(self.sidebar.action().as_ref(), cx);
         let mono = AppSettings::get(cx).ui.mono_size;
         let body = match self.sidebar {
             SidebarView::Files => self.file_list(t).into_any_element(),
+            SidebarView::Chats => self.chat_list(t, cx).into_any_element(),
             v => div()
                 .p(px(12.))
                 .text_color(t.faint)
                 .child(match v {
-                    SidebarView::Chats => "Chat history lands in phase 2.",
                     SidebarView::Git => "Git lands in phase 6.",
                     SidebarView::Search => "Project search lands in phase 6.",
                     SidebarView::Terminal => "The terminal lands in phase 5.",
-                    SidebarView::Files => unreachable!(),
+                    SidebarView::Files | SidebarView::Chats => unreachable!(),
                 })
                 .into_any_element(),
         };
@@ -444,98 +434,69 @@ impl Shell {
         }))
     }
 
-    fn chat(&self, t: &Theme, window: &Window, cx: &App) -> impl IntoElement {
-        let keys = window.keystroke_text_for(&FocusChat, cx);
-        let ui = &AppSettings::get(cx).ui;
-        let provider = AppSettings::get(cx).chat.provider.clone();
-        let composer_focused = self.composer.focus_handle(cx).is_focused(window);
+    fn chat(&self) -> impl IntoElement {
         div()
             .flex_none()
             .w(relative(self.chat_share))
             .h_full()
+            .child(self.chat.clone())
+    }
+
+    fn chat_list(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.chat.read(cx).chat_id().to_string();
+        let chats: Vec<_> = sai_chat::log::list(&sai_chat::log::chats_dir())
+            .into_iter()
+            .filter(|c| c.header.project == self.root)
+            .take(200)
+            .collect();
+        div()
             .flex()
             .flex_col()
-            .child(panel_header(t, "01", "Chat", Some(keycap(t, keys))))
             .child(
                 div()
-                    .id("chat-scroll")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .p(px(22.))
+                    .id("new-chat")
+                    .mx(px(10.))
+                    .my(px(8.))
+                    .h(px(24.))
+                    .px(px(8.))
                     .flex()
-                    .flex_col()
-                    .gap(px(14.))
-                    .font_family(FONT_SANS)
-                    .text_size(px(ui.font_size))
-                    .when(self.messages.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .gap(px(6.))
-                                .font_family(FONT_MONO)
-                                .text_size(px(11.5))
-                                .text_color(t.muted)
-                                .child(div().text_color(t.accent).child("[00:00.0]"))
-                                .child("AWAITING PROVIDERS")
-                                .child(div().w(px(7.)).h(px(13.)).bg(t.accent)),
-                        )
-                    })
-                    .children(self.messages.iter().map(|m| {
-                        if m.from_user {
-                            div()
-                                .p(px(12.))
-                                .bg(t.raised)
-                                .border_1()
-                                .border_color(t.line)
-                                .text_color(t.fg)
-                                .child(label("You", t.fg).mb(px(6.)))
-                                .child(m.text.clone())
-                        } else {
-                            div()
-                                .text_color(t.muted)
-                                .child(label(provider.clone(), t.accent).mb(px(6.)))
-                                .child(m.text.clone())
-                        }
-                    })),
+                    .items_center()
+                    .gap(px(8.))
+                    .border_1()
+                    .border_color(t.line)
+                    .cursor_pointer()
+                    .hover(|d| d.bg(t.highlight))
+                    .on_click(cx.listener(|this, _, window, cx| this.new_chat(&NewChat, window, cx)))
+                    .child(label("+ New chat", t.fg)),
             )
-            .child(
+            .when(chats.is_empty(), |d| {
+                d.child(div().px(px(12.)).text_color(t.faint).child("No chats in this project yet."))
+            })
+            .children(chats.into_iter().enumerate().map(|(i, c)| {
+                let on = c.header.chat_id == current;
+                let path = c.path.clone();
                 div()
-                    .flex_none()
-                    .border_t_1()
-                    .border_color(if composer_focused { t.accent } else { t.line })
-                    .bg(t.surface)
+                    .id(("chat-row", i))
+                    .px(px(12.))
+                    .py(px(3.))
                     .flex()
                     .flex_col()
+                    .cursor_pointer()
+                    .when(on, |d| d.bg(t.highlight).border_l_2().border_color(t.accent))
+                    .hover(|d| d.bg(t.raised))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.chat.update(cx, |chat, cx| chat.open_saved(&path, cx));
+                        cx.notify();
+                    }))
                     .child(
                         div()
-                            .px(px(12.))
-                            .py(px(10.))
-                            .font_family(FONT_SANS)
-                            .text_size(px(ui.font_size))
-                            .line_height(px(ui.font_size + 7.))
-                            .text_color(t.fg)
-                            .child(self.composer.clone()),
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_color(if on { t.fg } else { t.muted })
+                            .child(c.title),
                     )
-                    .child(
-                        div()
-                            .h(px(26.))
-                            .flex()
-                            .items_center()
-                            .border_t_1()
-                            .border_color(t.line)
-                            .child(label(provider, t.muted).px(px(12.)))
-                            .child(div().flex_1())
-                            .child(
-                                div()
-                                    .h_full()
-                                    .px(px(12.))
-                                    .flex()
-                                    .items_center()
-                                    .bg(t.accent)
-                                    .child(label("Send", t.accent_ink)),
-                            ),
-                    ),
-            )
+                    .child(div().text_size(px(10.)).text_color(t.faint).child(c.header.provider.to_uppercase()))
+            }))
     }
 
     fn right_pane(&self, t: &Theme) -> impl IntoElement {
@@ -639,6 +600,7 @@ impl Render for Shell {
                 cx.listener(|this, _: &ShowTerminal, _, cx| this.show(SidebarView::Terminal, cx)),
             )
             .on_action(cx.listener(Self::focus_chat))
+            .on_action(cx.listener(Self::new_chat))
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::reload_settings))
             .on_action(cx.listener(Self::reveal_config))
@@ -669,7 +631,7 @@ impl Render for Shell {
                             .min_w(px(0.))
                             .h_full()
                             .flex()
-                            .child(self.chat(&t, window, cx))
+                            .child(self.chat())
                             .child(self.handle(&t, Drag::Split, cx))
                             .child(self.right_pane(&t)),
                     ),

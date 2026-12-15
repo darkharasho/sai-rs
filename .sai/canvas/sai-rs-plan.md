@@ -51,11 +51,13 @@ Drawn from artcraft, delta.dev and zed.dev:
   - [x] CI builds: Linux and Windows green; macOS waiting on a free GitHub runner
 - [x] **1. Shell + theme:** layout, hairline grid, command palette, keybindings, TOML settings (live reload), resizable panes, custom title bar (CSD on Linux, caption areas on Windows, traffic lights on macOS), placeholder `S/` logo
   - [ ] Final logo + app icon (placeholder in `assets/logo.svg`)
-- [ ] **2. Chat:**
-  - Provider trait + Claude/Codex/Antigravity adapters
-  - Streamed markdown and tool-call cards
-  - Approvals, queue, usage/context meters
-  - Session history and crash-safe log
+- [x] **2. Chat:**
+  - [x] Provider trait + Claude/Codex/Antigravity adapters (protocols checked against claude 2.1, codex 0.172, agy 1.5)
+  - [x] Streamed markdown and tool-call cards
+  - [x] Approvals (Claude control protocol, Codex server requests), queue, usage/context meters
+  - [x] Session history and crash-safe log, resume after restart
+  - [ ] Multi-line composer (comes with the editor's text engine in phase 3)
+  - [ ] Antigravity live test (needs `agy` signed in on this machine)
 - [ ] **3. Editor:** buffer, undo, tree-sitter, tabs, diff view (unified + side-by-side), file explorer
 - [ ] **4. Webview panes:** render_html / mermaid / canvas / browser tabs, plus the MCP tool bridge that feeds them
 - [ ] **5. Terminal**

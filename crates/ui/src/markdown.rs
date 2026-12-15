@@ -1,0 +1,402 @@
+//! Markdown → GPUI elements for chat messages.
+//!
+//! Block structure (paragraphs, headings, lists, quotes, code, tables, rules)
+//! becomes nested divs; inline styling becomes text runs so a paragraph is
+//! still one wrapped text element. Links are clickable.
+
+use std::ops::Range;
+
+use gpui::{
+    AnyElement, App, Div, Font, FontStyle, FontWeight, Hsla, InteractiveText, IntoElement,
+    ParentElement, SharedString, StrikethroughStyle, Styled, StyledText, TextRun, UnderlineStyle,
+    div, font, prelude::*, px,
+};
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use sai_theme::{FONT_MONO, FONT_SANS, Theme};
+
+#[derive(Clone, Copy, Default)]
+struct Inline {
+    bold: bool,
+    italic: bool,
+    strike: bool,
+    code: bool,
+    link: bool,
+}
+
+/// One paragraph-like run of text being built.
+#[derive(Default)]
+struct Para {
+    text: String,
+    styles: Vec<(Range<usize>, Inline)>,
+    links: Vec<(Range<usize>, String)>,
+}
+
+impl Para {
+    fn push(&mut self, s: &str, style: Inline) {
+        let start = self.text.len();
+        self.text.push_str(s);
+        self.styles.push((start..self.text.len(), style));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.text.trim().is_empty()
+    }
+}
+
+enum Frame {
+    Root,
+    Quote,
+    List { next: Option<u64> },
+    Item,
+    Heading(HeadingLevel),
+    Table,
+    TableRow { header: bool },
+    TableCell,
+}
+
+struct Builder<'a> {
+    t: &'a Theme,
+    base_size: f32,
+    /// Stack of (frame, children) — children collect into the parent on close.
+    stack: Vec<(Frame, Vec<AnyElement>)>,
+    para: Para,
+    inline: Inline,
+    link_url: Option<String>,
+    code: Option<(String, String)>,
+    id_counter: usize,
+    id_prefix: SharedString,
+}
+
+impl<'a> Builder<'a> {
+    fn children(&mut self) -> &mut Vec<AnyElement> {
+        &mut self.stack.last_mut().unwrap().1
+    }
+
+    fn run_font(&self, s: Inline, heading: bool) -> Font {
+        let mut f = font(if s.code { FONT_MONO } else { FONT_SANS });
+        if s.bold || heading {
+            f = f.bold();
+        }
+        if s.italic {
+            f.style = FontStyle::Italic;
+        }
+        f
+    }
+
+    fn flush_para(&mut self) {
+        if self.para.is_empty() {
+            self.para = Para::default();
+            return;
+        }
+        let para = std::mem::take(&mut self.para);
+        let heading = self.stack.iter().rev().find_map(|(f, _)| match f {
+            Frame::Heading(l) => Some(*l),
+            _ => None,
+        });
+        let t = self.t;
+        let fg: Hsla = t.fg.into();
+        let runs: Vec<TextRun> = para
+            .styles
+            .iter()
+            .filter(|(r, _)| !r.is_empty())
+            .map(|(r, s)| TextRun {
+                len: r.len(),
+                font: self.run_font(*s, heading.is_some()),
+                color: if s.link {
+                    t.accent.into()
+                } else if s.code {
+                    t.yellow.into()
+                } else {
+                    fg
+                },
+                background_color: s.code.then(|| t.highlight.into()),
+                underline: s.link.then(|| UnderlineStyle {
+                    color: Some(t.accent.into()),
+                    thickness: px(1.),
+                    wavy: false,
+                }),
+                strikethrough: s.strike.then(|| StrikethroughStyle {
+                    color: Some(fg),
+                    thickness: px(1.),
+                }),
+            })
+            .collect();
+        let text: SharedString = para.text.into();
+        let styled = StyledText::new(text).with_runs(runs);
+        let size = match heading {
+            Some(HeadingLevel::H1) => self.base_size * 1.45,
+            Some(HeadingLevel::H2) => self.base_size * 1.25,
+            Some(HeadingLevel::H3) => self.base_size * 1.1,
+            _ => self.base_size,
+        };
+        let el: AnyElement = if para.links.is_empty() {
+            styled.into_any_element()
+        } else {
+            self.id_counter += 1;
+            let ranges: Vec<Range<usize>> = para.links.iter().map(|(r, _)| r.clone()).collect();
+            let urls: Vec<String> = para.links.into_iter().map(|(_, u)| u).collect();
+            InteractiveText::new(
+                SharedString::from(format!("{}-link-{}", self.id_prefix, self.id_counter)),
+                styled,
+            )
+            .on_click(ranges, move |ix, _, cx: &mut App| cx.open_url(&urls[ix]))
+            .into_any_element()
+        };
+        let wrapped = div()
+            .text_size(px(size))
+            .line_height(px(size * 1.55))
+            .when(heading.is_some(), |d| d.mt(px(4.)))
+            .child(el);
+        self.children().push(wrapped.into_any_element());
+    }
+
+    fn push_frame(&mut self, f: Frame) {
+        self.flush_para();
+        self.stack.push((f, Vec::new()));
+    }
+
+    fn pop_frame(&mut self) {
+        self.flush_para();
+        let (frame, children) = self.stack.pop().unwrap();
+        let t = self.t;
+        let el: Div = match frame {
+            Frame::Root => unreachable!(),
+            Frame::Heading(_) => div().flex().flex_col().children(children),
+            Frame::Quote => div()
+                .pl(px(12.))
+                .border_l_2()
+                .border_color(t.line_strong)
+                .text_color(t.muted)
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .children(children),
+            Frame::List { .. } => div().flex().flex_col().gap(px(3.)).children(children),
+            Frame::Item => {
+                let marker = match self.stack.last_mut() {
+                    Some((Frame::List { next: Some(n) }, _)) => {
+                        let m = format!("{n}.");
+                        *n += 1;
+                        m
+                    }
+                    _ => "•".to_string(),
+                };
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .min_w(px(14.))
+                            .text_color(t.faint)
+                            .font_family(FONT_MONO)
+                            .text_size(px(self.base_size * 0.9))
+                            .line_height(px(self.base_size * 1.55))
+                            .child(marker),
+                    )
+                    .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(3.)).children(children))
+            }
+            Frame::Table => div()
+                .flex()
+                .flex_col()
+                .border_1()
+                .border_color(t.line)
+                .font_family(FONT_MONO)
+                .children(children),
+            Frame::TableRow { header } => div()
+                .flex()
+                .border_b_1()
+                .border_color(t.line)
+                .when(header, |d| d.bg(t.raised))
+                .children(children),
+            Frame::TableCell => div()
+                .flex_1()
+                .min_w(px(0.))
+                .px(px(8.))
+                .py(px(3.))
+                .border_r_1()
+                .border_color(t.line)
+                .children(children),
+        };
+        self.children().push(el.into_any_element());
+    }
+
+    fn code_block(&mut self, lang: String, code: String) {
+        let t = self.t;
+        self.id_counter += 1;
+        let code = code.strip_suffix('\n').unwrap_or(&code).to_string();
+        let el = div()
+            .flex()
+            .flex_col()
+            .border_1()
+            .border_color(t.line)
+            .bg(t.bg)
+            .when(!lang.is_empty(), |d| {
+                d.child(
+                    div()
+                        .px(px(10.))
+                        .h(px(20.))
+                        .flex()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(t.line)
+                        .font_family(FONT_MONO)
+                        .text_size(px(10.))
+                        .text_color(t.faint)
+                        .child(lang.to_uppercase()),
+                )
+            })
+            .child(
+                div()
+                    .id(SharedString::from(format!("{}-code-{}", self.id_prefix, self.id_counter)))
+                    .overflow_x_scroll()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .font_family(FONT_MONO)
+                    .text_size(px(self.base_size * 0.88))
+                    .line_height(px(self.base_size * 1.4))
+                    .text_color(t.fg)
+                    .child(div().whitespace_nowrap().flex().flex_col().children(
+                        code.lines().map(|l| {
+                            div().child(if l.is_empty() { " ".to_string() } else { l.to_string() })
+                        }),
+                    )),
+            );
+        self.children().push(el.into_any_element());
+    }
+}
+
+/// Render `text` as markdown. `id_prefix` must be unique among siblings
+/// (it scopes element ids for scroll state and link hit-testing).
+pub fn render(text: &str, id_prefix: impl Into<SharedString>, base_size: f32, t: &Theme) -> Div {
+    let mut b = Builder {
+        t,
+        base_size,
+        stack: vec![(Frame::Root, Vec::new())],
+        para: Para::default(),
+        inline: Inline::default(),
+        link_url: None,
+        code: None,
+        id_counter: 0,
+        id_prefix: id_prefix.into(),
+    };
+    let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    for ev in Parser::new_ext(text, opts) {
+        if let Some((_, code)) = b.code.as_mut() {
+            match ev {
+                Event::Text(s) => {
+                    code.push_str(&s);
+                    continue;
+                }
+                Event::End(TagEnd::CodeBlock) => {
+                    let (lang, code) = b.code.take().unwrap();
+                    b.code_block(lang, code);
+                    continue;
+                }
+                _ => continue,
+            }
+        }
+        match ev {
+            Event::Start(tag) => match tag {
+                Tag::Paragraph => b.flush_para(),
+                Tag::Heading { level, .. } => b.push_frame(Frame::Heading(level)),
+                Tag::BlockQuote(_) => b.push_frame(Frame::Quote),
+                Tag::CodeBlock(kind) => {
+                    b.flush_para();
+                    let lang = match kind {
+                        CodeBlockKind::Fenced(l) => l.split_whitespace().next().unwrap_or("").to_string(),
+                        CodeBlockKind::Indented => String::new(),
+                    };
+                    b.code = Some((lang, String::new()));
+                }
+                Tag::List(start) => b.push_frame(Frame::List { next: start }),
+                Tag::Item => b.push_frame(Frame::Item),
+                Tag::Table(_) => b.push_frame(Frame::Table),
+                Tag::TableHead => b.push_frame(Frame::TableRow { header: true }),
+                Tag::TableRow => b.push_frame(Frame::TableRow { header: false }),
+                Tag::TableCell => b.push_frame(Frame::TableCell),
+                Tag::Emphasis => b.inline.italic = true,
+                Tag::Strong => b.inline.bold = true,
+                Tag::Strikethrough => b.inline.strike = true,
+                Tag::Link { dest_url, .. } => {
+                    b.inline.link = true;
+                    b.link_url = Some(dest_url.to_string());
+                    b.para.links.push((b.para.text.len()..b.para.text.len(), dest_url.to_string()));
+                }
+                _ => {}
+            },
+            Event::End(end) => match end {
+                TagEnd::Paragraph => b.flush_para(),
+                TagEnd::Heading(_)
+                | TagEnd::BlockQuote(_)
+                | TagEnd::List(_)
+                | TagEnd::Item
+                | TagEnd::Table
+                | TagEnd::TableHead
+                | TagEnd::TableRow
+                | TagEnd::TableCell => b.pop_frame(),
+                TagEnd::Emphasis => b.inline.italic = false,
+                TagEnd::Strong => b.inline.bold = false,
+                TagEnd::Strikethrough => b.inline.strike = false,
+                TagEnd::Link => {
+                    b.inline.link = false;
+                    b.link_url = None;
+                    let end = b.para.text.len();
+                    if let Some((r, _)) = b.para.links.last_mut() {
+                        r.end = end;
+                    }
+                }
+                _ => {}
+            },
+            Event::Text(s) => {
+                let style = b.inline;
+                b.para.push(&s, style);
+            }
+            Event::Code(s) => {
+                let style = Inline { code: true, ..b.inline };
+                b.para.push(&s, style);
+            }
+            // Chat models mean their newlines; render soft breaks as breaks.
+            Event::SoftBreak => {
+                let style = b.inline;
+                b.para.push("\n", style);
+            }
+            Event::HardBreak => {
+                let style = b.inline;
+                b.para.push("\n", style);
+            }
+            Event::TaskListMarker(done) => {
+                let style = Inline { code: true, ..Inline::default() };
+                b.para.push(if done { "[x] " } else { "[ ] " }, style);
+            }
+            Event::Rule => {
+                b.flush_para();
+                let line = div().h(px(1.)).bg(t.line).my(px(4.));
+                b.children().push(line.into_any_element());
+            }
+            Event::Html(s) | Event::InlineHtml(s) => {
+                let style = Inline { code: true, ..b.inline };
+                b.para.push(&s, style);
+            }
+            _ => {}
+        }
+    }
+    // Unterminated code fence while streaming.
+    if let Some((lang, code)) = b.code.take() {
+        b.code_block(lang, code);
+    }
+    while b.stack.len() > 1 {
+        b.pop_frame();
+    }
+    b.flush_para();
+    let (_, children) = b.stack.pop().unwrap();
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .font_family(FONT_SANS)
+        .text_size(px(base_size))
+        .text_color(t.fg)
+        .children(children)
+        .font_weight(FontWeight::NORMAL)
+}

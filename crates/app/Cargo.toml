@@ -17,3 +17,6 @@ sai-webview.workspace = true
 sai-buffer.workspace = true
 sai-settings.workspace = true
 sai-ui.workspace = true
+sai-chat.workspace = true
+async-channel = "2"
+uuid = { version = "1", features = ["v4"] }

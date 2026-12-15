@@ -12,6 +12,8 @@ actions!(
         CommandPalette,
         ToggleSidebar,
         FocusChat,
+        /// Start a new chat (the current one stays in history).
+        NewChat,
         ShowChats,
         ShowFiles,
         ShowGit,
@@ -39,6 +41,9 @@ fn defaults() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)> {
         ("secondary-shift-p", Box::new(CommandPalette), w),
         ("secondary-b", Box::new(ToggleSidebar), w),
         ("secondary-l", Box::new(FocusChat), w),
+        ("secondary-n", Box::new(NewChat), w),
+        ("escape", Box::new(crate::chat_view::StopTurn), Some("Chat")),
+        ("secondary-shift-.", Box::new(crate::chat_view::CycleProvider), Some("Chat")),
         ("secondary-shift-c", Box::new(ShowChats), w),
         ("secondary-shift-e", Box::new(ShowFiles), w),
         ("secondary-shift-g", Box::new(ShowGit), w),

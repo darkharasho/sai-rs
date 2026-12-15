@@ -1,0 +1,74 @@
+//! Provider-neutral chat events. Every provider adapter turns its CLI's
+//! output into these; the transcript and the log only ever see these.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Usage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    /// USD, when the provider reports it.
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
+    /// Tokens currently in the context window, when known.
+    #[serde(default)]
+    pub context_tokens: Option<u64>,
+    #[serde(default)]
+    pub context_window: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChatEvent {
+    /// The provider's own session/thread id, used to resume later.
+    Session { id: String, #[serde(default)] model: Option<String> },
+    /// What the user sent (logged so a transcript can be rebuilt from the log).
+    User { text: String },
+    /// Streamed assistant text. Appends to the current assistant block.
+    TextDelta { text: String },
+    /// A complete assistant message. Replaces the streamed text of the
+    /// current block if the provider sends both.
+    Text { text: String },
+    ThinkingDelta { text: String },
+    /// Complete thinking text (the log stores this instead of deltas).
+    Thinking { text: String },
+    ToolStart {
+        id: String,
+        name: String,
+        /// Raw tool input as JSON.
+        input: serde_json::Value,
+    },
+    ToolOutputDelta { id: String, text: String },
+    ToolEnd { id: String, output: String, is_error: bool },
+    /// The provider asks to run something. Answer with `Session::respond`.
+    Approval { id: String, title: String, detail: String },
+    /// How the user answered an approval (logged; providers don't send this).
+    ApprovalAnswered { id: String, allow: bool },
+    TurnDone {
+        #[serde(default)]
+        usage: Option<Usage>,
+        #[serde(default)]
+        stop_reason: Option<String>,
+    },
+    /// Non-fatal notice from the provider (rate limits, retries…).
+    Notice { text: String },
+    Error { message: String },
+    /// The provider process ended.
+    Exited { code: Option<i32>, stderr_tail: String },
+}
+
+impl ChatEvent {
+    /// Deltas are high-volume; the log stores the final text instead.
+    pub fn is_delta(&self) -> bool {
+        matches!(
+            self,
+            ChatEvent::TextDelta { .. }
+                | ChatEvent::ThinkingDelta { .. }
+                | ChatEvent::ToolOutputDelta { .. }
+        )
+    }
+}

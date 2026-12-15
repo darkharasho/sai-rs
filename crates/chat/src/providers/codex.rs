@@ -1,0 +1,499 @@
+//! Codex over `codex app-server` (newline-delimited JSON-RPC without the
+//! `jsonrpc` field).
+//!
+//! Handshake: `initialize` → `initialized` → `thread/start` (or
+//! `thread/resume`). Each user message is a `turn/start`. Approvals arrive as
+//! server requests (`item/*/requestApproval`) and are answered with
+//! `{"decision": "accept" | "decline"}`. Field names were checked against
+//! codex-cli 0.172 (note `approvalPolicy` is kebab-case: `on-request`).
+
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+use async_channel::Sender;
+use serde_json::{Value, json};
+
+use super::{ApprovalMode, Session, StartOptions};
+use crate::{
+    event::{ChatEvent, Usage},
+    process::{LineParser, Process, Writer},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Pending {
+    Initialize,
+    Thread,
+    Turn,
+    Other,
+}
+
+#[derive(Clone, Debug)]
+enum ApprovalKind {
+    Decision,
+    Permissions(Value),
+}
+
+struct State {
+    opts: StartOptions,
+    next_id: u64,
+    pending: HashMap<u64, Pending>,
+    thread_id: Option<String>,
+    turn_id: Option<String>,
+    /// Messages sent before the thread was ready.
+    queued: Vec<String>,
+    interrupt_queued: bool,
+    approvals: HashMap<String, (Value, ApprovalKind)>,
+}
+
+impl State {
+    fn request(&mut self, w: &Writer, method: &str, params: Value, kind: Pending) -> io::Result<()> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.pending.insert(id, kind);
+        w.write_json(&json!({ "id": id, "method": method, "params": params }))
+    }
+
+    fn turn_params(&self, text: &str) -> Value {
+        let cwd = self.opts.cwd.to_string_lossy().to_string();
+        let (approval, sandbox) = match self.opts.approvals {
+            ApprovalMode::Ask | ApprovalMode::AutoEdits => (
+                "on-request",
+                json!({ "type": "workspaceWrite", "writableRoots": [cwd], "networkAccess": true }),
+            ),
+            ApprovalMode::Bypass => ("never", json!({ "type": "dangerFullAccess" })),
+        };
+        let mut p = json!({
+            "threadId": self.thread_id,
+            "input": [{ "type": "text", "text": text }],
+            "cwd": cwd,
+            "summary": "concise",
+            "approvalPolicy": approval,
+            "sandboxPolicy": sandbox,
+        });
+        if let Some(m) = &self.opts.model {
+            p["model"] = json!(m);
+        }
+        p
+    }
+
+    fn start_turn(&mut self, w: &Writer, text: &str) -> io::Result<()> {
+        let params = self.turn_params(text);
+        self.request(w, "turn/start", params, Pending::Turn)
+    }
+}
+
+pub struct CodexSession {
+    process: Process,
+    state: Arc<Mutex<State>>,
+}
+
+impl CodexSession {
+    pub fn start(program: &Path, opts: StartOptions, events: Sender<ChatEvent>) -> io::Result<Self> {
+        let cwd = opts.cwd.clone();
+        let mut args: Vec<std::ffi::OsString> = vec!["app-server".into()];
+        args.extend(opts.extra_args.iter().map(Into::into));
+        let state = Arc::new(Mutex::new(State {
+            opts,
+            next_id: 0,
+            pending: HashMap::new(),
+            thread_id: None,
+            turn_id: None,
+            queued: Vec::new(),
+            interrupt_queued: false,
+            approvals: HashMap::new(),
+        }));
+        let parser = CodexParser { state: state.clone(), ..Default::default() };
+        let process = Process::spawn(program, &args, &cwd, &[], parser, events)?;
+        state.lock().unwrap().request(
+            &process.writer,
+            "initialize",
+            json!({ "clientInfo": { "name": "sai-rs", "version": env!("CARGO_PKG_VERSION") } }),
+            Pending::Initialize,
+        )?;
+        Ok(Self { process, state })
+    }
+}
+
+impl Session for CodexSession {
+    fn send(&mut self, text: &str) -> io::Result<()> {
+        let mut s = self.state.lock().unwrap();
+        if s.thread_id.is_none() {
+            s.queued.push(text.to_string());
+            return Ok(());
+        }
+        s.start_turn(&self.process.writer, text)
+    }
+
+    fn interrupt(&mut self) {
+        let mut s = self.state.lock().unwrap();
+        match (s.thread_id.clone(), s.turn_id.clone()) {
+            (Some(thread), Some(turn)) => {
+                let _ = s.request(
+                    &self.process.writer,
+                    "turn/interrupt",
+                    json!({ "threadId": thread, "turnId": turn }),
+                    Pending::Other,
+                );
+            }
+            // turn/start hasn't answered yet; interrupt once it does.
+            _ => s.interrupt_queued = true,
+        }
+    }
+
+    fn respond(&mut self, approval_id: &str, allow: bool) -> io::Result<()> {
+        let Some((raw_id, kind)) = self.state.lock().unwrap().approvals.remove(approval_id) else {
+            return Ok(());
+        };
+        let result = match kind {
+            ApprovalKind::Decision => json!({ "decision": if allow { "accept" } else { "decline" } }),
+            ApprovalKind::Permissions(requested) => {
+                json!({ "permissions": if allow { requested } else { json!([]) } })
+            }
+        };
+        self.process.writer.write_json(&json!({ "id": raw_id, "result": result }))
+    }
+}
+
+#[derive(Default)]
+pub struct CodexParser {
+    state: Arc<Mutex<State>>,
+    /// agentMessage items that streamed deltas (their completion is a no-op).
+    streamed: HashSet<String>,
+    /// Last agentMessage item that produced text, to separate messages.
+    last_text_item: Option<String>,
+    text_since_tool: bool,
+    usage: Option<Usage>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            opts: StartOptions {
+                cwd: ".".into(),
+                resume: None,
+                model: None,
+                approvals: ApprovalMode::Ask,
+                extra_args: vec![],
+            },
+            next_id: 0,
+            pending: HashMap::new(),
+            thread_id: None,
+            turn_id: None,
+            queued: Vec::new(),
+            interrupt_queued: false,
+            approvals: HashMap::new(),
+        }
+    }
+}
+
+fn s(v: &Value, k: &str) -> Option<String> {
+    v.get(k).and_then(Value::as_str).map(str::to_string)
+}
+
+impl CodexParser {
+    fn text(&mut self, item_id: &str, text: &str, out: &mut Vec<ChatEvent>) {
+        if self.last_text_item.as_deref() != Some(item_id) {
+            if self.text_since_tool {
+                out.push(ChatEvent::TextDelta { text: "\n\n".into() });
+            }
+            self.last_text_item = Some(item_id.to_string());
+        }
+        self.text_since_tool = true;
+        out.push(ChatEvent::TextDelta { text: text.to_string() });
+    }
+
+    fn tool_start(&mut self, item: &Value, out: &mut Vec<ChatEvent>) {
+        let id = s(item, "id").unwrap_or_default();
+        let (name, input) = match item.get("type").and_then(Value::as_str) {
+            Some("commandExecution") => {
+                ("Bash".to_string(), json!({ "command": s(item, "command").unwrap_or_default() }))
+            }
+            Some("fileChange") => ("Edit".to_string(), item.get("changes").cloned().unwrap_or(Value::Null)),
+            Some("mcpToolCall") => (
+                format!(
+                    "mcp__{}__{}",
+                    s(item, "server").unwrap_or_default(),
+                    s(item, "tool").unwrap_or_default()
+                ),
+                item.get("arguments").cloned().unwrap_or(Value::Null),
+            ),
+            Some("webSearch") => ("WebSearch".to_string(), json!({ "query": s(item, "query") })),
+            Some("todoList") => ("TodoWrite".to_string(), item.get("items").cloned().unwrap_or(Value::Null)),
+            _ => return,
+        };
+        self.text_since_tool = false;
+        out.push(ChatEvent::ToolStart { id, name, input });
+    }
+
+    fn tool_end(&mut self, item: &Value, out: &mut Vec<ChatEvent>) {
+        let id = s(item, "id").unwrap_or_default();
+        let status = s(item, "status").unwrap_or_default();
+        let (output, failed) = match item.get("type").and_then(Value::as_str) {
+            Some("commandExecution") => {
+                let code = item.get("exitCode").and_then(Value::as_i64);
+                let mut out = s(item, "aggregatedOutput").unwrap_or_default();
+                if let Some(c) = code
+                    && c != 0
+                {
+                    out.push_str(&format!("\n(exit {c})"));
+                }
+                (out, code.is_some_and(|c| c != 0))
+            }
+            Some("mcpToolCall") => {
+                if let Some(msg) = item.pointer("/error/message").and_then(Value::as_str) {
+                    (msg.to_string(), true)
+                } else {
+                    let text = item
+                        .pointer("/result/content")
+                        .and_then(Value::as_array)
+                        .map(|c| {
+                            c.iter()
+                                .filter_map(|x| x.get("text").and_then(Value::as_str))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .unwrap_or_default();
+                    (text, false)
+                }
+            }
+            Some("fileChange") | Some("webSearch") | Some("todoList") => (String::new(), false),
+            _ => return,
+        };
+        out.push(ChatEvent::ToolEnd {
+            id,
+            output,
+            is_error: failed || (!status.is_empty() && status != "completed"),
+        });
+    }
+
+    fn server_request(&mut self, d: &Value, method: &str, out: &mut Vec<ChatEvent>, w: &Writer) {
+        let id = d["id"].clone();
+        let p = &d["params"];
+        let reply = |result: Value| {
+            let _ = w.write_json(&json!({ "id": id, "result": result }));
+        };
+        match method {
+            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval"
+            | "item/permissions/requestApproval" => {
+                let key = id.to_string();
+                let (title, detail, kind) = match method {
+                    "item/commandExecution/requestApproval" => (
+                        "Allow command?".to_string(),
+                        s(p, "command").or(s(p, "reason")).unwrap_or_default(),
+                        ApprovalKind::Decision,
+                    ),
+                    "item/fileChange/requestApproval" => (
+                        "Allow file changes?".to_string(),
+                        s(p, "reason")
+                            .or_else(|| s(p, "grantRoot").map(|r| format!("Write access to {r}")))
+                            .unwrap_or_default(),
+                        ApprovalKind::Decision,
+                    ),
+                    _ => (
+                        "Allow permissions?".to_string(),
+                        p.get("permissions").map(|v| v.to_string()).unwrap_or_default(),
+                        ApprovalKind::Permissions(p.get("permissions").cloned().unwrap_or(json!([]))),
+                    ),
+                };
+                self.state.lock().unwrap().approvals.insert(key.clone(), (id.clone(), kind));
+                out.push(ChatEvent::Approval { id: key, title, detail });
+            }
+            "item/tool/requestUserInput" => reply(json!({ "answers": {} })),
+            "mcpServer/elicitation/request" => reply(json!({ "action": "decline" })),
+            "item/tool/call" => reply(json!({
+                "success": false,
+                "contentItems": [{ "type": "inputText", "text": "Not supported by sai-rs" }],
+            })),
+            _ => {
+                let _ = w.write_json(&json!({
+                    "id": id,
+                    "error": { "code": -32601, "message": format!("sai-rs doesn't handle {method}") },
+                }));
+            }
+        }
+    }
+
+    fn response(&mut self, d: &Value, out: &mut Vec<ChatEvent>, w: &Writer) {
+        let Some(id) = d.get("id").and_then(Value::as_u64) else { return };
+        let mut st = self.state.lock().unwrap();
+        let Some(kind) = st.pending.remove(&id) else { return };
+        if let Some(err) = d.get("error") {
+            let msg = err.get("message").and_then(Value::as_str).unwrap_or("request failed");
+            out.push(ChatEvent::Error { message: format!("Codex: {msg}") });
+            if kind == Pending::Turn {
+                out.push(ChatEvent::TurnDone { usage: None, stop_reason: Some("error".into()) });
+            }
+            return;
+        }
+        let r = &d["result"];
+        match kind {
+            Pending::Initialize => {
+                let _ = w.write_json(&json!({ "method": "initialized" }));
+                let cwd = st.opts.cwd.to_string_lossy().to_string();
+                let (method, params) = match st.opts.resume.clone() {
+                    Some(t) => ("thread/resume", json!({ "threadId": t })),
+                    None => ("thread/start", json!({ "cwd": cwd })),
+                };
+                let _ = st.request(w, method, params, Pending::Thread);
+            }
+            Pending::Thread => {
+                let id = r.pointer("/thread/id").or(r.get("id")).and_then(Value::as_str).map(str::to_string);
+                let model = r.get("model").or(r.pointer("/thread/model")).and_then(Value::as_str).map(str::to_string);
+                if let Some(id) = id {
+                    st.thread_id = Some(id.clone());
+                    out.push(ChatEvent::Session { id, model });
+                    for text in std::mem::take(&mut st.queued) {
+                        let _ = st.start_turn(w, &text);
+                    }
+                }
+            }
+            Pending::Turn => {
+                st.turn_id = r.pointer("/turn/id").or(r.get("id")).and_then(Value::as_str).map(str::to_string);
+                if std::mem::take(&mut st.interrupt_queued)
+                    && let (Some(thread), Some(turn)) = (st.thread_id.clone(), st.turn_id.clone())
+                {
+                    let _ = st.request(w, "turn/interrupt", json!({ "threadId": thread, "turnId": turn }), Pending::Other);
+                }
+            }
+            Pending::Other => {}
+        }
+    }
+}
+
+impl LineParser for CodexParser {
+    fn line(&mut self, line: &str, out: &mut Vec<ChatEvent>, w: &Writer) {
+        let Ok(d) = serde_json::from_str::<Value>(line) else { return };
+        let method = d.get("method").and_then(Value::as_str).map(str::to_string);
+        let has_id = d.get("id").is_some_and(|v| !v.is_null());
+        match (method, has_id) {
+            (None, true) => self.response(&d, out, w),
+            (Some(m), true) => self.server_request(&d, &m, out, w),
+            (Some(m), false) => {
+                let p = &d["params"];
+                match m.as_str() {
+                    "item/agentMessage/delta" => {
+                        let item = s(p, "itemId").unwrap_or_default();
+                        if let Some(t) = p.get("delta").and_then(Value::as_str) {
+                            self.streamed.insert(item.clone());
+                            self.text(&item, t, out);
+                        }
+                    }
+                    "item/reasoning/summaryTextDelta" => {
+                        if let Some(t) = p.get("delta").and_then(Value::as_str) {
+                            out.push(ChatEvent::ThinkingDelta { text: t.to_string() });
+                        }
+                    }
+                    "item/commandExecution/outputDelta" => {
+                        if let (Some(id), Some(t)) = (s(p, "itemId"), s(p, "delta")) {
+                            out.push(ChatEvent::ToolOutputDelta { id, text: t });
+                        }
+                    }
+                    "item/started" => self.tool_start(&p["item"], out),
+                    "item/completed" => {
+                        let item = &p["item"];
+                        if item.get("type").and_then(Value::as_str) == Some("agentMessage") {
+                            let id = s(item, "id").unwrap_or_default();
+                            // Final answers can arrive whole, with no deltas.
+                            if !self.streamed.contains(&id)
+                                && let Some(t) = item.get("text").and_then(Value::as_str)
+                                && !t.is_empty()
+                            {
+                                self.text(&id, t, out);
+                            }
+                        } else {
+                            self.tool_end(item, out);
+                        }
+                    }
+                    "thread/tokenUsage/updated" => {
+                        let u = &p["tokenUsage"];
+                        let n = |ptr: &str| u.pointer(ptr).and_then(Value::as_u64).unwrap_or(0);
+                        self.usage = Some(Usage {
+                            input_tokens: n("/last/inputTokens"),
+                            output_tokens: n("/last/outputTokens"),
+                            cache_read_tokens: n("/last/cachedInputTokens"),
+                            cache_write_tokens: n("/last/cacheWriteInputTokens"),
+                            cost_usd: None,
+                            context_tokens: u.pointer("/last/totalTokens").and_then(Value::as_u64),
+                            context_window: u.get("modelContextWindow").and_then(Value::as_u64),
+                        });
+                    }
+                    "turn/completed" => {
+                        let turn = &p["turn"];
+                        let status = s(turn, "status").unwrap_or_default();
+                        if status == "failed" {
+                            let msg = turn
+                                .pointer("/error/message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("turn failed");
+                            out.push(ChatEvent::Error { message: msg.to_string() });
+                        }
+                        self.state.lock().unwrap().turn_id = None;
+                        self.last_text_item = None;
+                        self.text_since_tool = false;
+                        out.push(ChatEvent::TurnDone { usage: self.usage.take(), stop_reason: Some(status) });
+                    }
+                    "error" => {
+                        let msg = p
+                            .pointer("/error/message")
+                            .or(p.get("message"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("Codex error");
+                        out.push(ChatEvent::Error { message: msg.to_string() });
+                    }
+                    _ => {}
+                }
+            }
+            (None, false) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Notification shapes captured from codex-cli 0.172.
+    #[test]
+    fn real_turn() {
+        let mut p = CodexParser::default();
+        let w = Writer::closed();
+        let mut out = Vec::new();
+        for l in [
+            r#"{"method":"item/started","params":{"item":{"type":"agentMessage","id":"m1","text":""},"threadId":"t","turnId":"u"}}"#,
+            r#"{"method":"item/agentMessage/delta","params":{"threadId":"t","turnId":"u","itemId":"m1","delta":"I'll run"}}"#,
+            r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m1","text":"I'll run"}}}"#,
+            r#"{"method":"item/started","params":{"item":{"type":"commandExecution","id":"e1","command":"/bin/bash -lc 'touch x'","status":"inProgress"}}}"#,
+            r#"{"method":"item/completed","params":{"item":{"type":"commandExecution","id":"e1","command":"x","status":"completed","aggregatedOutput":null,"exitCode":0}}}"#,
+            r#"{"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"total":{"totalTokens":9},"last":{"totalTokens":20844,"inputTokens":20839,"cachedInputTokens":20703,"cacheWriteInputTokens":0,"outputTokens":5},"modelContextWindow":258400}}}"#,
+            r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m2","text":"done","phase":"final_answer"}}}"#,
+            r#"{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"u","status":"completed"}}}"#,
+        ] {
+            p.line(l, &mut out, &w);
+        }
+        assert_eq!(out[0], ChatEvent::TextDelta { text: "I'll run".into() });
+        assert!(matches!(&out[1], ChatEvent::ToolStart { name, input, .. } if name == "Bash" && input["command"].as_str().unwrap().contains("touch")));
+        assert!(matches!(&out[2], ChatEvent::ToolEnd { is_error: false, .. }));
+        assert_eq!(out[3], ChatEvent::TextDelta { text: "done".into() });
+        let ChatEvent::TurnDone { usage: Some(u), .. } = &out[4] else { panic!("{:?}", out[4]) };
+        assert_eq!(u.context_window, Some(258400));
+        assert_eq!(out.len(), 5);
+    }
+
+    #[test]
+    fn approval_request_roundtrip_key() {
+        let mut p = CodexParser::default();
+        let w = Writer::closed();
+        let mut out = Vec::new();
+        p.line(
+            r#"{"id":7,"method":"item/commandExecution/requestApproval","params":{"threadId":"t","turnId":"u","command":"rm -rf build","availableDecisions":["accept","decline"]}}"#,
+            &mut out,
+            &w,
+        );
+        assert!(matches!(&out[0], ChatEvent::Approval { id, detail, .. } if id == "7" && detail == "rm -rf build"));
+        assert!(p.state.lock().unwrap().approvals.contains_key("7"));
+    }
+}

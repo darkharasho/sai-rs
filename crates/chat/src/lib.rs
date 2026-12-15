@@ -1,0 +1,13 @@
+//! Chat core: provider-neutral events, provider adapters that run the
+//! Claude / Codex / Antigravity CLIs, the transcript model and the
+//! append-only chat log. No UI code.
+
+pub mod event;
+pub mod log;
+pub mod process;
+pub mod providers;
+pub mod transcript;
+
+pub use event::{ChatEvent, Usage};
+pub use providers::{ApprovalMode, ProviderKind, Session, StartOptions};
+pub use transcript::{ApprovalState, Item, ToolStatus, Transcript};

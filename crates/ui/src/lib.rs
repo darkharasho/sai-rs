@@ -2,6 +2,7 @@
 //! headers, the text field and fuzzy matching.
 
 pub mod fuzzy;
+pub mod markdown;
 pub mod text_input;
 
 pub use text_input::{InputEvent, TextInput};

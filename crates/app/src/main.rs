@@ -1,5 +1,6 @@
 mod actions;
 mod app_settings;
+mod chat_view;
 mod editor_view;
 mod palette;
 mod shell;

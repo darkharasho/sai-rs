@@ -4421,6 +4421,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulldown-cmark"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
+dependencies = [
+ "bitflags",
+ "memchr",
+ "unicase",
+]
+
+[[package]]
 name = "pxfm"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4842,13 +4853,16 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 name = "sai-app"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
  "gpui",
  "gpui_platform",
  "sai-buffer",
+ "sai-chat",
  "sai-settings",
  "sai-theme",
  "sai-ui",
  "sai-webview",
+ "uuid",
 ]
 
 [[package]]
@@ -4856,6 +4870,18 @@ name = "sai-buffer"
 version = "0.1.0"
 dependencies = [
  "ropey",
+]
+
+[[package]]
+name = "sai-chat"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "sai-settings",
+ "serde",
+ "serde_json",
+ "uuid",
+ "which",
 ]
 
 [[package]]
@@ -4879,6 +4905,7 @@ name = "sai-ui"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "pulldown-cmark",
  "sai-theme",
  "unicode-segmentation",
 ]
@@ -5867,6 +5894,12 @@ dependencies = [
  "tempfile",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "unicase"
+version = "2.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
 
 [[package]]
 name = "unicode-bidi"

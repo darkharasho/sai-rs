@@ -1,0 +1,233 @@
+//! Append-only, crash-safe chat log: one JSON event per line in
+//! `<data dir>/sai-rs/chats/<chat id>.jsonl`.
+//!
+//! The first line is a header with the provider, project and creation time.
+//! Streamed deltas are coalesced into their final text before writing, so a
+//! log is small and a transcript rebuilt from it matches what was shown. Each
+//! write is flushed; a crash loses at most the text still streaming.
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{event::ChatEvent, transcript::Transcript};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Header {
+    pub chat_id: String,
+    pub provider: String,
+    pub project: PathBuf,
+    /// Seconds since the Unix epoch.
+    pub created: u64,
+}
+
+pub fn chats_dir() -> PathBuf {
+    sai_settings::data_dir().join("chats")
+}
+
+pub fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+pub struct ChatLog {
+    file: File,
+    pending_text: String,
+    pending_thinking: String,
+}
+
+impl ChatLog {
+    pub fn create(dir: &Path, header: &Header) -> io::Result<Self> {
+        fs::create_dir_all(dir)?;
+        let path = dir.join(format!("{}.jsonl", header.chat_id));
+        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        let meta = file.metadata()?;
+        if meta.len() == 0 {
+            writeln!(file, "{}", serde_json::to_string(header).map_err(io::Error::other)?)?;
+            file.flush()?;
+        }
+        Ok(Self { file, pending_text: String::new(), pending_thinking: String::new() })
+    }
+
+    /// Reopen an existing log to continue a chat.
+    pub fn append_to(path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new().append(true).open(path)?;
+        Ok(Self { file, pending_text: String::new(), pending_thinking: String::new() })
+    }
+
+    pub fn record(&mut self, ev: &ChatEvent) -> io::Result<()> {
+        match ev {
+            ChatEvent::TextDelta { text } => {
+                self.flush_thinking()?;
+                self.pending_text.push_str(text);
+                Ok(())
+            }
+            ChatEvent::ThinkingDelta { text } => {
+                self.flush_text()?;
+                self.pending_thinking.push_str(text);
+                Ok(())
+            }
+            ChatEvent::ToolOutputDelta { .. } => Ok(()),
+            ChatEvent::Text { .. } => {
+                // The final text supersedes streamed deltas.
+                self.pending_text.clear();
+                self.flush_thinking()?;
+                self.write(ev)
+            }
+            ChatEvent::Thinking { .. } => {
+                self.pending_thinking.clear();
+                self.flush_text()?;
+                self.write(ev)
+            }
+            _ => {
+                self.flush_text()?;
+                self.flush_thinking()?;
+                self.write(ev)
+            }
+        }
+    }
+
+    fn flush_text(&mut self) -> io::Result<()> {
+        if self.pending_text.is_empty() {
+            return Ok(());
+        }
+        let text = std::mem::take(&mut self.pending_text);
+        self.write(&ChatEvent::Text { text })
+    }
+
+    fn flush_thinking(&mut self) -> io::Result<()> {
+        if self.pending_thinking.is_empty() {
+            return Ok(());
+        }
+        let text = std::mem::take(&mut self.pending_thinking);
+        self.write(&ChatEvent::Thinking { text })
+    }
+
+    fn write(&mut self, ev: &ChatEvent) -> io::Result<()> {
+        let line = serde_json::to_string(ev).map_err(io::Error::other)?;
+        writeln!(self.file, "{line}")?;
+        self.file.flush()
+    }
+
+    /// Write out any streamed text still buffered (e.g. before closing).
+    pub fn finish(&mut self) -> io::Result<()> {
+        self.flush_text()?;
+        self.flush_thinking()?;
+        self.file.sync_data()
+    }
+}
+
+impl Drop for ChatLog {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
+/// A saved chat: its header and rebuilt transcript. Lines that don't parse
+/// (e.g. a torn last line after a crash) are skipped.
+pub fn load(path: &Path) -> io::Result<(Header, Transcript)> {
+    let reader = BufReader::new(File::open(path)?);
+    let mut lines = reader.lines();
+    let header: Header = match lines.next() {
+        Some(line) => serde_json::from_str(&line?).map_err(io::Error::other)?,
+        None => return Err(io::Error::new(io::ErrorKind::InvalidData, "empty chat log")),
+    };
+    let mut t = Transcript::default();
+    for line in lines {
+        let Ok(line) = line else { break };
+        if let Ok(ev) = serde_json::from_str::<ChatEvent>(&line) {
+            t.apply(&ev);
+        }
+    }
+    // A chat reloaded from disk is never mid-turn.
+    t.busy = false;
+    Ok((header, t))
+}
+
+pub struct ChatSummary {
+    pub path: PathBuf,
+    pub header: Header,
+    pub title: String,
+    pub modified: SystemTime,
+}
+
+/// Saved chats, newest first. Reads only headers and the first user line.
+pub fn list(dir: &Path) -> Vec<ChatSummary> {
+    let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
+    let mut out: Vec<ChatSummary> = rd
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+        .filter_map(|e| {
+            let path = e.path();
+            let modified = e.metadata().and_then(|m| m.modified()).ok()?;
+            let mut lines = BufReader::new(File::open(&path).ok()?).lines();
+            let header: Header = serde_json::from_str(&lines.next()?.ok()?).ok()?;
+            let title = lines
+                .take(200)
+                .map_while(Result::ok)
+                .find_map(|l| match serde_json::from_str::<ChatEvent>(&l) {
+                    Ok(ChatEvent::User { text }) => {
+                        Some(text.lines().next().unwrap_or("").chars().take(80).collect())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| "(empty chat)".to_string());
+            Some(ChatSummary { path, header, title, modified })
+        })
+        .collect();
+    out.sort_by_key(|c| std::cmp::Reverse(c.modified));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transcript::Item;
+
+    #[test]
+    fn roundtrip_coalesces_deltas() {
+        let dir = std::env::temp_dir().join(format!("sai-chatlog-{}", std::process::id()));
+        let header = Header {
+            chat_id: "c1".into(),
+            provider: "claude".into(),
+            project: "/p".into(),
+            created: 1,
+        };
+        {
+            let mut log = ChatLog::create(&dir, &header).unwrap();
+            log.record(&ChatEvent::User { text: "hello\nmore".into() }).unwrap();
+            log.record(&ChatEvent::TextDelta { text: "Hi ".into() }).unwrap();
+            log.record(&ChatEvent::TextDelta { text: "there".into() }).unwrap();
+            log.record(&ChatEvent::TurnDone { usage: None, stop_reason: None }).unwrap();
+            log.record(&ChatEvent::TextDelta { text: "unfinished".into() }).unwrap();
+        }
+        let text = fs::read_to_string(dir.join("c1.jsonl")).unwrap();
+        assert_eq!(text.lines().count(), 5, "{text}");
+        let (h, t) = load(&dir.join("c1.jsonl")).unwrap();
+        assert_eq!(h, header);
+        assert_eq!(t.items[1], Item::Assistant("Hi there".into()));
+        assert_eq!(t.items[2], Item::Assistant("unfinished".into()));
+        let chats = list(&dir);
+        assert_eq!(chats[0].title, "hello");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn torn_last_line_is_skipped() {
+        let dir = std::env::temp_dir().join(format!("sai-chatlog-torn-{}", std::process::id()));
+        let header = Header { chat_id: "c2".into(), provider: "codex".into(), project: "/p".into(), created: 1 };
+        drop(ChatLog::create(&dir, &header).unwrap());
+        let path = dir.join("c2.jsonl");
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(f, r#"{{"kind":"user","text":"ok"}}"#).unwrap();
+        write!(f, r#"{{"kind":"text","te"#).unwrap();
+        drop(f);
+        let (_, t) = load(&path).unwrap();
+        assert_eq!(t.items, vec![Item::User("ok".into())]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

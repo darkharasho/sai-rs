@@ -16,6 +16,7 @@ sai-webview = { path = "crates/webview" }
 sai-buffer = { path = "crates/buffer" }
 sai-settings = { path = "crates/settings" }
 sai-ui = { path = "crates/ui" }
+sai-chat = { path = "crates/chat" }
 
 [profile.release]
 lto = "thin"

@@ -72,6 +72,13 @@ pub struct Webview {
 pub struct Chat {
     /// `claude`, `codex` or `antigravity`.
     pub provider: String,
+    /// `ask` (default), `auto-edits` (edits in the project don't ask) or
+    /// `bypass` (never ask, full access).
+    pub approvals: String,
+    /// Model per provider; empty means the CLI's default.
+    pub claude_model: String,
+    pub codex_model: String,
+    pub antigravity_model: String,
     /// Extra args passed to the provider CLI.
     pub claude_args: Vec<String>,
     pub codex_args: Vec<String>,
@@ -118,6 +125,10 @@ impl Default for Chat {
     fn default() -> Self {
         Self {
             provider: "claude".into(),
+            approvals: "ask".into(),
+            claude_model: String::new(),
+            codex_model: String::new(),
+            antigravity_model: String::new(),
             claude_args: Vec::new(),
             codex_args: Vec::new(),
             antigravity_args: Vec::new(),
@@ -183,6 +194,10 @@ backend = "auto"
 
 [chat]
 provider = "claude"   # claude | codex | antigravity
+approvals = "ask"     # ask | auto-edits | bypass
+claude_model = ""     # empty = the CLI's default
+codex_model = ""
+antigravity_model = ""
 
 # Extra key bindings. "secondary" means cmd on macOS and ctrl elsewhere.
 # The command palette shows every action's id.
