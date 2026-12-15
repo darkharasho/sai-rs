@@ -6,6 +6,7 @@ pub mod auth;
 pub mod comments;
 pub mod event;
 pub mod log;
+pub mod plugins;
 pub mod process;
 pub mod providers;
 pub mod transcript;

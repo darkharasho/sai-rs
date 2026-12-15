@@ -9,6 +9,7 @@ mod file_tree;
 mod git_panel;
 mod onboarding;
 mod palette;
+mod plugins_panel;
 mod provider_auth;
 mod session;
 mod search_panel;

@@ -98,7 +98,8 @@ Drawn from artcraft, delta.dev and zed.dev:
   - [ ] Not exercised live yet: sign-in and the first sync create/touch your GitHub repo, so that's yours to click
   - [x] Meta workspaces: add/remove folders per window; tree, quick open, search and the agent span them all; kept in the session
   - [x] Git panel: one tab per repo when the workspace's folders span several
-  - [ ] Plugin management
+  - [x] Plugin management: Plugins sidebar (ctrl-shift-X) for Claude Code plugins: enable/disable, update, uninstall, filter and install from marketplaces (via `claude plugin`)
+  - [ ] Confirm dialogs use GPUI's default light prompt; theme them
 - [ ] **8. Release:** `release.yml` on `v*` tags; publishes only after every platform builds and passes its signing check
   - [x] Windows zip, exe signed via Azure Artifact Signing (verify prints status only); icon + version info embedded
   - [x] macOS universal `.app` (x86_64 + arm64), Developer ID signed, notarized, stapled; `.dmg` + `.zip`

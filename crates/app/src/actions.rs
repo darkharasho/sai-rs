@@ -22,6 +22,8 @@ actions!(
         ShowSearch,
         /// Open or focus a terminal tab.
         ShowTerminal,
+        /// Claude Code plugins: installed and on offer.
+        ShowPlugins,
         NewTerminal,
         /// Open settings.toml (created from a commented template the first time).
         OpenSettings,
@@ -112,6 +114,7 @@ fn defaults() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)> {
         ("secondary-shift-g", Box::new(ShowGit), w),
         ("secondary-shift-f", Box::new(ShowSearch), w),
         ("ctrl-`", Box::new(ShowTerminal), w),
+        ("secondary-shift-x", Box::new(ShowPlugins), w),
         ("ctrl-shift-`", Box::new(NewTerminal), w),
         ("secondary-,", Box::new(OpenSettings), w),
         ("secondary-q", Box::new(Quit), None),

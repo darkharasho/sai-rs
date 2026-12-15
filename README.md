@@ -34,7 +34,7 @@ Settings live in `~/.config/sai-rs/settings.toml` (`%APPDATA%\sai-rs` on Windows
 | `ctrl-shift-p`, `f1` | Command palette |
 | `ctrl-b` | Toggle sidebar |
 | `ctrl-l` | Focus chat |
-| `ctrl-shift-e` / `g` / `f` / `c`, ``ctrl-` `` | Files / Git / Search / Chats / Terminal |
+| `ctrl-shift-e` / `g` / `f` / `c` / `x`, ``ctrl-` `` | Files / Git / Search / Chats / Plugins / Terminal |
 | `ctrl-j` | Show or hide the editor/terminal pane |
 | `ctrl-shift-o` | Switch project (or click the project name in the title bar) |
 | `ctrl-p` | Open a file |
@@ -46,6 +46,10 @@ In the editor: `ctrl-f` find, `ctrl-h` (`cmd-alt-f`) replace, `f3` / `shift-f3` 
 In a terminal: `ctrl-shift-f` (`cmd-f`) searches the scrollback, `ctrl`/`cmd`-click opens links, `ctrl-shift-c` / `v` copy and paste. Apps that use the mouse (htop, vim, tmux) get it; hold `shift` to select text instead.
 
 Rebind or add keys with `[[keymap]]` entries in settings.toml; the palette shows each action's id.
+
+## Plugins
+
+The Plugins sidebar (`ctrl-shift-x`) lists the Claude Code plugins that apply to this project, with the scope each comes from. Hover a row to update or uninstall it, or click On/Off. Below them are the plugins your marketplaces offer; filter and hover to install. It runs the `claude plugin` CLI, so changes are the same as doing it in a terminal, and new chats pick them up.
 
 ## Workspaces
 

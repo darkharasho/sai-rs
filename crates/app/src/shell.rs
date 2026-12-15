@@ -97,11 +97,12 @@ pub enum SidebarView {
     Git,
     Search,
     Terminal,
+    Plugins,
 }
 
 impl SidebarView {
-    const ALL: [SidebarView; 5] =
-        [Self::Chats, Self::Files, Self::Git, Self::Search, Self::Terminal];
+    const ALL: [SidebarView; 6] =
+        [Self::Chats, Self::Files, Self::Git, Self::Search, Self::Terminal, Self::Plugins];
 
     /// Stable name for the session file.
     fn id(self) -> &'static str {
@@ -111,6 +112,7 @@ impl SidebarView {
             Self::Git => "git",
             Self::Search => "search",
             Self::Terminal => "terminal",
+            Self::Plugins => "plugins",
         }
     }
 
@@ -125,6 +127,7 @@ impl SidebarView {
             Self::Git => "03",
             Self::Search => "04",
             Self::Terminal => "05",
+            Self::Plugins => "06",
         }
     }
 
@@ -135,6 +138,7 @@ impl SidebarView {
             Self::Git => "GIT",
             Self::Search => "SRC",
             Self::Terminal => "TRM",
+            Self::Plugins => "PLG",
         }
     }
 
@@ -145,6 +149,7 @@ impl SidebarView {
             Self::Git => "Git",
             Self::Search => "Search",
             Self::Terminal => "Terminal",
+            Self::Plugins => "Plugins",
         }
     }
 
@@ -155,6 +160,7 @@ impl SidebarView {
             Self::Git => Box::new(ShowGit),
             Self::Search => Box::new(ShowSearch),
             Self::Terminal => Box::new(ShowTerminal),
+            Self::Plugins => Box::new(ShowPlugins),
         }
     }
 }
@@ -183,6 +189,7 @@ pub struct Shell {
     chat: Entity<ChatView>,
     git: Entity<GitPanel>,
     search: Entity<SearchPanel>,
+    plugins: Entity<crate::plugins_panel::PluginsPanel>,
     palette: Option<(Entity<CommandPalette>, Subscription, PickerKind)>,
     prev_focus: Option<FocusHandle>,
     /// Last session written to disk, to skip unchanged saves.
@@ -196,6 +203,7 @@ impl Shell {
         let chat = cx.new(|cx| ChatView::new(root.clone(), window, cx));
         let git = cx.new(|cx| GitPanel::new(root.clone(), window, cx));
         let search = cx.new(|cx| SearchPanel::new(root.clone(), window, cx));
+        let plugins = cx.new(|cx| crate::plugins_panel::PluginsPanel::new(root.clone(), window, cx));
         let mut subs = Vec::new();
         subs.push(cx.subscribe_in(&git, window, |this, git, ev: &GitEvent, window, cx| match ev {
             GitEvent::OpenDiff { path, staged, untracked } => {
@@ -234,6 +242,7 @@ impl Shell {
             chat,
             git,
             search,
+            plugins,
             palette: None,
             prev_focus: None,
             saved_session: None,
@@ -283,6 +292,9 @@ impl Shell {
                     g.refresh(cx);
                 }
             });
+            if self.sidebar_visible && self.sidebar == SidebarView::Plugins {
+                self.plugins.update(cx, |p, cx| p.shown(cx));
+            }
             self.sidebar_width = s.sidebar_width.unwrap_or(self.sidebar_width).clamp(120., 800.);
             self.chat_share = s.chat_share.unwrap_or(self.chat_share).clamp(0.2, 0.8);
             let right_visible = s.right_visible.unwrap_or(self.right_visible);
@@ -939,6 +951,9 @@ impl Shell {
                 g.refresh(cx);
             }
         });
+        if self.sidebar_visible && self.sidebar == SidebarView::Plugins {
+            self.plugins.update(cx, |p, cx| p.shown(cx));
+        }
         cx.notify();
     }
 
@@ -1206,6 +1221,7 @@ impl Shell {
             SidebarView::Chats => self.chat_list(t, cx).into_any_element(),
             SidebarView::Git => div().flex_1().min_h(px(0.)).child(self.git.clone()).into_any_element(),
             SidebarView::Search => div().flex_1().min_h(px(0.)).child(self.search.clone()).into_any_element(),
+            SidebarView::Plugins => div().flex_1().min_h(px(0.)).child(self.plugins.clone()).into_any_element(),
             v => div()
                 .p(px(12.))
                 .text_color(t.faint)
@@ -1444,7 +1460,7 @@ impl Shell {
             .text_color(t.muted)
             .on_click(cx.listener(|this, _, window, cx| this.toggle_right_pane(&ToggleRightPane, window, cx)))
             .child(div().h(px(30.)).flex().items_center().text_size(px(12.)).child("«"))
-            .child(div().text_color(t.accent).child("06"))
+            .child(div().text_color(t.accent).child("07"))
             .children(["E", "D", "I", "T"].map(|c| div().line_height(px(11.)).child(c)))
             .when(count > 0, |d| d.child(div().mt(px(6.)).text_color(t.fg).child(count.to_string())))
     }
@@ -1464,7 +1480,7 @@ impl Shell {
                     .flex_none()
                     .flex()
                     .when(self.tabs.is_empty(), |d| {
-                        d.child(div().flex_1().child(panel_header(t, "06", "Editor", None::<gpui::Div>)))
+                        d.child(div().flex_1().child(panel_header(t, "07", "Editor", None::<gpui::Div>)))
                     })
                     .when(!self.tabs.is_empty(), |d| d.child(div().flex_1().min_w(px(0.)).child(self.tab_strip(t, cx))))
                     .child(
@@ -1634,6 +1650,7 @@ impl Render for Shell {
                     window.focus(&h, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &ShowPlugins, _, cx| this.show(SidebarView::Plugins, cx)))
             .on_action(cx.listener(Self::show_terminal))
             .on_action(cx.listener(Self::new_terminal))
             .on_action(cx.listener(Self::focus_chat))

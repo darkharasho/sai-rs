@@ -33,7 +33,7 @@ impl AuthStatus {
     }
 }
 
-fn command(kind: ProviderKind) -> io::Result<Command> {
+pub(crate) fn command(kind: ProviderKind) -> io::Result<Command> {
     let program = find_binary(kind.binary()).ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, format!("`{}` isn't installed", kind.binary()))
     })?;
