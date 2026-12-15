@@ -88,7 +88,8 @@ Drawn from artcraft, delta.dev and zed.dev:
   - [x] Project search on ripgrep's libraries: streaming, smart case, regex, whole word, gitignore-aware; click to jump; replace all
   - [x] Gutter change marks vs HEAD (live, unsaved edits included)
   - [x] Branch switching: click the branch in the git panel or "Switch Branch"
-  - [ ] Hunk staging, blame
+  - [x] Hunk staging: Stage / Unstage hunk buttons in diff tabs (git apply --cached)
+  - [ ] Blame
 - [x] **7. Workspaces:** multiple projects, GitHub sign-in + settings sync
   - [x] One window per project: `sai-rs <dir|file>`, Open Folder (ctrl-o), Open Recent (ctrl-shift-o), New Window; window titles per project
   - [x] Agent tool calls open tabs in the window whose chat made them

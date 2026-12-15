@@ -177,6 +177,42 @@ pub fn push(root: &Path) -> io::Result<String> {
     checked(out).map(|s| if s.is_empty() { "Pushed".into() } else { s })
 }
 
+/// Split a one-file unified diff into its header (`diff --git`, `---`,
+/// `+++` …) and each hunk's raw text, `@@` line included. Raw text keeps
+/// markers like "\\ No newline at end of file" that a patch needs.
+pub fn split_patch(diff: &str) -> (String, Vec<String>) {
+    let mut header = String::new();
+    let mut hunks: Vec<String> = Vec::new();
+    for line in diff.split_inclusive('\n') {
+        if line.starts_with("@@ ") {
+            hunks.push(String::new());
+        }
+        match hunks.last_mut() {
+            Some(h) => h.push_str(line),
+            None => header.push_str(line),
+        }
+    }
+    (header, hunks)
+}
+
+/// Apply a patch to the index only: stage it, or unstage it with `reverse`.
+pub fn apply_to_index(root: &Path, patch: &str, reverse: bool) -> io::Result<()> {
+    use std::io::Write;
+    let mut args = vec!["apply", "--cached", "--whitespace=nowarn"];
+    if reverse {
+        args.push("--reverse");
+    }
+    args.push("-");
+    let mut child = git(root)
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().expect("piped stdin").write_all(patch.as_bytes())?;
+    checked(child.wait_with_output()?).map(|_| ())
+}
+
 /// Local branch names, most recently committed first.
 pub fn branches(root: &Path) -> io::Result<Vec<String>> {
     let out = checked(run(root, &["branch", "--format=%(refname:short)", "--sort=-committerdate"])?)?;
@@ -420,5 +456,40 @@ mod tests {
         assert_eq!(line_marks(old, "a\nb\nnew\nc\nd\n"), vec![(2..3, Added)]);
         assert_eq!(line_marks(old, "a\nc\nd\n"), vec![(1..2, DeletedAbove)]);
         assert_eq!(line_marks(old, "a\nb\nc\n"), vec![(3..4, DeletedAbove)]);
+    }
+
+    #[test]
+    fn stage_one_hunk() {
+        use super::{apply_to_index, diff_text, split_patch, staged_diff};
+        let dir = std::env::temp_dir().join(format!("sai-git-hunk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git").current_dir(&dir).args(args).output().unwrap().status.success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        let lines: Vec<String> = (1..=30).map(|i| format!("line {i}")).collect();
+        std::fs::write(dir.join("f.txt"), lines.join("\n") + "\n").unwrap();
+        git(&["add", "."]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+        let mut edited = lines.clone();
+        edited[1] = "line 2 changed".into();
+        edited[27] = "line 28 changed".into();
+        std::fs::write(dir.join("f.txt"), edited.join("\n") + "\n").unwrap();
+
+        let diff = diff_text(&dir, "f.txt", false, false).unwrap();
+        let (header, hunks) = split_patch(&diff);
+        assert!(header.contains("+++ b/f.txt"));
+        assert_eq!(hunks.len(), 2);
+        apply_to_index(&dir, &(header.clone() + &hunks[0]), false).unwrap();
+        let staged = staged_diff(&dir).unwrap();
+        assert!(staged.contains("+line 2 changed") && !staged.contains("line 28 changed"));
+        // And back out again.
+        let staged_file = diff_text(&dir, "f.txt", true, false).unwrap();
+        let (h2, hunks2) = split_patch(&staged_file);
+        apply_to_index(&dir, &(h2 + &hunks2[0]), true).unwrap();
+        assert!(staged_diff(&dir).unwrap().trim().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

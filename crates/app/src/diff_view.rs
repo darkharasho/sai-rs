@@ -2,7 +2,10 @@
 
 use std::path::PathBuf;
 
-use gpui::{Context, SharedString, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list};
+use gpui::{
+    Context, EventEmitter, MouseButton, SharedString, UniformListScrollHandle, Window, div, prelude::*, px,
+    uniform_list,
+};
 use sai_git::{DiffLine, Hunk, LineKind};
 use sai_theme::{FONT_MONO, Theme};
 use sai_ui::label;
@@ -10,10 +13,18 @@ use sai_ui::label;
 use crate::app_settings::AppSettings;
 
 enum Row {
-    Header(SharedString),
+    /// Hunk index and its `@@` line.
+    Header(usize, SharedString),
     Unified(DiffLine),
     Split(Option<DiffLine>, Option<DiffLine>),
 }
+
+/// The diff changed what's staged.
+pub enum DiffEvent {
+    IndexChanged,
+}
+
+impl EventEmitter<DiffEvent> for DiffView {}
 
 pub struct DiffView {
     root: PathBuf,
@@ -21,6 +32,8 @@ pub struct DiffView {
     staged: bool,
     untracked: bool,
     hunks: Vec<Hunk>,
+    /// The diff's file header and each hunk's raw text, for staging hunks.
+    patch: (String, Vec<String>),
     error: Option<String>,
     split: bool,
     scroll: UniformListScrollHandle,
@@ -34,6 +47,7 @@ impl DiffView {
             staged,
             untracked,
             hunks: Vec::new(),
+            patch: (String::new(), Vec::new()),
             error: None,
             split: false,
             scroll: UniformListScrollHandle::new(),
@@ -47,6 +61,7 @@ impl DiffView {
         match sai_git::diff_text(&self.root, &rel, self.staged, self.untracked) {
             Ok(text) => {
                 self.hunks = sai_git::parse_diff(&text);
+                self.patch = sai_git::split_patch(&text);
                 self.error = None;
             }
             Err(e) => self.error = Some(e.to_string()),
@@ -58,10 +73,30 @@ impl DiffView {
         format!("Δ {name}{}", if self.staged { " (staged)" } else { "" })
     }
 
+    /// Stage hunk `i` (or unstage it in a staged diff).
+    fn apply_hunk(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(hunk) = self.patch.1.get(i) else { return };
+        let patch = format!("{}{}", self.patch.0, hunk);
+        let (root, reverse) = (self.root.clone(), self.staged);
+        cx.spawn(async move |this, cx| {
+            let r = cx.background_executor().spawn(async move { sai_git::apply_to_index(&root, &patch, reverse) }).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(e) = r {
+                    this.error = Some(format!("Couldn't {} the hunk: {e}", if reverse { "unstage" } else { "stage" }));
+                } else {
+                    this.reload();
+                }
+                cx.emit(DiffEvent::IndexChanged);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn rows(&self) -> Vec<Row> {
         let mut rows = Vec::new();
-        for h in &self.hunks {
-            rows.push(Row::Header(h.header.clone().into()));
+        for (i, h) in self.hunks.iter().enumerate() {
+            rows.push(Row::Header(i, h.header.clone().into()));
             if self.split {
                 for (l, r) in sai_git::side_by_side(h) {
                     rows.push(Row::Split(l.cloned(), r.cloned()));
@@ -118,6 +153,9 @@ impl Render for DiffView {
         let added: usize = self.hunks.iter().flat_map(|h| &h.lines).filter(|l| l.kind == LineKind::Added).count();
         let removed: usize = self.hunks.iter().flat_map(|h| &h.lines).filter(|l| l.kind == LineKind::Removed).count();
         let rel = self.path.strip_prefix(&self.root).unwrap_or(&self.path).to_string_lossy().into_owned();
+        let view = cx.entity().downgrade();
+        // Untracked files stage whole, from the git panel.
+        let hunk_action = (!self.untracked).then_some(if self.staged { "Unstage hunk" } else { "Stage hunk" });
         div()
             .size_full()
             .flex()
@@ -177,14 +215,36 @@ impl Render for DiffView {
                 uniform_list("diff-rows", count, move |range: std::ops::Range<usize>, _, _| {
                     range
                         .map(|ix| match &rows[ix] {
-                            Row::Header(h) => div()
-                                .h(px(row_h))
-                                .px(px(12.))
-                                .bg(t.surface)
-                                .text_color(t.blue)
-                                .whitespace_nowrap()
-                                .child(h.clone())
-                                .into_any_element(),
+                            Row::Header(i, h) => {
+                                let i = *i;
+                                let view = view.clone();
+                                div()
+                                    .h(px(row_h))
+                                    .w_full()
+                                    .px(px(12.))
+                                    .flex()
+                                    .items_center()
+                                    .bg(t.surface)
+                                    .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_color(t.blue).child(h.clone()))
+                                    .children(hunk_action.map(|text| {
+                                        div()
+                                            .id(("hunk", i))
+                                            .px(px(8.))
+                                            .h(px(row_h - 4.))
+                                            .flex()
+                                            .items_center()
+                                            .border_1()
+                                            .border_color(t.line)
+                                            .cursor_pointer()
+                                            .hover(|d| d.bg(t.highlight))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                            .on_click(move |_, _, cx| {
+                                                let _ = view.update(cx, |v, cx| v.apply_hunk(i, cx));
+                                            })
+                                            .child(label(text, t.muted))
+                                    }))
+                                    .into_any_element()
+                            }
                             Row::Unified(l) => {
                                 let sign = match l.kind {
                                     LineKind::Added => "+",

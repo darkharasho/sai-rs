@@ -512,6 +512,11 @@ impl Shell {
             }
         }
         let view = cx.new(|_| DiffView::new(root, path, staged, untracked));
+        // Staging a hunk changes the git panel's lists.
+        cx.subscribe(&view, |this, _, _: &crate::diff_view::DiffEvent, cx| {
+            this.git.update(cx, |g, cx| g.refresh(cx));
+        })
+        .detach();
         self.tabs.push(Tab::Diff(view));
         let ix = self.tabs.len() - 1;
         self.activate(ix, window, cx);
