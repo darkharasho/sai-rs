@@ -35,10 +35,25 @@ Settings live in `~/.config/sai-rs/settings.toml` (`%APPDATA%\sai-rs` on Windows
 | `ctrl-b` | Toggle sidebar |
 | `ctrl-l` | Focus chat |
 | `ctrl-shift-e` / `g` / `f` / `c`, ``ctrl-` `` | Files / Git / Search / Chats / Terminal |
+| `ctrl-j` | Show or hide the editor/terminal pane |
+| `ctrl-shift-o` | Switch project (or click the project name in the title bar) |
+| `ctrl-p` | Open a file |
 | `ctrl-,` | Open settings |
 | `ctrl-q` | Quit |
 
+In the editor: `ctrl-f` find, `ctrl-h` (`cmd-alt-f`) replace, `f3` / `shift-f3` next/previous match, `alt-z` soft wrap, `ctrl-d` select the next occurrence, `alt`-click or `ctrl-alt-up`/`down` to add cursors, `esc` back to one cursor. Changed lines are marked in the gutter and the cursor line shows its blame.
+
+In a terminal: `ctrl-shift-f` (`cmd-f`) searches the scrollback, `ctrl`/`cmd`-click opens links, `ctrl-shift-c` / `v` copy and paste. Apps that use the mouse (htop, vim, tmux) get it; hold `shift` to select text instead.
+
 Rebind or add keys with `[[keymap]]` entries in settings.toml; the palette shows each action's id.
+
+## Signing in
+
+The first launch asks you to sign in to GitHub (for settings sync) and then to at least one AI provider. Claude, Codex and Antigravity each sign in with their own CLI's login, which sai-rs runs for you: the page opens in your browser and the CLI keeps the token, so sai-rs never sees it. If Claude shows a code instead of returning to the app, copy it and click **Paste code**. The dot next to the provider in the chat footer shows whether it's signed in.
+
+## Chat
+
+Runs of tool calls fold into one line ("Read 3 files, ran 1 command"); click it to see them. Hover any paragraph, list item or code block of a reply and click the `+` in the gutter to comment on it. Comments, and canvas tasks you tick, go to the agent with your next message (or **Send now**), and each comment links to the reply that answered it.
 
 ## GitHub and settings sync
 
