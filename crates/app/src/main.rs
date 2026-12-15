@@ -10,6 +10,7 @@ mod git_panel;
 mod onboarding;
 mod palette;
 mod plugins_panel;
+mod prompt;
 mod provider_auth;
 mod session;
 mod search_panel;
@@ -107,6 +108,7 @@ fn main() {
             app_settings::init(settings, cx);
             account::init(cx);
             updater::init(cx);
+            prompt::init(cx);
             provider_auth::init(cx);
             onboarding::init(cx);
             cx.on_action(|_: &actions::Quit, cx| cx.quit());
