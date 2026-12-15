@@ -41,10 +41,12 @@ pub enum Install {
 }
 
 pub fn current_install() -> io::Result<Install> {
-    if let Some(p) = std::env::var_os("APPIMAGE").filter(|_| cfg!(target_os = "linux")) {
-        return Ok(Install::AppImage(PathBuf::from(p)));
-    }
     let exe = fs::canonicalize(std::env::current_exe()?)?;
+    if cfg!(target_os = "linux")
+        && let Some(image) = own_appimage(&exe, std::env::var_os("APPIMAGE"), std::env::var_os("APPDIR"))
+    {
+        return Ok(Install::AppImage(image));
+    }
     if cfg!(target_os = "macos") {
         // .../sai-rs.app/Contents/MacOS/sai-rs
         let bundle = exe.ancestors().nth(3).filter(|b| b.extension().is_some_and(|e| e == "app"));
@@ -54,6 +56,26 @@ pub fn current_install() -> io::Result<Install> {
         };
     }
     Ok(Install::Exe(exe))
+}
+
+/// The AppImage this process runs from, if any. `$APPIMAGE` alone isn't
+/// proof: it's inherited by everything another AppImage app starts (its
+/// terminals, its child processes), and trusting it would overwrite that
+/// app. Only count it when the running executable is inside the image's
+/// own mount, `$APPDIR`.
+fn own_appimage(
+    exe: &Path,
+    appimage: Option<std::ffi::OsString>,
+    appdir: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let image = PathBuf::from(appimage?);
+    let dir = PathBuf::from(appdir?);
+    let dir = fs::canonicalize(&dir).unwrap_or(dir);
+    let named_like_us = image
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .is_some_and(|n| n.contains("sai-rs") || n.contains("sai_rs"));
+    (exe.starts_with(&dir) && named_like_us).then_some(image)
 }
 
 /// Suffix of the release asset for this platform and install kind.
@@ -305,6 +327,27 @@ pub fn cleanup() {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn inherited_appimage_is_not_ours() {
+        use super::own_appimage;
+        use std::path::Path;
+        let some = |s: &str| Some(std::ffi::OsString::from(s));
+        // Started from another AppImage app's terminal: exe is outside its mount.
+        assert_eq!(
+            own_appimage(Path::new("/opt/sai-rs/sai-rs"), some("/home/u/AppImages/sai.appimage"), some("/tmp/.mount_saiX")),
+            None
+        );
+        // Our own AppImage: exe inside the mount.
+        assert_eq!(
+            own_appimage(Path::new("/tmp/.mount_saiRsY/usr/bin/sai-rs"), some("/home/u/sai-rs-0.1.0-x86_64.AppImage"), some("/tmp/.mount_saiRsY")),
+            Some("/home/u/sai-rs-0.1.0-x86_64.AppImage".into())
+        );
+        // Inside a mount, but the image is some other app: refuse.
+        assert_eq!(own_appimage(Path::new("/tmp/.m/usr/bin/sai-rs"), some("/home/u/other.AppImage"), some("/tmp/.m")), None);
+        assert_eq!(own_appimage(Path::new("/x/sai-rs"), None, None), None);
+    }
+
     use super::*;
 
     #[test]

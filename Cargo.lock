@@ -5270,10 +5270,12 @@ dependencies = [
 name = "sai-webview"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
  "gpui",
  "gtk",
  "raw-window-handle",
  "sai-theme",
+ "sai-ui",
  "wry",
 ]
 

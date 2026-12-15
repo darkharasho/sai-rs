@@ -8,6 +8,8 @@ rust-version.workspace = true
 [dependencies]
 gpui.workspace = true
 sai-theme.workspace = true
+sai-ui.workspace = true
+async-channel = "2"
 wry = "0.58"
 raw-window-handle = "0.6"
 
