@@ -113,6 +113,8 @@ Drawn from artcraft, delta.dev and zed.dev:
 - [x] **Sign-in gate:** first launch requires GitHub, then at least one AI provider; each provider signs in through its own CLI's OAuth (no terminal), with status dots and a sign-in bar in chat
 - [x] **Layout:** collapsible right pane (ctrl-J, » / «); project switcher on the title-bar project name (ctrl-shift-O)
 - [x] **Conversation:** speaker gutter, tool runs fold into one activity line, comment on any block of a reply (pending until sent, linked to the answer)
+- [x] **Sessions:** each project's tabs, active tab, chat and layout come back on reopen; desktop launches reopen the last project
+- [x] **Editor fixes:** undo back to the saved text clears the unsaved dot
 
 ## Spike findings
 - **Linux build:** happens in the `fedora44-build` distrobox (WebKitGTK and xkbcommon-x11 headers). The binary runs on the host.
