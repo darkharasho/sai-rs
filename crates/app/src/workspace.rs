@@ -78,6 +78,29 @@ pub fn open(
     })
 }
 
+/// Open windows other than `except`, with their project roots.
+pub fn open_projects(except: gpui::AnyWindowHandle, cx: &mut App) -> Vec<(WindowHandle<Shell>, PathBuf)> {
+    let all = cx.default_global::<Windows>().0.clone();
+    all.into_iter()
+        .filter(|w| w.window_id() != except.window_id())
+        .filter_map(|w| w.read(cx).ok().map(|s| (w, s.root.clone())))
+        .collect()
+}
+
+/// `~/…` for paths under home.
+pub fn display_path(p: &Path) -> String {
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        // Home may be a symlink (e.g. /home -> /var/home on Fedora Atomic).
+        let real = std::fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
+        for h in [&home, &real] {
+            if let Ok(rest) = p.strip_prefix(h) {
+                return format!("~/{}", rest.display());
+            }
+        }
+    }
+    p.display().to_string()
+}
+
 /// Pick the window a tool call belongs to: the one whose chat made it,
 /// else the active one, else the newest.
 pub fn target(window_id: Option<u64>, cx: &mut App) -> Option<WindowHandle<Shell>> {

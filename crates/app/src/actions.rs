@@ -30,6 +30,7 @@ actions!(
         QuickOpen,
         /// Open a folder as a project in a new window.
         OpenFolder,
+        /// Switch project: open windows, recent projects, or a folder.
         OpenRecent,
         NewWindow,
         CloseTab,

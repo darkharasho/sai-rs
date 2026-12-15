@@ -160,6 +160,11 @@ impl ChatView {
         cx.notify();
     }
 
+    /// A turn is running.
+    pub fn busy(&self) -> bool {
+        self.transcript.busy
+    }
+
     fn stop_session(&mut self) {
         self.queued.clear();
         self.session = None;

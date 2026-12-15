@@ -261,7 +261,9 @@ impl Shell {
                 }
                 (Some(PickerKind::Projects(dirs)), Some(ix)) => {
                     if let Some(dir) = dirs.get(ix).cloned() {
-                        crate::workspace::open(dir, |_, _, _| {}, cx).detach();
+                        this.switch_project(dir, window, cx);
+                    } else {
+                        crate::workspace::prompt_open_folder(cx);
                     }
                 }
                 (Some(PickerKind::Files(files)), Some(ix)) => {
@@ -299,17 +301,66 @@ impl Shell {
     }
 
     fn open_recent(&mut self, _: &OpenRecent, window: &mut Window, cx: &mut Context<Self>) {
-        let dirs: Vec<PathBuf> = crate::workspace::recent().into_iter().filter(|d| *d != self.root).collect();
-        let items = dirs
+        use crate::workspace::display_path;
+        let open: Vec<PathBuf> =
+            crate::workspace::open_projects(window.window_handle(), cx).into_iter().map(|(_, p)| p).collect();
+        let mut dirs: Vec<PathBuf> = open.iter().filter(|d| **d != self.root).cloned().collect();
+        dirs.extend(crate::workspace::recent().into_iter().filter(|d| *d != self.root && !open.contains(d)));
+        let name = |d: &Path| d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut items: Vec<Command> = dirs
             .iter()
             .map(|d| Command {
                 action: Box::new(OpenRecent),
-                title: d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default().into(),
-                id: d.to_string_lossy().into_owned().into(),
-                keys: None,
+                title: name(d).into(),
+                id: display_path(d).into(),
+                keys: open.contains(d).then(|| "open".into()),
             })
             .collect();
-        self.open_picker(items, "Open recent project…", PickerKind::Projects(dirs), window, cx);
+        items.push(Command {
+            action: Box::new(OpenFolder),
+            title: "Open folder…".into(),
+            id: "".into(),
+            keys: None,
+        });
+        self.open_picker(items, "Switch project…", PickerKind::Projects(dirs), window, cx);
+    }
+
+    /// Move to `dir`: focus its window if it's open, else switch this
+    /// window over, unless that would drop unsaved files or a running chat.
+    fn switch_project(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+        if dir == self.root {
+            return;
+        }
+        if let Some((w, _)) =
+            crate::workspace::open_projects(window.window_handle(), cx).into_iter().find(|(_, p)| *p == dir)
+        {
+            let _ = w.update(cx, |_, window, _| window.activate_window());
+            return;
+        }
+        let dirty = self.tabs.iter().any(|t| t.dirty(cx));
+        let busy = self.chat.read(cx).busy();
+        if dirty || busy {
+            crate::workspace::open(dir, |_, _, _| {}, cx).detach();
+            self.set_notice("Opened in a new window: this one has unsaved files or a running chat", cx);
+            return;
+        }
+        for tab in &self.tabs {
+            if let Tab::Web { view, .. } = tab {
+                view.update(cx, |v, _| v.set_visible(false));
+            }
+        }
+        crate::workspace::remember(&dir);
+        let title = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "sai-rs".into());
+        window.set_window_title(&format!("{title} — sai-rs"));
+        let backend = self.backend.clone();
+        window.defer(cx, move |window, cx| {
+            window.replace_root(cx, |window, cx| {
+                let mut shell = Shell::new(dir, window, cx);
+                shell.backend = backend;
+                shell
+            });
+        });
     }
 
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -786,7 +837,21 @@ impl Shell {
                     .text_color(t.muted)
                     .child(div().text_color(t.fg).font_weight(FontWeight::BOLD).child("sai-rs"))
                     .child(div().text_color(t.faint).child("/"))
-                    .child(project)
+                    .child(
+                        div()
+                            .id("project-switcher")
+                            .px(px(4.))
+                            .h(px(20.))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .cursor_pointer()
+                            .hover(|d| d.bg(t.highlight).text_color(t.fg))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenRecent), cx))
+                            .child(project)
+                            .child(div().text_color(t.faint).text_size(px(9.)).child("▾")),
+                    )
                     .child(div().text_color(t.faint).child("/"))
                     .children(self.tabs.get(self.active).map(|tab| tab.title(cx))),
             )
