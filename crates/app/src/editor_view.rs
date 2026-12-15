@@ -29,6 +29,7 @@ use crate::app_settings::AppSettings;
 
 mod find;
 mod marks;
+mod wrap;
 
 actions!(
     editor,
@@ -80,6 +81,8 @@ actions!(
         FindNext,
         FindPrev,
         CloseFind,
+        /// Wrap long lines to the pane width.
+        ToggleSoftWrap,
     ]
 );
 
@@ -144,6 +147,7 @@ pub fn key_bindings() -> Vec<(&'static str, Box<dyn gpui::Action>)> {
         ("f3", Box::new(FindNext)),
         ("shift-f3", Box::new(FindPrev)),
         ("escape", Box::new(CloseFind)),
+        ("alt-z", Box::new(ToggleSoftWrap)),
     ]
 }
 
@@ -187,6 +191,8 @@ pub struct Editor {
     /// Buffer version `marks` were computed for.
     marks_version: u64,
     marks_task: Option<Task<()>>,
+    soft_wrap: bool,
+    wrap: wrap::WrapMap,
     _watch: Option<Task<()>>,
 }
 
@@ -266,6 +272,8 @@ impl Editor {
             marks: Vec::new(),
             marks_version: u64::MAX,
             marks_task: None,
+            soft_wrap: false,
+            wrap: wrap::WrapMap::default(),
             _watch: None,
         };
         this.watch_disk(cx);
@@ -284,7 +292,7 @@ impl Editor {
         self.cursor = pos;
         self.anchor = pos;
         self.goal_col = None;
-        self.scroll.scroll_to_item(l, ScrollStrategy::Center);
+        self.scroll.scroll_to_item(self.first_row_of_line(l), ScrollStrategy::Center);
         cx.notify();
     }
 
@@ -432,6 +440,10 @@ impl Editor {
     }
 
     fn vertical(&mut self, delta: isize, select: bool, cx: &mut Context<Self>) {
+        if self.wrapping() {
+            self.vertical_wrapped(delta, select, cx);
+            return;
+        }
         let (line, _) = self.buffer.char_to_line_col(self.cursor);
         let goal = self.goal_col.unwrap_or_else(|| self.display_col(self.cursor));
         let last = self.buffer.line_count().saturating_sub(1) as isize;
@@ -836,11 +848,17 @@ impl Editor {
 
     // ---- mouse -------------------------------------------------------
 
-    fn hit(&self, line: usize, x: Pixels) -> usize {
+    /// Char offset under `x` on display row `r`.
+    fn hit(&self, r: usize, x: Pixels) -> usize {
         let Some(b) = self.text_bounds.get() else { return self.cursor };
+        let row = self.row(r);
         let rel = f32::from(x - b.left()) - PAD_LEFT + self.scroll_x;
-        let dcol = (rel / self.char_w).round().max(0.) as usize;
-        self.char_at_display_col(line, dcol)
+        let mut dcol = row.start + (rel / self.char_w).round().max(0.) as usize;
+        if !row.last {
+            // The end column belongs to the next row.
+            dcol = dcol.min(row.end.saturating_sub(1));
+        }
+        self.char_at_display_col(row.line, dcol)
     }
 
     fn mouse_down(&mut self, line: usize, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -862,6 +880,7 @@ impl Editor {
                 self.cursor = e;
             }
             3 => {
+                let line = self.row(line).line;
                 self.anchor = self.buffer.line_to_char(line);
                 self.cursor = self.buffer.line_to_char(line + 1);
             }
@@ -952,18 +971,21 @@ impl Editor {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Draw display row `r` (a whole line, or one wrapped piece of it).
     fn render_line(
         &self,
-        ix: usize,
+        r: usize,
         spans: &[Span],
         t: &Theme,
         font_size: f32,
         row_h: f32,
         gutter_w: f32,
-        cursor_line: usize,
+        cursor_row: usize,
         focused: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let row = self.row(r);
+        let ix = row.line;
         let tab = AppSettings::tab_size_or(4);
         let raw = self.buffer.display_line(ix);
         let (disp, map) = expand_tabs(&raw, tab);
@@ -1002,7 +1024,10 @@ impl Editor {
             }
         }
         let cw = self.char_w;
-        let sx = self.scroll_x;
+        // A wrapped row shows its line shifted left by the row's start.
+        let sx = self.scroll_x + row.start as f32 * cw;
+        // Wrapped rows clip at their end column; whole lines don't clip.
+        let clip_w = (row.end != usize::MAX).then(|| (row.end - row.start) as f32 * cw + if row.last { cw } else { 0. });
         let line_start = self.buffer.line_to_char(ix);
         let line_len = self.buffer.line_len(ix);
         let sel = self.selection();
@@ -1019,16 +1044,30 @@ impl Editor {
                 })
             })
             .flatten();
-        let cursor_col = (ix == cursor_line).then(|| {
+        let cursor_col = (r == cursor_row).then(|| {
             let col = self.cursor - line_start;
             map.get(col).copied().unwrap_or(0) as f32
         });
-        let is_current = ix == cursor_line;
-        let hits = self.match_cols(line_start, line_len, &map);
+        let is_current = self.row(cursor_row).line == ix;
+        let first_piece = row.start == 0;
+        // Keep rects on this row's span of the line.
+        let lo = row.start as f32;
+        let hi = if row.last { f32::INFINITY } else { row.end as f32 };
+        let clamp = |(a, b): (f32, f32)| {
+            let (a, b) = (a.max(lo), b.min(hi));
+            (a < b || (row.last && a == b)).then_some((a, b))
+        };
+        let sel_rect = sel_rect.and_then(clamp);
+        let cursor_col = cursor_col.filter(|c| *c >= lo && (*c < hi || row.last));
+        let hits: Vec<(f32, f32, bool)> = self
+            .match_cols(line_start, line_len, &map)
+            .into_iter()
+            .filter_map(|(a, b, cur)| clamp((a, b)).map(|(a, b)| (a, b, cur)))
+            .collect();
         let mark = self.mark_for(ix);
         let text = StyledText::new(SharedString::from(disp)).with_runs(runs);
         div()
-            .id(ix)
+            .id(r)
             .h(px(row_h))
             .w_full()
             .flex()
@@ -1053,7 +1092,8 @@ impl Editor {
                     .text_color(if is_current { t.muted } else { t.faint })
                     .border_r_1()
                     .border_color(t.line)
-                    .child(SharedString::from((ix + 1).to_string())),
+                    .when(first_piece, |d| d.child(SharedString::from((ix + 1).to_string())))
+                    .when(!first_piece, |d| d.child(SharedString::from("·"))),
             )
             .child(
                 div()
@@ -1064,9 +1104,9 @@ impl Editor {
                     .cursor_text()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.mouse_down(ix, ev, window, cx)),
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.mouse_down(r, ev, window, cx)),
                     )
-                    .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| this.mouse_move(ix, ev, cx)))
+                    .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| this.mouse_move(r, ev, cx)))
                     .children(hits.into_iter().map(|(a, b, current)| {
                         div()
                             .absolute()
@@ -1090,11 +1130,21 @@ impl Editor {
                         div()
                             .absolute()
                             .top_0()
-                            .left(px(PAD_LEFT - sx))
-                            .whitespace_nowrap()
-                            .text_size(px(font_size))
-                            .line_height(px(row_h))
-                            .child(text),
+                            .h_full()
+                            // Wrapped rows clip to their own span, starting
+                            // after the padding so earlier text can't show.
+                            .when_some(clip_w, |d, w| d.left(px(PAD_LEFT)).w(px(w)).overflow_hidden())
+                            .when(clip_w.is_none(), |d| d.left_0().w_full())
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left(px(if clip_w.is_some() { -sx } else { PAD_LEFT - sx }))
+                                    .whitespace_nowrap()
+                                    .text_size(px(font_size))
+                                    .line_height(px(row_h))
+                                    .child(text),
+                            ),
                     )
                     .children(cursor_col.filter(|_| focused).map(|c| {
                         div()
@@ -1219,13 +1269,20 @@ impl Render for Editor {
             .map(|s| f32::from(s.width))
             .unwrap_or(font_size * 0.6);
         let gutter_w = self.buffer.line_count().to_string().len().max(3) as f32 * self.char_w + 22.;
-        let count = self.buffer.line_count();
-        let cursor_line = self.buffer.char_to_line(self.cursor);
+        // Soft wrap: fit rows to the text area (one frame behind a resize).
+        if self.wrapping() {
+            let width = self.text_bounds.get().map(|b| f32::from(b.size.width)).unwrap_or(600.);
+            let cols = ((width - PAD_LEFT - 2. * self.char_w) / self.char_w).max(8.) as usize;
+            self.update_wrap(cols);
+            self.scroll_x = 0.;
+        }
+        let count = self.row_count();
+        let cursor_row = self.row_of(self.cursor);
         let focused = self.focus.is_focused(window);
 
         if std::mem::take(&mut self.autoscroll) {
-            self.scroll.scroll_to_item(cursor_line, ScrollStrategy::Nearest);
-            if let Some(b) = self.text_bounds.get() {
+            self.scroll.scroll_to_item(cursor_row, ScrollStrategy::Nearest);
+            if let Some(b) = self.text_bounds.get().filter(|_| !self.wrapping()) {
                 let x = PAD_LEFT + self.display_col(self.cursor) as f32 * self.char_w;
                 let w = f32::from(b.size.width);
                 if x - self.scroll_x > w - 3. * self.char_w {
@@ -1299,6 +1356,14 @@ impl Render for Editor {
                 }
             }))
             .on_action(cx.listener(|this, _: &CloseFind, window, cx| this.close_find(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleSoftWrap, _, cx| {
+                this.soft_wrap = !this.soft_wrap;
+                if this.soft_wrap && this.buffer.line_count() > wrap::MAX_WRAP_LINES {
+                    this.status = Some("Soft wrap is off for files this large".into());
+                }
+                this.autoscroll = true;
+                cx.notify();
+            }))
             .on_scroll(cx.listener(Self::scroll_wheel))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.selecting = false))
             .size_full()
@@ -1316,14 +1381,22 @@ impl Render for Editor {
                     count,
                     cx.processor(move |this, range: Range<usize>, _, cx| {
                         let _t0 = Instant::now();
+                        if range.is_empty() {
+                            return Vec::new();
+                        }
+                        // Highlight the lines the visible rows come from.
+                        let first = this.row(range.start).line;
+                        let last = this.row(range.end - 1).line;
+                        let lines = first..last + 1;
                         let spans = match this.syntax.as_mut() {
-                            Some(s) => s.highlight_lines(this.buffer.rope(), range.clone()),
-                            None => vec![Vec::new(); range.len()],
+                            Some(s) => s.highlight_lines(this.buffer.rope(), lines.clone()),
+                            None => vec![Vec::new(); lines.len()],
                         };
                         range
-                            .zip(spans)
-                            .map(|(ix, sp)| {
-                                this.render_line(ix, &sp, &t, font_size, row_h, gw, cursor_line, focused, cx)
+                            .map(|r| {
+                                let line = this.row(r).line;
+                                let sp = spans.get(line - first).cloned().unwrap_or_default();
+                                this.render_line(r, &sp, &t, font_size, row_h, gw, cursor_row, focused, cx)
                             })
                             .collect::<Vec<_>>()
                             .tap_time(_t0)
