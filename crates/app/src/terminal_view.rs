@@ -198,6 +198,14 @@ impl TerminalView {
 
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        // ctrl/cmd-click opens a link.
+        if ev.modifiers.secondary(cx) {
+            let (col, row) = self.report_cell_at(ev.position);
+            if let Some(url) = self.term.as_ref().and_then(|t| t.link_at(row, col)) {
+                cx.open_url(&url);
+                return;
+            }
+        }
         if self.report(MouseEvent::Press(0), ev.position, ev.modifiers) {
             self.report_held = Some(0);
             return;

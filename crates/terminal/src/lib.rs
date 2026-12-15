@@ -291,6 +291,19 @@ impl Terminal {
         }
     }
 
+    /// The link under a cell: an OSC 8 hyperlink, or a plain http(s) URL
+    /// in the text.
+    pub fn link_at(&self, row: usize, col: usize) -> Option<String> {
+        let p = self.point(row, col);
+        let term = self.term.lock();
+        let grid = term.grid();
+        if let Some(h) = grid[p].hyperlink() {
+            return Some(h.uri().to_string());
+        }
+        let line: String = (0..self.size.cols).map(|c| grid[Point::new(p.line, Column(c))].c).collect();
+        url_at(&line, col)
+    }
+
     pub fn clear_selection(&self) {
         self.term.lock().selection = None;
     }
@@ -534,6 +547,45 @@ pub fn mouse_report(
     Some(out)
 }
 
+/// The http(s) URL in `line` covering char column `col`, if any.
+pub fn url_at(line: &str, col: usize) -> Option<String> {
+    let chars: Vec<char> = line.chars().collect();
+    let text: String = chars.iter().collect();
+    let mut search = 0;
+    while let Some(rel) = text[search..].find("http") {
+        let start_b = search + rel;
+        search = start_b + 4;
+        let rest = &text[start_b..];
+        if !(rest.starts_with("http://") || rest.starts_with("https://")) {
+            continue;
+        }
+        let start = text[..start_b].chars().count();
+        let mut end = start;
+        while end < chars.len() && !chars[end].is_whitespace() && !"\"'<>`\0".contains(chars[end]) {
+            end += 1;
+        }
+        // Trailing punctuation usually ends the sentence, not the URL.
+        while end > start && ".,;:!?)]}".contains(chars[end - 1]) {
+            let c = chars[end - 1];
+            let open = match c {
+                ')' => '(',
+                ']' => '[',
+                '}' => '{',
+                _ => '\0',
+            };
+            // Keep a closing bracket the URL itself opened (wiki links).
+            if open != '\0' && chars[start..end - 1].contains(&open) {
+                break;
+            }
+            end -= 1;
+        }
+        if (start..end).contains(&col) {
+            return Some(chars[start..end].iter().collect());
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -598,5 +650,15 @@ mod tests {
         assert_eq!(mouse_report(legacy, Press(2), 0, 0, false, false, false).unwrap(), vec![0x1b, b'[', b'M', 34, 33, 33]);
         assert_eq!(mouse_report(legacy, Release(2), 0, 0, false, false, false).unwrap(), vec![0x1b, b'[', b'M', 35, 33, 33]);
         assert_eq!(mouse_report(TermMode::empty(), Press(0), 0, 0, false, false, false), None);
+    }
+
+    #[test]
+    fn urls_in_text() {
+        use super::url_at;
+        let line = "see https://example.com/a?b=1. and (http://x.y/z)";
+        assert_eq!(url_at(line, 6).as_deref(), Some("https://example.com/a?b=1"));
+        assert_eq!(url_at(line, 2), None);
+        assert_eq!(url_at(line, 40).as_deref(), Some("http://x.y/z"));
+        assert_eq!(url_at("https://en.wikipedia.org/wiki/Rust_(language) x", 10).as_deref(), Some("https://en.wikipedia.org/wiki/Rust_(language)"));
     }
 }

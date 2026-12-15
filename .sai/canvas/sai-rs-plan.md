@@ -56,7 +56,7 @@ Drawn from artcraft, delta.dev and zed.dev:
   - [x] Streamed markdown and tool-call cards
   - [x] Approvals (Claude control protocol, Codex server requests), queue, usage/context meters
   - [x] Session history and crash-safe log, resume after restart
-  - [ ] Multi-line composer (comes with the editor's text engine in phase 3)
+  - [x] Multi-line composer (Shift+Enter; done in phase 3)
   - [ ] Antigravity live test (needs `agy` signed in on this machine)
 - [x] **3. Editor:** buffer, undo, tree-sitter, tabs, file explorer
   - [x] Rope buffer with grouped undo/redo, atomic save, reload on external change
@@ -79,7 +79,8 @@ Drawn from artcraft, delta.dev and zed.dev:
   - [x] "[Canvas update]" lines: ticking canvas tasks queues them for the next chat message (ticking back cancels)
 - [x] **5. Terminal:** alacritty_terminal PTY + grid, colours (16/256/truecolor), bold/italic/inverse/dim, alt screen (less/vim), scrollback, selection + copy/paste (ctrl-shift-c/v), bracketed paste, resize-to-fit, shell keys (ctrl-w/l/p…) go to the shell
   - [x] Mouse reporting for TUI apps (SGR/UTF-8/legacy; shift selects)
-  - [ ] Hyperlinks, search in scrollback
+  - [x] Links: ctrl/cmd-click opens OSC 8 hyperlinks and plain http(s) URLs
+  - [ ] Search in scrollback
 - [x] **6. Git + search:** stage/commit/push, AI commit messages, project search and replace
   - [x] Git sidebar via the git CLI: branch, ahead/behind, staged/unstaged, stage/unstage/discard, commit, push/pull; status bar branch
   - [x] Diff tabs: unified and side-by-side
