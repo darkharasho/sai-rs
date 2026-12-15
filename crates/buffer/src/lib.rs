@@ -83,6 +83,9 @@ pub struct Buffer {
     group_until: Option<Instant>,
     /// Set by callers to stop merging (e.g. after a cursor jump).
     break_group: bool,
+    /// Inside `begin_batch`/`end_batch`: `Some(true)` once the batch's
+    /// transaction exists, so every later edit joins it.
+    batch: Option<bool>,
 }
 
 impl Buffer {
@@ -116,6 +119,7 @@ impl Buffer {
             redo: Vec::new(),
             group_until: None,
             break_group: false,
+            batch: None,
         }
     }
 
@@ -294,7 +298,13 @@ impl Buffer {
         let info = self.apply(range.start, range.len(), text);
         let change = Change { at: range.start, removed, inserted: text.to_string() };
         let now = Instant::now();
-        let merge = !self.break_group
+        let in_batch = self.batch == Some(true);
+        if self.batch == Some(false) {
+            self.batch = Some(true);
+            self.break_group = true; // A batch starts its own undo step.
+        }
+        let merge = in_batch
+            || !self.break_group
             && self.group_until.is_some_and(|t| now < t)
             && self.redo.is_empty()
             && self.undo.last().is_some_and(|t| t.cursor_after == cursor_before);
@@ -310,6 +320,17 @@ impl Buffer {
         self.redo.clear();
         self.version += 1;
         info
+    }
+
+    /// Group the edits until `end_batch` into one undo step (several
+    /// cursors editing at once).
+    pub fn begin_batch(&mut self) {
+        self.batch = Some(false);
+    }
+
+    pub fn end_batch(&mut self) {
+        self.batch = None;
+        self.break_group = true;
     }
 
     /// Stop the next edit from merging into the current undo step.

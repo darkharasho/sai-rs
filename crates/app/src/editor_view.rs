@@ -29,6 +29,7 @@ use crate::app_settings::AppSettings;
 
 mod find;
 mod marks;
+mod multi;
 mod wrap;
 
 actions!(
@@ -85,6 +86,12 @@ actions!(
         ToggleSoftWrap,
         /// Show who last changed the cursor line.
         ToggleInlineBlame,
+        /// Add a cursor on the line above.
+        AddCursorAbove,
+        /// Add a cursor on the line below.
+        AddCursorBelow,
+        /// Select the word, then add a cursor at its next occurrence.
+        SelectNextOccurrence,
     ]
 );
 
@@ -150,6 +157,9 @@ pub fn key_bindings() -> Vec<(&'static str, Box<dyn gpui::Action>)> {
         ("shift-f3", Box::new(FindPrev)),
         ("escape", Box::new(CloseFind)),
         ("alt-z", Box::new(ToggleSoftWrap)),
+        ("secondary-d", Box::new(SelectNextOccurrence)),
+        (if cfg!(target_os = "macos") { "cmd-alt-up" } else { "ctrl-alt-up" }, Box::new(AddCursorAbove)),
+        (if cfg!(target_os = "macos") { "cmd-alt-down" } else { "ctrl-alt-down" }, Box::new(AddCursorBelow)),
     ]
 }
 
@@ -201,6 +211,8 @@ pub struct Editor {
     blame_for: Option<(usize, u64)>,
     blame_task: Option<Task<()>>,
     blame_on: bool,
+    /// Cursors besides the primary one (`anchor`/`cursor`).
+    extra: Vec<multi::Sel>,
     _watch: Option<Task<()>>,
 }
 
@@ -286,6 +298,7 @@ impl Editor {
             blame_for: None,
             blame_task: None,
             blame_on: true,
+            extra: Vec::new(),
             _watch: None,
         };
         this.watch_disk(cx);
@@ -301,6 +314,7 @@ impl Editor {
     pub fn goto_line(&mut self, line: u64, cx: &mut Context<Self>) {
         let l = (line.saturating_sub(1) as usize).min(self.buffer.line_count().saturating_sub(1));
         let pos = self.buffer.line_to_char(l);
+        self.extra.clear();
         self.cursor = pos;
         self.anchor = pos;
         self.goal_col = None;
@@ -622,6 +636,7 @@ impl Editor {
         self.horizontal(self.buffer.len_chars(), true, cx);
     }
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.extra.clear();
         self.anchor = 0;
         self.cursor = self.buffer.len_chars();
         cx.notify();
@@ -739,6 +754,7 @@ impl Editor {
     }
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        self.extra.clear();
         if let Some((cur, infos)) = self.buffer.undo() {
             for i in &infos {
                 self.note_edit(i);
@@ -747,6 +763,7 @@ impl Editor {
         }
     }
     fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        self.extra.clear();
         if let Some((cur, infos)) = self.buffer.redo() {
             for i in &infos {
                 self.note_edit(i);
@@ -877,6 +894,11 @@ impl Editor {
         window.focus(&self.focus, cx);
         let pos = self.hit(line, ev.position.x);
         self.goal_col = None;
+        if ev.modifiers.alt && ev.click_count == 1 {
+            self.add_cursor_at(pos, cx);
+            return;
+        }
+        self.extra.clear();
         match ev.click_count {
             2 => {
                 let is_word = |c: char| is_word_char(c);
@@ -1074,6 +1096,9 @@ impl Editor {
             (a < b || (row.last && a == b)).then_some((a, b))
         };
         let sel_rect = sel_rect.and_then(clamp);
+        let (extra_rects, extra_carets) = self.extra_on_line(line_start, line_len, &map);
+        let extra_rects: Vec<(f32, f32)> = extra_rects.into_iter().filter_map(clamp).collect();
+        let extra_carets: Vec<f32> = extra_carets.into_iter().filter(|c| *c >= lo && (*c < hi || row.last)).collect();
         let cursor_col = cursor_col.filter(|c| *c >= lo && (*c < hi || row.last));
         let hits: Vec<(f32, f32, bool)> = self
             .match_cols(line_start, line_len, &map)
@@ -1132,6 +1157,24 @@ impl Editor {
                             .w(px(((b - a) * cw).max(2.)))
                             .bg(gpui::Rgba { a: if current { 0.45 } else { 0.18 }, ..t.accent })
                             .when(current, |d| d.border_1().border_color(t.accent))
+                    }))
+                    .children(extra_rects.into_iter().map(|(a, b)| {
+                        div()
+                            .absolute()
+                            .top_0()
+                            .h_full()
+                            .left(px(PAD_LEFT + a * cw - sx))
+                            .w(px(((b - a) * cw).max(2.)))
+                            .bg(gpui::Rgba { a: 0.28, ..t.accent })
+                    }))
+                    .children(extra_carets.into_iter().filter(|_| focused).map(|c| {
+                        div()
+                            .absolute()
+                            .top(px(1.))
+                            .h(px(row_h - 2.))
+                            .left(px(PAD_LEFT + c * cw - sx - 1.))
+                            .w(px(2.))
+                            .bg(t.accent)
                     }))
                     .children(sel_rect.map(|(a, b)| {
                         div()
@@ -1230,9 +1273,14 @@ impl EntityInputHandler for Editor {
         &mut self,
         range: Option<Range<usize>>,
         text: &str,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if range.is_none() && self.marked.is_none() && self.has_extra_cursors() {
+            let text = text.to_string();
+            self.multi(window, cx, |this, _, cx| this.replace(this.selection(), &text, cx));
+            return;
+        }
         let rope = self.buffer.rope();
         let r = range
             .map(|r| rope.utf16_cu_to_char(r.start)..rope.utf16_cu_to_char(r.end))
@@ -1332,22 +1380,22 @@ impl Render for Editor {
         div()
             .key_context(CONTEXT)
             .track_focus(&self.focus)
-            .on_action(cx.listener(Self::move_left))
-            .on_action(cx.listener(Self::move_right))
-            .on_action(cx.listener(Self::move_up))
-            .on_action(cx.listener(Self::move_down))
-            .on_action(cx.listener(Self::select_left))
-            .on_action(cx.listener(Self::select_right))
-            .on_action(cx.listener(Self::select_up))
-            .on_action(cx.listener(Self::select_down))
-            .on_action(cx.listener(Self::word_left))
-            .on_action(cx.listener(Self::word_right))
-            .on_action(cx.listener(Self::select_word_left))
-            .on_action(cx.listener(Self::select_word_right))
-            .on_action(cx.listener(Self::line_start))
-            .on_action(cx.listener(Self::line_end))
-            .on_action(cx.listener(Self::select_line_start))
-            .on_action(cx.listener(Self::select_line_end))
+            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.move_left(a, w, cx))))
+            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.move_right(a, w, cx))))
+            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.move_up(a, w, cx))))
+            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.move_down(a, w, cx))))
+            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.select_left(a, w, cx))))
+            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.select_right(a, w, cx))))
+            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.select_up(a, w, cx))))
+            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.select_down(a, w, cx))))
+            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.word_left(a, w, cx))))
+            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.word_right(a, w, cx))))
+            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.select_word_left(a, w, cx))))
+            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.select_word_right(a, w, cx))))
+            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.line_start(a, w, cx))))
+            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.line_end(a, w, cx))))
+            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.select_line_start(a, w, cx))))
+            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.select_line_end(a, w, cx))))
             .on_action(cx.listener(Self::page_up))
             .on_action(cx.listener(Self::page_down))
             .on_action(cx.listener(Self::doc_start))
@@ -1355,18 +1403,18 @@ impl Render for Editor {
             .on_action(cx.listener(Self::select_doc_start))
             .on_action(cx.listener(Self::select_doc_end))
             .on_action(cx.listener(Self::select_all))
-            .on_action(cx.listener(Self::backspace))
-            .on_action(cx.listener(Self::delete))
-            .on_action(cx.listener(Self::delete_word_left))
-            .on_action(cx.listener(Self::delete_word_right))
-            .on_action(cx.listener(Self::newline))
-            .on_action(cx.listener(Self::indent))
-            .on_action(cx.listener(Self::outdent))
+            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.backspace(a, w, cx))))
+            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.delete(a, w, cx))))
+            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.delete_word_left(a, w, cx))))
+            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.delete_word_right(a, w, cx))))
+            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.newline(a, w, cx))))
+            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.indent(a, w, cx))))
+            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.outdent(a, w, cx))))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
-            .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.paste(a, w, cx))))
             .on_action(cx.listener(Self::duplicate_line))
             .on_action(cx.listener(Self::delete_line))
             .on_action(cx.listener(Self::toggle_comment))
@@ -1383,7 +1431,15 @@ impl Render for Editor {
                     this.step(false, cx)
                 }
             }))
-            .on_action(cx.listener(|this, _: &CloseFind, window, cx| this.close_find(window, cx)))
+            .on_action(cx.listener(|this, _: &CloseFind, window, cx| {
+                // Escape drops extra cursors first, then closes find.
+                if !this.clear_extra_cursors(cx) {
+                    this.close_find(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &AddCursorAbove, _, cx| this.add_cursor_vertical(false, cx)))
+            .on_action(cx.listener(|this, _: &AddCursorBelow, _, cx| this.add_cursor_vertical(true, cx)))
+            .on_action(cx.listener(|this, _: &SelectNextOccurrence, _, cx| this.select_next_occurrence(cx)))
             .on_action(cx.listener(|this, _: &ToggleInlineBlame, _, cx| {
                 this.blame_on = !this.blame_on;
                 cx.notify();

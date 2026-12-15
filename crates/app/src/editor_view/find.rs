@@ -130,6 +130,7 @@ impl Editor {
         let Some(f) = self.find.as_mut() else { return };
         let Some(m) = f.matches.get(i).cloned() else { return };
         f.current = Some(i);
+        self.extra.clear();
         self.anchor = m.start;
         self.cursor = m.end;
         self.goal_col = None;

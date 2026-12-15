@@ -67,7 +67,7 @@ Drawn from artcraft, delta.dev and zed.dev:
   - [ ] Diff view → moved to phase 6 (needs git)
   - [x] Find/replace in file (ctrl-F / ctrl-H): highlights, count, case toggle, replace one/all as one undo step
   - [x] Soft wrap (alt-Z): wraps at spaces to the pane width; motion, clicks, selection and find work per row; off for files over 20k lines
-  - [ ] Multi-cursor
+  - [x] Multi-cursor: alt-click, ctrl-alt-↑/↓, ctrl-D next occurrence; typing, paste, deletes, Enter, Tab and motions at every cursor; one undo step per keystroke; Esc collapses
   - [ ] Recheck the 100 MB bench: this run showed 60 fps, but the app's own row work is 0.01–0.1 ms/frame and Sunshine was capturing the screen
 - [x] **4. Webview panes:** render_html / mermaid / canvas / browser tabs, plus the MCP tool bridge that feeds them
   - [x] MCP bridge: app listens on localhost with a token; providers run `sai-rs mcp-bridge` (Claude via --mcp-config, Codex via -c overrides)
