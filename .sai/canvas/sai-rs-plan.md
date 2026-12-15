@@ -75,9 +75,10 @@ Drawn from artcraft, delta.dev and zed.dev:
   - [x] Web tabs hide while inactive or under the palette (native webviews draw on top)
   - [ ] Antigravity: needs `agy mcp add` (persistent), not wired yet
   - [x] Address bar for browser tabs: back/forward/reload, URL or search, follows page navigation
-  - [ ] "[Canvas update]" messages back to the chat
+  - [x] "[Canvas update]" lines: ticking canvas tasks queues them for the next chat message (ticking back cancels)
 - [x] **5. Terminal:** alacritty_terminal PTY + grid, colours (16/256/truecolor), bold/italic/inverse/dim, alt screen (less/vim), scrollback, selection + copy/paste (ctrl-shift-c/v), bracketed paste, resize-to-fit, shell keys (ctrl-w/l/p…) go to the shell
-  - [ ] Mouse reporting for TUI apps, hyperlinks, search in scrollback
+  - [x] Mouse reporting for TUI apps (SGR/UTF-8/legacy; shift selects)
+  - [ ] Hyperlinks, search in scrollback
 - [x] **6. Git + search:** stage/commit/push, AI commit messages, project search and replace
   - [x] Git sidebar via the git CLI: branch, ahead/behind, staged/unstaged, stage/unstage/discard, commit, push/pull; status bar branch
   - [x] Diff tabs: unified and side-by-side

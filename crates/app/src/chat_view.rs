@@ -61,6 +61,9 @@ pub struct ChatView {
     queued: Vec<String>,
     /// Comments on the agent's output, pending or already sent.
     comments: Vec<Comment>,
+    /// Canvas tasks the user ticked since the last message:
+    /// (canvas, task, state before, state now).
+    canvas_updates: Vec<(String, String, bool, bool)>,
     /// The user chose this chat's provider (don't switch it for them).
     provider_pinned: bool,
     /// The comment being written, if any.
@@ -187,6 +190,7 @@ impl ChatView {
             window_id: window.window_handle().window_id().as_u64(),
             queued: Vec::new(),
             comments: Vec::new(),
+            canvas_updates: Vec::new(),
             provider_pinned: false,
             draft: None,
             _events: None,
@@ -473,7 +477,21 @@ impl ChatView {
     // ---- comments ------------------------------------------------------
 
     fn has_pending_comments(&self) -> bool {
-        self.comments.iter().any(|c| c.sent_in.is_none())
+        self.comments.iter().any(|c| c.sent_in.is_none()) || !self.canvas_updates.is_empty()
+    }
+
+    /// Remember a canvas task the user ticked; it goes out with the next
+    /// message. Ticking it back cancels it.
+    pub fn note_canvas_task(&mut self, canvas: String, task: String, done: bool, cx: &mut Context<Self>) {
+        if let Some(i) = self.canvas_updates.iter().position(|u| u.0 == canvas && u.1 == task) {
+            self.canvas_updates[i].3 = done;
+            if self.canvas_updates[i].2 == done {
+                self.canvas_updates.remove(i);
+            }
+        } else {
+            self.canvas_updates.push((canvas, task, !done, done));
+        }
+        cx.notify();
     }
 
     /// Put pending comments ahead of `text` and mark them sent with the
@@ -490,8 +508,22 @@ impl ChatView {
         for ix in touched {
             self.list.splice(ix..ix + 1, 1);
         }
+        let updates: Vec<String> = std::mem::take(&mut self.canvas_updates)
+            .into_iter()
+            .map(|(canvas, task, _, done)| {
+                format!("[Canvas update] {canvas}: {} \"{task}\"", if done { "checked" } else { "unchecked" })
+            })
+            .collect();
         cx.notify();
-        sai_chat::comments::compose(&sent, &text)
+        let body = sai_chat::comments::compose(&sent, &text);
+        if updates.is_empty() {
+            body
+        } else if body.trim().is_empty() {
+            updates.join("\n")
+        } else {
+            // After the comments, which must lead for `comments::split`.
+            format!("{body}\n\n{}", updates.join("\n"))
+        }
     }
 
     fn start_comment(&mut self, item: usize, block: usize, quote: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -752,7 +784,20 @@ impl ChatView {
     /// "2 comments pending · Send now" above the composer.
     fn comments_bar(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let n = self.comments.iter().filter(|c| c.sent_in.is_none()).count();
-        (n > 0).then(|| {
+        let u = self.canvas_updates.len();
+        let mut parts = Vec::new();
+        match n {
+            0 => {}
+            1 => parts.push("1 comment".to_string()),
+            n => parts.push(format!("{n} comments")),
+        }
+        match u {
+            0 => {}
+            1 => parts.push("1 canvas update".to_string()),
+            u => parts.push(format!("{u} canvas updates")),
+        }
+        let what = parts.join(" · ");
+        (n + u > 0).then(|| {
             div()
                 .px(px(12.))
                 .h(px(28.))
@@ -768,10 +813,7 @@ impl ChatView {
                     div()
                         .flex_1()
                         .text_color(t.muted)
-                        .child(format!(
-                            "{} pending · sent with your next message",
-                            if n == 1 { "1 comment".to_string() } else { format!("{n} comments") }
-                        )),
+                        .child(format!("{what} pending · sent with your next message")),
                 )
                 .child(
                     div()

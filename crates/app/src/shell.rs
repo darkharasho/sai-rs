@@ -430,6 +430,12 @@ impl Shell {
         }
         let view = cx.new(|cx| CanvasView::new(path, cx));
         cx.observe(&view, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&view, |this, _, ev: &canvas_view::CanvasEvent, cx| {
+            let canvas_view::CanvasEvent::TaskToggled { canvas, task, done } = ev;
+            let (canvas, task, done) = (canvas.clone(), task.clone(), *done);
+            this.chat.update(cx, |c, cx| c.note_canvas_task(canvas, task, done, cx));
+        })
+        .detach();
         self.tabs.push(Tab::Canvas(view));
         let ix = self.tabs.len() - 1;
         self.activate(ix, window, cx);

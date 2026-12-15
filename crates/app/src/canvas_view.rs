@@ -8,11 +8,18 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use gpui::{Context, ScrollHandle, Task, Window, div, prelude::*, px};
+use gpui::{Context, EventEmitter, ScrollHandle, Task, Window, div, prelude::*, px};
 use sai_theme::Theme;
 use sai_ui::markdown;
 
 use crate::app_settings::AppSettings;
+
+/// The user changed a canvas (agents hear about it with the next message).
+pub enum CanvasEvent {
+    TaskToggled { canvas: String, task: String, done: bool },
+}
+
+impl EventEmitter<CanvasEvent> for CanvasView {}
 
 pub struct CanvasView {
     path: PathBuf,
@@ -97,6 +104,10 @@ impl CanvasView {
         if sai_settings::write_atomic(&self.path, self.content.as_bytes()).is_ok() {
             self.mtime = mtime(&self.path);
         }
+        // The task's text: the rest of its line after "[x]".
+        let rest = &self.content[offset + 3..];
+        let task = rest.lines().next().unwrap_or("").trim().to_string();
+        cx.emit(CanvasEvent::TaskToggled { canvas: self.title(), task, done: new == "x" });
         cx.notify();
     }
 }
