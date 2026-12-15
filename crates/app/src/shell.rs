@@ -1430,7 +1430,7 @@ impl Render for Shell {
                 d.child(crosshair(&t).left(px(sidebar_x + HANDLE_W / 2. - 4.5)).top(px(32. - 4.5)))
             })
             .children(titlebar::resize_edges(window))
-            .children(self.palette.as_ref().map(|(p, _, _)| {
+            .children(self.palette.as_ref().filter(|_| gate == crate::onboarding::Gate::Open).map(|(p, _, _)| {
                 div()
                     .id("palette-scrim")
                     .absolute()

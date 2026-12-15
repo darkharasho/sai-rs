@@ -298,6 +298,51 @@ pub fn side_by_side(hunk: &Hunk) -> Vec<(Option<&DiffLine>, Option<&DiffLine>)> 
     rows
 }
 
+/// The committed (HEAD) text of `file`, or `None` if it isn't tracked.
+pub fn head_text(file: &Path) -> Option<String> {
+    let dir = file.parent()?;
+    let root = repo_root(dir)?;
+    let real = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let real_root = std::fs::canonicalize(&root).unwrap_or(root.clone());
+    let rel = real.strip_prefix(&real_root).ok()?;
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    let out = run(&root, &["show", &format!("HEAD:{rel}")]).ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// How a line differs from HEAD, for editor gutter marks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineMark {
+    Added,
+    Modified,
+    /// Lines were removed just above this one.
+    DeletedAbove,
+}
+
+/// Marks for `new`'s lines against `old`: (line range in `new`, mark).
+/// Deletions at the very end mark the last line.
+pub fn line_marks(old: &str, new: &str) -> Vec<(std::ops::Range<usize>, LineMark)> {
+    use similar::{DiffOp, TextDiff};
+    let diff = TextDiff::configure().algorithm(similar::Algorithm::Patience).diff_lines(old, new);
+    // Editor rows: a trailing newline leaves an empty last row.
+    let new_lines = new.split('\n').count().max(1);
+    let mut out = Vec::new();
+    for op in diff.ops() {
+        match *op {
+            DiffOp::Equal { .. } => {}
+            DiffOp::Insert { new_index, new_len, .. } => out.push((new_index..new_index + new_len, LineMark::Added)),
+            DiffOp::Replace { new_index, new_len, .. } => {
+                out.push((new_index..new_index + new_len, LineMark::Modified))
+            }
+            DiffOp::Delete { new_index, .. } => {
+                let at = new_index.min(new_lines - 1);
+                out.push((at..at + 1, LineMark::DeletedAbove))
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,5 +398,16 @@ mod tests {
         assert_eq!(h[0].lines.iter().filter(|l| l.kind == LineKind::Added).count(), 1);
         assert_eq!(repo_root(&dir).unwrap().canonicalize().unwrap(), dir.canonicalize().unwrap());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn marks() {
+        use super::{LineMark::*, line_marks};
+        let old = "a\nb\nc\nd\n";
+        assert_eq!(line_marks(old, old), vec![]);
+        assert_eq!(line_marks(old, "a\nB\nc\nd\n"), vec![(1..2, Modified)]);
+        assert_eq!(line_marks(old, "a\nb\nnew\nc\nd\n"), vec![(2..3, Added)]);
+        assert_eq!(line_marks(old, "a\nc\nd\n"), vec![(1..2, DeletedAbove)]);
+        assert_eq!(line_marks(old, "a\nb\nc\n"), vec![(3..4, DeletedAbove)]);
     }
 }

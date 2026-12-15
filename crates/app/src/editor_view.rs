@@ -28,6 +28,7 @@ use sai_theme::{FONT_MONO, Theme};
 use crate::app_settings::AppSettings;
 
 mod find;
+mod marks;
 
 actions!(
     editor,
@@ -180,6 +181,12 @@ pub struct Editor {
     pub status: Option<SharedString>,
     bench: Option<Bench>,
     find: Option<find::Find>,
+    /// HEAD text of the file, for change marks; `None` if untracked.
+    head: Option<std::sync::Arc<str>>,
+    marks: Vec<(Range<usize>, sai_git::LineMark)>,
+    /// Buffer version `marks` were computed for.
+    marks_version: u64,
+    marks_task: Option<Task<()>>,
     _watch: Option<Task<()>>,
 }
 
@@ -255,9 +262,14 @@ impl Editor {
             status: None,
             bench,
             find: None,
+            head: None,
+            marks: Vec::new(),
+            marks_version: u64::MAX,
+            marks_task: None,
             _watch: None,
         };
         this.watch_disk(cx);
+        this.load_head(cx);
         this
     }
 
@@ -307,8 +319,14 @@ impl Editor {
     fn watch_disk(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.buffer.path().map(Path::to_path_buf) else { return };
         self._watch = Some(cx.spawn(async move |this, cx| {
+            let mut tick = 0u32;
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
+                tick += 1;
+                if tick % 5 == 0 {
+                    // Commits and checkouts move HEAD under the marks.
+                    let _ = this.update(cx, |this, cx| this.load_head(cx));
+                }
                 let now = mtime(&path);
                 let alive = this.update(cx, |this, cx| {
                     if now.is_none() || now == this.disk_mtime {
@@ -1007,6 +1025,7 @@ impl Editor {
         });
         let is_current = ix == cursor_line;
         let hits = self.match_cols(line_start, line_len, &map);
+        let mark = self.mark_for(ix);
         let text = StyledText::new(SharedString::from(disp)).with_runs(runs);
         div()
             .id(ix)
@@ -1019,8 +1038,18 @@ impl Editor {
                     .flex_none()
                     .w(px(gutter_w))
                     .pr(px(10.))
+                    .relative()
                     .flex()
                     .justify_end()
+                    .children(mark.map(|m| {
+                        let bar = div().absolute().left(px(3.)).w(px(3.));
+                        match m {
+                            sai_git::LineMark::Added => bar.top_0().h_full().bg(t.green),
+                            sai_git::LineMark::Modified => bar.top_0().h_full().bg(t.accent),
+                            // A short red tick on the boundary above.
+                            sai_git::LineMark::DeletedAbove => bar.top(px(-2.)).h(px(5.)).w(px(7.)).bg(t.red),
+                        }
+                    }))
                     .text_color(if is_current { t.muted } else { t.faint })
                     .border_r_1()
                     .border_color(t.line)
@@ -1207,8 +1236,9 @@ impl Render for Editor {
             }
         }
 
-        // Keep match highlights current as the text changes.
+        // Keep match highlights and change marks current as the text changes.
         self.refresh_matches(false);
+        self.schedule_marks(cx);
         let find_bar = self.find_bar(&t, cx);
         let bounds_cell = self.text_bounds.clone();
         let entity = cx.entity();

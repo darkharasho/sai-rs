@@ -24,7 +24,9 @@ pub struct Onboarding {
 impl Global for Onboarding {}
 
 pub fn init(cx: &mut App) {
-    cx.set_global(Onboarding::default());
+    // For development and screenshots only.
+    let passed = std::env::var_os("SAI_RS_SKIP_SIGNIN").is_some();
+    cx.set_global(Onboarding { passed });
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
