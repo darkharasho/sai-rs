@@ -26,6 +26,10 @@ actions!(
         ReloadSettings,
         /// Find and open a file in the project.
         QuickOpen,
+        /// Open a folder as a project in a new window.
+        OpenFolder,
+        OpenRecent,
+        NewWindow,
         CloseTab,
         NextTab,
         PrevTab,
@@ -60,6 +64,9 @@ fn defaults() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)> {
         ("secondary-l", Box::new(FocusChat), w),
         ("secondary-n", Box::new(NewChat), w),
         ("secondary-p", Box::new(QuickOpen), w),
+        ("secondary-o", Box::new(OpenFolder), w),
+        ("secondary-shift-o", Box::new(OpenRecent), w),
+        ("secondary-shift-n", Box::new(NewWindow), w),
         ("secondary-w", Box::new(CloseTab), w),
         ("ctrl-tab", Box::new(NextTab), w),
         ("ctrl-shift-tab", Box::new(PrevTab), w),

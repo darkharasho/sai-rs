@@ -81,6 +81,7 @@ impl Tab {
 enum PickerKind {
     Commands,
     Files(Vec<PathBuf>),
+    Projects(Vec<PathBuf>),
 }
 
 const RAIL_W: f32 = 48.;
@@ -169,8 +170,7 @@ pub struct Shell {
 }
 
 impl Shell {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let root = std::env::current_dir().unwrap_or_default();
+    pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let chat = cx.new(|cx| ChatView::new(root.clone(), window, cx));
         let git = cx.new(|cx| GitPanel::new(root.clone(), window, cx));
         let search = cx.new(|cx| SearchPanel::new(root.clone(), window, cx));
@@ -256,6 +256,11 @@ impl Shell {
                         window.defer(cx, move |window, cx| window.dispatch_action(action, cx));
                     }
                 }
+                (Some(PickerKind::Projects(dirs)), Some(ix)) => {
+                    if let Some(dir) = dirs.get(ix).cloned() {
+                        crate::workspace::open(dir, |_, _, _| {}, cx).detach();
+                    }
+                }
                 (Some(PickerKind::Files(files)), Some(ix)) => {
                     if let Some(rel) = files.get(ix) {
                         let path = this.root.join(rel);
@@ -288,6 +293,20 @@ impl Shell {
             })
             .collect();
         self.open_picker(items, "Open file…", PickerKind::Files(files), window, cx);
+    }
+
+    fn open_recent(&mut self, _: &OpenRecent, window: &mut Window, cx: &mut Context<Self>) {
+        let dirs: Vec<PathBuf> = crate::workspace::recent().into_iter().filter(|d| *d != self.root).collect();
+        let items = dirs
+            .iter()
+            .map(|d| Command {
+                action: Box::new(OpenRecent),
+                title: d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default().into(),
+                id: d.to_string_lossy().into_owned().into(),
+                keys: None,
+            })
+            .collect();
+        self.open_picker(items, "Open recent project…", PickerKind::Projects(dirs), window, cx);
     }
 
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -757,6 +776,37 @@ impl Shell {
                     .children(self.tabs.get(self.active).map(|tab| tab.title(cx))),
             )
             .child(div().flex_1())
+            .child({
+                let gh = cx.try_global::<crate::account::GithubState>();
+                let login = gh.and_then(|g| g.account.as_ref().map(|a| a.login.clone()));
+                let pending = gh.is_some_and(|g| g.pending.is_some());
+                let syncing = gh.is_some_and(|g| g.syncing);
+                let text = match (&login, pending) {
+                    (Some(l), _) => format!("@{l}{}", if syncing { " ⟳" } else { "" }),
+                    (None, true) => "Waiting for GitHub…".into(),
+                    (None, false) => "Sign in".into(),
+                };
+                let signed_in = login.is_some();
+                div()
+                    .id("account-button")
+                    .mr(px(8.))
+                    .px(px(8.))
+                    .h(px(22.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|d| d.bg(t.highlight))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| {
+                        let action: Box<dyn gpui::Action> = if signed_in {
+                            Box::new(crate::account::SyncSettings)
+                        } else {
+                            Box::new(crate::account::SignIn)
+                        };
+                        window.dispatch_action(action, cx)
+                    })
+                    .child(label(text, if signed_in { t.muted } else { t.faint }))
+            })
             .child(
                 div()
                     .id("palette-button")
@@ -1113,7 +1163,9 @@ impl Shell {
                     .child(p)
             }))
             .children(branch.map(seg))
-            .children(note.or_else(|| self.notice.clone()).map(|n| div().px(px(10.)).text_color(t.accent).child(n)))
+            .children(note.or_else(|| self.notice.clone()).or_else(|| {
+                cx.try_global::<crate::account::GithubState>().and_then(|g| g.status.clone())
+            }).map(|n| div().px(px(10.)).text_color(t.accent).child(n)))
             .child(div().flex_1())
             .children(pos.map(seg))
             .children(lang.map(seg))
@@ -1157,6 +1209,7 @@ impl Render for Shell {
             .on_action(cx.listener(Self::focus_chat))
             .on_action(cx.listener(Self::new_chat))
             .on_action(cx.listener(Self::quick_open))
+            .on_action(cx.listener(Self::open_recent))
             .on_action(cx.listener(Self::open_path))
             .on_action(cx.listener(Self::close_tab))
             .on_action(cx.listener(Self::next_tab))

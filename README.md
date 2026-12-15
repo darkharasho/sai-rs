@@ -7,7 +7,7 @@ sai-rs is a native Rust rewrite of the sai code editor that runs in its own desk
 Requires Rust 1.100 or newer.
 
 ```sh
-cargo run -p sai-app                              # the workspace
+cargo run -p sai-app [-- <dir|file>]              # open a project (default: current dir) or a file
 cargo run -p sai-app -- web                       # with the embedded web pane demo
 cargo run -p sai-app -- open <file> [--bench]     # editor pane; --bench auto-scrolls and prints frame times
 SAI_RS_X11=1 cargo run -p sai-app                 # Linux: run on XWayland so web panes embed (or set webview.backend = "x11")
@@ -29,6 +29,10 @@ Settings live in `~/.config/sai-rs/settings.toml` (`%APPDATA%\sai-rs` on Windows
 | `ctrl-q` | Quit |
 
 Rebind or add keys with `[[keymap]]` entries in settings.toml; the palette shows each action's id.
+
+## GitHub and settings sync
+
+**Sign in** (title bar, or the `github: sign in` command) uses GitHub's device flow: the code is copied and the login page opens. Signed in, `settings.toml` syncs with a private `sai-rs-config` repo in your account (created on first sync): a new machine pulls, local edits push a few seconds after saving, and if both sides changed this machine's copy wins. The token is stored in `<data dir>/sai-rs/github.json` (mode 0600 on Unix); `github: sign out` deletes it.
 
 ## Agent tools
 

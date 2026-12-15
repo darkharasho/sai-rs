@@ -36,6 +36,8 @@ pub struct ChatView {
     list: ListState,
     expanded: HashSet<usize>,
     turn_started: Option<Instant>,
+    /// This window's id, so agent tool calls open tabs here.
+    window_id: u64,
     /// Messages typed while a turn was running; sent in order afterwards.
     queued: Vec<String>,
     _events: Option<Task<()>>,
@@ -52,20 +54,20 @@ fn approval_mode(s: &str) -> ApprovalMode {
 }
 
 /// Args that give a provider the sai-rs MCP tools (canvases, previews…).
-fn bridge_args(provider: ProviderKind, cx: &App) -> Vec<String> {
+fn bridge_args(provider: ProviderKind, window: u64, cx: &App) -> Vec<String> {
     let Some(crate::Bridge(info)) = cx.try_global::<crate::Bridge>() else { return Vec::new() };
     let Ok(exe) = std::env::current_exe() else { return Vec::new() };
     let exe = exe.to_string_lossy().into_owned();
     match provider {
         ProviderKind::Claude => {
-            let path = sai_settings::data_dir().join(format!("mcp-bridge-{}.json", std::process::id()));
-            let json = sai_bridge::claude_mcp_config(&exe, info).to_string();
+            let path = sai_settings::data_dir().join(format!("mcp-bridge-{}-{window}.json", std::process::id()));
+            let json = sai_bridge::claude_mcp_config(&exe, info, window).to_string();
             if sai_settings::write_atomic(&path, json.as_bytes()).is_err() {
                 return Vec::new();
             }
             vec!["--mcp-config".into(), path.to_string_lossy().into_owned()]
         }
-        ProviderKind::Codex => sai_bridge::codex_overrides(&exe, info),
+        ProviderKind::Codex => sai_bridge::codex_overrides(&exe, info, window),
         // agy only supports persistent `agy mcp add`; don't touch the user's config.
         ProviderKind::Antigravity => Vec::new(),
     }
@@ -107,6 +109,7 @@ impl ChatView {
             list,
             expanded: HashSet::new(),
             turn_started: None,
+            window_id: window.window_handle().window_id().as_u64(),
             queued: Vec::new(),
             _events: None,
             _ticker: None,
@@ -186,7 +189,7 @@ impl ChatView {
             ProviderKind::Antigravity => (&settings.antigravity_model, &settings.antigravity_args),
         };
         let mut extra_args = extra.clone();
-        extra_args.extend(bridge_args(self.provider, cx));
+        extra_args.extend(bridge_args(self.provider, self.window_id, cx));
         let opts = StartOptions {
             cwd: self.cwd.clone(),
             resume: self.transcript.session_id.clone(),

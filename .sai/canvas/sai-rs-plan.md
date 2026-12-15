@@ -82,7 +82,13 @@ Drawn from artcraft, delta.dev and zed.dev:
   - [x] "Write message": Claude (haiku) drafts a commit message from the staged diff
   - [x] Project search on ripgrep's libraries: streaming, smart case, regex, whole word, gitignore-aware; click to jump; replace all
   - [ ] Gutter change markers in the editor, hunk staging, branch switching, blame
-- [ ] **7. Workspaces:** multiple projects, meta workspaces, MCP/plugins, GitHub sign-in + settings sync
+- [x] **7. Workspaces:** multiple projects, GitHub sign-in + settings sync
+  - [x] One window per project: `sai-rs <dir|file>`, Open Folder (ctrl-o), Open Recent (ctrl-shift-o), New Window; window titles per project
+  - [x] Agent tool calls open tabs in the window whose chat made them
+  - [x] GitHub device-flow sign-in (sai's OAuth app), token in a 0600 file, title-bar account button
+  - [x] Settings sync to private `sai-rs-config`: pull on new machines, push on edits, conflict keeps local
+  - [ ] Not exercised live yet: sign-in and the first sync create/touch your GitHub repo, so that's yours to click
+  - [ ] Meta workspaces (several folders in one window), plugin management
 - [ ] **8. Release:**
   - Azure-signed Windows build
   - Notarized macOS build

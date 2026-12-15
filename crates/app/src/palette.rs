@@ -264,7 +264,7 @@ impl Render for CommandPalette {
                 .when(count == 0, |d| d.h(px(0.))),
             )
             .when(count == 0, |d| {
-                d.child(div().p(px(12.)).text_color(t.faint).child("No matching commands"))
+                d.child(div().p(px(12.)).text_color(t.faint).child("No matches"))
             })
     }
 }

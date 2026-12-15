@@ -1,3 +1,4 @@
+mod account;
 mod actions;
 mod app_settings;
 mod canvas_view;
@@ -11,24 +12,24 @@ mod search_panel;
 mod shell;
 mod terminal_view;
 mod titlebar;
+mod workspace;
 
-use std::borrow::Cow;
+use std::{borrow::Cow, path::PathBuf};
 
-use gpui::{
-    App, AppContext, Bounds, QuitMode, TaskExt, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions, point, px,
-    size,
-};
+use gpui::{App, AppContext, QuitMode};
 use gpui_platform::application;
 use sai_theme::{FONTS, Theme};
 use sai_webview::WebContent;
-use shell::Shell;
 
 pub const WEB_SPIKE_HTML: &str = include_str!("../assets/web-spike.html");
 
 enum Mode {
+    /// `sai-rs [dir]`: open a project.
+    Project,
+    /// `sai-rs web`: the embedded web pane demo.
     Web,
+    /// `sai-rs open <file> [--bench]` or `sai-rs <file>`.
     Open { path: String, bench: bool },
-    Placeholder,
 }
 
 /// Resident memory in MiB (Linux only; 0 elsewhere).
@@ -58,17 +59,23 @@ fn main() {
     let want_x11 = std::env::var_os("SAI_RS_X11").is_some_and(|v| v == "1")
         || settings.settings.webview.backend == sai_settings::WebviewBackend::X11;
     let forced_x11 = want_x11 && sai_webview::prefer_x11_for_webviews();
-    let custom_titlebar = settings.settings.ui.custom_titlebar;
-    titlebar::set_custom(custom_titlebar);
+    titlebar::set_custom(settings.settings.ui.custom_titlebar);
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mode = match args.first().map(String::as_str) {
-        Some("web") => Mode::Web,
-        Some("open") if args.len() > 1 => Mode::Open {
-            path: args[1].clone(),
-            bench: args.iter().any(|a| a == "--bench"),
-        },
-        _ => Mode::Placeholder,
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let (mode, root) = match args.first().map(String::as_str) {
+        Some("web") => (Mode::Web, cwd.clone()),
+        Some("open") if args.len() > 1 => {
+            let path = args[1].clone();
+            (Mode::Open { path, bench: args.iter().any(|a| a == "--bench") }, cwd.clone())
+        }
+        Some(arg) if PathBuf::from(arg).is_dir() => (Mode::Project, PathBuf::from(arg)),
+        Some(arg) if PathBuf::from(arg).is_file() => {
+            let p = PathBuf::from(arg);
+            let root = p.parent().map(PathBuf::from).filter(|d| !d.as_os_str().is_empty()).unwrap_or(cwd.clone());
+            (Mode::Open { path: arg.to_string(), bench: false }, root)
+        }
+        _ => (Mode::Project, cwd.clone()),
     };
     let process_start = std::time::Instant::now();
 
@@ -81,41 +88,43 @@ fn main() {
             cx.set_global(Theme::dark());
             sai_webview::init(cx);
             app_settings::init(settings, cx);
-            let bridge = sai_bridge::serve().ok();
+            account::init(cx);
             cx.on_action(|_: &actions::Quit, cx| cx.quit());
+            cx.on_action(|_: &actions::OpenFolder, cx| workspace::prompt_open_folder(cx));
+            cx.on_action(|_: &actions::NewWindow, cx| {
+                let root = std::env::current_dir().unwrap_or_default();
+                workspace::open(root, |_, _, _| {}, cx).detach();
+            });
 
-            let bounds = Bounds::centered(None, size(px(1360.), px(820.)), cx);
-            let opening = cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("sai-rs".into()),
-                        appears_transparent: custom_titlebar,
-                        traffic_light_position: custom_titlebar.then(|| point(px(12.), px(10.))),
-                    }),
-                    window_decorations: Some(if custom_titlebar {
-                        WindowDecorations::Client
-                    } else {
-                        WindowDecorations::Server
-                    }),
-                    app_id: Some("dev.darkharasho.sai-rs".into()),
-                    ..Default::default()
-                },
-                move |window, cx| {
-                    cx.new(|cx| {
-                        let mut shell = Shell::new(window, cx);
-                        shell.backend = if forced_x11 { "x11" } else { "native" }.into();
-                        match mode {
-                            Mode::Web => shell.open_web(
-                                WebContent::Html(WEB_SPIKE_HTML.into()),
-                                "Web demo",
-                                window,
-                                cx,
-                            ),
-                            Mode::Open { path, bench } => {
-                                let t0 = std::time::Instant::now();
-                                match sai_buffer::Buffer::open(&path) {
-                                    Ok(buffer) => {
+            // Agent tool calls go to the window whose chat made them.
+            if let Ok((info, calls)) = sai_bridge::serve() {
+                cx.set_global(Bridge(info));
+                cx.spawn(async move |cx| {
+                    while let Ok(call) = calls.recv().await {
+                        let result = cx.update(|cx| match workspace::target(call.window, cx) {
+                            Some(w) => w
+                                .update(cx, |shell, window, cx| shell.handle_tool(&call, window, cx))
+                                .unwrap_or_else(|_| sai_bridge::ToolResult::err("window closed")),
+                            None => sai_bridge::ToolResult::err("no sai-rs window is open"),
+                        });
+                        let _ = call.reply.send(result).await;
+                    }
+                })
+                .detach();
+            }
+
+            let backend: gpui::SharedString = if forced_x11 { "x11" } else { "native" }.into();
+            workspace::open(
+                root,
+                move |shell, window, cx| {
+                    shell.backend = backend;
+                    match mode {
+                        Mode::Web => shell.open_web(WebContent::Html(WEB_SPIKE_HTML.into()), "Web demo", window, cx),
+                        Mode::Open { path, bench } => {
+                            let t0 = std::time::Instant::now();
+                            match sai_buffer::Buffer::open(&path) {
+                                Ok(buffer) => {
+                                    if bench {
                                         println!(
                                             "open: {} MiB, {} lines in {:.0} ms (rss {:.0} MiB, {:.0} ms since start)",
                                             buffer.len_bytes() / (1024 * 1024),
@@ -124,34 +133,19 @@ fn main() {
                                             rss_mib(),
                                             process_start.elapsed().as_secs_f64() * 1e3,
                                         );
-                                        let editor = cx.new(|cx| editor_view::Editor::new(buffer, bench, cx));
-                                        shell.add_editor(editor, window, cx);
                                     }
-                                    Err(e) => eprintln!("can't open {path}: {e}"),
+                                    let editor = cx.new(|cx| editor_view::Editor::new(buffer, bench, cx));
+                                    shell.add_editor(editor, window, cx);
                                 }
+                                Err(e) => eprintln!("can't open {path}: {e}"),
                             }
-                            Mode::Placeholder => {}
                         }
-                        shell
-                    })
-                },
-            );
-            // Route agent tool calls to the window.
-            if let Some((info, calls)) = bridge {
-                cx.set_global(Bridge(info));
-                cx.spawn(async move |cx| {
-                    let Ok(window) = opening.await else { return };
-                    while let Ok(call) = calls.recv().await {
-                        let result = window
-                            .update(cx, |shell, window, cx| shell.handle_tool(&call, window, cx))
-                            .unwrap_or_else(|_| sai_bridge::ToolResult::err("window closed"));
-                        let _ = call.reply.send(result).await;
+                        Mode::Project => {}
                     }
-                })
-                .detach();
-            } else {
-                opening.detach_and_log_err(cx);
-            }
+                },
+                cx,
+            )
+            .detach();
             cx.activate(true);
         });
 }

@@ -23,7 +23,7 @@ pub fn set_custom(on: bool) {
     CUSTOM.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn custom() -> bool {
+pub fn custom() -> bool {
     CUSTOM.load(std::sync::atomic::Ordering::Relaxed)
 }
 /// Width of the invisible resize band along each edge (Linux CSD).

@@ -26,3 +26,5 @@ sai-bridge.workspace = true
 sai-terminal.workspace = true
 sai-git.workspace = true
 sai-search.workspace = true
+sai-github.workspace = true
+serde_json = "1"
