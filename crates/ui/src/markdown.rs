@@ -4,7 +4,10 @@
 //! becomes nested divs; inline styling becomes text runs so a paragraph is
 //! still one wrapped text element. Links are clickable.
 
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
+
+/// Called with the byte offset of a task marker's `[` when it's clicked.
+pub type TaskToggle = Rc<dyn Fn(usize, &mut gpui::Window, &mut App)>;
 
 use gpui::{
     AnyElement, App, Div, Font, FontStyle, FontWeight, Hsla, InteractiveText, IntoElement,
@@ -47,7 +50,8 @@ enum Frame {
     Root,
     Quote,
     List { next: Option<u64> },
-    Item,
+    /// `true` for task-list items (the checkbox replaces the bullet).
+    Item(bool),
     Heading(HeadingLevel),
     Table,
     TableRow { header: bool },
@@ -65,6 +69,9 @@ struct Builder<'a> {
     code: Option<(String, String)>,
     id_counter: usize,
     id_prefix: SharedString,
+    on_task: Option<TaskToggle>,
+    /// Task marker waiting for its paragraph: (checked, source byte offset).
+    pending_task: Option<(bool, usize)>,
 }
 
 impl<'a> Builder<'a> {
@@ -147,7 +154,39 @@ impl<'a> Builder<'a> {
             .line_height(px(size * 1.55))
             .when(heading.is_some(), |d| d.mt(px(4.)))
             .child(el);
-        self.children().push(wrapped.into_any_element());
+        let el = match self.pending_task.take() {
+            Some((done, offset)) => {
+                self.id_counter += 1;
+                let box_size = size * 0.95;
+                let cb = self.on_task.clone();
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{}-task-{}", self.id_prefix, self.id_counter)))
+                            .flex_none()
+                            .mt(px((size * 1.55 - box_size) / 2.))
+                            .size(px(box_size))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .border_1()
+                            .border_color(if done { t.accent } else { t.line_strong })
+                            .when(done, |d| d.bg(t.accent))
+                            .text_size(px(size * 0.7))
+                            .text_color(t.accent_ink)
+                            .when(done, |d| d.child("✓"))
+                            .when_some(cb, |d, cb| {
+                                d.cursor_pointer().on_click(move |_, window, cx| cb(offset, window, cx))
+                            }),
+                    )
+                    .child(div().flex_1().min_w(px(0.)).when(done, |d| d.text_color(t.muted)).child(wrapped))
+                    .into_any_element()
+            }
+            None => wrapped.into_any_element(),
+        };
+        self.children().push(el);
     }
 
     fn push_frame(&mut self, f: Frame) {
@@ -172,7 +211,8 @@ impl<'a> Builder<'a> {
                 .gap(px(6.))
                 .children(children),
             Frame::List { .. } => div().flex().flex_col().gap(px(3.)).children(children),
-            Frame::Item => {
+            Frame::Item(true) => div().flex().flex_col().gap(px(3.)).children(children),
+            Frame::Item(false) => {
                 let marker = match self.stack.last_mut() {
                     Some((Frame::List { next: Some(n) }, _)) => {
                         let m = format!("{n}.");
@@ -269,6 +309,17 @@ impl<'a> Builder<'a> {
 /// Render `text` as markdown. `id_prefix` must be unique among siblings
 /// (it scopes element ids for scroll state and link hit-testing).
 pub fn render(text: &str, id_prefix: impl Into<SharedString>, base_size: f32, t: &Theme) -> Div {
+    render_interactive(text, id_prefix, base_size, t, None)
+}
+
+/// Like [`render`], with clickable task-list checkboxes.
+pub fn render_interactive(
+    text: &str,
+    id_prefix: impl Into<SharedString>,
+    base_size: f32,
+    t: &Theme,
+    on_task: Option<TaskToggle>,
+) -> Div {
     let mut b = Builder {
         t,
         base_size,
@@ -279,9 +330,11 @@ pub fn render(text: &str, id_prefix: impl Into<SharedString>, base_size: f32, t:
         code: None,
         id_counter: 0,
         id_prefix: id_prefix.into(),
+        on_task,
+        pending_task: None,
     };
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    for ev in Parser::new_ext(text, opts) {
+    for (ev, range) in Parser::new_ext(text, opts).into_offset_iter() {
         if let Some((_, code)) = b.code.as_mut() {
             match ev {
                 Event::Text(s) => {
@@ -310,7 +363,7 @@ pub fn render(text: &str, id_prefix: impl Into<SharedString>, base_size: f32, t:
                     b.code = Some((lang, String::new()));
                 }
                 Tag::List(start) => b.push_frame(Frame::List { next: start }),
-                Tag::Item => b.push_frame(Frame::Item),
+                Tag::Item => b.push_frame(Frame::Item(false)),
                 Tag::Table(_) => b.push_frame(Frame::Table),
                 Tag::TableHead => b.push_frame(Frame::TableRow { header: true }),
                 Tag::TableRow => b.push_frame(Frame::TableRow { header: false }),
@@ -366,8 +419,10 @@ pub fn render(text: &str, id_prefix: impl Into<SharedString>, base_size: f32, t:
                 b.para.push("\n", style);
             }
             Event::TaskListMarker(done) => {
-                let style = Inline { code: true, ..Inline::default() };
-                b.para.push(if done { "[x] " } else { "[ ] " }, style);
+                b.pending_task = Some((done, range.start));
+                if let Some((Frame::Item(task), _)) = b.stack.last_mut() {
+                    *task = true;
+                }
             }
             Event::Rule => {
                 b.flush_para();

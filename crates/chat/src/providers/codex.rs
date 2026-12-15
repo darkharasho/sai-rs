@@ -300,7 +300,8 @@ impl CodexParser {
                     ),
                 };
                 self.state.lock().unwrap().approvals.insert(key.clone(), (id.clone(), kind));
-                out.push(ChatEvent::Approval { id: key, title, detail });
+                let tool = method.split('/').nth(1).unwrap_or("").to_string();
+                out.push(ChatEvent::Approval { id: key, title, detail, tool });
             }
             "item/tool/requestUserInput" => reply(json!({ "answers": {} })),
             "mcpServer/elicitation/request" => reply(json!({ "action": "decline" })),

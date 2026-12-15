@@ -1,5 +1,6 @@
 mod actions;
 mod app_settings;
+mod canvas_view;
 mod chat_view;
 mod editor_view;
 mod file_tree;
@@ -35,7 +36,18 @@ fn rss_mib() -> f64 {
         .unwrap_or(0.)
 }
 
+/// The running bridge, for chat sessions to hand to provider CLIs.
+pub struct Bridge(pub sai_bridge::BridgeInfo);
+impl gpui::Global for Bridge {}
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("mcp-bridge") {
+        if let Err(e) = sai_bridge::run_client() {
+            eprintln!("sai-rs mcp-bridge: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let settings = sai_settings::SettingsFile::load_default();
 
     // Must happen before GPUI or GTK start any threads.
@@ -65,10 +77,11 @@ fn main() {
             cx.set_global(Theme::dark());
             sai_webview::init(cx);
             app_settings::init(settings, cx);
+            let bridge = sai_bridge::serve().ok();
             cx.on_action(|_: &actions::Quit, cx| cx.quit());
 
             let bounds = Bounds::centered(None, size(px(1360.), px(820.)), cx);
-            cx.open_window(
+            let opening = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
@@ -118,8 +131,23 @@ fn main() {
                         shell
                     })
                 },
-            )
-            .detach_and_log_err(cx);
+            );
+            // Route agent tool calls to the window.
+            if let Some((info, calls)) = bridge {
+                cx.set_global(Bridge(info));
+                cx.spawn(async move |cx| {
+                    let Ok(window) = opening.await else { return };
+                    while let Ok(call) = calls.recv().await {
+                        let result = window
+                            .update(cx, |shell, window, cx| shell.handle_tool(&call, window, cx))
+                            .unwrap_or_else(|_| sai_bridge::ToolResult::err("window closed"));
+                        let _ = call.reply.send(result).await;
+                    }
+                })
+                .detach();
+            } else {
+                opening.detach_and_log_err(cx);
+            }
             cx.activate(true);
         });
 }

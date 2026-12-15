@@ -113,6 +113,10 @@ impl Process {
             let child = child.clone();
             thread::Builder::new().name("provider-stdout".into()).spawn(move || {
                 let mut parser = parser;
+                // SAI_RS_PROVIDER_LOG=<file> appends every raw line, for debugging.
+                let mut tap = std::env::var_os("SAI_RS_PROVIDER_LOG").and_then(|p| {
+                    std::fs::OpenOptions::new().create(true).append(true).open(p).ok()
+                });
                 let mut reader = BufReader::with_capacity(1 << 16, stdout);
                 let mut buf = Vec::new();
                 let mut out = Vec::new();
@@ -127,6 +131,9 @@ impl Process {
                         let mut sink = Vec::new();
                         let _ = reader.read_until(b'\n', &mut sink);
                         continue;
+                    }
+                    if let Some(f) = tap.as_mut() {
+                        let _ = f.write_all(&buf);
                     }
                     let line = String::from_utf8_lossy(&buf);
                     let line = line.trim();

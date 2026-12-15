@@ -1,0 +1,300 @@
+//! MCP bridge between provider CLIs and the running app.
+//!
+//! The app listens on a localhost TCP port. Provider CLIs start
+//! `sai-rs mcp-bridge` as a normal stdio MCP server; that process connects to
+//! the port, sends the token, then relays bytes both ways. The app side speaks
+//! a minimal MCP (JSON-RPC 2.0, newline-delimited): `initialize`,
+//! `tools/list` and `tools/call`. Tool calls are handed to the UI thread over
+//! a channel and answered when it replies.
+
+use std::{
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    sync::Arc,
+    thread,
+};
+
+use serde_json::{Value, json};
+
+/// Env var carrying `host:port/token` to the bridge process.
+pub const ENV: &str = "SAI_RS_BRIDGE";
+pub const SERVER_NAME: &str = "sai-rs";
+const PROTOCOL_VERSION: &str = "2025-06-18";
+
+#[derive(Clone, Debug)]
+pub struct BridgeInfo {
+    pub addr: SocketAddr,
+    pub token: String,
+}
+
+impl BridgeInfo {
+    pub fn env_value(&self) -> String {
+        format!("{}/{}", self.addr, self.token)
+    }
+}
+
+pub struct ToolCall {
+    pub name: String,
+    pub args: Value,
+    pub reply: async_channel::Sender<ToolResult>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolResult {
+    pub text: String,
+    pub is_error: bool,
+}
+
+impl ToolResult {
+    pub fn ok(text: impl Into<String>) -> Self {
+        Self { text: text.into(), is_error: false }
+    }
+    pub fn err(text: impl Into<String>) -> Self {
+        Self { text: text.into(), is_error: true }
+    }
+}
+
+/// Tool definitions advertised to providers.
+pub fn tools() -> Value {
+    let s = |props: Value, required: &[&str]| {
+        json!({ "type": "object", "properties": props, "required": required })
+    };
+    json!([
+        {
+            "name": "render_html",
+            "description": "Show an HTML/CSS/JS snippet in a sai-rs web tab so the user can see it. Use for UI mockups, previews and small interactive demos. The snippet must be self-contained.",
+            "inputSchema": s(json!({
+                "html": { "type": "string", "description": "Full HTML document or fragment" },
+                "title": { "type": "string", "description": "Tab title" }
+            }), &["html"])
+        },
+        {
+            "name": "render_mermaid",
+            "description": "Render a Mermaid diagram (flowchart, sequence, class, state, ER, gantt…) in a sai-rs tab.",
+            "inputSchema": s(json!({
+                "code": { "type": "string", "description": "Mermaid source" },
+                "title": { "type": "string" }
+            }), &["code"])
+        },
+        {
+            "name": "open_url",
+            "description": "Open a web page in a sai-rs browser tab.",
+            "inputSchema": s(json!({ "url": { "type": "string" } }), &["url"])
+        },
+        {
+            "name": "canvas_write",
+            "description": "Create or replace a canvas: a Markdown page shown live in a sai-rs tab that the user can read and tick. Use for plans, checklists and step-by-step instructions. GFM task lists (- [ ]) become clickable checkboxes. Start with a '# Title'. Read the canvas first if it exists and keep the user's ticks.",
+            "inputSchema": s(json!({
+                "name": { "type": "string", "description": "Short name; saved as .sai/canvas/<name>.md in the project" },
+                "content": { "type": "string", "description": "Full Markdown content" }
+            }), &["name", "content"])
+        },
+        {
+            "name": "canvas_read",
+            "description": "Read a canvas's current Markdown, including the user's ticks and notes.",
+            "inputSchema": s(json!({ "name": { "type": "string" } }), &["name"])
+        },
+        {
+            "name": "canvas_list",
+            "description": "List the project's canvases.",
+            "inputSchema": s(json!({}), &[])
+        },
+        {
+            "name": "notify",
+            "description": "Show a short notice in the sai-rs status bar.",
+            "inputSchema": s(json!({ "message": { "type": "string" } }), &["message"])
+        }
+    ])
+}
+
+/// Start listening. Tool calls arrive on the returned receiver.
+pub fn serve() -> io::Result<(BridgeInfo, async_channel::Receiver<ToolCall>)> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let info = BridgeInfo { addr: listener.local_addr()?, token: uuid::Uuid::new_v4().simple().to_string() };
+    let (tx, rx) = async_channel::unbounded();
+    let token = Arc::new(info.token.clone());
+    thread::Builder::new().name("mcp-bridge-accept".into()).spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let tx = tx.clone();
+            let token = token.clone();
+            let _ = thread::Builder::new()
+                .name("mcp-bridge-conn".into())
+                .spawn(move || {
+                    let _ = handle_connection(stream, &token, tx);
+                });
+        }
+    })?;
+    Ok((info, rx))
+}
+
+fn handle_connection(stream: TcpStream, token: &str, tx: async_channel::Sender<ToolCall>) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut writer = stream;
+    let mut first = String::new();
+    reader.read_line(&mut first)?;
+    if first.trim() != token {
+        return Ok(()); // Wrong or missing token: drop the connection.
+    }
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            return Ok(());
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else { continue };
+        if let Some(resp) = respond(&msg, &tx) {
+            let mut out = serde_json::to_vec(&resp)?;
+            out.push(b'\n');
+            writer.write_all(&out)?;
+            writer.flush()?;
+        }
+    }
+}
+
+/// Answer one JSON-RPC message (None for notifications).
+fn respond(msg: &Value, tx: &async_channel::Sender<ToolCall>) -> Option<Value> {
+    let id = msg.get("id").cloned()?;
+    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+    let result = match method {
+        "initialize" => json!({
+            "protocolVersion": msg.pointer("/params/protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL_VERSION),
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION") },
+            "instructions": "sai-rs editor tools: show HTML, Mermaid diagrams and web pages in editor tabs, and keep live Markdown canvases (plans, checklists) the user can tick.",
+        }),
+        "ping" => json!({}),
+        "tools/list" => json!({ "tools": tools() }),
+        "tools/call" => {
+            let name = msg.pointer("/params/name").and_then(Value::as_str).unwrap_or("").to_string();
+            let args = msg.pointer("/params/arguments").cloned().unwrap_or(json!({}));
+            let (reply, wait) = async_channel::bounded(1);
+            let r = if tx.send_blocking(ToolCall { name, args, reply }).is_ok() {
+                wait.recv_blocking().unwrap_or_else(|_| ToolResult::err("sai-rs dropped the call"))
+            } else {
+                ToolResult::err("sai-rs isn't running")
+            };
+            json!({ "content": [{ "type": "text", "text": r.text }], "isError": r.is_error })
+        }
+        "resources/list" => json!({ "resources": [] }),
+        "prompts/list" => json!({ "prompts": [] }),
+        _ => {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("method not found: {method}") },
+            }));
+        }
+    };
+    Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+}
+
+/// `sai-rs mcp-bridge`: relay stdin/stdout to the app. Returns when either
+/// side closes.
+pub fn run_client() -> io::Result<()> {
+    let spec = std::env::var(ENV).map_err(|_| io::Error::other(format!("{ENV} is not set")))?;
+    let (addr, token) = spec.split_once('/').ok_or_else(|| io::Error::other("bad bridge spec"))?;
+    let mut stream = TcpStream::connect(addr)?;
+    stream.set_nodelay(true)?;
+    stream.write_all(format!("{token}\n").as_bytes())?;
+    let mut upstream = stream.try_clone()?;
+    let to_app = thread::spawn(move || -> io::Result<()> {
+        let mut stdin = io::stdin().lock();
+        io::copy(&mut stdin, &mut upstream)?;
+        upstream.shutdown(std::net::Shutdown::Write)
+    });
+    let mut stdout = io::stdout().lock();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = stream.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        stdout.write_all(&buf[..n])?;
+        stdout.flush()?;
+    }
+    drop(to_app);
+    Ok(())
+}
+
+/// Claude's `--mcp-config` JSON for this bridge.
+pub fn claude_mcp_config(exe: &str, info: &BridgeInfo) -> Value {
+    json!({
+        "mcpServers": {
+            SERVER_NAME: {
+                "type": "stdio",
+                "command": exe,
+                "args": ["mcp-bridge"],
+                "env": { ENV: info.env_value() },
+            }
+        }
+    })
+}
+
+/// Codex `-c` overrides for this bridge.
+pub fn codex_overrides(exe: &str, info: &BridgeInfo) -> Vec<String> {
+    let q = |s: &str| serde_json::to_string(s).unwrap_or_default();
+    vec![
+        "-c".into(),
+        format!("mcp_servers.{SERVER_NAME}.command={}", q(exe)),
+        "-c".into(),
+        format!("mcp_servers.{SERVER_NAME}.args=[\"mcp-bridge\"]"),
+        "-c".into(),
+        format!("mcp_servers.{SERVER_NAME}.env={{{ENV}={}}}", q(&info.env_value())),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn end_to_end_over_tcp() {
+        let (info, rx) = serve().unwrap();
+        // Fake UI thread answering tool calls.
+        thread::spawn(move || {
+            while let Ok(call) = rx.recv_blocking() {
+                let text = format!("{}:{}", call.name, call.args["message"].as_str().unwrap_or(""));
+                let _ = call.reply.send_blocking(ToolResult::ok(text));
+            }
+        });
+        let mut s = TcpStream::connect(info.addr).unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        s.write_all(format!("{}\n", info.token).as_bytes()).unwrap();
+        let mut send = |v: Value| {
+            s.write_all(format!("{v}\n").as_bytes()).unwrap();
+        };
+        let mut read = || {
+            let mut l = String::new();
+            r.read_line(&mut l).unwrap();
+            serde_json::from_str::<Value>(&l).unwrap()
+        };
+        send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}));
+        assert_eq!(read()["result"]["serverInfo"]["name"], "sai-rs");
+        send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+        send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
+        assert!(read()["result"]["tools"].as_array().unwrap().len() >= 5);
+        send(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"notify","arguments":{"message":"hi"}}}));
+        let resp = read();
+        assert_eq!(resp["result"]["content"][0]["text"], "notify:hi");
+        assert_eq!(resp["result"]["isError"], false);
+    }
+
+    #[test]
+    fn wrong_token_is_dropped() {
+        let (info, _rx) = serve().unwrap();
+        let mut s = TcpStream::connect(info.addr).unwrap();
+        s.write_all(b"nope\n{\"id\":1,\"method\":\"ping\"}\n").unwrap();
+        let mut buf = String::new();
+        let n = BufReader::new(s).read_line(&mut buf).unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn codex_overrides_are_toml() {
+        let info = BridgeInfo { addr: "127.0.0.1:5".parse().unwrap(), token: "t".into() };
+        let o = codex_overrides("/bin/sai-rs", &info);
+        assert_eq!(o[1], "mcp_servers.sai-rs.command=\"/bin/sai-rs\"");
+        assert_eq!(o[5], "mcp_servers.sai-rs.env={SAI_RS_BRIDGE=\"127.0.0.1:5/t\"}");
+    }
+}

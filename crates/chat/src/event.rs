@@ -45,7 +45,14 @@ pub enum ChatEvent {
     ToolOutputDelta { id: String, text: String },
     ToolEnd { id: String, output: String, is_error: bool },
     /// The provider asks to run something. Answer with `Session::respond`.
-    Approval { id: String, title: String, detail: String },
+    Approval {
+        id: String,
+        title: String,
+        detail: String,
+        /// Tool name when known (e.g. `Bash`, `mcp__sai-rs__render_html`).
+        #[serde(default)]
+        tool: String,
+    },
     /// How the user answered an approval (logged; providers don't send this).
     ApprovalAnswered { id: String, allow: bool },
     TurnDone {

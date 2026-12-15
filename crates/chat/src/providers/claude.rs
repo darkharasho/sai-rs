@@ -264,7 +264,12 @@ impl LineParser for ClaudeParser {
                     detail = if detail.is_empty() { desc.to_string() } else { format!("{detail}\n{desc}") };
                 }
                 self.pending.lock().unwrap().insert(id.clone(), input);
-                out.push(ChatEvent::Approval { id, title: format!("Allow {display}?"), detail });
+                out.push(ChatEvent::Approval {
+                    id,
+                    title: format!("Allow {display}?"),
+                    detail,
+                    tool: name.to_string(),
+                });
             }
             "result" => {
                 let usage = self.usage(&d);

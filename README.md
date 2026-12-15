@@ -30,9 +30,18 @@ Settings live in `~/.config/sai-rs/settings.toml` (`%APPDATA%\sai-rs` on Windows
 
 Rebind or add keys with `[[keymap]]` entries in settings.toml; the palette shows each action's id.
 
+## Agent tools
+
+Chats with Claude and Codex get sai-rs tools over MCP: `render_html`, `render_mermaid`, `open_url`, `canvas_write` / `canvas_read` / `canvas_list` and `notify`. The app listens on a random localhost port with a per-run token; the provider CLI starts `sai-rs mcp-bridge`, which relays to it. Canvases are Markdown files in `<project>/.sai/canvas/` and open as live tabs with clickable checkboxes.
+
+Debugging: `SAI_RS_PROVIDER_LOG=/tmp/provider.jsonl` appends every raw line the provider CLI prints; `SAI_RS_FRAME_STATS=1` prints editor row-build times.
+
 Crates:
 - `crates/app`: the `sai-rs` binary: workspace shell, title bar, command palette, keymap
 - `crates/settings`: settings.toml loading, defaults and atomic writes
+- `crates/chat`: provider adapters (Claude, Codex, Antigravity), transcript model, chat log
+- `crates/syntax`: tree-sitter highlighting
+- `crates/bridge`: the MCP server/relay that gives agents sai-rs tools
 - `crates/ui`: shared widgets (text input, keycaps, labels, fuzzy matcher)
 - `crates/theme`: colours and bundled fonts (Lilex, IBM Plex Sans; OFL)
 - `crates/buffer`: rope-backed text buffer

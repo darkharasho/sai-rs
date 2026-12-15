@@ -4896,6 +4896,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "ignore",
+ "sai-bridge",
  "sai-buffer",
  "sai-chat",
  "sai-settings",
@@ -4903,6 +4904,15 @@ dependencies = [
  "sai-theme",
  "sai-ui",
  "sai-webview",
+ "uuid",
+]
+
+[[package]]
+name = "sai-bridge"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "serde_json",
  "uuid",
 ]
 

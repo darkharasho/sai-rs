@@ -15,6 +15,7 @@ use sai_webview::{WebContent, WebPane};
 use crate::{
     actions::*,
     app_settings::AppSettings,
+    canvas_view::{self, CanvasView},
     chat_view::ChatView,
     editor_view::Editor,
     file_tree::{self, FileTree},
@@ -25,6 +26,7 @@ use crate::{
 pub enum Tab {
     Editor(Entity<Editor>),
     Web { view: Entity<WebPane>, title: SharedString },
+    Canvas(Entity<CanvasView>),
 }
 
 impl Tab {
@@ -32,6 +34,7 @@ impl Tab {
         match self {
             Tab::Editor(e) => e.read(cx).title().into(),
             Tab::Web { title, .. } => title.clone(),
+            Tab::Canvas(c) => c.read(cx).title().into(),
         }
     }
 
@@ -43,12 +46,14 @@ impl Tab {
         match self {
             Tab::Editor(e) => e.clone().into(),
             Tab::Web { view, .. } => view.clone().into(),
+            Tab::Canvas(c) => c.clone().into(),
         }
     }
 
     fn path(&self, cx: &App) -> Option<PathBuf> {
         match self {
             Tab::Editor(e) => e.read(cx).path().map(Path::to_path_buf),
+            Tab::Canvas(c) => Some(c.read(cx).path().to_path_buf()),
             Tab::Web { .. } => None,
         }
     }
@@ -135,6 +140,8 @@ pub struct Shell {
     active: usize,
     tree: FileTree,
     pub backend: SharedString,
+    /// Short-lived notice from an agent (MCP `notify`) or the app.
+    notice: Option<SharedString>,
     root: PathBuf,
     sidebar: SidebarView,
     sidebar_visible: bool,
@@ -162,6 +169,7 @@ impl Shell {
             active: 0,
             tree: FileTree::new(root.clone()),
             backend: "".into(),
+            notice: None,
             root,
             sidebar: SidebarView::Chats,
             sidebar_visible: true,
@@ -225,6 +233,7 @@ impl Shell {
         });
         window.focus(&palette.focus_handle(cx), cx);
         self.palette = Some((palette, sub, kind));
+        self.sync_webviews(cx);
         cx.notify();
     }
 
@@ -249,6 +258,7 @@ impl Shell {
 
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette = None;
+        self.sync_webviews(cx);
         let target = self.prev_focus.take().unwrap_or_else(|| self.focus.clone());
         window.focus(&target, cx);
         cx.notify();
@@ -257,6 +267,13 @@ impl Shell {
     // ---- tabs ----------------------------------------------------------
 
     pub fn open_file(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        // Canvases open as live Markdown pages, not as text.
+        if path.extension().is_some_and(|e| e == "md")
+            && path.parent().is_some_and(|d| d.ends_with(Path::new(".sai").join("canvas")))
+        {
+            self.open_canvas(path.to_path_buf(), window, cx);
+            return;
+        }
         if let Some(ix) = self
             .tabs
             .iter()
@@ -294,8 +311,139 @@ impl Shell {
         self.activate(ix, window, cx);
     }
 
+    fn open_canvas(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        for (ix, tab) in self.tabs.iter().enumerate() {
+            if let Tab::Canvas(c) = tab
+                && c.read(cx).path() == path
+            {
+                c.update(cx, |c, cx| c.reload(cx));
+                self.activate(ix, window, cx);
+                return;
+            }
+        }
+        let view = cx.new(|cx| CanvasView::new(path, cx));
+        cx.observe(&view, |_, _, cx| cx.notify()).detach();
+        self.tabs.push(Tab::Canvas(view));
+        let ix = self.tabs.len() - 1;
+        self.activate(ix, window, cx);
+    }
+
+    fn set_notice(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let text = text.into();
+        self.notice = Some(text.clone());
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs(6)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.notice.as_ref() == Some(&text) {
+                    this.notice = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Run a tool call from an agent (via the MCP bridge).
+    pub fn handle_tool(
+        &mut self,
+        call: &sai_bridge::ToolCall,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> sai_bridge::ToolResult {
+        use sai_bridge::ToolResult;
+        let arg = |k: &str| call.args.get(k).and_then(|v| v.as_str()).map(str::to_string);
+        let embeds = sai_webview::can_embed();
+        let shown = |what: &str| {
+            if embeds {
+                format!("{what} is showing in a sai-rs tab.")
+            } else {
+                format!("{what} is in a sai-rs tab; this session can't embed web content, so the tab offers to open it in the browser.")
+            }
+        };
+        match call.name.as_str() {
+            "render_html" => {
+                let Some(html) = arg("html") else { return ToolResult::err("missing `html`") };
+                let title = arg("title").unwrap_or_else(|| "Preview".into());
+                self.open_web(WebContent::Html(html), &title, window, cx);
+                ToolResult::ok(shown(&format!("\"{title}\"")))
+            }
+            "render_mermaid" => {
+                let Some(code) = arg("code") else { return ToolResult::err("missing `code`") };
+                let title = arg("title").unwrap_or_else(|| "Diagram".into());
+                self.open_web(WebContent::Html(mermaid_page(&code)), &title, window, cx);
+                ToolResult::ok(shown(&format!("The diagram \"{title}\"")))
+            }
+            "open_url" => {
+                let Some(url) = arg("url") else { return ToolResult::err("missing `url`") };
+                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    return ToolResult::err("only http(s) URLs are allowed");
+                }
+                let title = url.trim_start_matches("https://").trim_start_matches("http://");
+                let title: String = title.chars().take(40).collect();
+                self.open_web(WebContent::Url(url.clone()), &title, window, cx);
+                ToolResult::ok(shown(&url))
+            }
+            "canvas_write" => {
+                let (Some(name), Some(content)) = (arg("name"), arg("content")) else {
+                    return ToolResult::err("need `name` and `content`");
+                };
+                let dir = canvas_view::canvas_dir(&self.root);
+                let path = dir.join(format!("{}.md", canvas_view::sanitize(&name)));
+                if let Err(e) = sai_settings::write_atomic(&path, content.as_bytes()) {
+                    return ToolResult::err(format!("couldn't write canvas: {e}"));
+                }
+                self.open_canvas(path.clone(), window, cx);
+                ToolResult::ok(format!("Canvas saved to {} and open in a tab.", path.display()))
+            }
+            "canvas_read" => {
+                let Some(name) = arg("name") else { return ToolResult::err("missing `name`") };
+                let path = canvas_view::canvas_dir(&self.root).join(format!("{}.md", canvas_view::sanitize(&name)));
+                match std::fs::read_to_string(&path) {
+                    Ok(text) => ToolResult::ok(text),
+                    Err(e) => ToolResult::err(format!("no canvas `{name}`: {e}")),
+                }
+            }
+            "canvas_list" => {
+                let dir = canvas_view::canvas_dir(&self.root);
+                let mut names: Vec<String> = std::fs::read_dir(&dir)
+                    .map(|rd| {
+                        rd.filter_map(Result::ok)
+                            .filter_map(|e| {
+                                let p = e.path();
+                                (p.extension().is_some_and(|x| x == "md"))
+                                    .then(|| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+                                    .flatten()
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                names.sort();
+                ToolResult::ok(if names.is_empty() { "No canvases yet.".into() } else { names.join("\n") })
+            }
+            "notify" => {
+                let msg = arg("message").unwrap_or_default();
+                self.set_notice(msg, cx);
+                ToolResult::ok("Shown.")
+            }
+            other => ToolResult::err(format!("unknown tool `{other}`")),
+        }
+    }
+
+    /// Show only the active tab's webview, and none while an overlay is up.
+    fn sync_webviews(&self, cx: &mut Context<Self>) {
+        let overlay = self.palette.is_some();
+        for (i, tab) in self.tabs.iter().enumerate() {
+            if let Tab::Web { view, .. } = tab {
+                let show = i == self.active && !overlay;
+                view.update(cx, |v, _| v.set_visible(show));
+            }
+        }
+    }
+
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.active = ix.min(self.tabs.len().saturating_sub(1));
+        self.sync_webviews(cx);
         if let Some(t) = self.tabs.get(self.active) {
             t.focus(window, cx);
         }
@@ -336,6 +484,9 @@ impl Shell {
 
     fn remove_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix < self.tabs.len() {
+            if let Tab::Web { view, .. } = &self.tabs[ix] {
+                view.update(cx, |v, _| v.set_visible(false));
+            }
             self.tabs.remove(ix);
         }
         if self.active >= ix && self.active > 0 {
@@ -864,7 +1015,7 @@ impl Shell {
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSettings), cx))
                     .child(p)
             }))
-            .children(note.map(|n| div().px(px(10.)).text_color(t.accent).child(n)))
+            .children(note.or_else(|| self.notice.clone()).map(|n| div().px(px(10.)).text_color(t.accent).child(n)))
             .child(div().flex_1())
             .children(pos.map(seg))
             .children(lang.map(seg))
@@ -970,4 +1121,22 @@ impl Render for Shell {
                     )
             }))
     }
+}
+
+/// A self-contained page that renders Mermaid in the app's colours.
+fn mermaid_page(code: &str) -> String {
+    let escaped = code.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    format!(
+        r##"<!doctype html><html><head><meta charset="utf-8">
+<style>html,body{{margin:0;background:#070a0c;color:#dcdee0;font-family:"IBM Plex Sans",sans-serif}}
+main{{padding:24px;display:flex;justify-content:center}} .err{{color:#e8605b;font-family:monospace;white-space:pre-wrap}}</style>
+<script type="module">
+import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+mermaid.initialize({{startOnLoad:false,theme:"base",themeVariables:{{
+  background:"#070a0c",primaryColor:"#101316",primaryTextColor:"#dcdee0",primaryBorderColor:"#c8943e",
+  lineColor:"#898d8f",secondaryColor:"#181b1e",tertiaryColor:"#0c0f11",fontFamily:"IBM Plex Sans, sans-serif"}}}});
+try {{ await mermaid.run({{querySelector:".mermaid"}}); }}
+catch (e) {{ document.querySelector("main").innerHTML = '<div class="err">'+String(e)+'</div>'; }}
+</script></head><body><main><pre class="mermaid">{escaped}</pre></main></body></html>"##
+    )
 }

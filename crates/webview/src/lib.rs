@@ -78,6 +78,18 @@ fn open_externally(content: &WebContent, cx: &mut App) {
     }
 }
 
+/// Whether web panes can embed in this session (false on native Wayland).
+pub fn can_embed() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("DISPLAY").is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 /// On Linux, choose X11 (XWayland) for the whole app so webviews can embed.
 /// Must run at the very start of `main`, before any threads exist.
 ///
@@ -114,11 +126,27 @@ enum State {
 pub struct WebPane {
     content: WebContent,
     state: State,
+    visible: bool,
 }
 
 impl WebPane {
     pub fn new(content: WebContent) -> Self {
-        Self { content, state: State::Pending }
+        Self { content, state: State::Pending, visible: true }
+    }
+
+    /// Native webviews draw above the app, so hide them when their tab isn't
+    /// showing or an overlay (palette, dialog) covers them.
+    pub fn set_visible(&mut self, visible: bool) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        if let State::Live { webview, last } = &mut self.state {
+            let _ = webview.set_visible(visible);
+            if visible {
+                *last = None; // Re-apply bounds on the next paint.
+            }
+        }
     }
 
     pub fn is_live(&self) -> bool {
@@ -153,7 +181,7 @@ impl WebPane {
             Ok(RawWindowHandle::Wayland(_)) => {
                 return State::Unsupported(
                     "Native Wayland can't embed web panes, so this one opens in your browser. \
-                     To embed instead, run on XWayland with SAI_RS_X11=1."
+                     To embed instead, set webview.backend = \"x11\" in settings (or run with SAI_RS_X11=1)."
                         .into(),
                 );
             }

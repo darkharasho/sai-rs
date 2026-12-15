@@ -1,0 +1,11 @@
+[package]
+name = "sai-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-channel = "2"
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }

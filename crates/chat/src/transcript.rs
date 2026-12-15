@@ -117,7 +117,7 @@ impl Transcript {
                     }),
                 }
             }
-            ChatEvent::Approval { id, title, detail } => self.items.push(Item::Approval {
+            ChatEvent::Approval { id, title, detail, .. } => self.items.push(Item::Approval {
                 id: id.clone(),
                 title: title.clone(),
                 detail: detail.clone(),

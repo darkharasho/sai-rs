@@ -67,7 +67,13 @@ Drawn from artcraft, delta.dev and zed.dev:
   - [ ] Diff view → moved to phase 6 (needs git)
   - [ ] Multi-cursor, find/replace in file, soft wrap
   - [ ] Recheck the 100 MB bench: this run showed 60 fps, but the app's own row work is 0.01–0.1 ms/frame and Sunshine was capturing the screen
-- [ ] **4. Webview panes:** render_html / mermaid / canvas / browser tabs, plus the MCP tool bridge that feeds them
+- [x] **4. Webview panes:** render_html / mermaid / canvas / browser tabs, plus the MCP tool bridge that feeds them
+  - [x] MCP bridge: app listens on localhost with a token; providers run `sai-rs mcp-bridge` (Claude via --mcp-config, Codex via -c overrides)
+  - [x] Tools: render_html, render_mermaid, open_url, canvas_write/read/list, notify; sai-rs's own tools are auto-allowed
+  - [x] Canvas tabs: live Markdown in .sai/canvas (compatible with sai), clickable checkboxes write back
+  - [x] Web tabs hide while inactive or under the palette (native webviews draw on top)
+  - [ ] Antigravity: needs `agy mcp add` (persistent), not wired yet
+  - [ ] Address bar for browser tabs; "[Canvas update]" messages back to the chat
 - [ ] **5. Terminal**
 - [ ] **6. Git + search:** stage/commit/push, AI commit messages, project search and replace
 - [ ] **7. Workspaces:** multiple projects, meta workspaces, MCP/plugins, GitHub sign-in + settings sync
