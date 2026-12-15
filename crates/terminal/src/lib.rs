@@ -14,10 +14,14 @@ use alacritty_terminal::{
     event::{Event, EventListener, WindowSize},
     event_loop::{EventLoop, EventLoopSender, Msg},
     grid::{Dimensions, Scroll},
-    index::{Column, Line, Point, Side},
+    index::{Boundary, Column, Direction, Line, Point, Side},
     selection::{Selection, SelectionType},
     sync::FairMutex,
-    term::{Config, Term, cell::Flags},
+    term::{
+        Config, Term,
+        cell::Flags,
+        search::{Match, RegexSearch},
+    },
     tty,
     vte::ansi::{Color, CursorShape, NamedColor, Rgb},
 };
@@ -121,6 +125,8 @@ pub struct Terminal {
     sender: EventLoopSender,
     size: Size,
     pub events: async_channel::Receiver<TermEvent>,
+    /// Scrollback search: the query, its compiled form, and the last match.
+    search: Mutex<Option<(String, RegexSearch, Option<Match>)>>,
 }
 
 fn rgb(c: Rgb) -> u32 {
@@ -215,7 +221,7 @@ impl Terminal {
         let sender = event_loop.channel();
         *pty_slot.lock().unwrap() = Some(sender.clone());
         event_loop.spawn();
-        Ok(Self { term, sender, size, events: rx })
+        Ok(Self { term, sender, size, events: rx, search: Mutex::new(None) })
     }
 
     pub fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
@@ -302,6 +308,44 @@ impl Terminal {
         }
         let line: String = (0..self.size.cols).map(|c| grid[Point::new(p.line, Column(c))].c).collect();
         url_at(&line, col)
+    }
+
+    /// Find `query` (plain text; case-insensitive unless it has capitals)
+    /// in the scrollback, older matches first when `older`. Selects the
+    /// match and scrolls to it. Returns whether one was found.
+    pub fn search(&self, query: &str, older: bool) -> bool {
+        if query.is_empty() {
+            return false;
+        }
+        let mut state = self.search.lock().unwrap_or_else(|e| e.into_inner());
+        if state.as_ref().is_none_or(|(q, _, _)| q != query) {
+            let Ok(regex) = RegexSearch::new(&escape_regex(query)) else { return false };
+            *state = Some((query.to_string(), regex, None));
+        }
+        let (_, regex, last) = state.as_mut().expect("set above");
+        let mut term = self.term.lock();
+        let dir = if older { Direction::Left } else { Direction::Right };
+        let origin = match last.as_ref() {
+            Some(m) if older => m.start().sub(&*term, Boundary::Grid, 1),
+            Some(m) => m.end().add(&*term, Boundary::Grid, 1),
+            None => {
+                // Start at the bottom of the screen going up.
+                Point::new(Line(term.screen_lines() as i32 - 1), Column(self.size.cols.saturating_sub(1)))
+            }
+        };
+        let side = if older { Side::Right } else { Side::Left };
+        let Some(m) = term.search_next(regex, origin, dir, side, None) else { return false };
+        term.scroll_to_point(*m.start());
+        let mut sel = Selection::new(SelectionType::Simple, *m.start(), Side::Left);
+        sel.update(*m.end(), Side::Right);
+        term.selection = Some(sel);
+        *last = Some(m);
+        true
+    }
+
+    /// Forget the search position (the next search starts from the bottom).
+    pub fn end_search(&self) {
+        *self.search.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub fn clear_selection(&self) {
@@ -545,6 +589,17 @@ pub fn mouse_report(
         out.extend([(32 + cb) as u8, (32 + x) as u8, (32 + y) as u8]);
     }
     Some(out)
+}
+
+fn escape_regex(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if "\\.^$|?*+()[]{}".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// The http(s) URL in `line` covering char column `col`, if any.

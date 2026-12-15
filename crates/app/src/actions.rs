@@ -102,6 +102,9 @@ fn defaults() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)> {
     for (keys, action) in crate::terminal_view::key_bindings() {
         v.push((keys, action, Some(crate::terminal_view::CONTEXT)));
     }
+    for (keys, action) in crate::terminal_view::find_key_bindings() {
+        v.push((keys, action, Some(crate::terminal_view::FIND_CONTEXT)));
+    }
     // Shells need these ctrl keys (word delete, clear, history…). On macOS
     // the app uses cmd, so there's no clash.
     if !cfg!(target_os = "macos") {

@@ -12,7 +12,22 @@ use sai_theme::{FONT_MONO, Theme};
 
 use crate::app_settings::AppSettings;
 
-actions!(terminal, [Copy, Paste, Clear]);
+actions!(
+    terminal,
+    [
+        Copy,
+        Paste,
+        Clear,
+        /// Search the terminal's scrollback.
+        FindInTerminal,
+        FindOlder,
+        FindNewer,
+        CloseTerminalFind
+    ]
+);
+
+/// Key context of the scrollback find bar.
+pub const FIND_CONTEXT: &str = "TerminalFind";
 
 pub const CONTEXT: &str = "Terminal";
 
@@ -23,7 +38,15 @@ pub fn key_bindings() -> Vec<(&'static str, Box<dyn gpui::Action>)> {
         ("cmd-c", Box::new(Copy)),
         ("cmd-v", Box::new(Paste)),
         ("cmd-k", Box::new(Clear)),
+        ("ctrl-shift-f", Box::new(FindInTerminal)),
+        ("cmd-f", Box::new(FindInTerminal)),
     ]
+}
+
+/// Bindings inside the find bar.
+pub fn find_key_bindings() -> Vec<(&'static str, Box<dyn gpui::Action>)> {
+    // Up/down stay with the text field; the ↑ ↓ buttons step instead.
+    vec![("escape", Box::new(CloseTerminalFind))]
 }
 
 pub struct TerminalView {
@@ -39,6 +62,9 @@ pub struct TerminalView {
     /// Button held while the app gets mouse reports, and the last cell sent.
     report_held: Option<u8>,
     report_cell: Option<(usize, usize)>,
+    /// Scrollback find bar, and what it last reported.
+    find: Option<(gpui::Entity<sai_ui::TextInput>, gpui::Subscription)>,
+    find_status: Option<SharedString>,
     _events: Option<Task<()>>,
 }
 
@@ -75,6 +101,8 @@ impl TerminalView {
             scroll_accum: 0.,
             report_held: None,
             report_cell: None,
+            find: None,
+            find_status: None,
             _events: None,
         };
         match Terminal::spawn(cwd, None, 80, 24) {
@@ -123,7 +151,11 @@ impl TerminalView {
         ((y / self.cell.1) as usize, (x / self.cell.0 + 0.5) as usize)
     }
 
-    fn key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Keys typed into the find bar bubble up here; they aren't for the shell.
+        if !self.focus.is_focused(window) {
+            return;
+        }
         let Some(term) = self.term.as_ref() else { return };
         let k = &ev.keystroke;
         let m = k.modifiers;
@@ -194,6 +226,105 @@ impl TerminalView {
         if let Some(b) = self.report_held.take() {
             self.report(MouseEvent::Release(b), ev.position, ev.modifiers);
         }
+    }
+
+    fn open_find(&mut self, _: &FindInTerminal, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find.is_none() {
+            let input = cx.new(|cx| sai_ui::TextInput::new("Find in scrollback", cx));
+            let sub = cx.subscribe(&input, |this, _, ev: &sai_ui::InputEvent, cx| match ev {
+                sai_ui::InputEvent::Submit => this.find_step(true, cx),
+                sai_ui::InputEvent::Changed => {
+                    // A new query starts again from the bottom.
+                    if let Some(t) = this.term.as_ref() {
+                        t.end_search();
+                    }
+                    this.find_status = None;
+                    cx.notify();
+                }
+            });
+            self.find = Some((input, sub));
+        }
+        if let Some((input, _)) = &self.find {
+            let h = input.focus_handle(cx);
+            window.focus(&h, cx);
+        }
+        cx.notify();
+    }
+
+    fn find_step(&mut self, older: bool, cx: &mut Context<Self>) {
+        let Some((input, _)) = &self.find else { return };
+        let query = input.read(cx).text().to_string();
+        let found = self.term.as_ref().is_some_and(|t| t.search(&query, older));
+        self.find_status = (!found && !query.is_empty()).then(|| {
+            if older { "No older matches".into() } else { "No newer matches".into() }
+        });
+        cx.notify();
+    }
+
+    fn close_find(&mut self, _: &CloseTerminalFind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find.take().is_some() {
+            if let Some(t) = self.term.as_ref() {
+                t.end_search();
+                t.clear_selection();
+                t.scroll_to_bottom();
+            }
+            self.find_status = None;
+            window.focus(&self.focus, cx);
+            cx.notify();
+        }
+    }
+
+    fn find_bar(&self, t: &Theme, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let (input, _) = self.find.as_ref()?;
+        let button = |id: &'static str, glyph: &'static str| {
+            div()
+                .id(id)
+                .w(px(22.))
+                .h(px(22.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(t.muted)
+                .cursor_pointer()
+                .hover(|d| d.bg(t.highlight).text_color(t.fg))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(glyph)
+        };
+        Some(
+            div()
+                .key_context(FIND_CONTEXT)
+                .on_action(cx.listener(|this, _: &FindOlder, _, cx| this.find_step(true, cx)))
+                .on_action(cx.listener(|this, _: &FindNewer, _, cx| this.find_step(false, cx)))
+                .flex_none()
+                .h(px(32.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .bg(t.surface)
+                .border_b_1()
+                .border_color(t.line)
+                .text_size(px(11.5))
+                .child(
+                    div()
+                        .w(px(260.))
+                        .h(px(22.))
+                        .px(px(6.))
+                        .flex()
+                        .items_center()
+                        .border_1()
+                        .border_color(if self.find_status.is_some() { t.red } else { t.line_strong })
+                        .bg(t.bg)
+                        .text_color(t.fg)
+                        .child(input.clone()),
+                )
+                .child(button("term-find-older", "↑").on_click(cx.listener(|this, _, _, cx| this.find_step(true, cx))))
+                .child(button("term-find-newer", "↓").on_click(cx.listener(|this, _, _, cx| this.find_step(false, cx))))
+                .children(self.find_status.clone().map(|s| div().text_color(t.red).child(s)))
+                .child(div().flex_1())
+                .child(sai_ui::keycap(t, "esc"))
+                .into_any_element(),
+        )
     }
 
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -381,6 +512,13 @@ impl Render for TerminalView {
             term.resize(cols, rows, cw, ch);
         }
         let bounds_cell = self.bounds.clone();
+        // Clicks in the find bar shouldn't reach the grid's handlers.
+        let find_bar = self.find_bar(&t, cx).map(|bar| {
+            div()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(bar)
+                .into_any_element()
+        });
         let body = match (&self.term, &self.error) {
             (Some(term), _) => self.render_grid(&term.snapshot(&palette(&t)), &t, font_size).into_any_element(),
             (None, Some(e)) => div().p(px(12.)).text_color(t.red).child(e.clone()).into_any_element(),
@@ -393,6 +531,8 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::clear))
+            .on_action(cx.listener(Self::open_find))
+            .on_action(cx.listener(Self::close_find))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(|this, ev, w, cx| this.other_down(1, ev, w, cx)))
             .on_mouse_down(MouseButton::Right, cx.listener(|this, ev, w, cx| this.other_down(2, ev, w, cx)))
@@ -402,14 +542,18 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Right, cx.listener(Self::mouse_up))
             .on_scroll(cx.listener(Self::scroll))
             .size_full()
+            .flex()
+            .flex_col()
             .bg(t.bg)
-            .p(px(8.))
             .font_family(FONT_MONO)
             .cursor_text()
+            .children(find_bar)
             .child(
                 div()
                     .relative()
-                    .size_full()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .m(px(8.))
                     .overflow_hidden()
                     .child(body)
                     .child(

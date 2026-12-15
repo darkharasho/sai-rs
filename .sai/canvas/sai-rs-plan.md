@@ -80,7 +80,7 @@ Drawn from artcraft, delta.dev and zed.dev:
 - [x] **5. Terminal:** alacritty_terminal PTY + grid, colours (16/256/truecolor), bold/italic/inverse/dim, alt screen (less/vim), scrollback, selection + copy/paste (ctrl-shift-c/v), bracketed paste, resize-to-fit, shell keys (ctrl-w/l/p…) go to the shell
   - [x] Mouse reporting for TUI apps (SGR/UTF-8/legacy; shift selects)
   - [x] Links: ctrl/cmd-click opens OSC 8 hyperlinks and plain http(s) URLs
-  - [ ] Search in scrollback
+  - [x] Search in scrollback (ctrl-shift-F / cmd-F): select + scroll to matches, wraps around
 - [x] **6. Git + search:** stage/commit/push, AI commit messages, project search and replace
   - [x] Git sidebar via the git CLI: branch, ahead/behind, staged/unstaged, stage/unstage/discard, commit, push/pull; status bar branch
   - [x] Diff tabs: unified and side-by-side
