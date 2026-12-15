@@ -11,7 +11,7 @@ use sai_ui::{keycap, label};
 
 use crate::{
     account::{GithubState, SignIn},
-    provider_auth::{CancelSignIn, OpenSignInPage, PasteSignInCode, ProviderAuth, sign_in_action},
+    provider_auth::{CancelSignIn, OpenSignInPage, PasteSignInCode, ProviderAuth, RefreshSignIns, sign_in_action},
     titlebar,
 };
 
@@ -286,6 +286,27 @@ fn provider_step(t: &Theme, unlocked: bool, cx: &App) -> Div {
         rows = rows.child(r);
     }
     col = col.child(rows);
+    // After installing a CLI, look again without restarting.
+    let needs_recheck = auth.is_some_and(|a| {
+        ProviderKind::ALL.iter().any(|k| matches!(a.status(*k), Some(AuthStatus::Missing | AuthStatus::Unknown(_))))
+    });
+    if unlocked && needs_recheck && !any {
+        col = col.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .font_family(FONT_SANS)
+                        .text_size(px(12.))
+                        .text_color(t.faint)
+                        .child("Installed a CLI just now?"),
+                )
+                .child(action_button(t, "recheck", "Check again", None, false, Box::new(RefreshSignIns))),
+        );
+    }
     col
 }
 
