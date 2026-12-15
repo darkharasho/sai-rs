@@ -1206,6 +1206,17 @@ impl Shell {
                             this.show_terminal(&ShowTerminal, window, cx);
                         } else {
                             this.show(v, cx);
+                            // Views with a text field take the keyboard.
+                            if this.sidebar_visible {
+                                let h = match v {
+                                    SidebarView::Search => Some(this.search.read(cx).focus_handle(cx)),
+                                    SidebarView::Plugins => Some(this.plugins.read(cx).focus_handle(cx)),
+                                    _ => None,
+                                };
+                                if let Some(h) = h {
+                                    window.focus(&h, cx);
+                                }
+                            }
                         }
                     }))
                     .child(v.number())
@@ -1650,7 +1661,13 @@ impl Render for Shell {
                     window.focus(&h, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &ShowPlugins, _, cx| this.show(SidebarView::Plugins, cx)))
+            .on_action(cx.listener(|this, _: &ShowPlugins, window, cx| {
+                this.show(SidebarView::Plugins, cx);
+                if this.sidebar_visible {
+                    let h = this.plugins.read(cx).focus_handle(cx);
+                    window.focus(&h, cx);
+                }
+            }))
             .on_action(cx.listener(Self::show_terminal))
             .on_action(cx.listener(Self::new_terminal))
             .on_action(cx.listener(Self::focus_chat))

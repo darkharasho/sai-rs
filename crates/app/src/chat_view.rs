@@ -1458,7 +1458,13 @@ impl Render for ChatView {
                             .font_family(FONT_MONO)
                             .text_size(px(11.))
                             .text_color(t.faint)
-                            .child(format!("{}", self.cwd.display())),
+                            .child(
+                                std::iter::once(&self.cwd)
+                                    .chain(&self.extra_dirs)
+                                    .map(|d| d.display().to_string())
+                                    .collect::<Vec<_>>()
+                                    .join("  +  "),
+                            ),
                     )
                     .into_any_element()
             } else {
