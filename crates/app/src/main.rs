@@ -6,6 +6,7 @@ mod editor_view;
 mod file_tree;
 mod palette;
 mod shell;
+mod terminal_view;
 mod titlebar;
 
 use std::borrow::Cow;

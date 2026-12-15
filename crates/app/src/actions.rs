@@ -18,7 +18,9 @@ actions!(
         ShowFiles,
         ShowGit,
         ShowSearch,
+        /// Open or focus a terminal tab.
         ShowTerminal,
+        NewTerminal,
         /// Open settings.toml (created from a commented template the first time).
         OpenSettings,
         ReloadSettings,
@@ -71,6 +73,7 @@ fn defaults() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)> {
         ("secondary-shift-g", Box::new(ShowGit), w),
         ("secondary-shift-f", Box::new(ShowSearch), w),
         ("ctrl-`", Box::new(ShowTerminal), w),
+        ("ctrl-shift-`", Box::new(NewTerminal), w),
         ("secondary-,", Box::new(OpenSettings), w),
         ("secondary-q", Box::new(Quit), None),
         ("up", Box::new(SelectPrev), Some("CommandPalette")),
@@ -84,6 +87,16 @@ fn defaults() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)> {
     }
     for (keys, action) in crate::editor_view::key_bindings() {
         v.push((keys, action, Some(crate::editor_view::CONTEXT)));
+    }
+    for (keys, action) in crate::terminal_view::key_bindings() {
+        v.push((keys, action, Some(crate::terminal_view::CONTEXT)));
+    }
+    // Shells need these ctrl keys (word delete, clear, history…). On macOS
+    // the app uses cmd, so there's no clash.
+    if !cfg!(target_os = "macos") {
+        for keys in ["ctrl-a", "ctrl-b", "ctrl-e", "ctrl-l", "ctrl-n", "ctrl-p", "ctrl-q", "ctrl-w", "ctrl-,"] {
+            v.push((keys, Box::new(NoAction), Some(crate::terminal_view::CONTEXT)));
+        }
     }
     v
 }

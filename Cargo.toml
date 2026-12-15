@@ -19,6 +19,7 @@ sai-ui = { path = "crates/ui" }
 sai-chat = { path = "crates/chat" }
 sai-syntax = { path = "crates/syntax" }
 sai-bridge = { path = "crates/bridge" }
+sai-terminal = { path = "crates/terminal" }
 
 [profile.release]
 lto = "thin"

@@ -1,0 +1,348 @@
+//! Terminal tab: draws a sai-terminal grid and forwards keys and mouse.
+
+use std::{cell::Cell, path::PathBuf, rc::Rc};
+
+use gpui::{
+    App, Bounds, ClipboardItem, Context, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Pixels, Rgba, ScrollEvent, SharedString, StyledText, Task,
+    TextRun, UnderlineStyle, Window, actions, canvas, div, font, prelude::*, px, rgb,
+};
+use sai_terminal::{Palette, Snapshot, TermEvent, TermMode, Terminal};
+use sai_theme::{FONT_MONO, Theme};
+
+use crate::app_settings::AppSettings;
+
+actions!(terminal, [Copy, Paste, Clear]);
+
+pub const CONTEXT: &str = "Terminal";
+
+pub fn key_bindings() -> Vec<(&'static str, Box<dyn gpui::Action>)> {
+    vec![
+        ("ctrl-shift-c", Box::new(Copy)),
+        ("ctrl-shift-v", Box::new(Paste)),
+        ("cmd-c", Box::new(Copy)),
+        ("cmd-v", Box::new(Paste)),
+        ("cmd-k", Box::new(Clear)),
+    ]
+}
+
+pub struct TerminalView {
+    focus: FocusHandle,
+    term: Option<Terminal>,
+    error: Option<String>,
+    title: String,
+    exited: bool,
+    bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    cell: (f32, f32),
+    selecting: bool,
+    scroll_accum: f32,
+    _events: Option<Task<()>>,
+}
+
+fn palette(t: &Theme) -> Palette {
+    let c = |r: Rgba| {
+        ((r.r * 255.).round() as u32) << 16 | ((r.g * 255.).round() as u32) << 8 | (r.b * 255.).round() as u32
+    };
+    Palette {
+        ansi: [
+            0x1b1e21, c(t.red), c(t.green), c(t.yellow), c(t.blue), c(t.violet), 0x5fb3b3, c(t.muted),
+            0x4a4e52, 0xf07a75, 0x8fd394, 0xf0cd85, 0x93c1f0, 0xc9b6ee, 0x86d0d0, c(t.fg),
+        ],
+        fg: c(t.fg),
+        bg: c(t.bg),
+        cursor: c(t.accent),
+    }
+}
+
+fn hsla(c: u32) -> Hsla {
+    rgb(c).into()
+}
+
+impl TerminalView {
+    pub fn new(cwd: PathBuf, cx: &mut Context<Self>) -> Self {
+        let mut this = Self {
+            focus: cx.focus_handle(),
+            term: None,
+            error: None,
+            title: "Terminal".into(),
+            exited: false,
+            bounds: Rc::new(Cell::new(None)),
+            cell: (8., 18.),
+            selecting: false,
+            scroll_accum: 0.,
+            _events: None,
+        };
+        match Terminal::spawn(cwd, None, 80, 24) {
+            Ok(term) => {
+                let rx = term.events.clone();
+                this.term = Some(term);
+                this._events = Some(cx.spawn(async move |this, cx| {
+                    while let Ok(ev) = rx.recv().await {
+                        // Coalesce bursts of output into one redraw.
+                        let mut batch = vec![ev];
+                        while let Ok(more) = rx.try_recv() {
+                            batch.push(more);
+                        }
+                        let alive = this.update(cx, |this, cx| {
+                            for ev in batch {
+                                match ev {
+                                    TermEvent::Title(t) => {
+                                        this.title = if t.is_empty() { "Terminal".into() } else { t }
+                                    }
+                                    TermEvent::Exit => this.exited = true,
+                                    TermEvent::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+                                    TermEvent::Wakeup | TermEvent::Bell => {}
+                                }
+                            }
+                            cx.notify();
+                        });
+                        if alive.is_err() {
+                            break;
+                        }
+                    }
+                }));
+            }
+            Err(e) => this.error = Some(format!("Couldn't start a shell: {e}")),
+        }
+        this
+    }
+
+    pub fn title(&self) -> String {
+        if self.exited { format!("{} (exited)", self.title) } else { self.title.clone() }
+    }
+
+    fn cell_at(&self, pos: gpui::Point<Pixels>) -> (usize, usize) {
+        let Some(b) = self.bounds.get() else { return (0, 0) };
+        let x = f32::from(pos.x - b.left()).max(0.);
+        let y = f32::from(pos.y - b.top()).max(0.);
+        ((y / self.cell.1) as usize, (x / self.cell.0 + 0.5) as usize)
+    }
+
+    fn key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(term) = self.term.as_ref() else { return };
+        let k = &ev.keystroke;
+        let m = k.modifiers;
+        if m.platform {
+            return; // cmd shortcuts belong to the app (macOS).
+        }
+        let app_cursor = term.mode().contains(TermMode::APP_CURSOR);
+        if let Some(bytes) = sai_terminal::key_bytes(&k.key, m.control, m.alt, m.shift, app_cursor, k.key_char.as_deref()) {
+            term.clear_selection();
+            term.scroll_to_bottom();
+            term.write(bytes);
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.term.as_ref().and_then(Terminal::selection_text) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        if let (Some(term), Some(text)) = (self.term.as_ref(), cx.read_from_clipboard().and_then(|i| i.text())) {
+            term.paste(&text);
+        }
+    }
+
+    fn clear(&mut self, _: &Clear, _: &mut Window, _: &mut Context<Self>) {
+        if let Some(term) = self.term.as_ref() {
+            term.write(b"\x0c".to_vec());
+        }
+    }
+
+    fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        let (row, col) = self.cell_at(ev.position);
+        if let Some(term) = self.term.as_ref() {
+            if ev.click_count == 1 && !ev.modifiers.shift {
+                term.clear_selection();
+            }
+            term.start_selection(row, col, ev.click_count.min(3) as u8);
+            self.selecting = true;
+        }
+        cx.notify();
+    }
+
+    fn mouse_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.selecting || ev.pressed_button != Some(MouseButton::Left) {
+            self.selecting = false;
+            return;
+        }
+        let (row, col) = self.cell_at(ev.position);
+        if let Some(term) = self.term.as_ref() {
+            term.update_selection(row, col);
+        }
+        cx.notify();
+    }
+
+    fn scroll(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(term) = self.term.as_ref() else { return };
+        let dy = f32::from(ev.delta.pixel_delta(window.line_height()).y);
+        self.scroll_accum += dy / self.cell.1;
+        let lines = self.scroll_accum.trunc() as i32;
+        if lines == 0 {
+            return;
+        }
+        self.scroll_accum -= lines as f32;
+        let mode = term.mode();
+        if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) {
+            // Full-screen apps (less, vim) get arrow keys instead.
+            let key: &[u8] = if lines > 0 { b"\x1b[A" } else { b"\x1b[B" };
+            let bytes: Vec<u8> = key.repeat(lines.unsigned_abs() as usize);
+            term.write(bytes);
+        } else {
+            term.scroll(lines);
+        }
+        cx.notify();
+    }
+
+    fn render_grid(&self, snap: &Snapshot, t: &Theme, font_size: f32) -> impl IntoElement + use<> {
+        let (cw, ch) = self.cell;
+        let mono = font(FONT_MONO);
+        let mut rows = Vec::with_capacity(snap.rows.len());
+        for (r, runs) in snap.rows.iter().enumerate() {
+            let mut text = String::new();
+            let mut text_runs = Vec::new();
+            let mut bgs = Vec::new();
+            let mut col = 0usize;
+            for run in runs {
+                if let Some(bg) = run.bg {
+                    bgs.push((col, run.cols, bg));
+                }
+                let mut f = mono.clone();
+                if run.bold {
+                    f = f.bold();
+                }
+                if run.italic {
+                    f = f.italic();
+                }
+                text.push_str(&run.text);
+                text_runs.push(TextRun {
+                    len: run.text.len(),
+                    font: f,
+                    color: hsla(run.fg),
+                    background_color: None,
+                    underline: run.underline.then(|| UnderlineStyle {
+                        color: Some(hsla(run.fg)),
+                        thickness: px(1.),
+                        wavy: false,
+                    }),
+                    strikethrough: None,
+                });
+                col += run.cols;
+            }
+            // Trailing blanks don't need shaping.
+            let trimmed = text.trim_end_matches(' ').len();
+            let mut kept = 0;
+            let mut trimmed_runs = Vec::new();
+            for mut tr in text_runs {
+                if kept >= trimmed {
+                    break;
+                }
+                tr.len = tr.len.min(trimmed - kept);
+                kept += tr.len;
+                trimmed_runs.push(tr);
+            }
+            text.truncate(trimmed);
+            let sel: Vec<_> = snap.selection.iter().filter(|(row, _)| *row == r).map(|(_, c)| c.clone()).collect();
+            let cursor = snap.cursor.filter(|(row, _)| *row == r).map(|(_, c)| c);
+            rows.push(
+                div()
+                    .relative()
+                    .h(px(ch))
+                    .children(bgs.into_iter().map(|(c0, n, bg)| {
+                        div().absolute().top_0().h_full().left(px(c0 as f32 * cw)).w(px(n as f32 * cw)).bg(hsla(bg))
+                    }))
+                    .children(sel.into_iter().map(|c| {
+                        div()
+                            .absolute()
+                            .top_0()
+                            .h_full()
+                            .left(px(c.start as f32 * cw))
+                            .w(px(c.len() as f32 * cw))
+                            .bg(Rgba { a: 0.3, ..t.accent })
+                    }))
+                    .children(cursor.map(|c| {
+                        let d = div().absolute().top_0().h_full().left(px(c as f32 * cw));
+                        if snap.cursor_block { d.w(px(cw)).bg(Rgba { a: 0.75, ..t.accent }) } else { d.w(px(2.)).bg(t.accent) }
+                    }))
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .whitespace_nowrap()
+                            .text_size(px(font_size))
+                            .line_height(px(ch))
+                            .child(StyledText::new(SharedString::from(text)).with_runs(trimmed_runs)),
+                    ),
+            );
+        }
+        div().flex().flex_col().children(rows)
+    }
+}
+
+impl Focusable for TerminalView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = *cx.global::<Theme>();
+        let ed = &AppSettings::get(cx).editor;
+        let font_size = ed.font_size;
+        let font_id = window.text_system().resolve_font(&font(FONT_MONO));
+        let cw = window
+            .text_system()
+            .advance(font_id, px(font_size), 'm')
+            .map(|s| f32::from(s.width))
+            .unwrap_or(font_size * 0.6);
+        let ch = (font_size * 1.35).round();
+        self.cell = (cw, ch);
+        // Fit the grid to the pane (one frame behind a resize).
+        if let (Some(b), Some(term)) = (self.bounds.get(), self.term.as_mut()) {
+            let cols = (f32::from(b.size.width) / cw).floor() as usize;
+            let rows = (f32::from(b.size.height) / ch).floor() as usize;
+            term.resize(cols, rows, cw, ch);
+        }
+        let bounds_cell = self.bounds.clone();
+        let body = match (&self.term, &self.error) {
+            (Some(term), _) => self.render_grid(&term.snapshot(&palette(&t)), &t, font_size).into_any_element(),
+            (None, Some(e)) => div().p(px(12.)).text_color(t.red).child(e.clone()).into_any_element(),
+            _ => div().into_any_element(),
+        };
+        div()
+            .key_context(CONTEXT)
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key_down))
+            .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::clear))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+            .on_mouse_move(cx.listener(Self::mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.selecting = false))
+            .on_scroll(cx.listener(Self::scroll))
+            .size_full()
+            .bg(t.bg)
+            .p(px(8.))
+            .font_family(FONT_MONO)
+            .cursor_text()
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    .overflow_hidden()
+                    .child(body)
+                    .child(
+                        canvas(move |b, _, _| bounds_cell.set(Some(b)), |_, _, _, _| {})
+                            .absolute()
+                            .size_full(),
+                    ),
+            )
+    }
+}

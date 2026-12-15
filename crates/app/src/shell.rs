@@ -16,6 +16,7 @@ use crate::{
     actions::*,
     app_settings::AppSettings,
     canvas_view::{self, CanvasView},
+    terminal_view::TerminalView,
     chat_view::ChatView,
     editor_view::Editor,
     file_tree::{self, FileTree},
@@ -27,6 +28,7 @@ pub enum Tab {
     Editor(Entity<Editor>),
     Web { view: Entity<WebPane>, title: SharedString },
     Canvas(Entity<CanvasView>),
+    Terminal(Entity<TerminalView>),
 }
 
 impl Tab {
@@ -35,6 +37,7 @@ impl Tab {
             Tab::Editor(e) => e.read(cx).title().into(),
             Tab::Web { title, .. } => title.clone(),
             Tab::Canvas(c) => c.read(cx).title().into(),
+            Tab::Terminal(t) => t.read(cx).title().into(),
         }
     }
 
@@ -47,6 +50,7 @@ impl Tab {
             Tab::Editor(e) => e.clone().into(),
             Tab::Web { view, .. } => view.clone().into(),
             Tab::Canvas(c) => c.clone().into(),
+            Tab::Terminal(t) => t.clone().into(),
         }
     }
 
@@ -54,15 +58,17 @@ impl Tab {
         match self {
             Tab::Editor(e) => e.read(cx).path().map(Path::to_path_buf),
             Tab::Canvas(c) => Some(c.read(cx).path().to_path_buf()),
-            Tab::Web { .. } => None,
+            Tab::Web { .. } | Tab::Terminal(_) => None,
         }
     }
 
     fn focus(&self, window: &mut Window, cx: &mut App) {
-        if let Tab::Editor(e) = self {
-            let h = e.read(cx).focus_handle(cx);
-            window.focus(&h, cx);
-        }
+        let h = match self {
+            Tab::Editor(e) => e.read(cx).focus_handle(cx),
+            Tab::Terminal(t) => t.read(cx).focus_handle(cx),
+            _ => return,
+        };
+        window.focus(&h, cx);
     }
 }
 
@@ -326,6 +332,22 @@ impl Shell {
         self.tabs.push(Tab::Canvas(view));
         let ix = self.tabs.len() - 1;
         self.activate(ix, window, cx);
+    }
+
+    fn new_terminal(&mut self, _: &NewTerminal, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        let view = cx.new(|cx| TerminalView::new(root, cx));
+        cx.observe(&view, |_, _, cx| cx.notify()).detach();
+        self.tabs.push(Tab::Terminal(view));
+        let ix = self.tabs.len() - 1;
+        self.activate(ix, window, cx);
+    }
+
+    fn show_terminal(&mut self, _: &ShowTerminal, window: &mut Window, cx: &mut Context<Self>) {
+        match self.tabs.iter().rposition(|t| matches!(t, Tab::Terminal(_))) {
+            Some(ix) => self.activate(ix, window, cx),
+            None => self.new_terminal(&NewTerminal, window, cx),
+        }
     }
 
     fn set_notice(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -707,7 +729,11 @@ impl Shell {
             .pt(px(8.))
             .gap(px(2.))
             .children(SidebarView::ALL.into_iter().map(|v| {
-                let on = self.sidebar_visible && self.sidebar == v;
+                let on = if v == SidebarView::Terminal {
+                    matches!(self.tabs.get(self.active), Some(Tab::Terminal(_)))
+                } else {
+                    self.sidebar_visible && self.sidebar == v
+                };
                 let (bg, fg) = if on { (t.fg, t.bg) } else { (t.surface, t.faint) };
                 div()
                     .id(v.short())
@@ -724,7 +750,13 @@ impl Shell {
                     .font_family(FONT_MONO)
                     .text_size(px(10.))
                     .line_height(px(11.))
-                    .on_click(cx.listener(move |this, _, _, cx| this.show(v, cx)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if v == SidebarView::Terminal {
+                            this.show_terminal(&ShowTerminal, window, cx);
+                        } else {
+                            this.show(v, cx);
+                        }
+                    }))
                     .child(v.number())
                     .child(v.short())
             }))
@@ -742,7 +774,7 @@ impl Shell {
                 .child(match v {
                     SidebarView::Git => "Git lands in phase 6.",
                     SidebarView::Search => "Project search lands in phase 6.",
-                    SidebarView::Terminal => "The terminal lands in phase 5.",
+                    SidebarView::Terminal => "Terminals open as tabs (ctrl-`).",
                     SidebarView::Files | SidebarView::Chats => unreachable!(),
                 })
                 .into_any_element(),
@@ -1048,9 +1080,8 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &ShowFiles, _, cx| this.show(SidebarView::Files, cx)))
             .on_action(cx.listener(|this, _: &ShowGit, _, cx| this.show(SidebarView::Git, cx)))
             .on_action(cx.listener(|this, _: &ShowSearch, _, cx| this.show(SidebarView::Search, cx)))
-            .on_action(
-                cx.listener(|this, _: &ShowTerminal, _, cx| this.show(SidebarView::Terminal, cx)),
-            )
+            .on_action(cx.listener(Self::show_terminal))
+            .on_action(cx.listener(Self::new_terminal))
             .on_action(cx.listener(Self::focus_chat))
             .on_action(cx.listener(Self::new_chat))
             .on_action(cx.listener(Self::quick_open))

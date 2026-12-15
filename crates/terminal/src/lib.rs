@@ -1,0 +1,506 @@
+//! Terminal sessions on alacritty_terminal: a PTY running the user's shell,
+//! its I/O event loop, and plain-data grid snapshots for the UI to draw.
+
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    io,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+pub use alacritty_terminal::term::TermMode;
+use alacritty_terminal::{
+    event::{Event, EventListener, WindowSize},
+    event_loop::{EventLoop, EventLoopSender, Msg},
+    grid::{Dimensions, Scroll},
+    index::{Column, Line, Point, Side},
+    selection::{Selection, SelectionType},
+    sync::FairMutex,
+    term::{Config, Term, cell::Flags},
+    tty,
+    vte::ansi::{Color, CursorShape, NamedColor, Rgb},
+};
+
+#[derive(Debug, Clone)]
+pub enum TermEvent {
+    /// New output; redraw.
+    Wakeup,
+    Title(String),
+    Bell,
+    /// The shell exited.
+    Exit,
+    /// The program asked to put text on the clipboard (OSC 52).
+    Copy(String),
+}
+
+#[derive(Clone)]
+struct Listener {
+    tx: async_channel::Sender<TermEvent>,
+    /// Set once the event loop exists, for replies the terminal writes back.
+    pty: Arc<Mutex<Option<EventLoopSender>>>,
+}
+
+impl EventListener for Listener {
+    fn send_event(&self, event: Event) {
+        let ev = match event {
+            Event::Wakeup | Event::MouseCursorDirty | Event::CursorBlinkingChange => TermEvent::Wakeup,
+            Event::Title(t) => TermEvent::Title(t),
+            Event::ResetTitle => TermEvent::Title(String::new()),
+            Event::Bell => TermEvent::Bell,
+            Event::Exit | Event::ChildExit(_) => TermEvent::Exit,
+            Event::ClipboardStore(_, text) => TermEvent::Copy(text),
+            Event::PtyWrite(text) => {
+                if let Some(s) = self.pty.lock().unwrap().as_ref() {
+                    let _ = s.send(Msg::Input(Cow::Owned(text.into_bytes())));
+                }
+                return;
+            }
+            // Clipboard reads, colour and size queries aren't supported yet.
+            _ => return,
+        };
+        let _ = self.tx.try_send(ev);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Size {
+    cols: usize,
+    rows: usize,
+}
+
+impl Dimensions for Size {
+    fn total_lines(&self) -> usize {
+        self.rows
+    }
+    fn screen_lines(&self) -> usize {
+        self.rows
+    }
+    fn columns(&self) -> usize {
+        self.cols
+    }
+}
+
+/// Colours the UI wants: 16 ANSI colours plus defaults.
+#[derive(Clone, Copy, Debug)]
+pub struct Palette {
+    pub ansi: [u32; 16],
+    pub fg: u32,
+    pub bg: u32,
+    pub cursor: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Run {
+    pub text: String,
+    /// Columns this run covers (wide chars count 2).
+    pub cols: usize,
+    pub fg: u32,
+    /// `None` = default background.
+    pub bg: Option<u32>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub rows: Vec<Vec<Run>>,
+    pub cols: usize,
+    /// (row, col) in the visible grid, when visible.
+    pub cursor: Option<(usize, usize)>,
+    pub cursor_block: bool,
+    /// Selected (row, col range) spans in visible coordinates.
+    pub selection: Vec<(usize, std::ops::Range<usize>)>,
+    pub display_offset: usize,
+    pub mode: TermMode,
+}
+
+pub struct Terminal {
+    term: Arc<FairMutex<Term<Listener>>>,
+    sender: EventLoopSender,
+    size: Size,
+    pub events: async_channel::Receiver<TermEvent>,
+}
+
+fn rgb(c: Rgb) -> u32 {
+    (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b)
+}
+
+/// xterm 256-colour table entry.
+fn indexed(i: u8, p: &Palette) -> u32 {
+    match i {
+        0..=15 => p.ansi[i as usize],
+        16..=231 => {
+            let i = i - 16;
+            let level = |v: u8| if v == 0 { 0 } else { 55 + v as u32 * 40 };
+            (level(i / 36) << 16) | (level((i / 6) % 6) << 8) | level(i % 6)
+        }
+        232..=255 => {
+            let v = 8 + (i as u32 - 232) * 10;
+            (v << 16) | (v << 8) | v
+        }
+    }
+}
+
+fn resolve(c: Color, p: &Palette, colors: &alacritty_terminal::term::color::Colors, bold: bool) -> Option<u32> {
+    match c {
+        Color::Spec(rgb_) => Some(rgb(rgb_)),
+        Color::Indexed(i) => {
+            let i = if bold && i < 8 { i + 8 } else { i };
+            Some(colors[i as usize].map(rgb).unwrap_or_else(|| indexed(i, p)))
+        }
+        Color::Named(n) => {
+            if let Some(set) = colors[n] {
+                return Some(rgb(set));
+            }
+            let ix = n as usize;
+            match n {
+                NamedColor::Foreground | NamedColor::BrightForeground => Some(p.fg),
+                NamedColor::Background => None,
+                NamedColor::Cursor => Some(p.cursor),
+                NamedColor::DimForeground => Some(p.fg),
+                _ if ix < 16 => {
+                    let ix = if bold && ix < 8 { ix + 8 } else { ix };
+                    Some(p.ansi[ix])
+                }
+                _ if (NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize).contains(&ix) => {
+                    Some(p.ansi[ix - NamedColor::DimBlack as usize])
+                }
+                _ => Some(p.fg),
+            }
+        }
+    }
+}
+
+/// The user's login shell.
+pub fn default_shell() -> Option<String> {
+    #[cfg(unix)]
+    {
+        std::env::var("SHELL").ok().filter(|s| !s.is_empty())
+    }
+    #[cfg(windows)]
+    {
+        Some("powershell.exe".to_string())
+    }
+}
+
+impl Terminal {
+    pub fn spawn(cwd: PathBuf, shell: Option<String>, cols: usize, rows: usize) -> io::Result<Self> {
+        let size = Size { cols: cols.max(2), rows: rows.max(2) };
+        let (tx, rx) = async_channel::bounded(256);
+        let pty_slot = Arc::new(Mutex::new(None));
+        let listener = Listener { tx, pty: pty_slot.clone() };
+        let mut env = HashMap::new();
+        env.insert("TERM".to_string(), "xterm-256color".to_string());
+        env.insert("COLORTERM".to_string(), "truecolor".to_string());
+        env.insert("TERM_PROGRAM".to_string(), "sai-rs".to_string());
+        let options = tty::Options {
+            shell: shell.or_else(default_shell).map(|s| tty::Shell::new(s, Vec::new())),
+            working_directory: Some(cwd),
+            drain_on_exit: true,
+            env,
+            #[cfg(windows)]
+            escape_args: true,
+        };
+        let window = WindowSize {
+            num_lines: size.rows as u16,
+            num_cols: size.cols as u16,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let pty = tty::new(&options, window, 0)?;
+        let term = Arc::new(FairMutex::new(Term::new(Config::default(), &size, listener.clone())));
+        let event_loop = EventLoop::new(term.clone(), listener, pty, true, false)?;
+        let sender = event_loop.channel();
+        *pty_slot.lock().unwrap() = Some(sender.clone());
+        event_loop.spawn();
+        Ok(Self { term, sender, size, events: rx })
+    }
+
+    pub fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
+        let _ = self.sender.send(Msg::Input(bytes.into()));
+    }
+
+    /// Paste text, honouring bracketed-paste mode.
+    pub fn paste(&self, text: &str) {
+        let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+        let text = text.replace("\r\n", "\r").replace('\n', "\r");
+        if bracketed {
+            self.write(format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', "")).into_bytes());
+        } else {
+            self.write(text.into_bytes());
+        }
+        self.scroll_to_bottom();
+    }
+
+    pub fn mode(&self) -> TermMode {
+        *self.term.lock().mode()
+    }
+
+    pub fn size(&self) -> (usize, usize) {
+        (self.size.cols, self.size.rows)
+    }
+
+    pub fn resize(&mut self, cols: usize, rows: usize, cell_w: f32, cell_h: f32) {
+        let cols = cols.max(2);
+        let rows = rows.max(2);
+        if cols == self.size.cols && rows == self.size.rows {
+            return;
+        }
+        self.size = Size { cols, rows };
+        self.term.lock().resize(self.size);
+        let _ = self.sender.send(Msg::Resize(WindowSize {
+            num_lines: rows as u16,
+            num_cols: cols as u16,
+            cell_width: cell_w.max(1.) as u16,
+            cell_height: cell_h.max(1.) as u16,
+        }));
+    }
+
+    /// Scroll the viewport into history (positive = up).
+    pub fn scroll(&self, lines: i32) {
+        self.term.lock().scroll_display(Scroll::Delta(lines));
+    }
+
+    pub fn scroll_to_bottom(&self) {
+        self.term.lock().scroll_display(Scroll::Bottom);
+    }
+
+    fn point(&self, row: usize, col: usize) -> Point {
+        let term = self.term.lock();
+        let offset = term.grid().display_offset() as i32;
+        Point::new(Line(row as i32 - offset), Column(col.min(self.size.cols - 1)))
+    }
+
+    pub fn start_selection(&self, row: usize, col: usize, kind: u8) {
+        let p = self.point(row, col);
+        let ty = match kind {
+            2 => SelectionType::Semantic,
+            3 => SelectionType::Lines,
+            _ => SelectionType::Simple,
+        };
+        self.term.lock().selection = Some(Selection::new(ty, p, Side::Left));
+    }
+
+    pub fn update_selection(&self, row: usize, col: usize) {
+        let p = self.point(row, col);
+        let mut term = self.term.lock();
+        if let Some(sel) = term.selection.as_mut() {
+            sel.update(p, Side::Right);
+        }
+    }
+
+    pub fn clear_selection(&self) {
+        self.term.lock().selection = None;
+    }
+
+    pub fn selection_text(&self) -> Option<String> {
+        self.term.lock().selection_to_string().filter(|s| !s.is_empty())
+    }
+
+    pub fn snapshot(&self, p: &Palette) -> Snapshot {
+        let term = self.term.lock();
+        let content = term.renderable_content();
+        let cols = self.size.cols;
+        let rows_n = self.size.rows;
+        let offset = content.display_offset;
+        let mut rows: Vec<Vec<Run>> = vec![Vec::new(); rows_n];
+        let colors = content.colors;
+        for item in content.display_iter {
+            let row = (item.point.line.0 + offset as i32) as usize;
+            if row >= rows_n {
+                continue;
+            }
+            let cell = item.cell;
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            let bold = cell.flags.contains(Flags::BOLD);
+            let mut fg = resolve(cell.fg, p, colors, bold).unwrap_or(p.fg);
+            let mut bg = resolve(cell.bg, p, colors, false);
+            if cell.flags.contains(Flags::INVERSE) {
+                let f = fg;
+                fg = bg.unwrap_or(p.bg);
+                bg = Some(f);
+            }
+            if cell.flags.contains(Flags::DIM) {
+                fg = dim(fg);
+            }
+            let width = if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
+            let ch = if cell.flags.contains(Flags::HIDDEN) || cell.c == '\0' { ' ' } else { cell.c };
+            let italic = cell.flags.contains(Flags::ITALIC);
+            let underline = cell.flags.intersects(Flags::ALL_UNDERLINES);
+            let line = &mut rows[row];
+            match line.last_mut() {
+                Some(r) if r.fg == fg && r.bg == bg && r.bold == bold && r.italic == italic && r.underline == underline => {
+                    r.text.push(ch);
+                    if let Some(z) = cell.zerowidth() {
+                        r.text.extend(z);
+                    }
+                    r.cols += width;
+                }
+                _ => {
+                    let mut text = String::from(ch);
+                    if let Some(z) = cell.zerowidth() {
+                        text.extend(z);
+                    }
+                    line.push(Run { text, cols: width, fg, bg, bold, italic, underline });
+                }
+            }
+        }
+        let cursor_point = content.cursor.point;
+        let crow = cursor_point.line.0 + offset as i32;
+        let cursor = (content.cursor.shape != CursorShape::Hidden && crow >= 0 && (crow as usize) < rows_n)
+            .then_some((crow as usize, cursor_point.column.0));
+        let selection = content
+            .selection
+            .map(|sel| {
+                let mut spans = Vec::new();
+                let start_row = sel.start.line.0 + offset as i32;
+                let end_row = sel.end.line.0 + offset as i32;
+                for r in start_row.max(0)..=end_row.min(rows_n as i32 - 1) {
+                    let a = if r == start_row || sel.is_block { sel.start.column.0 } else { 0 };
+                    let b = if r == end_row || sel.is_block { sel.end.column.0 + 1 } else { cols };
+                    spans.push((r as usize, a..b.min(cols)));
+                }
+                spans
+            })
+            .unwrap_or_default();
+        Snapshot {
+            rows,
+            cols,
+            cursor,
+            cursor_block: matches!(content.cursor.shape, CursorShape::Block),
+            selection,
+            display_offset: offset,
+            mode: content.mode,
+        }
+    }
+}
+
+fn dim(c: u32) -> u32 {
+    let f = |v: u32| v * 2 / 3;
+    (f(c >> 16 & 0xff) << 16) | (f(c >> 8 & 0xff) << 8) | f(c & 0xff)
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        let _ = self.sender.send(Msg::Shutdown);
+    }
+}
+
+/// Bytes a key press sends to the PTY. `key` uses GPUI's key names.
+pub fn key_bytes(key: &str, ctrl: bool, alt: bool, shift: bool, app_cursor: bool, text: Option<&str>) -> Option<Vec<u8>> {
+    let csi = |s: &str| format!("\x1b[{s}").into_bytes();
+    let ss3 = |s: &str| format!("\x1bO{s}").into_bytes();
+    let modifier = 1 + u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(ctrl);
+    let arrow = |c: &str| {
+        if modifier > 1 {
+            csi(&format!("1;{modifier}{c}"))
+        } else if app_cursor {
+            ss3(c)
+        } else {
+            csi(c)
+        }
+    };
+    let tilde = |n: u8| if modifier > 1 { csi(&format!("{n};{modifier}~")) } else { csi(&format!("{n}~")) };
+    let mut out = match key {
+        "enter" => b"\r".to_vec(),
+        "tab" if shift => csi("Z"),
+        "tab" => b"\t".to_vec(),
+        "backspace" if ctrl => b"\x08".to_vec(),
+        "backspace" => b"\x7f".to_vec(),
+        "escape" => b"\x1b".to_vec(),
+        "up" => arrow("A"),
+        "down" => arrow("B"),
+        "right" => arrow("C"),
+        "left" => arrow("D"),
+        "home" => arrow("H"),
+        "end" => arrow("F"),
+        "insert" => tilde(2),
+        "delete" => tilde(3),
+        "pageup" => tilde(5),
+        "pagedown" => tilde(6),
+        "f1" => ss3("P"),
+        "f2" => ss3("Q"),
+        "f3" => ss3("R"),
+        "f4" => ss3("S"),
+        "f5" => tilde(15),
+        "f6" => tilde(17),
+        "f7" => tilde(18),
+        "f8" => tilde(19),
+        "f9" => tilde(20),
+        "f10" => tilde(21),
+        "f11" => tilde(23),
+        "f12" => tilde(24),
+        "space" if ctrl => vec![0],
+        _ if ctrl && key.chars().count() == 1 => {
+            let c = key.chars().next()?.to_ascii_lowercase();
+            match c {
+                'a'..='z' => vec![(c as u8) & 0x1f],
+                '[' | '3' => vec![0x1b],
+                '\\' | '4' => vec![0x1c],
+                ']' | '5' => vec![0x1d],
+                '^' | '6' => vec![0x1e],
+                '_' | '-' | '7' => vec![0x1f],
+                '@' | '2' => vec![0],
+                '/' => vec![0x1f],
+                _ => return None,
+            }
+        }
+        _ => text.filter(|t| !t.is_empty())?.as_bytes().to_vec(),
+    };
+    if alt && !ctrl && !matches!(key, "up" | "down" | "left" | "right" | "home" | "end") && !key.starts_with('f') {
+        out.insert(0, 0x1b);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn keys_map_to_escape_sequences() {
+        assert_eq!(key_bytes("enter", false, false, false, false, None).unwrap(), b"\r");
+        assert_eq!(key_bytes("c", true, false, false, false, Some("c")).unwrap(), vec![3]);
+        assert_eq!(key_bytes("up", false, false, false, false, None).unwrap(), b"\x1b[A");
+        assert_eq!(key_bytes("up", false, false, false, true, None).unwrap(), b"\x1bOA");
+        assert_eq!(key_bytes("left", true, false, false, false, None).unwrap(), b"\x1b[1;5D");
+        assert_eq!(key_bytes("b", false, true, false, false, Some("b")).unwrap(), b"\x1bb");
+        assert_eq!(key_bytes("a", false, false, false, false, Some("A")).unwrap(), b"A");
+    }
+
+    #[test]
+    fn color_cube() {
+        let p = Palette { ansi: [0; 16], fg: 1, bg: 2, cursor: 3 };
+        assert_eq!(indexed(16, &p), 0);
+        assert_eq!(indexed(231, &p), 0xffffff);
+        assert_eq!(indexed(232, &p), 0x080808);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runs_a_shell_command() {
+        let t = Terminal::spawn(std::env::temp_dir(), Some("/bin/sh".into()), 80, 24).unwrap();
+        t.write(b"echo sai-term-$((40+2))\r".to_vec());
+        let p = Palette { ansi: [0; 16], fg: 0xffffff, bg: 0, cursor: 0xffffff };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = t.snapshot(&p);
+            let text: String = snap
+                .rows
+                .iter()
+                .map(|r| r.iter().map(|x| x.text.as_str()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if text.contains("sai-term-42") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no output:\n{text}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}

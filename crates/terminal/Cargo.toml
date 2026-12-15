@@ -1,0 +1,10 @@
+[package]
+name = "sai-terminal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+alacritty_terminal = "0.25"
+async-channel = "2"
