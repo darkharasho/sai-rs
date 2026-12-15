@@ -24,7 +24,8 @@ pub enum SearchEvent {
 impl EventEmitter<SearchEvent> for SearchPanel {}
 
 pub struct SearchPanel {
-    root: PathBuf,
+    /// Workspace folders searched, the project root first.
+    roots: Vec<PathBuf>,
     query: Entity<TextInput>,
     replace: Entity<TextInput>,
     regex: bool,
@@ -53,7 +54,7 @@ impl SearchPanel {
             InputEvent::Submit => this.schedule(cx, 0),
         })];
         Self {
-            root,
+            roots: vec![root],
             query,
             replace,
             regex: false,
@@ -66,6 +67,14 @@ impl SearchPanel {
             cancel: Arc::default(),
             _search: None,
             _subs: subs,
+        }
+    }
+
+    /// The workspace's folders changed; search them all from now on.
+    pub fn set_roots(&mut self, roots: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if roots != self.roots {
+            self.roots = roots;
+            self.schedule(cx, 0);
         }
     }
 
@@ -84,7 +93,7 @@ impl SearchPanel {
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = cancel.clone();
         let q = self.q(cx);
-        let root = self.root.clone();
+        let roots = self.roots.clone();
         self.results.clear();
         self.total = 0;
         self.error = None;
@@ -103,7 +112,16 @@ impl SearchPanel {
             let c2 = cancel.clone();
             let worker = cx
                 .background_executor()
-                .spawn(async move { sai_search::search(&root, &q, c2, move |f| { let _ = tx.send_blocking(f); }) });
+                .spawn(async move {
+                    let mut total = 0;
+                    for root in &roots {
+                        let tx = tx.clone();
+                        total += sai_search::search(root, &q, c2.clone(), move |f| {
+                            let _ = tx.send_blocking(f);
+                        })?;
+                    }
+                    Ok::<usize, String>(total)
+                });
             while let Ok(f) = rx.recv().await {
                 let mut batch = vec![f];
                 while let Ok(more) = rx.try_recv() {
@@ -187,8 +205,14 @@ impl Focusable for SearchPanel {
     }
 }
 
-fn rel(root: &Path, p: &Path) -> String {
-    p.strip_prefix(root).unwrap_or(p).to_string_lossy().into_owned()
+/// `p` relative to its workspace folder; prefixed with the folder's name
+/// when there are several.
+fn rel(roots: &[PathBuf], p: &Path) -> String {
+    let Some(root) = roots.iter().filter(|r| p.starts_with(r)).max_by_key(|r| r.components().count()) else {
+        return p.to_string_lossy().into_owned();
+    };
+    let r = p.strip_prefix(root).unwrap_or(p).to_string_lossy().into_owned();
+    if roots.len() > 1 { format!("{}/{r}", crate::file_tree::folder_name(root)) } else { r }
 }
 
 impl Render for SearchPanel {
@@ -208,7 +232,7 @@ impl Render for SearchPanel {
         let rows = self.flat_rows();
         let count = rows.len();
         let results = self.results.clone();
-        let root = self.root.clone();
+        let roots = self.roots.clone();
         let entity = cx.entity().downgrade();
         div()
             .size_full()
@@ -273,7 +297,7 @@ impl Render for SearchPanel {
                                     .gap(px(6.))
                                     .whitespace_nowrap()
                                     .overflow_hidden()
-                                    .child(div().text_color(t.fg).child(rel(&root, path)))
+                                    .child(div().text_color(t.fg).child(rel(&roots, path)))
                                     .child(div().text_color(t.faint).child(m.len().to_string()))
                                     .into_any_element()
                             }

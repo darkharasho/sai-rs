@@ -51,6 +51,10 @@ impl AgySession {
             ApprovalMode::AutoEdits => a.extend(["--mode".into(), "accept-edits".into()]),
             ApprovalMode::Bypass => a.push("--dangerously-skip-permissions".into()),
         }
+        for d in &opts.extra_dirs {
+            a.push("--add-dir".into());
+            a.push(d.into());
+        }
         a.extend(opts.extra_args.iter().map(Into::into));
         a.push("--print".into());
         a.push(prompt.into());
@@ -225,6 +229,7 @@ mod tests {
             model: None,
             approvals: ApprovalMode::Ask,
             extra_args: vec![],
+            extra_dirs: vec![],
         };
         let a = AgySession::args(&opts, Some("c1"), "hello --flag");
         let n = a.len();

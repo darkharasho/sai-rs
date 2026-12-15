@@ -82,6 +82,8 @@ enum PickerKind {
     Commands,
     Files(Vec<PathBuf>),
     Projects(Vec<PathBuf>),
+    /// Added workspace folders, to remove one.
+    Folders(Vec<PathBuf>),
     Branches(PathBuf, Vec<String>),
 }
 
@@ -263,6 +265,7 @@ impl Shell {
             sidebar_width: Some(self.sidebar_width),
             chat_share: Some(self.chat_share),
             right_visible: Some(self.right_visible),
+            folders: self.tree.folders.clone(),
         }
     }
 
@@ -283,6 +286,10 @@ impl Shell {
             self.sidebar_width = s.sidebar_width.unwrap_or(self.sidebar_width).clamp(120., 800.);
             self.chat_share = s.chat_share.unwrap_or(self.chat_share).clamp(0.2, 0.8);
             let right_visible = s.right_visible.unwrap_or(self.right_visible);
+            let folders: Vec<PathBuf> = s.folders.iter().filter(|f| f.is_dir()).cloned().collect();
+            if !folders.is_empty() {
+                self.set_folders(folders, cx);
+            }
             for f in s.files.iter().filter(|f| f.is_file()) {
                 self.open_file(f, window, cx);
             }
@@ -369,9 +376,13 @@ impl Shell {
                     }
                 }
                 (Some(PickerKind::Files(files)), Some(ix)) => {
-                    if let Some(rel) = files.get(ix) {
-                        let path = this.root.join(rel);
+                    if let Some(path) = files.get(ix).cloned() {
                         this.open_file(&path, window, cx);
+                    }
+                }
+                (Some(PickerKind::Folders(dirs)), Some(ix)) => {
+                    if let Some(dir) = dirs.get(ix).cloned() {
+                        this.remove_folder(&dir, cx);
                     }
                 }
                 _ => {}
@@ -389,17 +400,81 @@ impl Shell {
     }
 
     fn quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
-        let files = file_tree::project_files(&self.root);
-        let items = files
+        let (files, labels): (Vec<PathBuf>, Vec<String>) =
+            file_tree::workspace_files(&self.tree.all_folders()).into_iter().unzip();
+        let items = labels
+            .into_iter()
+            .map(|label| Command { action: Box::new(QuickOpen), title: label.into(), id: "".into(), keys: None })
+            .collect();
+        self.open_picker(items, "Open file…", PickerKind::Files(files), window, cx);
+    }
+
+    // ---- workspace folders -----------------------------------------------
+
+    /// Set the workspace's extra folders and tell everything that spans them.
+    fn set_folders(&mut self, folders: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.tree.folders = folders.clone();
+        let all = self.tree.all_folders();
+        self.search.update(cx, |s, cx| s.set_roots(all, cx));
+        self.chat.update(cx, |c, _| c.set_extra_dirs(folders));
+        cx.notify();
+    }
+
+    fn add_folder(&mut self, _: &AddFolderToWorkspace, _: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some("Add".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                let mut folders = this.tree.folders.clone();
+                let mut skipped = Vec::new();
+                for p in paths {
+                    let p = std::fs::canonicalize(&p).unwrap_or(p);
+                    // Nested folders would show and search the same files twice.
+                    let overlaps = std::iter::once(&this.root)
+                        .chain(folders.iter())
+                        .any(|f| p.starts_with(f) || f.starts_with(&p));
+                    if overlaps {
+                        skipped.push(file_tree::folder_name(&p));
+                    } else {
+                        folders.push(p);
+                    }
+                }
+                if !skipped.is_empty() {
+                    this.set_notice(format!("Already in the workspace: {}", skipped.join(", ")), cx);
+                }
+                this.set_folders(folders, cx);
+                this.show(SidebarView::Files, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn remove_folder_picker(&mut self, _: &RemoveFolderFromWorkspace, window: &mut Window, cx: &mut Context<Self>) {
+        let dirs = self.tree.folders.clone();
+        if dirs.is_empty() {
+            self.set_notice("Only the project folder is open; add folders with \"Add folder to workspace\"", cx);
+            return;
+        }
+        let items = dirs
             .iter()
-            .map(|f| Command {
-                action: Box::new(QuickOpen),
-                title: f.to_string_lossy().into_owned().into(),
-                id: "".into(),
+            .map(|d| Command {
+                action: Box::new(RemoveFolderFromWorkspace),
+                title: file_tree::folder_name(d).into(),
+                id: crate::workspace::display_path(d).into(),
                 keys: None,
             })
             .collect();
-        self.open_picker(items, "Open file…", PickerKind::Files(files), window, cx);
+        self.open_picker(items, "Remove folder from workspace…", PickerKind::Folders(dirs), window, cx);
+    }
+
+    fn remove_folder(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        let folders: Vec<PathBuf> = self.tree.folders.iter().filter(|f| f.as_path() != dir).cloned().collect();
+        self.set_folders(folders, cx);
     }
 
     fn open_recent(&mut self, _: &OpenRecent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1006,7 +1081,19 @@ impl Shell {
                             .child(project)
                             .child(div().text_color(t.faint).text_size(px(9.)).child("▾")),
                     )
+                    .when(!self.tree.folders.is_empty(), |d| {
+                        d.child(div().text_color(t.faint).child(format!("+{}", self.tree.folders.len())))
+                    })
                     .child(div().text_color(t.faint).child("/"))
+                    // A file from another workspace folder names that folder.
+                    .children(
+                        self.tabs
+                            .get(self.active)
+                            .and_then(|tab| tab.path(cx))
+                            .and_then(|p| self.tree.folder_of(&p))
+                            .filter(|f| *f != self.root)
+                            .map(|f| div().flex().gap(px(8.)).child(file_tree::folder_name(&f)).child(div().text_color(t.faint).child("/"))),
+                    )
                     .children(self.tabs.get(self.active).map(|tab| tab.title(cx))),
             )
             .child(div().flex_1())
@@ -1147,6 +1234,8 @@ impl Shell {
         let active_path = self.tabs.get(self.active).and_then(|tab| tab.path(cx));
         let t = *t;
         let count = rows.len();
+        let root = self.root.clone();
+        let shell = cx.entity().downgrade();
         uniform_list("file-tree", count, move |range: std::ops::Range<usize>, _, _| {
             range
                 .map(|ix| {
@@ -1154,8 +1243,26 @@ impl Shell {
                     let on = active_path.as_deref() == Some(r.path.as_path());
                     let path = r.path.clone();
                     let is_dir = r.is_dir;
+                    // Added folders can be removed from their row.
+                    let remove = (r.folder && r.path != root).then(|| {
+                        let (shell, dir) = (shell.clone(), r.path.clone());
+                        div()
+                            .id(("tree-remove", ix))
+                            .px(px(4.))
+                            .text_color(t.faint)
+                            .invisible()
+                            .group_hover("tree-row", |d| d.visible())
+                            .hover(|d| d.text_color(t.fg))
+                            .cursor_pointer()
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                let _ = shell.update(cx, |this, cx| this.remove_folder(&dir, cx));
+                            })
+                            .child("×")
+                    });
                     div()
                         .id(("tree", ix))
+                        .group("tree-row")
                         .w_full()
                         .pl(px(10. + r.depth as f32 * 12.))
                         .pr(px(8.))
@@ -1180,9 +1287,11 @@ impl Shell {
                         )
                         .child(
                             div()
-                                .text_color(if r.is_dir || on { t.fg } else { t.muted })
-                                .child(r.name.clone()),
+                                .when(r.folder, |d| d.flex_1().overflow_hidden())
+                                .text_color(if r.folder { t.accent } else if r.is_dir || on { t.fg } else { t.muted })
+                                .child(if r.folder { r.name.to_uppercase() } else { r.name.clone() }),
                         )
+                        .children(remove)
                 })
                 .collect()
         })
@@ -1530,6 +1639,8 @@ impl Render for Shell {
             .on_action(cx.listener(Self::new_chat))
             .on_action(cx.listener(Self::quick_open))
             .on_action(cx.listener(Self::open_recent))
+            .on_action(cx.listener(Self::add_folder))
+            .on_action(cx.listener(Self::remove_folder_picker))
             .on_action(cx.listener(Self::switch_branch_picker))
             .on_action(cx.listener(Self::open_path))
             .on_action(cx.listener(Self::close_tab))

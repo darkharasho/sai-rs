@@ -32,6 +32,10 @@ actions!(
         OpenFolder,
         /// Switch project: open windows, recent projects, or a folder.
         OpenRecent,
+        /// Add another folder to this window's workspace.
+        AddFolderToWorkspace,
+        /// Remove an added folder from this window's workspace.
+        RemoveFolderFromWorkspace,
         /// Switch to another local git branch.
         SwitchBranch,
         NewWindow,

@@ -59,10 +59,13 @@ impl State {
 
     fn turn_params(&self, text: &str) -> Value {
         let cwd = self.opts.cwd.to_string_lossy().to_string();
+        let roots: Vec<String> = std::iter::once(cwd.clone())
+            .chain(self.opts.extra_dirs.iter().map(|d| d.to_string_lossy().into_owned()))
+            .collect();
         let (approval, sandbox) = match self.opts.approvals {
             ApprovalMode::Ask | ApprovalMode::AutoEdits => (
                 "on-request",
-                json!({ "type": "workspaceWrite", "writableRoots": [cwd], "networkAccess": true }),
+                json!({ "type": "workspaceWrite", "writableRoots": roots, "networkAccess": true }),
             ),
             ApprovalMode::Bypass => ("never", json!({ "type": "dangerFullAccess" })),
         };
@@ -178,6 +181,7 @@ impl Default for State {
                 model: None,
                 approvals: ApprovalMode::Ask,
                 extra_args: vec![],
+                extra_dirs: vec![],
             },
             next_id: 0,
             pending: HashMap::new(),

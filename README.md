@@ -47,6 +47,10 @@ In a terminal: `ctrl-shift-f` (`cmd-f`) searches the scrollback, `ctrl`/`cmd`-cl
 
 Rebind or add keys with `[[keymap]]` entries in settings.toml; the palette shows each action's id.
 
+## Workspaces
+
+A window can hold several folders: **Add folder to workspace** in the palette adds one, and the × on its row in Files (or **Remove folder from workspace**) takes it out. The file tree, `ctrl-p` and project search cover every folder, and the agent may read and write them all (`--add-dir` for Claude and Antigravity, a writable root for Codex). The project's session remembers the folders.
+
 ## Signing in
 
 The first launch asks you to sign in to GitHub (for settings sync) and then to at least one AI provider. Claude, Codex and Antigravity each sign in with their own CLI's login, which sai-rs runs for you: the page opens in your browser and the CLI keeps the token, so sai-rs never sees it. If Claude shows a code instead of returning to the app, copy it and click **Paste code**. The dot next to the provider in the chat footer shows whether it's signed in.

@@ -51,6 +51,8 @@ pub struct ChatView {
     log_path: Option<PathBuf>,
     chat_id: String,
     cwd: PathBuf,
+    /// The workspace's other folders, passed to the agent as extra dirs.
+    extra_dirs: Vec<PathBuf>,
     composer: Entity<TextInput>,
     list: ListState,
     expanded: HashSet<usize>,
@@ -183,6 +185,7 @@ impl ChatView {
             log_path: None,
             chat_id: uuid::Uuid::new_v4().to_string(),
             cwd,
+            extra_dirs: Vec::new(),
             composer,
             list,
             expanded: HashSet::new(),
@@ -255,6 +258,18 @@ impl ChatView {
         self.transcript.busy
     }
 
+    /// The workspace's folders changed. An idle session restarts on the
+    /// next message (resuming the same conversation) to pick them up.
+    pub fn set_extra_dirs(&mut self, dirs: Vec<PathBuf>) {
+        if dirs == self.extra_dirs {
+            return;
+        }
+        self.extra_dirs = dirs;
+        if !self.busy() && self.session.is_some() {
+            self.stop_session();
+        }
+    }
+
     fn stop_session(&mut self) {
         self.queued.clear();
         self.session = None;
@@ -293,6 +308,7 @@ impl ChatView {
             model: (!model.is_empty()).then(|| model.clone()),
             approvals: approval_mode(&settings.approvals),
             extra_args,
+            extra_dirs: self.extra_dirs.clone(),
         };
         let (tx, rx) = async_channel::unbounded::<ChatEvent>();
         match providers::start(self.provider, opts, tx) {

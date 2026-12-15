@@ -63,6 +63,10 @@ pub fn args(opts: &StartOptions) -> Vec<OsString> {
         a.push("--resume".into());
         a.push(id.into());
     }
+    for d in &opts.extra_dirs {
+        a.push("--add-dir".into());
+        a.push(d.into());
+    }
     a.extend(opts.extra_args.iter().map(Into::into));
     a
 }
@@ -349,9 +353,11 @@ mod tests {
             model: None,
             approvals: ApprovalMode::Bypass,
             extra_args: vec![],
+            extra_dirs: vec!["/other".into()],
         };
         let a: Vec<String> = args(&opts).into_iter().map(|s| s.into_string().unwrap()).collect();
         assert!(a.windows(2).any(|w| w == ["--permission-mode", "bypassPermissions"]));
         assert!(a.windows(2).any(|w| w == ["--resume", "abc"]));
+        assert!(a.windows(2).any(|w| w == ["--add-dir", "/other"]));
     }
 }

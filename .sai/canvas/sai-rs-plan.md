@@ -96,7 +96,9 @@ Drawn from artcraft, delta.dev and zed.dev:
   - [x] GitHub device-flow sign-in (sai's OAuth app), token in a 0600 file, title-bar account button
   - [x] Settings sync to private `sai-rs-config`: pull on new machines, push on edits, conflict keeps local
   - [ ] Not exercised live yet: sign-in and the first sync create/touch your GitHub repo, so that's yours to click
-  - [ ] Meta workspaces (several folders in one window), plugin management
+  - [x] Meta workspaces: add/remove folders per window; tree, quick open, search and the agent span them all; kept in the session
+  - [ ] Git panel still follows the project folder only (not the added ones)
+  - [ ] Plugin management
 - [ ] **8. Release:** `release.yml` on `v*` tags; publishes only after every platform builds and passes its signing check
   - [x] Windows zip, exe signed via Azure Artifact Signing (verify prints status only); icon + version info embedded
   - [x] macOS universal `.app` (x86_64 + arm64), Developer ID signed, notarized, stapled; `.dmg` + `.zip`
@@ -107,7 +109,7 @@ Drawn from artcraft, delta.dev and zed.dev:
   - [x] Tag v0.1.0: published with all six assets
   - [x] Live update test (Linux tarball): download, sha256 check, swap, restart into the new binary
   - [x] Updater fix: an inherited `$APPIMAGE` no longer points it at another app's AppImage (fixed in v0.1.1)
-  - [ ] Tag v0.1.1
+  - [x] Tag v0.1.1: published; real v0.1.0 → v0.1.1 upgrade verified (footer chip → install → restart)
   - [ ] Flatpak (not started; the AppImage covers Linux for now)
   - [ ] Final logo (icons are generated from the placeholder `S/`)
 - [x] **Sign-in gate:** first launch requires GitHub, then at least one AI provider; each provider signs in through its own CLI's OAuth (no terminal), with status dots and a sign-in bar in chat

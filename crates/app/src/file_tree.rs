@@ -22,11 +22,17 @@ pub struct Row {
     pub depth: usize,
     pub is_dir: bool,
     pub expanded: bool,
+    /// A workspace folder's own row (only shown with several folders).
+    pub folder: bool,
 }
 
 pub struct FileTree {
     pub root: PathBuf,
+    /// The workspace's other folders, after `root`.
+    pub folders: Vec<PathBuf>,
     expanded: HashSet<PathBuf>,
+    /// Folder rows the user closed (folders start open).
+    collapsed: HashSet<PathBuf>,
     cache: HashMap<PathBuf, (Instant, Vec<(PathBuf, bool)>)>,
 }
 
@@ -60,7 +66,21 @@ fn list_dir(dir: &Path) -> Vec<(PathBuf, bool)> {
 
 impl FileTree {
     pub fn new(root: PathBuf) -> Self {
-        Self { root, expanded: HashSet::new(), cache: HashMap::new() }
+        Self { root, folders: Vec::new(), expanded: HashSet::new(), collapsed: HashSet::new(), cache: HashMap::new() }
+    }
+
+    /// Every folder in the workspace, `root` first.
+    pub fn all_folders(&self) -> Vec<PathBuf> {
+        std::iter::once(self.root.clone()).chain(self.folders.iter().cloned()).collect()
+    }
+
+    fn multi(&self) -> bool {
+        !self.folders.is_empty()
+    }
+
+    /// The workspace folder containing `path` (the deepest, if nested).
+    pub fn folder_of(&self, path: &Path) -> Option<PathBuf> {
+        self.all_folders().into_iter().filter(|f| path.starts_with(f)).max_by_key(|f| f.components().count())
     }
 
     fn children(&mut self, dir: &Path) -> Vec<(PathBuf, bool)> {
@@ -73,6 +93,12 @@ impl FileTree {
     }
 
     pub fn toggle(&mut self, dir: &Path) {
+        if self.multi() && self.all_folders().iter().any(|f| f == dir) {
+            if !self.collapsed.remove(dir) {
+                self.collapsed.insert(dir.to_path_buf());
+            }
+            return;
+        }
         if !self.expanded.remove(dir) {
             self.expanded.insert(dir.to_path_buf());
             self.cache.remove(dir);
@@ -81,12 +107,14 @@ impl FileTree {
 
     /// Expand every ancestor of `path` so it's visible.
     pub fn reveal(&mut self, path: &Path) {
+        let Some(top) = self.folder_of(path) else { return };
+        self.collapsed.remove(&top);
         let mut p = path.parent();
         while let Some(dir) = p {
-            if !dir.starts_with(&self.root) {
+            if !dir.starts_with(&top) {
                 break;
             }
-            if dir != self.root {
+            if dir != top {
                 self.expanded.insert(dir.to_path_buf());
             }
             p = dir.parent();
@@ -96,8 +124,18 @@ impl FileTree {
     /// Visible rows, depth-first.
     pub fn rows(&mut self) -> Vec<Row> {
         let mut out = Vec::new();
-        let root = self.root.clone();
-        self.push_rows(&root, 0, &mut out);
+        if !self.multi() {
+            let root = self.root.clone();
+            self.push_rows(&root, 0, &mut out);
+            return out;
+        }
+        for f in self.all_folders() {
+            let expanded = !self.collapsed.contains(&f);
+            out.push(Row { name: folder_name(&f), path: f.clone(), depth: 0, is_dir: true, expanded, folder: true });
+            if expanded {
+                self.push_rows(&f, 1, &mut out);
+            }
+        }
         out
     }
 
@@ -110,12 +148,35 @@ impl FileTree {
                 depth,
                 is_dir,
                 expanded,
+                folder: false,
             });
             if expanded {
                 self.push_rows(&path, depth + 1, out);
             }
         }
     }
+}
+
+pub fn folder_name(dir: &Path) -> String {
+    dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.to_string_lossy().into_owned())
+}
+
+/// Files in every workspace folder for quick open: (full path, label).
+/// With several folders, labels start with the folder's name.
+pub fn workspace_files(folders: &[PathBuf]) -> Vec<(PathBuf, String)> {
+    let multi = folders.len() > 1;
+    let mut out = Vec::new();
+    for f in folders {
+        let name = folder_name(f);
+        for rel in project_files(f) {
+            if out.len() >= MAX_PROJECT_FILES {
+                return out;
+            }
+            let label = if multi { format!("{name}/{}", rel.to_string_lossy()) } else { rel.to_string_lossy().into_owned() };
+            out.push((f.join(rel), label));
+        }
+    }
+    out
 }
 
 /// All files under `root` (gitignore-aware), relative paths, for quick open.
@@ -155,5 +216,28 @@ mod tests {
         assert!(files.contains(&PathBuf::from("src/a.rs")));
         assert!(!files.iter().any(|f| f.starts_with("target")));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn several_folders_show_as_roots() {
+        let base = std::env::temp_dir().join(format!("sai-tree-multi-{}", std::process::id()));
+        let (a, b) = (base.join("alpha"), base.join("beta"));
+        std::fs::create_dir_all(a.join("src")).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("src/x.rs"), "").unwrap();
+        std::fs::write(b.join("y.txt"), "").unwrap();
+        let mut t = FileTree::new(a.clone());
+        t.folders.push(b.clone());
+        let rows = t.rows();
+        let names: Vec<(&str, usize, bool)> = rows.iter().map(|r| (r.name.as_str(), r.depth, r.folder)).collect();
+        assert_eq!(names, vec![("alpha", 0, true), ("src", 1, false), ("beta", 0, true), ("y.txt", 1, false)]);
+        t.toggle(&a);
+        assert_eq!(t.rows().len(), 3);
+        t.reveal(&a.join("src/x.rs"));
+        assert!(t.rows().iter().any(|r| r.name == "x.rs" && r.depth == 2));
+        let files = workspace_files(&t.all_folders());
+        assert!(files.contains(&(a.join("src/x.rs"), "alpha/src/x.rs".into())));
+        assert!(files.contains(&(b.join("y.txt"), "beta/y.txt".into())));
+        std::fs::remove_dir_all(base).unwrap();
     }
 }

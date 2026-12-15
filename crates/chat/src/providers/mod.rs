@@ -84,6 +84,8 @@ pub struct StartOptions {
     pub model: Option<String>,
     pub approvals: ApprovalMode,
     pub extra_args: Vec<String>,
+    /// More folders the agent may read and write besides `cwd`.
+    pub extra_dirs: Vec<PathBuf>,
 }
 
 /// A running chat with one provider.

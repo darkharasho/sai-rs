@@ -22,6 +22,8 @@ pub struct Session {
     pub sidebar_width: Option<f32>,
     pub chat_share: Option<f32>,
     pub right_visible: Option<bool>,
+    /// The workspace's other folders, after the project root.
+    pub folders: Vec<PathBuf>,
 }
 
 fn path_for(root: &Path) -> PathBuf {
