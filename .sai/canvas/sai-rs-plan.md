@@ -1,0 +1,78 @@
+# sai-rs implementation plan (v4)
+
+## Decisions
+- **What it is:** a new app inspired by sai, built alongside it as a spinoff. It doesn't replace sai and doesn't read sai's config or history.
+- **Order:** chat first, with Claude, Codex and Antigravity from day one.
+- **Web content:** render_html, mermaid, canvas widgets, 3D models and browser tabs open in an **OS webview pane** (`wry`: WKWebView / WebView2 / WebKitGTK). The system browser is the fallback. The rest of the UI is native.
+- **Config:** new and separate. TOML in `~/.config/sai-rs/`, with its own app id so it can be installed next to sai.
+- **GitHub sign-in:** in scope (device-flow OAuth → settings sync).
+- **GUI:** GPUI from the standalone repo `github.com/zed-industries/gpui`.
+- **Linux webview:** the WebKitGTK dependency is accepted.
+- **Mobile/remote relay:** out of scope for v1.
+- **Theme:** as in the mock. Accent is **sai amber `#c8943e`**. Fonts: Lilex (mono) + IBM Plex Sans (prose), bundled.
+- **LSP:** later, not v1.
+- **Settings sync:** a new private `sai-rs-config` repo.
+
+## Recommended stack
+- **GUI:** GPUI (`zed-industries/gpui`, standalone; macOS / Windows / Linux)
+- **Editor:** `ropey` + `tree-sitter`
+- **Terminal:** `alacritty_terminal` + `portable-pty`
+- **Git:** `gix`, plus the `git` CLI for push/pull/auth
+- **Search:** ripgrep's `grep-searcher` + `ignore` crates
+- **Providers:** run the CLIs as child processes, the same way sai does:
+  - Claude: `claude --input-format stream-json --output-format stream-json`
+  - Codex: `codex app-server` (JSON-RPC)
+  - Antigravity: `--print --output-format stream-json`
+  - ACP as the generic fallback adapter
+- **Persistence:** atomic writes, crash-recovery swap files, append-only chat log on disk
+
+## Design language
+Drawn from artcraft, delta.dev and zed.dev:
+- **Surfaces:** cool near-black neutrals with low chroma (delta's ramp is oklch 14–23% L, hue ~240). Panels are separated by **1px hairlines, not shadows**, with corner radius 0–2px.
+- **Grid motifs:** small `+` crosshair marks where panel borders meet (zed/delta). A ruler-tick strip on the scrollbar shows diagnostics and search hits (artcraft's right-edge ruler).
+- **Three type voices:**
+  - Monospace for code and the UI's structure (Lilex or Geist Mono)
+  - 11px **UPPERCASE tracked labels** (~0.15em) for panel headers, tabs and status (artcraft nav)
+  - A proportional font for chat prose (iA Writer Quattro / IBM Plex Sans)
+  - A serif (IBM Plex Serif) only on empty states and headings
+- **Active state = inversion:** a light block with dark text (artcraft's `HOME` pill, delta's red `HOME`). No glows or gradients.
+- **Keycaps on actions:** small boxed shortcut letters inside buttons (`Download [D]` on both delta and zed). They make the app keyboard-first.
+- **Numbered sections** (`01/ CHAT`, `02/ FILES`) in the sidebar and settings.
+- **One accent colour.** Everything else is neutral.
+- **Fonts:** all of the above are OFL, so they can be bundled (~1–2 MB).
+
+## Phases
+- [ ] **0. Spikes:**
+  - [x] A GPUI window rendering the theme (GPUI 0.3 from crates.io; needs Rust ≥ 1.100)
+  - [x] A `wry` webview in a GPUI pane on Linux/X11: renders, follows resizes. Native Wayland can't embed (see below)
+  - [ ] Real mouse and keyboard input inside the webview (manual check)
+  - [x] 100 MB / 2.9M-line file: opens in ~90 ms; scrolls at 120 fps (p99 8.4 ms) on X11
+  - [ ] Same scroll check on native Wayland with the window focused (the automated run was throttled at 24 fps)
+  - [ ] CI builds for mac/win/linux (workflow written, not pushed yet)
+- [ ] **1. Shell + theme:** layout, hairline grid, command palette, keybindings, TOML settings
+- [ ] **2. Chat:**
+  - Provider trait + Claude/Codex/Antigravity adapters
+  - Streamed markdown and tool-call cards
+  - Approvals, queue, usage/context meters
+  - Session history and crash-safe log
+- [ ] **3. Editor:** buffer, undo, tree-sitter, tabs, diff view (unified + side-by-side), file explorer
+- [ ] **4. Webview panes:** render_html / mermaid / canvas / browser tabs, plus the MCP tool bridge that feeds them
+- [ ] **5. Terminal**
+- [ ] **6. Git + search:** stage/commit/push, AI commit messages, project search and replace
+- [ ] **7. Workspaces:** multiple projects, meta workspaces, MCP/plugins, GitHub sign-in + settings sync
+- [ ] **8. Release:**
+  - Azure-signed Windows build
+  - Notarized macOS build
+  - Linux AppImage/Flatpak
+  - Auto-update
+
+## Spike findings
+- **Linux build:** happens in the `fedora44-build` distrobox (WebKitGTK and xkbcommon-x11 headers). The binary runs on the host.
+- **Webview, X11:** GPUI's X11 backend gives an XCB handle, and wry only takes Xlib, so a small adapter translates it. WebKit's DMA-BUF renderer shows a blank page under XWayland, so it's switched off automatically.
+- **Webview, Wayland (decided):** WebKitGTK can't be parented to GPUI's Wayland surface. Native Wayland is the default and web panes there show an OPEN IN BROWSER button (HTML content goes through a temp file). `SAI_RS_X11=1` runs on XWayland so panes embed; it becomes a real setting once config exists. Offscreen WPE rendered as a GPUI texture is parked for later.
+- **macOS:** GPUI 0.3 has a `NativeView` API that composites a WKWebView *inside* the GPUI scene, so overlays can cover it. Better than a plain child view.
+- **Size and memory:** release binary 24.9 MiB. GTK now starts only when a webview embeds. Idle on native Wayland: RSS 202 MiB, but the app's own (anonymous) memory is 43 MiB; most of the rest is shared NVIDIA/Mesa driver libraries. XWayland with a live webview: RSS 260 MiB.
+
+## Remaining open questions
+- [x] **Wayland web panes:** native + browser fallback by default, XWayland opt-in, WPE later.
+- [ ] **Delta link:** `delta.dev/deltad` returns a 404. Did you mean `/deltadb`?

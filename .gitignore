@@ -1,9 +1,3 @@
-node_modules
-.env
-.env.*
-.DS_Store
-dist
-build
-*.log
-.superpowers
-.sai/
+/target
+*.swp
+/.sai/canvas/*.tmp

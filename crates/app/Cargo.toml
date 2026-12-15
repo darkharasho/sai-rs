@@ -1,0 +1,17 @@
+[package]
+name = "sai-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "sai-rs"
+path = "src/main.rs"
+
+[dependencies]
+gpui.workspace = true
+gpui_platform.workspace = true
+sai-theme.workspace = true
+sai-webview.workspace = true
+sai-buffer.workspace = true

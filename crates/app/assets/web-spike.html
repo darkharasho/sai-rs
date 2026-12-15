@@ -1,0 +1,27 @@
+<!doctype html><html><head><meta charset="utf-8">
+<style>
+ body{margin:0;background:#070a0c;color:#dcdee0;font:13px/1.5 ui-monospace,monospace;padding:18px}
+ h1{font:500 10.5px ui-monospace,monospace;letter-spacing:.14em;color:#898d8f;margin:0 0 12px}
+ h1 b{color:#c8943e}
+ .box{border:1px solid #212527;padding:12px;margin-bottom:12px}
+ button{all:unset;cursor:pointer;border:1px solid #303336;padding:3px 10px;font:500 10.5px ui-monospace,monospace;letter-spacing:.12em}
+ button:hover{background:#181b1e}
+ #ua{color:#5b5e61;font-size:11px;word-break:break-all}
+</style></head><body>
+<h1><b>06/</b> WEB PANE SPIKE</h1>
+<div class="box">JS: <span id="n">0</span> &nbsp;<button onclick="n.textContent=+n.textContent+1">INCREMENT</button></div>
+<div class="box"><pre class="mermaid">
+flowchart LR
+  A[GPUI window] --> B[wry child webview]
+  B --> C{Platform}
+  C --> D[WebView2]
+  C --> E[WKWebView]
+  C --> F[WebKitGTK on X11]
+</pre></div>
+<div class="box" id="ua"></div>
+<script>ua.textContent=navigator.userAgent</script>
+<script type="module">
+ import m from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+ m.initialize({startOnLoad:true,theme:'dark',themeVariables:{background:'#070a0c',primaryColor:'#101316',primaryBorderColor:'#c8943e',lineColor:'#898d8f',fontFamily:'monospace'}});
+</script>
+</body></html>
