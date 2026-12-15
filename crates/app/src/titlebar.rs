@@ -1,0 +1,176 @@
+//! Custom title bar and client-side window frame.
+//!
+//! - macOS: transparent native title bar; the traffic lights stay, we draw
+//!   everything else and leave room for them on the left.
+//! - Windows: GPUI hit-tests `WindowControlArea`s, so the OS handles drag,
+//!   snap layouts and the caption buttons' behaviour.
+//! - Linux: client-side decorations. We draw the buttons, start moves and
+//!   resizes ourselves. If the compositor insists on server decorations
+//!   (`Decorations::Server`) we skip our buttons.
+
+use gpui::{
+    AnyElement, CursorStyle, Decorations, MouseButton, Pixels, ResizeEdge, Stateful, Div, Window,
+    WindowControlArea, div, prelude::*, px,
+};
+use sai_theme::{FONT_MONO, Theme};
+
+pub const HEIGHT: f32 = 32.;
+/// Width of the invisible resize band along each edge (Linux CSD).
+const EDGE: f32 = 5.;
+
+fn is_macos() -> bool {
+    cfg!(target_os = "macos")
+}
+
+/// Space the traffic lights occupy on macOS.
+pub fn leading_inset() -> Pixels {
+    if is_macos() { px(72.) } else { px(0.) }
+}
+
+/// The amber logo block: `S/` set in ink on accent, the app's inverted
+/// "active" voice.
+pub fn logo(t: &Theme, size: f32) -> Div {
+    div()
+        .flex_none()
+        .size(px(size))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(t.accent)
+        .font_family(FONT_MONO)
+        .font_weight(gpui::FontWeight::BOLD)
+        .text_size(px(size * 0.5))
+        .line_height(px(size))
+        .text_color(t.accent_ink)
+        .child("S/")
+}
+
+/// Makes `bar` a drag handle (double-click maximises, right-click opens the
+/// window menu on Linux).
+pub fn draggable(bar: Stateful<Div>) -> Stateful<Div> {
+    bar.window_control_area(WindowControlArea::Drag)
+        .on_mouse_down(MouseButton::Left, |ev, window, _| {
+            if cfg!(target_os = "linux") {
+                if ev.click_count >= 2 {
+                    window.zoom_window();
+                } else {
+                    window.start_window_move();
+                }
+            } else if ev.click_count >= 2 {
+                window.titlebar_double_click();
+            }
+        })
+        .on_mouse_down(MouseButton::Right, |ev, window, _| {
+            if cfg!(target_os = "linux") {
+                window.show_window_menu(ev.position);
+            }
+        })
+}
+
+/// Minimise / maximise / close, drawn on Windows and on Linux with
+/// client-side decorations. Nothing on macOS.
+pub fn window_buttons(t: &Theme, window: &Window) -> Option<AnyElement> {
+    if is_macos() || (cfg!(target_os = "linux") && window.window_decorations() == Decorations::Server) {
+        return None;
+    }
+    let controls = window.window_controls();
+    let maximized = window.is_maximized();
+    let button = |id: &'static str, glyph: &'static str, area: WindowControlArea, danger: bool| {
+        div()
+            .id(id)
+            .w(px(40.))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .font_family(FONT_MONO)
+            .text_size(px(12.))
+            .text_color(t.muted)
+            .window_control_area(area)
+            .hover(move |d| {
+                if danger { d.bg(t.red).text_color(t.fg) } else { d.bg(t.highlight).text_color(t.fg) }
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(glyph)
+    };
+    Some(
+        div()
+            .flex()
+            .h_full()
+            .border_l_1()
+            .border_color(t.line)
+            .when(controls.minimize, |d| {
+                d.child(
+                    button("win-min", "—", WindowControlArea::Min, false)
+                        .on_click(|_, window, _| window.minimize_window()),
+                )
+            })
+            .when(controls.maximize, |d| {
+                d.child(
+                    button("win-max", if maximized { "❐" } else { "□" }, WindowControlArea::Max, false)
+                        .on_click(|_, window, _| window.zoom_window()),
+                )
+            })
+            .child(
+                button("win-close", "✕", WindowControlArea::Close, true)
+                    .on_click(|_, window, _| window.remove_window()),
+            )
+            .into_any_element(),
+    )
+}
+
+/// Invisible resize bands along the window edges for Linux client-side
+/// decorations. Render last so they sit above the content.
+pub fn resize_edges(window: &Window) -> Option<AnyElement> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let Decorations::Client { tiling } = window.window_decorations() else {
+        return None;
+    };
+    if window.is_maximized() || window.is_fullscreen() {
+        return None;
+    }
+    let band = |id: &'static str, edge: ResizeEdge, cursor: CursorStyle| {
+        div()
+            .id(id)
+            .absolute()
+            .cursor(cursor)
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                window.start_window_resize(edge);
+            })
+    };
+    let e = px(EDGE);
+    let c = px(EDGE * 3.);
+    Some(
+        div()
+            .absolute()
+            .inset_0()
+            .when(!tiling.top, |d| {
+                d.child(band("rz-t", ResizeEdge::Top, CursorStyle::ResizeUpDown).top_0().left(c).right(c).h(e))
+            })
+            .when(!tiling.bottom, |d| {
+                d.child(band("rz-b", ResizeEdge::Bottom, CursorStyle::ResizeUpDown).bottom_0().left(c).right(c).h(e))
+            })
+            .when(!tiling.left, |d| {
+                d.child(band("rz-l", ResizeEdge::Left, CursorStyle::ResizeLeftRight).left_0().top(c).bottom(c).w(e))
+            })
+            .when(!tiling.right, |d| {
+                d.child(band("rz-r", ResizeEdge::Right, CursorStyle::ResizeLeftRight).right_0().top(c).bottom(c).w(e))
+            })
+            .when(!(tiling.top || tiling.left), |d| {
+                d.child(band("rz-tl", ResizeEdge::TopLeft, CursorStyle::ResizeUpLeftDownRight).top_0().left_0().size(c))
+            })
+            .when(!(tiling.top || tiling.right), |d| {
+                d.child(band("rz-tr", ResizeEdge::TopRight, CursorStyle::ResizeUpRightDownLeft).top_0().right_0().size(c))
+            })
+            .when(!(tiling.bottom || tiling.left), |d| {
+                d.child(band("rz-bl", ResizeEdge::BottomLeft, CursorStyle::ResizeUpRightDownLeft).bottom_0().left_0().size(c))
+            })
+            .when(!(tiling.bottom || tiling.right), |d| {
+                d.child(band("rz-br", ResizeEdge::BottomRight, CursorStyle::ResizeUpLeftDownRight).bottom_0().right_0().size(c))
+            })
+            .into_any_element(),
+    )
+}

@@ -15,3 +15,5 @@ gpui_platform.workspace = true
 sai-theme.workspace = true
 sai-webview.workspace = true
 sai-buffer.workspace = true
+sai-settings.workspace = true
+sai-ui.workspace = true

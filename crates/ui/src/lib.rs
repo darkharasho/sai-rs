@@ -1,4 +1,10 @@
-//! Small building blocks shared by the shell: labels, keycaps, panel headers.
+//! Building blocks shared across sai-rs views: labels, keycaps, panel
+//! headers, the text field and fuzzy matching.
+
+pub mod fuzzy;
+pub mod text_input;
+
+pub use text_input::{InputEvent, TextInput};
 
 use gpui::{Div, FontWeight, IntoElement, ParentElement, Rgba, SharedString, Styled, div, px};
 use sai_theme::{FONT_MONO, Theme};
@@ -54,4 +60,14 @@ pub fn panel_header(
         )
         .child(div().flex_1())
         .children(right)
+}
+
+/// Small `+` mark drawn where hairlines meet (the zed/delta grid motif).
+/// Position it absolutely; it is 9x9 px and centred on its origin.
+pub fn crosshair(t: &Theme) -> Div {
+    div()
+        .absolute()
+        .size(px(9.))
+        .child(div().absolute().left(px(4.)).top_0().w(px(1.)).h(px(9.)).bg(t.line_strong))
+        .child(div().absolute().top(px(4.)).left_0().h(px(1.)).w(px(9.)).bg(t.line_strong))
 }

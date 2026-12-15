@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- sai-rs mark: "S/" in ink on the amber accent block. Placeholder until a final mark. -->
+  <rect width="64" height="64" fill="#c8943e"/>
+  <text x="32" y="43" text-anchor="middle" font-family="Lilex, monospace" font-weight="700" font-size="30" fill="#1a1408">S/</text>
+</svg>

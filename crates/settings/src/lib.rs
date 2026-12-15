@@ -1,0 +1,321 @@
+//! User settings: `~/.config/sai-rs/settings.toml` (or the platform's config dir).
+//!
+//! Every field has a default, so a missing or partial file is fine. Unknown
+//! keys are ignored so older builds can read newer files. Parse errors are
+//! reported, and the previous (or default) settings stay in effect.
+
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
+use serde::{Deserialize, Serialize};
+
+pub const APP_DIR: &str = "sai-rs";
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub ui: Ui,
+    pub editor: Editor,
+    pub layout: Layout,
+    pub webview: Webview,
+    pub chat: Chat,
+    /// Extra key bindings, applied after the defaults so they win.
+    pub keymap: Vec<KeymapEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Ui {
+    /// Size of chat prose, in px.
+    pub font_size: f32,
+    /// Size of monospace UI text (labels, sidebar, status), in px.
+    pub mono_size: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Editor {
+    pub font_size: f32,
+    pub line_height: f32,
+    pub tab_size: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Layout {
+    pub sidebar_visible: bool,
+    pub sidebar_width: f32,
+    /// Share of the space right of the sidebar given to chat (0.2–0.8).
+    pub chat_share: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebviewBackend {
+    /// Native Wayland where available; web panes open in the browser there.
+    Auto,
+    /// Run under X11/XWayland on Linux so web panes embed.
+    X11,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Webview {
+    pub backend: WebviewBackend,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Chat {
+    /// `claude`, `codex` or `antigravity`.
+    pub provider: String,
+    /// Extra args passed to the provider CLI.
+    pub claude_args: Vec<String>,
+    pub codex_args: Vec<String>,
+    pub antigravity_args: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct KeymapEntry {
+    /// e.g. `ctrl-shift-p`, `secondary-k secondary-s` (secondary = cmd on macOS, ctrl elsewhere).
+    pub keys: String,
+    /// Action name as shown in the command palette's id column, e.g. `workspace::ToggleSidebar`.
+    /// An empty string unbinds the keys.
+    pub action: String,
+    /// Optional key context, e.g. `Editor`.
+    #[serde(default)]
+    pub context: Option<String>,
+}
+
+impl Default for Ui {
+    fn default() -> Self {
+        Self { font_size: 13.5, mono_size: 12. }
+    }
+}
+
+impl Default for Editor {
+    fn default() -> Self {
+        Self { font_size: 12.5, line_height: 20., tab_size: 4 }
+    }
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self { sidebar_visible: true, sidebar_width: 220., chat_share: 0.5 }
+    }
+}
+
+impl Default for Webview {
+    fn default() -> Self {
+        Self { backend: WebviewBackend::Auto }
+    }
+}
+
+impl Default for Chat {
+    fn default() -> Self {
+        Self {
+            provider: "claude".into(),
+            claude_args: Vec::new(),
+            codex_args: Vec::new(),
+            antigravity_args: Vec::new(),
+        }
+    }
+}
+
+impl Settings {
+    /// Parse settings, then clamp values into sane ranges.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut s: Settings = toml::from_str(text).map_err(|e| e.to_string())?;
+        s.sanitize();
+        Ok(s)
+    }
+
+    fn sanitize(&mut self) {
+        self.ui.font_size = self.ui.font_size.clamp(8., 32.);
+        self.ui.mono_size = self.ui.mono_size.clamp(8., 32.);
+        self.editor.font_size = self.editor.font_size.clamp(8., 48.);
+        self.editor.line_height = self.editor.line_height.clamp(self.editor.font_size, 96.);
+        self.editor.tab_size = self.editor.tab_size.clamp(1, 16);
+        self.layout.sidebar_width = self.layout.sidebar_width.clamp(120., 800.);
+        self.layout.chat_share = self.layout.chat_share.clamp(0.2, 0.8);
+    }
+}
+
+/// `<config dir>/sai-rs`, e.g. `~/.config/sai-rs` on Linux.
+pub fn config_dir() -> PathBuf {
+    dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join(APP_DIR)
+}
+
+/// `<data dir>/sai-rs`, for chat logs and other state that isn't settings.
+pub fn data_dir() -> PathBuf {
+    dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join(APP_DIR)
+}
+
+pub fn settings_path() -> PathBuf {
+    config_dir().join("settings.toml")
+}
+
+/// Commented starter file written the first time settings are opened.
+pub const TEMPLATE: &str = r#"# sai-rs settings. Every key is optional; delete what you don't change.
+# Saved changes apply right away.
+
+[ui]
+font_size = 13.5      # chat prose, px
+mono_size = 12        # labels, sidebar, status bar, px
+
+[editor]
+font_size = 12.5
+line_height = 20
+tab_size = 4
+
+[layout]
+sidebar_visible = true
+sidebar_width = 220
+chat_share = 0.5      # share of the main area given to chat (0.2-0.8)
+
+[webview]
+# "auto": native Wayland, web panes open in the browser there.
+# "x11":  run under XWayland on Linux so web panes embed. Needs a restart.
+backend = "auto"
+
+[chat]
+provider = "claude"   # claude | codex | antigravity
+
+# Extra key bindings. "secondary" means cmd on macOS and ctrl elsewhere.
+# The command palette shows every action's id.
+# [[keymap]]
+# keys = "secondary-shift-e"
+# action = "workspace::ToggleSidebar"
+"#;
+
+/// Loaded settings plus what's needed to notice the file changing.
+pub struct SettingsFile {
+    pub path: PathBuf,
+    pub settings: Settings,
+    pub error: Option<String>,
+    modified: Option<SystemTime>,
+}
+
+impl SettingsFile {
+    pub fn load_default() -> Self {
+        Self::load(settings_path())
+    }
+
+    pub fn load(path: PathBuf) -> Self {
+        let mut this = Self { path, settings: Settings::default(), error: None, modified: None };
+        this.reload();
+        this
+    }
+
+    fn mtime(path: &Path) -> Option<SystemTime> {
+        fs::metadata(path).and_then(|m| m.modified()).ok()
+    }
+
+    /// Re-read the file. On a parse error the previous settings are kept.
+    pub fn reload(&mut self) {
+        self.modified = Self::mtime(&self.path);
+        match fs::read_to_string(&self.path) {
+            Ok(text) => match Settings::parse(&text) {
+                Ok(s) => {
+                    self.settings = s;
+                    self.error = None;
+                }
+                Err(e) => self.error = Some(e),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.settings = Settings::default();
+                self.error = None;
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    /// Whether the file's mtime differs from when it was last read.
+    pub fn changed_on_disk(&self) -> bool {
+        Self::mtime(&self.path) != self.modified
+    }
+
+    /// Create the file from [`TEMPLATE`] if it doesn't exist yet.
+    pub fn ensure_exists(&self) -> io::Result<()> {
+        if self.path.exists() {
+            return Ok(());
+        }
+        if let Some(dir) = self.path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        write_atomic(&self.path, TEMPLATE.as_bytes())
+    }
+}
+
+/// Write via a temp file in the same directory and rename, so a crash never
+/// leaves a half-written file.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(
+        ".{}.tmp-{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+        std::process::id()
+    ));
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn template_parses_to_defaults() {
+        assert_eq!(Settings::parse(TEMPLATE).unwrap(), Settings::default());
+    }
+
+    #[test]
+    fn partial_file_keeps_other_defaults() {
+        let s = Settings::parse("[editor]\nfont_size = 15\n").unwrap();
+        assert_eq!(s.editor.font_size, 15.);
+        assert_eq!(s.editor.tab_size, 4);
+        assert_eq!(s.layout, Layout::default());
+    }
+
+    #[test]
+    fn values_are_clamped_and_unknown_keys_ignored() {
+        let s = Settings::parse("future_thing = 1\n[layout]\nchat_share = 3\nsidebar_width = 5\n")
+            .unwrap();
+        assert_eq!(s.layout.chat_share, 0.8);
+        assert_eq!(s.layout.sidebar_width, 120.);
+    }
+
+    #[test]
+    fn keymap_and_backend() {
+        let s = Settings::parse(
+            "[webview]\nbackend = \"x11\"\n[[keymap]]\nkeys = \"ctrl-e\"\naction = \"a::B\"\n",
+        )
+        .unwrap();
+        assert_eq!(s.webview.backend, WebviewBackend::X11);
+        assert_eq!(s.keymap[0].action, "a::B");
+        assert_eq!(s.keymap[0].context, None);
+    }
+
+    #[test]
+    fn bad_file_keeps_previous_settings() {
+        let dir = std::env::temp_dir().join(format!("sai-settings-test-{}", std::process::id()));
+        let path = dir.join("settings.toml");
+        write_atomic(&path, b"[editor]\nfont_size = 20\n").unwrap();
+        let mut f = SettingsFile::load(path.clone());
+        assert_eq!(f.settings.editor.font_size, 20.);
+        write_atomic(&path, b"[editor\n").unwrap();
+        f.reload();
+        assert!(f.error.is_some());
+        assert_eq!(f.settings.editor.font_size, 20.);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

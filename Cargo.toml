@@ -14,6 +14,8 @@ gpui_platform = { version = "0.3", features = ["font-kit", "wayland", "x11"] }
 sai-theme = { path = "crates/theme" }
 sai-webview = { path = "crates/webview" }
 sai-buffer = { path = "crates/buffer" }
+sai-settings = { path = "crates/settings" }
+sai-ui = { path = "crates/ui" }
 
 [profile.release]
 lto = "thin"

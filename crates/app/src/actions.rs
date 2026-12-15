@@ -1,0 +1,127 @@
+//! Workspace actions and the keymap (defaults + user overrides from settings).
+
+use std::rc::Rc;
+
+use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate, NoAction, actions};
+use sai_settings::KeymapEntry;
+
+actions!(
+    workspace,
+    [
+        /// Search and run any command.
+        CommandPalette,
+        ToggleSidebar,
+        FocusChat,
+        ShowChats,
+        ShowFiles,
+        ShowGit,
+        ShowSearch,
+        ShowTerminal,
+        /// Open settings.toml (created from a commented template the first time).
+        OpenSettings,
+        ReloadSettings,
+        /// Show the embedded web pane demo.
+        OpenWebDemo,
+        /// Open the config folder in the file manager.
+        RevealConfigDir,
+        Quit,
+    ]
+);
+
+actions!(palette, [SelectPrev, SelectNext, Dismiss]);
+
+/// Default bindings. `secondary` is cmd on macOS and ctrl elsewhere.
+fn defaults() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)> {
+    let w = Some("Workspace");
+    let mut v: Vec<(&'static str, Box<dyn Action>, Option<&'static str>)> = vec![
+        // Last binding wins for display, so the main one goes second.
+        ("f1", Box::new(CommandPalette), w),
+        ("secondary-shift-p", Box::new(CommandPalette), w),
+        ("secondary-b", Box::new(ToggleSidebar), w),
+        ("secondary-l", Box::new(FocusChat), w),
+        ("secondary-shift-c", Box::new(ShowChats), w),
+        ("secondary-shift-e", Box::new(ShowFiles), w),
+        ("secondary-shift-g", Box::new(ShowGit), w),
+        ("secondary-shift-f", Box::new(ShowSearch), w),
+        ("ctrl-`", Box::new(ShowTerminal), w),
+        ("secondary-,", Box::new(OpenSettings), w),
+        ("secondary-q", Box::new(Quit), None),
+        ("up", Box::new(SelectPrev), Some("CommandPalette")),
+        ("down", Box::new(SelectNext), Some("CommandPalette")),
+        ("ctrl-p", Box::new(SelectPrev), Some("CommandPalette")),
+        ("ctrl-n", Box::new(SelectNext), Some("CommandPalette")),
+        ("escape", Box::new(Dismiss), Some("CommandPalette")),
+    ];
+    for (keys, action) in sai_ui::text_input::key_bindings() {
+        v.push((keys, action, Some(sai_ui::text_input::CONTEXT)));
+    }
+    v
+}
+
+fn predicate(context: Option<&str>) -> Result<Option<Rc<KeyBindingContextPredicate>>, String> {
+    context
+        .map(|c| KeyBindingContextPredicate::parse(c).map(Rc::new).map_err(|e| e.to_string()))
+        .transpose()
+}
+
+/// Replace all key bindings with the defaults plus `user` entries.
+/// Returns one message per user entry that couldn't be applied.
+pub fn apply_keymap(user: &[KeymapEntry], cx: &mut App) -> Vec<String> {
+    let mut bindings = Vec::new();
+    for (keys, action, context) in defaults() {
+        match KeyBinding::load(keys, action, predicate(context).unwrap(), false, None, cx) {
+            Ok(b) => bindings.push(b),
+            Err(e) => panic!("bad default binding {keys}: {e:?}"),
+        }
+    }
+    let mut errors = Vec::new();
+    for entry in user {
+        let action: Box<dyn Action> = if entry.action.is_empty() {
+            Box::new(NoAction)
+        } else {
+            match cx.build_action(&entry.action, None) {
+                Ok(a) => a,
+                Err(e) => {
+                    errors.push(format!("keymap {}: {e}", entry.keys));
+                    continue;
+                }
+            }
+        };
+        let ctx = match predicate(entry.context.as_deref()) {
+            Ok(c) => c,
+            Err(e) => {
+                errors.push(format!("keymap {} context: {e}", entry.keys));
+                continue;
+            }
+        };
+        match KeyBinding::load(&entry.keys, action, ctx, false, None, cx) {
+            Ok(b) => bindings.push(b),
+            Err(e) => errors.push(format!("keymap {}: {e:?}", entry.keys)),
+        }
+    }
+    cx.clear_key_bindings();
+    cx.bind_keys(bindings);
+    errors
+}
+
+/// `workspace::ToggleSidebar` → `Toggle Sidebar`.
+pub fn humanize(name: &str) -> String {
+    let short = name.rsplit("::").next().unwrap_or(name);
+    let mut out = String::with_capacity(short.len() + 4);
+    for (i, c) in short.chars().enumerate() {
+        if i > 0 && c.is_uppercase() {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn humanize_names() {
+        assert_eq!(super::humanize("workspace::ToggleSidebar"), "Toggle Sidebar");
+        assert_eq!(super::humanize("Quit"), "Quit");
+    }
+}

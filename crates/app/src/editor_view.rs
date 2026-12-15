@@ -12,8 +12,6 @@ use gpui::{
 use sai_buffer::Buffer;
 use sai_theme::{FONT_MONO, Theme};
 
-const ROW_H: f32 = 20.;
-
 pub struct Bench {
     started: Instant,
     last: Instant,
@@ -79,15 +77,17 @@ impl Render for EditorView {
             self.bench_tick(window, cx);
         }
         let t = *cx.global::<Theme>();
-        let gutter_w = px(self.gutter_chars as f32 * 7.6 + 20.);
+        let ed = &crate::app_settings::AppSettings::get(cx).editor;
+        let (font_size, row_h) = (ed.font_size, ed.line_height);
+        let gutter_w = px(self.gutter_chars as f32 * font_size * 0.61 + 20.);
         let count = self.buffer.line_count();
         div()
             .size_full()
             .flex()
             .flex_col()
             .font_family(FONT_MONO)
-            .text_size(px(12.5))
-            .line_height(px(ROW_H))
+            .text_size(px(font_size))
+            .line_height(px(row_h))
             .child(
                 uniform_list(
                     "editor-lines",
@@ -98,7 +98,7 @@ impl Render for EditorView {
                                 let text: SharedString =
                                     this.buffer.display_line(ix).into_owned().into();
                                 div()
-                                    .h(px(ROW_H))
+                                    .h(px(row_h))
                                     .flex()
                                     .whitespace_nowrap()
                                     .child(

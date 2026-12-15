@@ -45,11 +45,12 @@ Drawn from artcraft, delta.dev and zed.dev:
 - [ ] **0. Spikes:**
   - [x] A GPUI window rendering the theme (GPUI 0.3 from crates.io; needs Rust ≥ 1.100)
   - [x] A `wry` webview in a GPUI pane on Linux/X11: renders, follows resizes. Native Wayland can't embed (see below)
-  - [ ] Real mouse and keyboard input inside the webview (manual check)
+  - [x] Real mouse and keyboard input inside the webview (checked by hand on XWayland)
   - [x] 100 MB / 2.9M-line file: opens in ~90 ms; scrolls at 120 fps (p99 8.4 ms) on X11
-  - [ ] Same scroll check on native Wayland with the window focused (the automated run was throttled at 24 fps)
-  - [ ] CI builds for mac/win/linux (workflow written, not pushed yet)
-- [ ] **1. Shell + theme:** layout, hairline grid, command palette, keybindings, TOML settings
+  - [x] Same scroll check on native Wayland, focused: p50 8.34 ms (120 fps), p95 8.71, but p99 24.9 / max 41.9 ms. Look into the occasional dropped frames when the real editor lands (phase 3)
+  - [x] CI builds: Linux and Windows green; macOS waiting on a free GitHub runner
+- [x] **1. Shell + theme:** layout, hairline grid, command palette, keybindings, TOML settings (live reload), resizable panes, custom title bar (CSD on Linux, caption areas on Windows, traffic lights on macOS), placeholder `S/` logo
+  - [ ] Final logo + app icon (placeholder in `assets/logo.svg`)
 - [ ] **2. Chat:**
   - Provider trait + Claude/Codex/Antigravity adapters
   - Streamed markdown and tool-call cards

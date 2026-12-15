@@ -1,0 +1,249 @@
+//! Command palette: fuzzy search over every action available where focus was.
+
+use gpui::{
+    Action, App, Context, Entity, EventEmitter, FocusHandle, Focusable, MouseButton,
+    ScrollStrategy, SharedString, Subscription, UniformListScrollHandle, Window, div, prelude::*,
+    px, uniform_list,
+};
+use sai_theme::{FONT_MONO, Theme};
+use sai_ui::{InputEvent, TextInput, fuzzy, keycap, label};
+
+use crate::actions::{Dismiss, SelectNext, SelectPrev, humanize};
+
+pub struct Command {
+    pub action: Box<dyn Action>,
+    pub title: SharedString,
+    pub id: SharedString,
+    pub keys: Option<SharedString>,
+}
+
+pub enum PaletteEvent {
+    Confirm(Box<dyn Action>),
+    Dismiss,
+}
+
+pub struct CommandPalette {
+    input: Entity<TextInput>,
+    commands: Vec<Command>,
+    /// (index into commands, matched char positions in title)
+    matches: Vec<(usize, Vec<usize>)>,
+    selected: usize,
+    scroll: UniformListScrollHandle,
+    _sub: Subscription,
+}
+
+impl EventEmitter<PaletteEvent> for CommandPalette {}
+
+/// Actions that only make sense inside a specific widget.
+fn hidden(name: &str) -> bool {
+    name.starts_with("input::") || name.starts_with("palette::") || name == "zed::NoAction"
+        || name.ends_with("::NoAction") || name.ends_with("::Unbind")
+        || name == "workspace::CommandPalette"
+}
+
+impl CommandPalette {
+    /// Collect commands while focus is still where the user was, so key hints
+    /// and availability match that context.
+    pub fn collect(window: &Window, cx: &App) -> Vec<Command> {
+        let os = cx.platform_info().os;
+        let mut out: Vec<Command> = window
+            .available_actions(cx)
+            .into_iter()
+            .filter(|a| !hidden(a.name()))
+            .map(|action| {
+                let keys = window.highest_precedence_binding_for_action(action.as_ref()).map(|b| {
+                    b.keystrokes()
+                        .iter()
+                        .map(|k| k.display(os).to_string())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .into()
+                });
+                Command {
+                    title: humanize(action.name()).into(),
+                    id: action.name().into(),
+                    keys,
+                    action,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| a.title.cmp(&b.title));
+        out
+    }
+
+    pub fn new(commands: Vec<Command>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input = cx.new(|cx| TextInput::new("Type a command…", cx));
+        let sub = cx.subscribe_in(&input, window, |this, _, ev, window, cx| match ev {
+            InputEvent::Changed => this.refilter(cx),
+            InputEvent::Submit => this.confirm(window, cx),
+        });
+        let mut this = Self { input, commands, matches: Vec::new(), selected: 0, scroll: UniformListScrollHandle::new(), _sub: sub };
+        this.refilter(cx);
+        this
+    }
+
+    fn refilter(&mut self, cx: &mut Context<Self>) {
+        let q = self.input.read(cx).text().to_string();
+        let mut scored: Vec<(i32, usize, Vec<usize>)> = self
+            .commands
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                let by_title = fuzzy::score(&q, &c.title);
+                let by_id = fuzzy::score(&q, &c.id).map(|(s, _)| (s - 2, Vec::new()));
+                match (by_title, by_id) {
+                    (Some(a), Some(b)) => Some(if a.0 >= b.0 { a } else { b }),
+                    (a, b) => a.or(b),
+                }
+                .map(|(s, pos)| (s, i, pos))
+            })
+            .collect();
+        if !q.is_empty() {
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        }
+        self.matches = scored.into_iter().map(|(_, i, p)| (i, p)).collect();
+        self.selected = 0;
+        cx.notify();
+    }
+
+    fn select_prev(&mut self, _: &SelectPrev, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.matches.is_empty() {
+            self.selected = (self.selected + self.matches.len() - 1) % self.matches.len();
+            self.scroll.scroll_to_item(self.selected, ScrollStrategy::Nearest);
+            cx.notify();
+        }
+    }
+
+    fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.matches.is_empty() {
+            self.selected = (self.selected + 1) % self.matches.len();
+            self.scroll.scroll_to_item(self.selected, ScrollStrategy::Nearest);
+            cx.notify();
+        }
+    }
+
+    fn dismiss(&mut self, _: &Dismiss, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(PaletteEvent::Dismiss);
+    }
+
+    fn confirm(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        match self.matches.get(self.selected) {
+            Some((i, _)) => cx.emit(PaletteEvent::Confirm(self.commands[*i].action.boxed_clone())),
+            None => cx.emit(PaletteEvent::Dismiss),
+        }
+    }
+}
+
+impl Focusable for CommandPalette {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.input.focus_handle(cx)
+    }
+}
+
+/// Title with matched characters in the accent colour.
+fn highlighted(title: &str, positions: &[usize], t: &Theme, selected: bool) -> impl IntoElement {
+    let base = if selected { t.fg } else { t.muted };
+    let mut row = div().flex();
+    let mut run = String::new();
+    let mut run_hit = false;
+    let flush = |row: gpui::Div, run: &mut String, hit: bool| {
+        if run.is_empty() {
+            return row;
+        }
+        let text = std::mem::take(run);
+        row.child(div().text_color(if hit { t.accent } else { base }).child(text))
+    };
+    for (i, c) in title.chars().enumerate() {
+        let hit = positions.contains(&i);
+        if hit != run_hit {
+            row = flush(row, &mut run, run_hit);
+            run_hit = hit;
+        }
+        run.push(c);
+    }
+    flush(row, &mut run, run_hit)
+}
+
+impl Render for CommandPalette {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = *cx.global::<Theme>();
+        let count = self.matches.len();
+        let selected = self.selected;
+        div()
+            .key_context("CommandPalette")
+            .on_action(cx.listener(Self::select_prev))
+            .on_action(cx.listener(Self::select_next))
+            .on_action(cx.listener(Self::dismiss))
+            .w(px(560.))
+            .max_h(px(420.))
+            .flex()
+            .flex_col()
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.line_strong)
+            .font_family(FONT_MONO)
+            .text_size(px(12.5))
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(36.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .border_b_1()
+                    .border_color(t.line)
+                    .child(label(">", t.accent))
+                    .child(div().flex_1().line_height(px(20.)).text_color(t.fg).child(self.input.clone()))
+                    .child(label(format!("{count}"), t.faint)),
+            )
+            .child(
+                uniform_list(
+                    "palette-items",
+                    count,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                        range
+                            .map(|ix| {
+                                let (ci, pos) = &this.matches[ix];
+                                let c = &this.commands[*ci];
+                                let on = ix == selected;
+                                div()
+                                    .id(ix)
+                                    .w_full()
+                                    .h(px(28.))
+                                    .px(px(12.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .when(on, |d| {
+                                        d.bg(t.highlight).border_l_2().border_color(t.accent)
+                                    })
+                                    .hover(|d| d.bg(t.raised))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.selected = ix;
+                                            this.confirm(window, cx);
+                                        }),
+                                    )
+                                    .child(div().flex_1().child(highlighted(&c.title, pos, &t, on)))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(t.faint)
+                                            .child(c.id.clone()),
+                                    )
+                                    .children(c.keys.clone().map(|k| keycap(&t, k)))
+                            })
+                            .collect()
+                    }),
+                )
+                .track_scroll(&self.scroll)
+                .h(px((count.min(12) as f32) * 28.))
+                .when(count == 0, |d| d.h(px(0.))),
+            )
+            .when(count == 0, |d| {
+                d.child(div().p(px(12.)).text_color(t.faint).child("No matching commands"))
+            })
+    }
+}

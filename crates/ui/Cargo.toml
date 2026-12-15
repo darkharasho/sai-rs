@@ -1,0 +1,11 @@
+[package]
+name = "sai-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+gpui.workspace = true
+sai-theme.workspace = true
+unicode-segmentation = "1"

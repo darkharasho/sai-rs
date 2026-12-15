@@ -1,11 +1,14 @@
+mod actions;
+mod app_settings;
 mod editor_view;
+mod palette;
 mod shell;
-mod ui;
+mod titlebar;
 
 use std::borrow::Cow;
 
 use gpui::{
-    App, AppContext, Bounds, QuitMode, TaskExt, TitlebarOptions, WindowBounds, WindowOptions, px,
+    App, AppContext, Bounds, QuitMode, TaskExt, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions, point, px,
     size,
 };
 use gpui_platform::application;
@@ -13,7 +16,7 @@ use sai_theme::{FONTS, Theme};
 use sai_webview::{WebContent, WebPane};
 use shell::Shell;
 
-const WEB_SPIKE_HTML: &str = include_str!("../assets/web-spike.html");
+pub const WEB_SPIKE_HTML: &str = include_str!("../assets/web-spike.html");
 
 enum Mode {
     Web,
@@ -31,13 +34,16 @@ fn rss_mib() -> f64 {
 }
 
 fn main() {
+    let settings = sai_settings::SettingsFile::load_default();
+
     // Must happen before GPUI or GTK start any threads.
-    let forced_x11 = std::env::var_os("SAI_RS_X11").is_some_and(|v| v == "1")
-        && sai_webview::prefer_x11_for_webviews();
+    let want_x11 = std::env::var_os("SAI_RS_X11").is_some_and(|v| v == "1")
+        || settings.settings.webview.backend == sai_settings::WebviewBackend::X11;
+    let forced_x11 = want_x11 && sai_webview::prefer_x11_for_webviews();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = match args.first().map(String::as_str) {
-        Some("web") | None => Mode::Web,
+        Some("web") => Mode::Web,
         Some("open") if args.len() > 1 => Mode::Open {
             path: args[1].clone(),
             bench: args.iter().any(|a| a == "--bench"),
@@ -54,6 +60,8 @@ fn main() {
                 .expect("bundled fonts load");
             cx.set_global(Theme::dark());
             sai_webview::init(cx);
+            app_settings::init(settings, cx);
+            cx.on_action(|_: &actions::Quit, cx| cx.quit());
 
             let bounds = Bounds::centered(None, size(px(1360.), px(820.)), cx);
             cx.open_window(
@@ -61,12 +69,14 @@ fn main() {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
                         title: Some("sai-rs".into()),
-                        ..Default::default()
+                        appears_transparent: true,
+                        traffic_light_position: Some(point(px(12.), px(10.))),
                     }),
+                    window_decorations: Some(WindowDecorations::Client),
                     app_id: Some("dev.darkharasho.sai-rs".into()),
                     ..Default::default()
                 },
-                move |_, cx| {
+                move |window, cx| {
                     let mut mode = mode;
                     let (pane, title) = match std::mem::replace(&mut mode, Mode::Placeholder) {
                         Mode::Web => (
@@ -94,10 +104,9 @@ fn main() {
                         }
                         Mode::Placeholder => (None, "Editor"),
                     };
-                    cx.new(|_| {
-                        let mut shell = Shell::new(pane, title);
-                        shell.status =
-                            if forced_x11 { "x11 (forced)" } else { "native backend" }.into();
+                    cx.new(|cx| {
+                        let mut shell = Shell::new(pane, title, window, cx);
+                        shell.backend = if forced_x11 { "x11" } else { "native" }.into();
                         shell
                     })
                 },
