@@ -49,6 +49,8 @@ struct Change {
 
 #[derive(Clone, Debug)]
 struct Transaction {
+    /// Unique per content state, so "back at the saved state" is exact.
+    id: u64,
     changes: Vec<Change>,
     /// Cursor (char offset) before and after, so undo restores position.
     cursor_before: usize,
@@ -76,7 +78,9 @@ pub struct Buffer {
     line_ending: LineEnding,
     /// Bumped on every edit, undo and redo.
     version: u64,
-    saved_version: u64,
+    /// Id of the undo step that was on top when saved (`None`: no steps).
+    saved_top: Option<u64>,
+    next_id: u64,
     undo: Vec<Transaction>,
     redo: Vec<Transaction>,
     /// The open transaction accepts merges until this instant.
@@ -114,7 +118,8 @@ impl Buffer {
             path,
             line_ending,
             version: 0,
-            saved_version: 0,
+            saved_top: None,
+            next_id: 1,
             undo: Vec::new(),
             redo: Vec::new(),
             group_until: None,
@@ -143,8 +148,10 @@ impl Buffer {
         self.version
     }
 
+    /// Unsaved changes: the text isn't at the state it was saved in. Undo
+    /// back to that state counts as clean again.
     pub fn is_dirty(&self) -> bool {
-        self.version != self.saved_version
+        self.undo.last().map(|t| t.id) != self.saved_top
     }
 
     pub fn len_bytes(&self) -> usize {
@@ -308,12 +315,16 @@ impl Buffer {
             && self.group_until.is_some_and(|t| now < t)
             && self.redo.is_empty()
             && self.undo.last().is_some_and(|t| t.cursor_after == cursor_before);
+        let id = self.next_id;
+        self.next_id += 1;
         if merge {
             let t = self.undo.last_mut().unwrap();
             t.changes.push(change);
             t.cursor_after = cursor_after;
+            // A merged step is a new state (it may have been the saved one).
+            t.id = id;
         } else {
-            self.undo.push(Transaction { changes: vec![change], cursor_before, cursor_after });
+            self.undo.push(Transaction { id, changes: vec![change], cursor_before, cursor_after });
         }
         self.group_until = Some(now + GROUP_WINDOW);
         self.break_group = false;
@@ -393,7 +404,7 @@ impl Buffer {
         std::fs::rename(&tmp, &path).inspect_err(|_| {
             let _ = std::fs::remove_file(&tmp);
         })?;
-        self.saved_version = self.version;
+        self.saved_top = self.undo.last().map(|t| t.id);
         Ok(())
     }
 
@@ -407,7 +418,7 @@ impl Buffer {
         self.undo.clear();
         self.redo.clear();
         self.version += 1;
-        self.saved_version = self.version;
+        self.saved_top = None;
         Ok(())
     }
 
@@ -530,5 +541,37 @@ mod find_tests {
         assert_eq!(b.find_all("o", true, 2).len(), 2);
         assert!(b.find_all("", false, 10).is_empty());
         assert!(b.find_all("a\nb", false, 10).is_empty());
+    }
+
+    #[test]
+    fn undo_back_to_saved_is_clean() {
+        let dir = std::env::temp_dir().join(format!("sai-buf-dirty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.txt");
+        std::fs::write(&path, "hello\n").unwrap();
+        let mut b = Buffer::open(&path).unwrap();
+        assert!(!b.is_dirty());
+        b.edit(0..0, "X", 0, 1);
+        assert!(b.is_dirty());
+        b.undo();
+        assert!(!b.is_dirty(), "undo to the opened state is clean");
+        b.redo();
+        assert!(b.is_dirty());
+        b.save().unwrap();
+        assert!(!b.is_dirty());
+        // A new edit then its undo returns to the saved text.
+        b.edit(1..1, "Y", 1, 2);
+        assert!(b.is_dirty());
+        b.undo();
+        assert!(!b.is_dirty());
+        // Typing that merges into the saved step changes that step: undoing
+        // it goes past the saved text, so it's dirty.
+        b.edit(1..1, "Y", 1, 2);
+        b.save().unwrap();
+        b.edit(2..2, "Z", 2, 3);
+        assert!(b.is_dirty());
+        b.undo();
+        assert!(b.is_dirty(), "undid past the saved text");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
