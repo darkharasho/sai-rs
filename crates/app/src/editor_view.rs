@@ -249,6 +249,17 @@ impl Editor {
         self.buffer.path()
     }
 
+    /// Put the cursor at the start of 1-based `line` and scroll it into view.
+    pub fn goto_line(&mut self, line: u64, cx: &mut Context<Self>) {
+        let l = (line.saturating_sub(1) as usize).min(self.buffer.line_count().saturating_sub(1));
+        let pos = self.buffer.line_to_char(l);
+        self.cursor = pos;
+        self.anchor = pos;
+        self.goal_col = None;
+        self.scroll.scroll_to_item(l, ScrollStrategy::Center);
+        cx.notify();
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.buffer.is_dirty()
     }

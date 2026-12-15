@@ -20,6 +20,8 @@ sai-chat = { path = "crates/chat" }
 sai-syntax = { path = "crates/syntax" }
 sai-bridge = { path = "crates/bridge" }
 sai-terminal = { path = "crates/terminal" }
+sai-git = { path = "crates/git" }
+sai-search = { path = "crates/search" }
 
 [profile.release]
 lto = "thin"

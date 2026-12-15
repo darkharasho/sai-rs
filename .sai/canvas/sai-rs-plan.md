@@ -76,7 +76,12 @@ Drawn from artcraft, delta.dev and zed.dev:
   - [ ] Address bar for browser tabs; "[Canvas update]" messages back to the chat
 - [x] **5. Terminal:** alacritty_terminal PTY + grid, colours (16/256/truecolor), bold/italic/inverse/dim, alt screen (less/vim), scrollback, selection + copy/paste (ctrl-shift-c/v), bracketed paste, resize-to-fit, shell keys (ctrl-w/l/p…) go to the shell
   - [ ] Mouse reporting for TUI apps, hyperlinks, search in scrollback
-- [ ] **6. Git + search:** stage/commit/push, AI commit messages, project search and replace
+- [x] **6. Git + search:** stage/commit/push, AI commit messages, project search and replace
+  - [x] Git sidebar via the git CLI: branch, ahead/behind, staged/unstaged, stage/unstage/discard, commit, push/pull; status bar branch
+  - [x] Diff tabs: unified and side-by-side
+  - [x] "Write message": Claude (haiku) drafts a commit message from the staged diff
+  - [x] Project search on ripgrep's libraries: streaming, smart case, regex, whole word, gitignore-aware; click to jump; replace all
+  - [ ] Gutter change markers in the editor, hunk staging, branch switching, blame
 - [ ] **7. Workspaces:** multiple projects, meta workspaces, MCP/plugins, GitHub sign-in + settings sync
 - [ ] **8. Release:**
   - Azure-signed Windows build

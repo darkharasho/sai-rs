@@ -24,3 +24,5 @@ ignore = "0.4"
 sai-syntax.workspace = true
 sai-bridge.workspace = true
 sai-terminal.workspace = true
+sai-git.workspace = true
+sai-search.workspace = true

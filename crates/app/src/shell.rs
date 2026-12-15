@@ -16,6 +16,9 @@ use crate::{
     actions::*,
     app_settings::AppSettings,
     canvas_view::{self, CanvasView},
+    diff_view::DiffView,
+    git_panel::{GitEvent, GitPanel},
+    search_panel::{SearchEvent, SearchPanel},
     terminal_view::TerminalView,
     chat_view::ChatView,
     editor_view::Editor,
@@ -29,6 +32,7 @@ pub enum Tab {
     Web { view: Entity<WebPane>, title: SharedString },
     Canvas(Entity<CanvasView>),
     Terminal(Entity<TerminalView>),
+    Diff(Entity<DiffView>),
 }
 
 impl Tab {
@@ -38,6 +42,7 @@ impl Tab {
             Tab::Web { title, .. } => title.clone(),
             Tab::Canvas(c) => c.read(cx).title().into(),
             Tab::Terminal(t) => t.read(cx).title().into(),
+            Tab::Diff(d) => d.read(cx).title().into(),
         }
     }
 
@@ -51,6 +56,7 @@ impl Tab {
             Tab::Web { view, .. } => view.clone().into(),
             Tab::Canvas(c) => c.clone().into(),
             Tab::Terminal(t) => t.clone().into(),
+            Tab::Diff(d) => d.clone().into(),
         }
     }
 
@@ -58,7 +64,7 @@ impl Tab {
         match self {
             Tab::Editor(e) => e.read(cx).path().map(Path::to_path_buf),
             Tab::Canvas(c) => Some(c.read(cx).path().to_path_buf()),
-            Tab::Web { .. } | Tab::Terminal(_) => None,
+            Tab::Web { .. } | Tab::Terminal(_) | Tab::Diff(_) => None,
         }
     }
 
@@ -155,6 +161,8 @@ pub struct Shell {
     chat_share: f32,
     drag: Option<Drag>,
     chat: Entity<ChatView>,
+    git: Entity<GitPanel>,
+    search: Entity<SearchPanel>,
     palette: Option<(Entity<CommandPalette>, Subscription, PickerKind)>,
     prev_focus: Option<FocusHandle>,
     _subs: Vec<Subscription>,
@@ -164,7 +172,25 @@ impl Shell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let root = std::env::current_dir().unwrap_or_default();
         let chat = cx.new(|cx| ChatView::new(root.clone(), window, cx));
+        let git = cx.new(|cx| GitPanel::new(root.clone(), window, cx));
+        let search = cx.new(|cx| SearchPanel::new(root.clone(), window, cx));
         let mut subs = Vec::new();
+        subs.push(cx.subscribe_in(&git, window, |this, git, ev: &GitEvent, window, cx| match ev {
+            GitEvent::OpenDiff { path, staged, untracked } => {
+                let root = git.read(cx).root().map(Path::to_path_buf).unwrap_or_else(|| this.root.clone());
+                this.open_diff(root, path.clone(), *staged, *untracked, window, cx);
+            }
+        }));
+        subs.push(cx.subscribe_in(&search, window, |this, _, ev: &SearchEvent, window, cx| match ev {
+            SearchEvent::Open { path, line } => {
+                this.open_file(path, window, cx);
+                if let Some(Tab::Editor(e)) = this.tabs.get(this.active) {
+                    let line = *line;
+                    e.update(cx, |e, cx| e.goto_line(line, cx));
+                }
+            }
+        }));
+        subs.push(cx.observe(&git, |_, _, cx| cx.notify()));
         subs.push(cx.observe_global_in::<AppSettings>(window, |this, _, cx| {
             this.load_layout(cx);
             cx.notify();
@@ -183,6 +209,8 @@ impl Shell {
             chat_share: 0.5,
             drag: None,
             chat,
+            git,
+            search,
             palette: None,
             prev_focus: None,
             _subs: subs,
@@ -330,6 +358,35 @@ impl Shell {
         let view = cx.new(|cx| CanvasView::new(path, cx));
         cx.observe(&view, |_, _, cx| cx.notify()).detach();
         self.tabs.push(Tab::Canvas(view));
+        let ix = self.tabs.len() - 1;
+        self.activate(ix, window, cx);
+    }
+
+    fn open_diff(
+        &mut self,
+        root: PathBuf,
+        path: PathBuf,
+        staged: bool,
+        untracked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Reuse an open diff tab for the same file and side.
+        for (ix, tab) in self.tabs.iter().enumerate() {
+            if let Tab::Diff(d) = tab
+                && d.read(cx).path == path
+                && d.read(cx).title().ends_with("(staged)") == staged
+            {
+                d.update(cx, |d, cx| {
+                    d.reload();
+                    cx.notify();
+                });
+                self.activate(ix, window, cx);
+                return;
+            }
+        }
+        let view = cx.new(|_| DiffView::new(root, path, staged, untracked));
+        self.tabs.push(Tab::Diff(view));
         let ix = self.tabs.len() - 1;
         self.activate(ix, window, cx);
     }
@@ -560,6 +617,13 @@ impl Shell {
             self.sidebar = view;
             self.sidebar_visible = true;
         }
+        let git_on = self.sidebar_visible && self.sidebar == SidebarView::Git;
+        self.git.update(cx, |g, cx| {
+            g.visible = git_on;
+            if git_on {
+                g.refresh(cx);
+            }
+        });
         cx.notify();
     }
 
@@ -768,14 +832,14 @@ impl Shell {
         let body = match self.sidebar {
             SidebarView::Files => self.file_list(t, cx).into_any_element(),
             SidebarView::Chats => self.chat_list(t, cx).into_any_element(),
+            SidebarView::Git => div().flex_1().min_h(px(0.)).child(self.git.clone()).into_any_element(),
+            SidebarView::Search => div().flex_1().min_h(px(0.)).child(self.search.clone()).into_any_element(),
             v => div()
                 .p(px(12.))
                 .text_color(t.faint)
                 .child(match v {
-                    SidebarView::Git => "Git lands in phase 6.",
-                    SidebarView::Search => "Project search lands in phase 6.",
                     SidebarView::Terminal => "Terminals open as tabs (ctrl-`).",
-                    SidebarView::Files | SidebarView::Chats => unreachable!(),
+                    _ => "",
                 })
                 .into_any_element(),
         };
@@ -1004,6 +1068,7 @@ impl Shell {
         let pos = editor.map(|e| SharedString::from(e.position_label()));
         let lang = editor.map(|e| SharedString::from(e.language()));
         let note = editor.and_then(|e| e.status.clone());
+        let branch = self.git.read(cx).branch().map(|b| SharedString::from(format!("⎇ {b}")));
         let seg = |s: SharedString| {
             div()
                 .h_full()
@@ -1047,6 +1112,7 @@ impl Shell {
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSettings), cx))
                     .child(p)
             }))
+            .children(branch.map(seg))
             .children(note.or_else(|| self.notice.clone()).map(|n| div().px(px(10.)).text_color(t.accent).child(n)))
             .child(div().flex_1())
             .children(pos.map(seg))
@@ -1079,7 +1145,13 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &ShowChats, _, cx| this.show(SidebarView::Chats, cx)))
             .on_action(cx.listener(|this, _: &ShowFiles, _, cx| this.show(SidebarView::Files, cx)))
             .on_action(cx.listener(|this, _: &ShowGit, _, cx| this.show(SidebarView::Git, cx)))
-            .on_action(cx.listener(|this, _: &ShowSearch, _, cx| this.show(SidebarView::Search, cx)))
+            .on_action(cx.listener(|this, _: &ShowSearch, window, cx| {
+                this.show(SidebarView::Search, cx);
+                if this.sidebar_visible {
+                    let h = this.search.read(cx).focus_handle(cx);
+                    window.focus(&h, cx);
+                }
+            }))
             .on_action(cx.listener(Self::show_terminal))
             .on_action(cx.listener(Self::new_terminal))
             .on_action(cx.listener(Self::focus_chat))
