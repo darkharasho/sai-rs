@@ -177,6 +177,17 @@ pub fn push(root: &Path) -> io::Result<String> {
     checked(out).map(|s| if s.is_empty() { "Pushed".into() } else { s })
 }
 
+/// Local branch names, most recently committed first.
+pub fn branches(root: &Path) -> io::Result<Vec<String>> {
+    let out = checked(run(root, &["branch", "--format=%(refname:short)", "--sort=-committerdate"])?)?;
+    Ok(out.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+}
+
+/// Switch to a local branch. Git refuses if local changes would be lost.
+pub fn switch(root: &Path, branch: &str) -> io::Result<String> {
+    checked(run(root, &["switch", branch])?)
+}
+
 pub fn pull(root: &Path) -> io::Result<String> {
     checked(run(root, &["pull", "--ff-only"])?)
 }

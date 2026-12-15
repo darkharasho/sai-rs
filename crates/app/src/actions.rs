@@ -32,6 +32,8 @@ actions!(
         OpenFolder,
         /// Switch project: open windows, recent projects, or a folder.
         OpenRecent,
+        /// Switch to another local git branch.
+        SwitchBranch,
         NewWindow,
         CloseTab,
         NextTab,
@@ -54,6 +56,28 @@ actions!(palette, [SelectPrev, SelectNext, Dismiss]);
 pub struct OpenPath {
     pub path: String,
     pub is_dir: bool,
+}
+
+/// Key hint for `action`: its binding where focus is, else its default.
+/// (With nothing bound in reach, GPUI returns the action's name.)
+pub fn keys_for(window: &gpui::Window, action: &dyn Action, cx: &App) -> String {
+    let text = window.keystroke_text_for(action, cx);
+    if !text.contains("::") {
+        return text;
+    }
+    let primary = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
+    defaults()
+        .into_iter()
+        .filter(|(_, a, _)| a.name() == action.name())
+        .last()
+        .map(|(keys, _, _)| {
+            let keys = keys.replace("secondary", primary);
+            match keys.rsplit_once('-') {
+                Some((mods, key)) => format!("{mods}-{}", key.to_uppercase()),
+                None => keys.to_uppercase(),
+            }
+        })
+        .unwrap_or_default()
 }
 
 /// Default bindings. `secondary` is cmd on macOS and ctrl elsewhere.

@@ -82,6 +82,7 @@ enum PickerKind {
     Commands,
     Files(Vec<PathBuf>),
     Projects(Vec<PathBuf>),
+    Branches(PathBuf, Vec<String>),
 }
 
 const RAIL_W: f32 = 48.;
@@ -266,6 +267,11 @@ impl Shell {
                         crate::workspace::prompt_open_folder(cx);
                     }
                 }
+                (Some(PickerKind::Branches(root, names)), Some(ix)) => {
+                    if let Some(name) = names.get(ix).cloned() {
+                        this.switch_branch(root, name, cx);
+                    }
+                }
                 (Some(PickerKind::Files(files)), Some(ix)) => {
                     if let Some(rel) = files.get(ix) {
                         let path = this.root.join(rel);
@@ -323,6 +329,47 @@ impl Shell {
             keys: None,
         });
         self.open_picker(items, "Switch project…", PickerKind::Projects(dirs), window, cx);
+    }
+
+    fn switch_branch_picker(&mut self, _: &SwitchBranch, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.git.read(cx).root().map(Path::to_path_buf) else {
+            self.set_notice("Not a git repository", cx);
+            return;
+        };
+        let current = self.git.read(cx).branch().map(str::to_string);
+        let names: Vec<String> = match sai_git::branches(&root) {
+            Ok(b) => b.into_iter().filter(|b| Some(b) != current.as_ref()).collect(),
+            Err(e) => {
+                self.set_notice(format!("Can't list branches: {e}"), cx);
+                return;
+            }
+        };
+        if names.is_empty() {
+            self.set_notice("No other local branches", cx);
+            return;
+        }
+        let items = names
+            .iter()
+            .map(|n| Command { action: Box::new(SwitchBranch), title: n.clone().into(), id: "".into(), keys: None })
+            .collect();
+        self.open_picker(items, "Switch branch…", PickerKind::Branches(root, names), window, cx);
+    }
+
+    fn switch_branch(&mut self, root: PathBuf, name: String, cx: &mut Context<Self>) {
+        let git = self.git.clone();
+        cx.spawn(async move |this, cx| {
+            let n = name.clone();
+            let r = cx.background_executor().spawn(async move { sai_git::switch(&root, &n) }).await;
+            let _ = this.update(cx, |this, cx| {
+                match r {
+                    Ok(_) => this.set_notice(format!("Switched to {name}"), cx),
+                    // Git's own message says which files block it.
+                    Err(e) => this.set_notice(format!("Can't switch: {}", e.to_string().lines().next().unwrap_or("")), cx),
+                }
+                git.update(cx, |g, cx| g.refresh(cx));
+            });
+        })
+        .detach();
     }
 
     /// Move to `dir`: focus its window if it's open, else switch this
@@ -804,7 +851,7 @@ impl Shell {
     // ---- regions -------------------------------------------------------
 
     fn title_bar(&self, t: &Theme, window: &Window, cx: &App) -> impl IntoElement {
-        let palette_keys = window.keystroke_text_for(&CommandPalette_, cx);
+        let palette_keys = crate::actions::keys_for(window, &CommandPalette_, cx);
         let project = self
             .root
             .file_name()
@@ -963,7 +1010,7 @@ impl Shell {
     }
 
     fn sidebar(&mut self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let keys = window.keystroke_text_for(self.sidebar.action().as_ref(), cx);
+        let keys = crate::actions::keys_for(window, self.sidebar.action().as_ref(), cx);
         let mono = AppSettings::get(cx).ui.mono_size;
         let body = match self.sidebar {
             SidebarView::Files => self.file_list(t, cx).into_any_element(),
@@ -1192,7 +1239,7 @@ impl Shell {
     }
 
     fn right_pane(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let quick = window.keystroke_text_for(&QuickOpen, cx);
+        let quick = crate::actions::keys_for(window, &QuickOpen, cx);
         let active = self.tabs.get(self.active).map(Tab::view);
         div()
             .flex_1()
@@ -1382,6 +1429,7 @@ impl Render for Shell {
             .on_action(cx.listener(Self::new_chat))
             .on_action(cx.listener(Self::quick_open))
             .on_action(cx.listener(Self::open_recent))
+            .on_action(cx.listener(Self::switch_branch_picker))
             .on_action(cx.listener(Self::open_path))
             .on_action(cx.listener(Self::close_tab))
             .on_action(cx.listener(Self::next_tab))

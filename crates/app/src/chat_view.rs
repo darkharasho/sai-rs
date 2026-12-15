@@ -1392,7 +1392,7 @@ impl Focusable for ChatView {
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.global::<Theme>();
-        let keys = window.keystroke_text_for(&FocusChat, cx);
+        let keys = crate::actions::keys_for(window, &FocusChat, cx);
         let empty = self.transcript.items.is_empty();
         let title: SharedString = self.transcript.title().unwrap_or_else(|| "Chat".into()).into();
         div()
