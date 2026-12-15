@@ -61,6 +61,8 @@ pub struct ChatView {
     queued: Vec<String>,
     /// Comments on the agent's output, pending or already sent.
     comments: Vec<Comment>,
+    /// The user chose this chat's provider (don't switch it for them).
+    provider_pinned: bool,
     /// The comment being written, if any.
     draft: Option<Draft>,
     _events: Option<Task<()>>,
@@ -94,6 +96,19 @@ fn bridge_args(provider: ProviderKind, window: u64, cx: &App) -> Vec<String> {
         // agy only supports persistent `agy mcp add`; don't touch the user's config.
         ProviderKind::Antigravity => Vec::new(),
     }
+}
+
+/// The configured provider, unless it's signed out and another one isn't.
+fn default_provider(cx: &App) -> ProviderKind {
+    let configured = ProviderKind::from_id(&AppSettings::get(cx).chat.provider).unwrap_or(ProviderKind::Claude);
+    let Some(auth) = cx.try_global::<crate::provider_auth::ProviderAuth>() else { return configured };
+    if !matches!(auth.status(configured), Some(AuthStatus::SignedOut | AuthStatus::Missing)) {
+        return configured;
+    }
+    ProviderKind::ALL
+        .into_iter()
+        .find(|k| auth.status(*k).is_some_and(AuthStatus::signed_in))
+        .unwrap_or(configured)
 }
 
 /// Width of the speaker column left of each message.
@@ -135,13 +150,25 @@ impl ChatView {
     pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let composer =
             cx.new(|cx| TextInput::new("Ask anything…  (Enter to send, Shift+Enter for a new line)", cx).multiline());
-        let subs = vec![cx.subscribe_in(&composer, window, |this, _, ev, _, cx| {
-            if let InputEvent::Submit = ev {
-                this.submit(cx);
-            }
-        })];
-        let provider = ProviderKind::from_id(&AppSettings::get(cx).chat.provider)
-            .unwrap_or(ProviderKind::Claude);
+        let subs = vec![
+            cx.subscribe_in(&composer, window, |this, _, ev, _, cx| {
+                if let InputEvent::Submit = ev {
+                    this.submit(cx);
+                }
+            }),
+            // Sign-in state arrives after start-up; move a fresh chat off a
+            // signed-out provider unless the user picked it.
+            cx.observe_global::<crate::provider_auth::ProviderAuth>(|this, cx| {
+                if this.transcript.items.is_empty() && this.session.is_none() && !this.provider_pinned {
+                    let p = default_provider(cx);
+                    if p != this.provider {
+                        this.provider = p;
+                        cx.notify();
+                    }
+                }
+            }),
+        ];
+        let provider = default_provider(cx);
         let list = ListState::new(0, ListAlignment::Top, px(600.));
         list.set_follow_mode(FollowMode::Tail);
         Self {
@@ -160,6 +187,7 @@ impl ChatView {
             window_id: window.window_handle().window_id().as_u64(),
             queued: Vec::new(),
             comments: Vec::new(),
+            provider_pinned: false,
             draft: None,
             _events: None,
             _ticker: None,
@@ -186,8 +214,8 @@ impl ChatView {
         self.comments.clear();
         self.draft = None;
         self.list.reset(0);
-        self.provider = ProviderKind::from_id(&AppSettings::get(cx).chat.provider)
-            .unwrap_or(ProviderKind::Claude);
+        self.provider = default_provider(cx);
+        self.provider_pinned = false;
         cx.notify();
     }
 
@@ -233,6 +261,7 @@ impl ChatView {
         let all = ProviderKind::ALL;
         let i = all.iter().position(|p| *p == self.provider).unwrap_or(0);
         self.provider = all[(i + 1) % all.len()];
+        self.provider_pinned = true;
         self.stop_session();
         cx.notify();
     }

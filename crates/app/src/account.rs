@@ -153,6 +153,18 @@ pub fn sync_now(cx: &mut App) {
             .await;
         cx.update(|cx| {
             let (r, account) = res;
+            if let Err(e) = &r
+                && e.kind() == std::io::ErrorKind::PermissionDenied
+            {
+                // A dead token: sign out so the sign-in screen offers a fresh one.
+                let _ = sai_github::sign_out();
+                cx.update_global::<GithubState, _>(|g, _| {
+                    g.syncing = false;
+                    g.account = None;
+                });
+                set_status(cx, "GitHub sign-in expired. Sign in again.");
+                return;
+            }
             let _ = sai_github::save_account(&account);
             cx.update_global::<GithubState, _>(|g, _| {
                 g.syncing = false;

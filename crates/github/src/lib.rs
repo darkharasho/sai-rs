@@ -129,6 +129,10 @@ fn api(method: &str, path: &str, token: &str, body: Option<serde_json::Value>) -
     };
     let mut resp = resp.map_err(|e| err(e.to_string()))?;
     let status = resp.status().as_u16();
+    if status == 401 {
+        // The token was revoked or expired; callers sign out on this kind.
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "GitHub sign-in expired or was revoked"));
+    }
     let text = resp.body_mut().read_to_string().unwrap_or_default();
     let json = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
     Ok((status, json))
