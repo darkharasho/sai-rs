@@ -15,6 +15,7 @@ fn main() {
         approvals: ApprovalMode::Ask,
         extra_args: vec![],
         extra_dirs: vec![],
+        env: Vec::new(),
     };
     let mut session = providers::start(kind, opts, tx).expect("start");
     session.send(&prompt).unwrap();

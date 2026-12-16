@@ -79,11 +79,17 @@ impl Session for AgySession {
             conversation: self.conversation.clone(),
             ..Default::default()
         };
+        let env: Vec<(&str, &str)> = self
+            .opts
+            .env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
         let process = Process::spawn(
             &self.program,
             &args,
             &self.opts.cwd,
-            &[],
+            &env,
             parser,
             self.events.clone(),
         )?;
@@ -315,6 +321,7 @@ mod tests {
             approvals: ApprovalMode::Ask,
             extra_args: vec![],
             extra_dirs: vec![],
+            env: Vec::new(),
         };
         let a = AgySession::args(&opts, Some("c1"), "hello --flag");
         let n = a.len();

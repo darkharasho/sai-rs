@@ -969,7 +969,7 @@ impl Shell {
 
     fn new_terminal(&mut self, _: &NewTerminal, window: &mut Window, cx: &mut Context<Self>) {
         let root = self.root.clone();
-        let view = cx.new(|cx| TerminalView::new(root, cx));
+        let view = cx.new(|cx| TerminalView::new(root, Vec::new(), cx));
         cx.observe(&view, |_, _, cx| cx.notify()).detach();
         self.tabs.push(Tab::Terminal(view));
         let ix = self.tabs.len() - 1;

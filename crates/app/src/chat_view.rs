@@ -797,6 +797,7 @@ impl ChatView {
             approvals: self.session_mode,
             extra_args,
             extra_dirs: self.extra_dirs.clone(),
+            env: Vec::new(),
         };
         let (tx, rx) = async_channel::unbounded::<ChatEvent>();
         match providers::start(self.provider, opts, tx) {

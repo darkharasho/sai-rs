@@ -106,7 +106,7 @@ fn hsla(c: u32) -> Hsla {
 }
 
 impl TerminalView {
-    pub fn new(cwd: PathBuf, cx: &mut Context<Self>) -> Self {
+    pub fn new(cwd: PathBuf, env: Vec<(String, String)>, cx: &mut Context<Self>) -> Self {
         let mut this = Self {
             focus: cx.focus_handle(),
             term: None,
@@ -123,7 +123,7 @@ impl TerminalView {
             find_status: None,
             _events: None,
         };
-        match Terminal::spawn(cwd, None, 80, 24) {
+        match Terminal::spawn(cwd, None, 80, 24, &env) {
             Ok(term) => {
                 let rx = term.events.clone();
                 this.term = Some(term);

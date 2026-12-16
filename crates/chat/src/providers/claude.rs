@@ -86,7 +86,8 @@ impl ClaudeSession {
             ..Default::default()
         };
         // Lets the TodoWrite-style task tools appear on newer CLIs (as sai does).
-        let env = [("CLAUDE_CODE_ENABLE_TODO_TOOLS", "1")];
+        let mut env = vec![("CLAUDE_CODE_ENABLE_TODO_TOOLS", "1")];
+        env.extend(opts.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         let process = Process::spawn(program, &args(&opts), &opts.cwd, &env, parser, events)?;
         Ok(Self { process, pending })
     }
@@ -541,6 +542,7 @@ mod tests {
             approvals: ApprovalMode::Bypass,
             extra_args: vec![],
             extra_dirs: vec!["/other".into()],
+            env: Vec::new(),
         };
         let a: Vec<String> = args(&opts)
             .into_iter()
