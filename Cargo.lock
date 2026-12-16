@@ -5139,6 +5139,7 @@ dependencies = [
  "sai-chat",
  "sai-git",
  "sai-github",
+ "sai-host",
  "sai-search",
  "sai-settings",
  "sai-syntax",
@@ -5173,6 +5174,7 @@ name = "sai-chat"
 version = "0.1.1"
 dependencies = [
  "async-channel",
+ "sai-host",
  "sai-settings",
  "serde",
  "serde_json",
@@ -5184,6 +5186,7 @@ dependencies = [
 name = "sai-git"
 version = "0.1.1"
 dependencies = [
+ "sai-host",
  "similar",
 ]
 
@@ -5198,6 +5201,13 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "ureq",
+]
+
+[[package]]
+name = "sai-host"
+version = "0.1.1"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -5248,6 +5258,7 @@ version = "0.1.1"
 dependencies = [
  "alacritty_terminal",
  "async-channel",
+ "sai-host",
 ]
 
 [[package]]

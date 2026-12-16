@@ -15,9 +15,14 @@ const MAX_CHARS: usize = 5_000_000;
 impl Editor {
     /// Load the file's HEAD text, then schedule marks.
     pub(super) fn load_head(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.buffer.path().map(|p| p.to_path_buf()) else { return };
+        let Some(path) = self.buffer.path().map(|p| p.to_path_buf()) else {
+            return;
+        };
         cx.spawn(async move |this, cx| {
-            let head = cx.background_executor().spawn(async move { sai_git::head_text(&path) }).await;
+            let head = cx
+                .background_executor()
+                .spawn(async move { sai_git::head_text(&path) })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 let head = head.map(Arc::<str>::from);
                 if head.as_deref() != this.head.as_deref() {
@@ -44,13 +49,20 @@ impl Editor {
             return;
         }
         self.marks_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(250)).await;
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
             let Ok(Some((head, text, version))) = this.update(cx, |this, _| {
-                this.head.clone().map(|h| (h, this.buffer.rope().to_string(), this.buffer.version()))
+                this.head
+                    .clone()
+                    .map(|h| (h, this.buffer.rope().to_string(), this.buffer.version()))
             }) else {
                 return;
             };
-            let marks = cx.background_executor().spawn(async move { sai_git::line_marks(&head, &text) }).await;
+            let marks = cx
+                .background_executor()
+                .spawn(async move { sai_git::line_marks(&head, &text) })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 this.marks = marks;
                 this.marks_version = version;
@@ -64,7 +76,10 @@ impl Editor {
 
     pub(super) fn mark_for(&self, line: usize) -> Option<LineMark> {
         let i = self.marks.partition_point(|(r, _)| r.end <= line);
-        self.marks.get(i).filter(|(r, _)| r.start <= line).map(|(_, m)| *m)
+        self.marks
+            .get(i)
+            .filter(|(r, _)| r.start <= line)
+            .map(|(_, m)| *m)
     }
 
     /// Blame the cursor's line a moment after the cursor settles there.
@@ -74,16 +89,25 @@ impl Editor {
         }
         let line = self.buffer.char_to_line(self.cursor);
         let version = self.buffer.version();
-        if self.blame.as_ref().is_some_and(|(l, v, _)| *l == line && *v == version)
+        if self
+            .blame
+            .as_ref()
+            .is_some_and(|(l, v, _)| *l == line && *v == version)
             || self.blame_for == Some((line, version))
         {
             return;
         }
         self.blame_for = Some((line, version));
-        let Some(path) = self.buffer.path().map(|p| p.to_path_buf()) else { return };
+        let Some(path) = self.buffer.path().map(|p| p.to_path_buf()) else {
+            return;
+        };
         self.blame_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(350)).await;
-            let Ok(text) = this.update(cx, |this, _| this.buffer.rope().to_string()) else { return };
+            cx.background_executor()
+                .timer(Duration::from_millis(350))
+                .await;
+            let Ok(text) = this.update(cx, |this, _| this.buffer.rope().to_string()) else {
+                return;
+            };
             let r = cx
                 .background_executor()
                 .spawn(async move {
@@ -91,7 +115,11 @@ impl Editor {
                     let root = sai_git::repo_root(&dir)?;
                     let real = std::fs::canonicalize(&path).unwrap_or(path.clone());
                     let real_root: PathBuf = std::fs::canonicalize(&root).unwrap_or(root.clone());
-                    let rel = real.strip_prefix(&real_root).ok()?.to_string_lossy().replace('\\', "/");
+                    let rel = real
+                        .strip_prefix(&real_root)
+                        .ok()?
+                        .to_string_lossy()
+                        .replace('\\', "/");
                     sai_git::blame_line(&root, &rel, line + 1, &text).ok()
                 })
                 .await;
@@ -121,7 +149,13 @@ fn ago(t: i64) -> String {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(t);
     let s = (now - t).max(0);
-    let plural = |n: i64, unit: &str| if n == 1 { format!("1 {unit} ago") } else { format!("{n} {unit}s ago") };
+    let plural = |n: i64, unit: &str| {
+        if n == 1 {
+            format!("1 {unit} ago")
+        } else {
+            format!("{n} {unit}s ago")
+        }
+    };
     match s {
         0..60 => "just now".into(),
         60..3600 => plural(s / 60, "minute"),

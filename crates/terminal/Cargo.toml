@@ -8,3 +8,4 @@ rust-version.workspace = true
 [dependencies]
 alacritty_terminal = "0.25"
 async-channel = "2"
+sai-host.workspace = true

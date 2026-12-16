@@ -22,7 +22,9 @@ pub enum AuthStatus {
     Missing,
     SignedOut,
     /// Signed in. `method` is how, when the CLI says (e.g. "claude.ai").
-    SignedIn { method: Option<String> },
+    SignedIn {
+        method: Option<String>,
+    },
     /// The status check itself failed.
     Unknown(String),
 }
@@ -35,10 +37,15 @@ impl AuthStatus {
 
 pub(crate) fn command(kind: ProviderKind) -> io::Result<Command> {
     let program = find_binary(kind.binary()).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::NotFound, format!("`{}` isn't installed", kind.binary()))
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("`{}` isn't installed", kind.binary()),
+        )
     })?;
-    let mut cmd = Command::new(program);
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut cmd = sai_host::command(program, &[]);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -74,7 +81,10 @@ fn parse_status(kind: ProviderKind, ok: bool, stdout: &str, stderr: &str) -> Aut
                 return AuthStatus::Unknown(first_line(stderr, stdout));
             };
             if v.get("loggedIn").and_then(|b| b.as_bool()) == Some(true) {
-                let method = v.get("authMethod").and_then(|m| m.as_str()).map(str::to_string);
+                let method = v
+                    .get("authMethod")
+                    .and_then(|m| m.as_str())
+                    .map(str::to_string);
                 AuthStatus::SignedIn { method }
             } else {
                 AuthStatus::SignedOut
@@ -83,8 +93,13 @@ fn parse_status(kind: ProviderKind, ok: bool, stdout: &str, stderr: &str) -> Aut
         ProviderKind::Codex => {
             // "Logged in using ChatGPT" / "Logged in using an API key" / "Not logged in"
             let text = format!("{stdout}\n{stderr}");
-            if let Some(rest) = text.lines().find_map(|l| l.trim().strip_prefix("Logged in using ")) {
-                AuthStatus::SignedIn { method: Some(rest.trim().to_string()) }
+            if let Some(rest) = text
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("Logged in using "))
+            {
+                AuthStatus::SignedIn {
+                    method: Some(rest.trim().to_string()),
+                }
             } else if text.contains("Not logged in") || !ok {
                 AuthStatus::SignedOut
             } else {
@@ -102,7 +117,12 @@ fn parse_status(kind: ProviderKind, ok: bool, stdout: &str, stderr: &str) -> Aut
 }
 
 fn first_line(a: &str, b: &str) -> String {
-    a.lines().chain(b.lines()).map(str::trim).find(|l| !l.is_empty()).unwrap_or("no output").to_string()
+    a.lines()
+        .chain(b.lines())
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("no output")
+        .to_string()
 }
 
 /// What a running login reports.
@@ -141,7 +161,10 @@ impl Login {
 
         // Both streams feed one scanner; the URL can come on either.
         let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
-        for stream in [Box::new(stdout) as Box<dyn io::Read + Send>, Box::new(stderr)] {
+        for stream in [
+            Box::new(stdout) as Box<dyn io::Read + Send>,
+            Box::new(stderr),
+        ] {
             let tx = line_tx.clone();
             std::thread::spawn(move || {
                 for line in BufReader::new(stream).lines().map_while(Result::ok) {
@@ -183,14 +206,17 @@ impl Login {
 
     /// Hand the CLI a code copied from the browser (Claude's manual flow).
     pub fn submit_code(&mut self, code: &str) -> io::Result<()> {
-        let stdin = self.stdin.as_mut().ok_or_else(|| io::Error::other("login has no input"))?;
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| io::Error::other("login has no input"))?;
         writeln!(stdin, "{}", code.trim())?;
         stdin.flush()
     }
 
     pub fn cancel(&self) {
         if let Ok(mut c) = self.child.lock() {
-            let _ = c.kill();
+            sai_host::terminate(&mut c);
         }
     }
 }
@@ -208,12 +234,16 @@ fn notable(line: &str) -> Option<String> {
     let line = line.rsplit("> ").next().unwrap_or(line).trim();
     let lower = line.to_lowercase();
     let interesting = ["invalid", "failed", "error", "wasn't accepted", "expired"];
-    (!line.contains("https://") && interesting.iter().any(|w| lower.contains(w))).then(|| line.to_string())
+    (!line.contains("https://") && interesting.iter().any(|w| lower.contains(w)))
+        .then(|| line.to_string())
 }
 
 fn find_url(line: &str) -> Option<String> {
     let start = line.find("https://")?;
-    let url: String = line[start..].chars().take_while(|c| !c.is_whitespace()).collect();
+    let url: String = line[start..]
+        .chars()
+        .take_while(|c| !c.is_whitespace())
+        .collect();
     Some(url.trim_end_matches(['.', ',', ')', '"', '\'']).to_string())
 }
 
@@ -229,7 +259,10 @@ pub fn sign_out(kind: ProviderKind) -> io::Result<()> {
     if out.status.success() {
         Ok(())
     } else {
-        let msg = first_line(&String::from_utf8_lossy(&out.stderr), &String::from_utf8_lossy(&out.stdout));
+        let msg = first_line(
+            &String::from_utf8_lossy(&out.stderr),
+            &String::from_utf8_lossy(&out.stdout),
+        );
         Err(io::Error::other(msg))
     }
 }
@@ -240,22 +273,33 @@ mod tests {
 
     #[test]
     fn claude_status() {
-        let signed_in = r#"{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty"}"#;
+        let signed_in =
+            r#"{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty"}"#;
         assert_eq!(
             parse_status(ProviderKind::Claude, true, signed_in, ""),
-            AuthStatus::SignedIn { method: Some("claude.ai".into()) }
+            AuthStatus::SignedIn {
+                method: Some("claude.ai".into())
+            }
         );
         let signed_out = r#"{"loggedIn": false, "authMethod": "none"}"#;
-        assert_eq!(parse_status(ProviderKind::Claude, false, signed_out, ""), AuthStatus::SignedOut);
+        assert_eq!(
+            parse_status(ProviderKind::Claude, false, signed_out, ""),
+            AuthStatus::SignedOut
+        );
     }
 
     #[test]
     fn codex_status() {
         assert_eq!(
             parse_status(ProviderKind::Codex, true, "Logged in using ChatGPT\n", ""),
-            AuthStatus::SignedIn { method: Some("ChatGPT".into()) }
+            AuthStatus::SignedIn {
+                method: Some("ChatGPT".into())
+            }
         );
-        assert_eq!(parse_status(ProviderKind::Codex, false, "Not logged in\n", ""), AuthStatus::SignedOut);
+        assert_eq!(
+            parse_status(ProviderKind::Codex, false, "Not logged in\n", ""),
+            AuthStatus::SignedOut
+        );
     }
 
     #[test]
@@ -283,7 +327,13 @@ mod tests {
             find_url("If the browser didn't open, visit: https://claude.com/x?a=1&b=2").as_deref(),
             Some("https://claude.com/x?a=1&b=2")
         );
-        assert_eq!(find_url("  https://accounts.google.com/o?x=y").as_deref(), Some("https://accounts.google.com/o?x=y"));
-        assert_eq!(find_url("Starting local login server on http://localhost:1455."), None);
+        assert_eq!(
+            find_url("  https://accounts.google.com/o?x=y").as_deref(),
+            Some("https://accounts.google.com/o?x=y")
+        );
+        assert_eq!(
+            find_url("Starting local login server on http://localhost:1455."),
+            None
+        );
     }
 }

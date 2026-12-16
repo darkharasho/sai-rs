@@ -23,6 +23,7 @@ sai-terminal = { path = "crates/terminal" }
 sai-git = { path = "crates/git" }
 sai-search = { path = "crates/search" }
 sai-github = { path = "crates/github" }
+sai-host = { path = "crates/host" }
 
 [profile.release]
 lto = "thin"

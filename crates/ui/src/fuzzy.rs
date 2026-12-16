@@ -9,7 +9,11 @@ pub fn score(query: &str, candidate: &str) -> Option<(i32, Vec<usize>)> {
     if query.is_empty() {
         return Some((0, Vec::new()));
     }
-    let q: Vec<char> = query.chars().flat_map(char::to_lowercase).filter(|c| !c.is_whitespace()).collect();
+    let q: Vec<char> = query
+        .chars()
+        .flat_map(char::to_lowercase)
+        .filter(|c| !c.is_whitespace())
+        .collect();
     let chars: Vec<char> = candidate.chars().collect();
     let mut positions = Vec::with_capacity(q.len());
     let mut score = 0i32;

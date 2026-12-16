@@ -74,6 +74,12 @@ jobs:
           curl -fsSLo appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool
           ARCH=x86_64 ./appimagetool --no-appstream "$app" "dist/sai-rs-$VERSION-x86_64.AppImage"
+      - name: Flatpak bundle
+        run: |
+          sudo apt-get install -y --no-install-recommends flatpak
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive flathub org.gnome.Platform//50
+          packaging/flatpak/build.sh target/release/sai-rs "$VERSION" "dist/sai-rs-$VERSION-x86_64.flatpak"
           ls -la dist
       - uses: actions/upload-artifact@v5
         with:

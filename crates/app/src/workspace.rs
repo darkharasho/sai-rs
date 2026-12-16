@@ -50,7 +50,10 @@ pub fn open(
     remember(&root);
     let custom = crate::titlebar::custom();
     let bounds = Bounds::centered(None, size(px(1360.), px(820.)), cx);
-    let title = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "sai-rs".into());
+    let title = root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "sai-rs".into());
     let opening = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -59,8 +62,20 @@ pub fn open(
                 appears_transparent: custom,
                 traffic_light_position: custom.then(|| point(px(12.), px(10.))),
             }),
-            window_decorations: Some(if custom { WindowDecorations::Client } else { WindowDecorations::Server }),
-            app_id: Some("dev.darkharasho.sai-rs".into()),
+            window_decorations: Some(if custom {
+                WindowDecorations::Client
+            } else {
+                WindowDecorations::Server
+            }),
+            // A Flatpak's windows must carry its app id to match its desktop entry.
+            app_id: Some(
+                if sai_host::flatpak() {
+                    sai_host::APP_ID
+                } else {
+                    "dev.darkharasho.sai-rs"
+                }
+                .into(),
+            ),
             ..Default::default()
         },
         move |window, cx| {
@@ -79,7 +94,10 @@ pub fn open(
 }
 
 /// Open windows other than `except`, with their project roots.
-pub fn open_projects(except: gpui::AnyWindowHandle, cx: &mut App) -> Vec<(WindowHandle<Shell>, PathBuf)> {
+pub fn open_projects(
+    except: gpui::AnyWindowHandle,
+    cx: &mut App,
+) -> Vec<(WindowHandle<Shell>, PathBuf)> {
     let all = cx.default_global::<Windows>().0.clone();
     all.into_iter()
         .filter(|w| w.window_id() != except.window_id())
@@ -105,7 +123,10 @@ pub fn display_path(p: &Path) -> String {
 /// else the active one, else the newest.
 pub fn target(window_id: Option<u64>, cx: &mut App) -> Option<WindowHandle<Shell>> {
     let all = cx.default_global::<Windows>().0.clone();
-    let list: Vec<_> = all.into_iter().filter(|w| w.is_active(cx).is_some()).collect();
+    let list: Vec<_> = all
+        .into_iter()
+        .filter(|w| w.is_active(cx).is_some())
+        .collect();
     cx.default_global::<Windows>().0 = list.clone();
     if let Some(id) = window_id
         && let Some(w) = list.iter().find(|w| w.window_id().as_u64() == id)

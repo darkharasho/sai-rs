@@ -7,13 +7,14 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, FollowMode, FontWeight, ListAlignment,
-    ListState, MouseButton, SharedString, Subscription, Task, Window, div, list, prelude::*, px,
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, FollowMode, FontWeight,
+    ListAlignment, ListState, MouseButton, SharedString, Subscription, Task, Window, div, list,
+    prelude::*, px,
 };
 use sai_chat::{
-    auth::AuthStatus,
     ApprovalMode, ApprovalState, ChatEvent, Item, ProviderKind, Session, StartOptions, ToolStatus,
     Transcript,
+    auth::AuthStatus,
     log::{self, ChatLog, Header},
     providers,
 };
@@ -85,19 +86,24 @@ fn approval_mode(s: &str) -> ApprovalMode {
 
 /// Args that give a provider the sai-rs MCP tools (canvases, previews…).
 fn bridge_args(provider: ProviderKind, window: u64, cx: &App) -> Vec<String> {
-    let Some(crate::Bridge(info)) = cx.try_global::<crate::Bridge>() else { return Vec::new() };
-    let Ok(exe) = std::env::current_exe() else { return Vec::new() };
-    let exe = exe.to_string_lossy().into_owned();
+    let Some(crate::Bridge(info)) = cx.try_global::<crate::Bridge>() else {
+        return Vec::new();
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return Vec::new();
+    };
+    let (exe, exe_args) = sai_host::bridge_command(&exe);
     match provider {
         ProviderKind::Claude => {
-            let path = sai_settings::data_dir().join(format!("mcp-bridge-{}-{window}.json", std::process::id()));
-            let json = sai_bridge::claude_mcp_config(&exe, info, window).to_string();
+            let path = sai_settings::data_dir()
+                .join(format!("mcp-bridge-{}-{window}.json", std::process::id()));
+            let json = sai_bridge::claude_mcp_config(&exe, &exe_args, info, window).to_string();
             if sai_settings::write_atomic(&path, json.as_bytes()).is_err() {
                 return Vec::new();
             }
             vec!["--mcp-config".into(), path.to_string_lossy().into_owned()]
         }
-        ProviderKind::Codex => sai_bridge::codex_overrides(&exe, info, window),
+        ProviderKind::Codex => sai_bridge::codex_overrides(&exe, &exe_args, info, window),
         // agy only supports persistent `agy mcp add`; don't touch the user's config.
         ProviderKind::Antigravity => Vec::new(),
     }
@@ -105,9 +111,15 @@ fn bridge_args(provider: ProviderKind, window: u64, cx: &App) -> Vec<String> {
 
 /// The configured provider, unless it's signed out and another one isn't.
 fn default_provider(cx: &App) -> ProviderKind {
-    let configured = ProviderKind::from_id(&AppSettings::get(cx).chat.provider).unwrap_or(ProviderKind::Claude);
-    let Some(auth) = cx.try_global::<crate::provider_auth::ProviderAuth>() else { return configured };
-    if !matches!(auth.status(configured), Some(AuthStatus::SignedOut | AuthStatus::Missing)) {
+    let configured =
+        ProviderKind::from_id(&AppSettings::get(cx).chat.provider).unwrap_or(ProviderKind::Claude);
+    let Some(auth) = cx.try_global::<crate::provider_auth::ProviderAuth>() else {
+        return configured;
+    };
+    if !matches!(
+        auth.status(configured),
+        Some(AuthStatus::SignedOut | AuthStatus::Missing)
+    ) {
         return configured;
     }
     ProviderKind::ALL
@@ -153,8 +165,13 @@ fn fmt_tokens(n: u64) -> String {
 
 impl ChatView {
     pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let composer =
-            cx.new(|cx| TextInput::new("Ask anything…  (Enter to send, Shift+Enter for a new line)", cx).multiline());
+        let composer = cx.new(|cx| {
+            TextInput::new(
+                "Ask anything…  (Enter to send, Shift+Enter for a new line)",
+                cx,
+            )
+            .multiline()
+        });
         let subs = vec![
             cx.subscribe_in(&composer, window, |this, _, ev, _, cx| {
                 if let InputEvent::Submit = ev {
@@ -164,7 +181,10 @@ impl ChatView {
             // Sign-in state arrives after start-up; move a fresh chat off a
             // signed-out provider unless the user picked it.
             cx.observe_global::<crate::provider_auth::ProviderAuth>(|this, cx| {
-                if this.transcript.items.is_empty() && this.session.is_none() && !this.provider_pinned {
+                if this.transcript.items.is_empty()
+                    && this.session.is_none()
+                    && !this.provider_pinned
+                {
                     let p = default_provider(cx);
                     if p != this.provider {
                         this.provider = p;
@@ -248,7 +268,12 @@ impl ChatView {
                 self.draft = None;
                 self.list.scroll_to_end();
             }
-            Err(e) => self.push_local(ChatEvent::Error { message: format!("Can't open chat: {e}") }, cx),
+            Err(e) => self.push_local(
+                ChatEvent::Error {
+                    message: format!("Can't open chat: {e}"),
+                },
+                cx,
+            ),
         }
         cx.notify();
     }
@@ -321,7 +346,10 @@ impl ChatView {
                         while let Ok(more) = rx.try_recv() {
                             batch.push(more);
                         }
-                        if this.update(cx, |this, cx| this.on_events(batch, cx)).is_err() {
+                        if this
+                            .update(cx, |this, cx| this.on_events(batch, cx))
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -329,7 +357,12 @@ impl ChatView {
                 true
             }
             Err(e) => {
-                self.push_local(ChatEvent::Error { message: e.to_string() }, cx);
+                self.push_local(
+                    ChatEvent::Error {
+                        message: e.to_string(),
+                    },
+                    cx,
+                );
                 false
             }
         }
@@ -380,14 +413,21 @@ impl ChatView {
             && let Err(e) = s.send(&text)
         {
             self.session = None;
-            self.push_local(ChatEvent::Error { message: format!("Couldn't send: {e}") }, cx);
+            self.push_local(
+                ChatEvent::Error {
+                    message: format!("Couldn't send: {e}"),
+                },
+                cx,
+            );
             self.transcript.busy = false;
             return;
         }
         self.turn_started = Some(Instant::now());
         self._ticker = Some(cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_millis(100)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
                 let busy = this.update(cx, |this, cx| {
                     cx.notify();
                     this.transcript.busy
@@ -408,7 +448,12 @@ impl ChatView {
             && let Some(s) = self.session.as_mut()
         {
             s.interrupt();
-            self.push_local(ChatEvent::Notice { text: "Stopped".into() }, cx);
+            self.push_local(
+                ChatEvent::Notice {
+                    text: "Stopped".into(),
+                },
+                cx,
+            );
         }
     }
 
@@ -416,7 +461,12 @@ impl ChatView {
         if let Some(s) = self.session.as_mut()
             && let Err(e) = s.respond(&id, allow)
         {
-            self.push_local(ChatEvent::Error { message: format!("Couldn't answer: {e}") }, cx);
+            self.push_local(
+                ChatEvent::Error {
+                    message: format!("Couldn't answer: {e}"),
+                },
+                cx,
+            );
             return;
         }
         self.push_local(ChatEvent::ApprovalAnswered { id, allow }, cx);
@@ -446,9 +496,11 @@ impl ChatView {
             }
             // In-place updates to earlier items (tool results, approvals).
             let target = match ev {
-                ChatEvent::ToolEnd { id, .. } | ChatEvent::ToolOutputDelta { id, .. } => {
-                    self.transcript.items.iter().rposition(|i| matches!(i, Item::Tool { id: t, .. } if t == id))
-                }
+                ChatEvent::ToolEnd { id, .. } | ChatEvent::ToolOutputDelta { id, .. } => self
+                    .transcript
+                    .items
+                    .iter()
+                    .rposition(|i| matches!(i, Item::Tool { id: t, .. } if t == id)),
                 ChatEvent::ApprovalAnswered { id, .. } => self
                     .transcript
                     .items
@@ -503,8 +555,18 @@ impl ChatView {
 
     /// Remember a canvas task the user ticked; it goes out with the next
     /// message. Ticking it back cancels it.
-    pub fn note_canvas_task(&mut self, canvas: String, task: String, done: bool, cx: &mut Context<Self>) {
-        if let Some(i) = self.canvas_updates.iter().position(|u| u.0 == canvas && u.1 == task) {
+    pub fn note_canvas_task(
+        &mut self,
+        canvas: String,
+        task: String,
+        done: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(i) = self
+            .canvas_updates
+            .iter()
+            .position(|u| u.0 == canvas && u.1 == task)
+        {
             self.canvas_updates[i].3 = done;
             if self.canvas_updates[i].2 == done {
                 self.canvas_updates.remove(i);
@@ -522,7 +584,10 @@ impl ChatView {
         let mut sent = Vec::new();
         let mut touched = Vec::new();
         for c in self.comments.iter_mut().filter(|c| c.sent_in.is_none()) {
-            sent.push(sai_chat::comments::Sent { quote: c.quote.clone(), text: c.text.clone() });
+            sent.push(sai_chat::comments::Sent {
+                quote: c.quote.clone(),
+                text: c.text.clone(),
+            });
             c.sent_in = Some(at);
             touched.push(c.item);
         }
@@ -532,7 +597,10 @@ impl ChatView {
         let updates: Vec<String> = std::mem::take(&mut self.canvas_updates)
             .into_iter()
             .map(|(canvas, task, _, done)| {
-                format!("[Canvas update] {canvas}: {} \"{task}\"", if done { "checked" } else { "unchecked" })
+                format!(
+                    "[Canvas update] {canvas}: {} \"{task}\"",
+                    if done { "checked" } else { "unchecked" }
+                )
             })
             .collect();
         cx.notify();
@@ -547,15 +615,29 @@ impl ChatView {
         }
     }
 
-    fn start_comment(&mut self, item: usize, block: usize, quote: String, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| TextInput::new("Comment…  (Enter to add, Esc to cancel)", cx).multiline());
+    fn start_comment(
+        &mut self,
+        item: usize,
+        block: usize,
+        quote: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input =
+            cx.new(|cx| TextInput::new("Comment…  (Enter to add, Esc to cancel)", cx).multiline());
         let sub = cx.subscribe_in(&input, window, |this, _, ev, window, cx| {
             if let InputEvent::Submit = ev {
                 this.save_draft(window, cx);
             }
         });
         let old = self.draft.take().map(|d| d.item);
-        self.draft = Some(Draft { item, block, quote, input: input.clone(), _sub: sub });
+        self.draft = Some(Draft {
+            item,
+            block,
+            quote,
+            input: input.clone(),
+            _sub: sub,
+        });
         for ix in old.into_iter().chain([item]) {
             self.list.splice(ix..ix + 1, 1);
         }
@@ -568,7 +650,13 @@ impl ChatView {
         let Some(d) = self.draft.take() else { return };
         let text = d.input.read(cx).text().trim().to_string();
         if !text.is_empty() {
-            self.comments.push(Comment { item: d.item, block: d.block, quote: d.quote, text, sent_in: None });
+            self.comments.push(Comment {
+                item: d.item,
+                block: d.block,
+                quote: d.quote,
+                text,
+                sent_in: None,
+            });
         }
         self.list.splice(d.item..d.item + 1, 1);
         let handle = self.composer.focus_handle(cx);
@@ -608,12 +696,17 @@ impl ChatView {
 
     /// The agent reply to the user message at `user_ix`.
     fn reply_to(&self, user_ix: usize) -> Option<usize> {
-        self.transcript.items.iter().enumerate().skip(user_ix + 1).find_map(|(i, it)| match it {
-            Item::Assistant(_) => Some(i),
-            Item::User(_) => Some(usize::MAX),
-            _ => None,
-        })
-        .filter(|i| *i != usize::MAX)
+        self.transcript
+            .items
+            .iter()
+            .enumerate()
+            .skip(user_ix + 1)
+            .find_map(|(i, it)| match it {
+                Item::Assistant(_) => Some(i),
+                Item::User(_) => Some(usize::MAX),
+                _ => None,
+            })
+            .filter(|i| *i != usize::MAX)
     }
 
     fn user_body(&self, text: &str, t: &Theme, font_size: f32) -> AnyElement {
@@ -630,7 +723,11 @@ impl ChatView {
             .text_color(t.fg)
             .when(!sent.is_empty(), |d| {
                 d.child(label(
-                    if sent.len() == 1 { "1 comment".to_string() } else { format!("{} comments", sent.len()) },
+                    if sent.len() == 1 {
+                        "1 comment".to_string()
+                    } else {
+                        format!("{} comments", sent.len())
+                    },
                     t.accent,
                 ))
                 .children(sent.into_iter().map(|c| {
@@ -639,7 +736,12 @@ impl ChatView {
                     let first = first
                         .strip_prefix("- ")
                         .or_else(|| first.strip_prefix("* "))
-                        .or_else(|| first.split_once(". ").filter(|(n, _)| n.parse::<u32>().is_ok()).map(|(_, r)| r))
+                        .or_else(|| {
+                            first
+                                .split_once(". ")
+                                .filter(|(n, _)| n.parse::<u32>().is_ok())
+                                .map(|(_, r)| r)
+                        })
                         .unwrap_or_else(|| first.trim_start_matches('#').trim_start());
                     let first = first.chars().take(90).collect::<String>();
                     div()
@@ -662,7 +764,14 @@ impl ChatView {
             .into_any_element()
     }
 
-    fn assistant_body(&mut self, ix: usize, text: &str, t: &Theme, font_size: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn assistant_body(
+        &mut self,
+        ix: usize,
+        text: &str,
+        t: &Theme,
+        font_size: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let blocks = markdown::blocks(text);
         let mut col = div().w_full().flex().flex_col();
         for (bi, b) in blocks.iter().enumerate() {
@@ -710,10 +819,19 @@ impl ChatView {
                             .child("+"),
                     ),
             );
-            for (ci, c) in self.comments.iter().enumerate().filter(|(_, c)| c.item == ix && c.block == bi) {
+            for (ci, c) in self
+                .comments
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.item == ix && c.block == bi)
+            {
                 col = col.child(self.comment_card(ci, c, t, font_size, cx));
             }
-            if let Some(d) = self.draft.as_ref().filter(|d| d.item == ix && d.block == bi) {
+            if let Some(d) = self
+                .draft
+                .as_ref()
+                .filter(|d| d.item == ix && d.block == bi)
+            {
                 col = col.child(
                     div()
                         .mt(px(6.))
@@ -739,14 +857,25 @@ impl ChatView {
         col.into_any_element()
     }
 
-    fn comment_card(&self, ci: usize, c: &Comment, t: &Theme, font_size: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn comment_card(
+        &self,
+        ci: usize,
+        c: &Comment,
+        t: &Theme,
+        font_size: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let reply = c.sent_in.and_then(|u| self.reply_to(u));
         div()
             .mt(px(6.))
             .px(px(10.))
             .py(px(6.))
             .border_l_2()
-            .border_color(if c.sent_in.is_some() { t.line_strong } else { t.accent })
+            .border_color(if c.sent_in.is_some() {
+                t.line_strong
+            } else {
+                t.accent
+            })
             .bg(t.surface)
             .flex()
             .flex_col()
@@ -758,7 +887,14 @@ impl ChatView {
                     .gap(px(8.))
                     .font_family(FONT_MONO)
                     .text_size(px(10.5))
-                    .child(label("Comment", if c.sent_in.is_some() { t.muted } else { t.accent }))
+                    .child(label(
+                        "Comment",
+                        if c.sent_in.is_some() {
+                            t.muted
+                        } else {
+                            t.accent
+                        },
+                    ))
                     .child(div().text_color(t.faint).child(match (c.sent_in, reply) {
                         (None, _) => "pending · goes with your next message",
                         (Some(_), None) => "sent",
@@ -787,7 +923,9 @@ impl ChatView {
                                 .text_color(t.faint)
                                 .cursor_pointer()
                                 .hover(|d| d.text_color(t.red))
-                                .on_click(cx.listener(move |this, _, _, cx| this.delete_comment(ci, cx)))
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.delete_comment(ci, cx)),
+                                )
                                 .child("✕"),
                         )
                     }),
@@ -875,7 +1013,8 @@ impl ChatView {
         let Some(item) = self.transcript.items.get(ix) else {
             return div().into_any_element();
         };
-        let (speaker, body): (Option<(SharedString, gpui::Rgba)>, AnyElement) = if is_activity(item) {
+        let (speaker, body): (Option<(SharedString, gpui::Rgba)>, AnyElement) = if is_activity(item)
+        {
             // A run of thinking and tool calls draws once, from its first item.
             if run_start(&self.transcript.items, ix) != ix {
                 return div().into_any_element();
@@ -892,7 +1031,8 @@ impl ChatView {
                         .rev()
                         .find(|i| !is_activity(i))
                         .is_some_and(|i| matches!(i, Item::Assistant(_)));
-                    let speaker = (!again).then(|| (SharedString::from(self.provider.label()), t.accent));
+                    let speaker =
+                        (!again).then(|| (SharedString::from(self.provider.label()), t.accent));
                     (speaker, self.item_body(ix, cx))
                 }
                 _ => (None, self.item_body(ix, cx)),
@@ -923,12 +1063,29 @@ impl ChatView {
         let run = &items[head..end];
         let summary = sai_chat::comments::activity_summary(run);
         let running = run.iter().rev().find_map(|i| match i {
-            Item::Tool { name, input, status: ToolStatus::Running, .. } => {
-                Some(format!("{name} {}", providers::summarize_input(name, input)))
-            }
+            Item::Tool {
+                name,
+                input,
+                status: ToolStatus::Running,
+                ..
+            } => Some(format!(
+                "{name} {}",
+                providers::summarize_input(name, input)
+            )),
             _ => None,
         });
-        let failed = run.iter().filter(|i| matches!(i, Item::Tool { status: ToolStatus::Failed, .. })).count();
+        let failed = run
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i,
+                    Item::Tool {
+                        status: ToolStatus::Failed,
+                        ..
+                    }
+                )
+            })
+            .count();
         let thinking_now = running.is_none()
             && self.transcript.busy
             && end == items.len()
@@ -945,9 +1102,19 @@ impl ChatView {
             .text_color(t.muted)
             .hover(|d| d.text_color(t.fg))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle(head, cx)))
-            .child(div().text_color(t.faint).child(if open { "▾" } else { "▸" }))
-            .child(if summary.is_empty() { "Working".to_string() } else { summary })
-            .when(failed > 0, |d| d.child(div().text_color(t.red).child(format!("· {failed} failed"))))
+            .child(
+                div()
+                    .text_color(t.faint)
+                    .child(if open { "▾" } else { "▸" }),
+            )
+            .child(if summary.is_empty() {
+                "Working".to_string()
+            } else {
+                summary
+            })
+            .when(failed > 0, |d| {
+                d.child(div().text_color(t.red).child(format!("· {failed} failed")))
+            })
             .when_some(running, |d, r| {
                 d.child(
                     div()
@@ -959,7 +1126,9 @@ impl ChatView {
                         .child(format!("● {r}")),
                 )
             })
-            .when(thinking_now, |d| d.child(div().text_color(t.accent).child("● thinking")));
+            .when(thinking_now, |d| {
+                d.child(div().text_color(t.accent).child("● thinking"))
+            });
         let mut col = div().flex().flex_col().gap(px(6.)).child(line);
         if open {
             for j in head..end {
@@ -988,7 +1157,11 @@ impl ChatView {
                 let shown: String = if expanded {
                     text.clone()
                 } else {
-                    text.lines().filter(|l| !l.trim().is_empty()).take(2).collect::<Vec<_>>().join("\n")
+                    text.lines()
+                        .filter(|l| !l.trim().is_empty())
+                        .take(2)
+                        .collect::<Vec<_>>()
+                        .join("\n")
                 };
                 div()
                     .id(("think", ix))
@@ -997,7 +1170,17 @@ impl ChatView {
                     .pl(px(10.))
                     .border_l_2()
                     .border_color(t.line)
-                    .child(label(if expanded { "Thinking ▾" } else { "Thinking ▸" }, t.faint).mb(px(4.)))
+                    .child(
+                        label(
+                            if expanded {
+                                "Thinking ▾"
+                            } else {
+                                "Thinking ▸"
+                            },
+                            t.faint,
+                        )
+                        .mb(px(4.)),
+                    )
                     .child(
                         div()
                             .font_family(FONT_SANS)
@@ -1008,7 +1191,13 @@ impl ChatView {
                     )
                     .into_any_element()
             }
-            Item::Tool { name, input, output, status, .. } => {
+            Item::Tool {
+                name,
+                input,
+                output,
+                status,
+                ..
+            } => {
                 let (glyph, color) = match status {
                     ToolStatus::Running => ("●", t.accent),
                     ToolStatus::Done => ("✓", t.green),
@@ -1017,7 +1206,9 @@ impl ChatView {
                 let summary = providers::summarize_input(name, input);
                 let lines: Vec<&str> = output.lines().collect();
                 let show_output = !output.trim().is_empty()
-                    && (expanded || *status == ToolStatus::Running || *status == ToolStatus::Failed);
+                    && (expanded
+                        || *status == ToolStatus::Running
+                        || *status == ToolStatus::Failed);
                 let tail: String = if expanded {
                     output.clone()
                 } else {
@@ -1041,7 +1232,12 @@ impl ChatView {
                             .hover(|d| d.bg(t.highlight))
                             .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx)))
                             .child(div().text_color(color).child(glyph))
-                            .child(div().text_color(t.fg).font_weight(FontWeight::BOLD).child(name.clone()))
+                            .child(
+                                div()
+                                    .text_color(t.fg)
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(name.clone()),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -1052,7 +1248,11 @@ impl ChatView {
                                     .child(summary),
                             )
                             .when(lines.len() > 6 && !expanded, |d| {
-                                d.child(div().text_color(t.faint).child(format!("{} lines", lines.len())))
+                                d.child(
+                                    div()
+                                        .text_color(t.faint)
+                                        .child(format!("{} lines", lines.len())),
+                                )
                             }),
                     )
                     .when(show_output, |d| {
@@ -1063,13 +1263,22 @@ impl ChatView {
                                 .border_t_1()
                                 .border_color(t.line)
                                 .bg(t.bg)
-                                .text_color(if *status == ToolStatus::Failed { t.red } else { t.muted })
+                                .text_color(if *status == ToolStatus::Failed {
+                                    t.red
+                                } else {
+                                    t.muted
+                                })
                                 .child(tail),
                         )
                     })
                     .into_any_element()
             }
-            Item::Approval { id, title, detail, state } => {
+            Item::Approval {
+                id,
+                title,
+                detail,
+                state,
+            } => {
                 let pending = *state == ApprovalState::Pending;
                 let id_allow = id.clone();
                 let id_deny = id.clone();
@@ -1081,7 +1290,10 @@ impl ChatView {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(label(title.clone(), if pending { t.accent } else { t.muted }))
+                    .child(label(
+                        title.clone(),
+                        if pending { t.accent } else { t.muted },
+                    ))
                     .when(!detail.is_empty(), |d| {
                         d.child(
                             div()
@@ -1127,7 +1339,11 @@ impl ChatView {
                             )
                     } else {
                         div().child(label(
-                            if *state == ApprovalState::Allowed { "Allowed" } else { "Denied" },
+                            if *state == ApprovalState::Allowed {
+                                "Allowed"
+                            } else {
+                                "Denied"
+                            },
                             t.faint,
                         ))
                     })
@@ -1165,20 +1381,25 @@ impl ChatView {
             return None;
         }
         let message = auth.message.get(&kind).cloned();
-        let button = |id: &'static str, text: &'static str, primary: bool, action: Box<dyn gpui::Action>| {
-            div()
-                .id(id)
-                .h(px(20.))
-                .px(px(8.))
-                .flex()
-                .items_center()
-                .cursor_pointer()
-                .when(primary, |d| d.bg(t.accent))
-                .when(!primary, |d| d.border_1().border_color(t.line).hover(|d| d.bg(t.highlight)))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
-                .child(label(text, if primary { t.accent_ink } else { t.muted }))
-        };
+        let button =
+            |id: &'static str, text: &'static str, primary: bool, action: Box<dyn gpui::Action>| {
+                div()
+                    .id(id)
+                    .h(px(20.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .when(primary, |d| d.bg(t.accent))
+                    .when(!primary, |d| {
+                        d.border_1()
+                            .border_color(t.line)
+                            .hover(|d| d.bg(t.highlight))
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+                    .child(label(text, if primary { t.accent_ink } else { t.muted }))
+            };
         let mut bar = div()
             .px(px(12.))
             .min_h(px(30.))
@@ -1190,21 +1411,33 @@ impl ChatView {
             .font_family(FONT_MONO)
             .text_size(px(11.));
         if let Some(p) = pending {
-            bar = bar
-                .child(div().text_color(t.accent).child("●"))
-                .child(
-                    div()
-                        .flex_1()
-                        .text_color(t.muted)
-                        .child(message.unwrap_or_else(|| "Finish signing in in your browser".into())),
-                )
-                .when(p.url.is_some(), |d| {
-                    d.child(button("auth-open", "Open page", false, Box::new(OpenSignInPage)))
-                })
-                .when(kind == ProviderKind::Claude, |d| {
-                    d.child(button("auth-paste", "Paste code", false, Box::new(PasteSignInCode)))
-                })
-                .child(button("auth-cancel", "Cancel", false, Box::new(CancelSignIn)));
+            bar =
+                bar.child(div().text_color(t.accent).child("●"))
+                    .child(div().flex_1().text_color(t.muted).child(
+                        message.unwrap_or_else(|| "Finish signing in in your browser".into()),
+                    ))
+                    .when(p.url.is_some(), |d| {
+                        d.child(button(
+                            "auth-open",
+                            "Open page",
+                            false,
+                            Box::new(OpenSignInPage),
+                        ))
+                    })
+                    .when(kind == ProviderKind::Claude, |d| {
+                        d.child(button(
+                            "auth-paste",
+                            "Paste code",
+                            false,
+                            Box::new(PasteSignInCode),
+                        ))
+                    })
+                    .child(button(
+                        "auth-cancel",
+                        "Cancel",
+                        false,
+                        Box::new(CancelSignIn),
+                    ));
         } else {
             let text = message
                 .filter(|m| m.starts_with("Sign"))
@@ -1212,7 +1445,12 @@ impl ChatView {
             bar = bar
                 .child(div().text_color(t.red).child("●"))
                 .child(div().flex_1().text_color(t.muted).child(text))
-                .child(button("auth-sign-in", "Sign in", true, sign_in_action(kind)));
+                .child(button(
+                    "auth-sign-in",
+                    "Sign in",
+                    true,
+                    sign_in_action(kind),
+                ));
         }
         Some(bar.into_any_element())
     }
@@ -1227,7 +1465,9 @@ impl ChatView {
         let can_switch = self.transcript.items.is_empty();
         let usage = self.transcript.last_usage.clone();
         let meter = usage.and_then(|u| {
-            let used = u.context_tokens.unwrap_or(u.input_tokens + u.cache_read_tokens + u.cache_write_tokens);
+            let used = u
+                .context_tokens
+                .unwrap_or(u.input_tokens + u.cache_read_tokens + u.cache_write_tokens);
             u.context_window.map(|w| (used, w))
         });
         let elapsed = self.turn_started.map(|s| s.elapsed().as_secs_f32());
@@ -1315,15 +1555,17 @@ impl ChatView {
                             .border_r_1()
                             .border_color(t.line)
                             .when(can_switch, |d| {
-                                d.cursor_pointer()
-                                    .hover(|d| d.bg(t.highlight))
-                                    .on_click(cx.listener(|this, _, window, cx| {
+                                d.cursor_pointer().hover(|d| d.bg(t.highlight)).on_click(
+                                    cx.listener(|this, _, window, cx| {
                                         this.cycle_provider(&CycleProvider, window, cx)
-                                    }))
+                                    }),
+                                )
                             })
                             .child(div().text_color(auth_color).child("●"))
                             .child(label(self.provider.label(), t.fg))
-                            .when(can_switch, |d| d.child(div().text_color(t.faint).child("⇄"))),
+                            .when(can_switch, |d| {
+                                d.child(div().text_color(t.faint).child("⇄"))
+                            }),
                     )
                     .child(
                         div()
@@ -1339,7 +1581,11 @@ impl ChatView {
                                     ApprovalMode::AutoEdits => "Auto edits",
                                     ApprovalMode::Bypass => "Bypass",
                                 },
-                                if approvals == ApprovalMode::Bypass { t.red } else { t.muted },
+                                if approvals == ApprovalMode::Bypass {
+                                    t.red
+                                } else {
+                                    t.muted
+                                },
                             )),
                     )
                     .children(meter.map(|(used, window)| {
@@ -1352,16 +1598,12 @@ impl ChatView {
                             .gap(px(6.))
                             .text_color(t.muted)
                             .child(
-                                div()
-                                    .w(px(40.))
-                                    .h(px(4.))
-                                    .bg(t.highlight)
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(px((pct as f32 / 100.) * 40.))
-                                            .bg(if pct > 85. { t.red } else { t.accent }),
-                                    ),
+                                div().w(px(40.)).h(px(4.)).bg(t.highlight).child(
+                                    div()
+                                        .h_full()
+                                        .w(px((pct as f32 / 100.) * 40.))
+                                        .bg(if pct > 85. { t.red } else { t.accent }),
+                                ),
                             )
                             .child(format!("{} / {}", fmt_tokens(used), fmt_tokens(window)))
                     }))
@@ -1380,7 +1622,11 @@ impl ChatView {
                             .flex()
                             .gap(px(6.))
                             .text_color(t.muted)
-                            .child(div().text_color(t.accent).child(format!("[{:02}:{:04.1}]", (e / 60.) as u32, e % 60.)))
+                            .child(div().text_color(t.accent).child(format!(
+                                "[{:02}:{:04.1}]",
+                                (e / 60.) as u32,
+                                e % 60.
+                            )))
                             .child("WORKING")
                     }))
                     .child(if busy {
@@ -1395,7 +1641,9 @@ impl ChatView {
                             .border_l_1()
                             .border_color(t.line)
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| this.stop_turn(&StopTurn, window, cx)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.stop_turn(&StopTurn, window, cx)
+                            }))
                             .child(label("Stop", t.fg))
                             .child(keycap(t, "esc"))
                     } else {
@@ -1425,7 +1673,11 @@ impl Render for ChatView {
         let t = *cx.global::<Theme>();
         let keys = crate::actions::keys_for(window, &FocusChat, cx);
         let empty = self.transcript.items.is_empty();
-        let title: SharedString = self.transcript.title().unwrap_or_else(|| "Chat".into()).into();
+        let title: SharedString = self
+            .transcript
+            .title()
+            .unwrap_or_else(|| "Chat".into())
+            .into();
         div()
             .key_context("Chat")
             .track_focus(&self.focus)
@@ -1468,10 +1720,13 @@ impl Render for ChatView {
                     )
                     .into_any_element()
             } else {
-                list(self.list.clone(), cx.processor(|this, ix: usize, window, cx| this.render_item(ix, window, cx)))
-                    .flex_1()
-                    .pb(px(16.))
-                    .into_any_element()
+                list(
+                    self.list.clone(),
+                    cx.processor(|this, ix: usize, window, cx| this.render_item(ix, window, cx)),
+                )
+                .flex_1()
+                .pb(px(16.))
+                .into_any_element()
             })
             .child(self.footer(&t, window, cx))
             .on_mouse_down(MouseButton::Left, |_, _, _| {})

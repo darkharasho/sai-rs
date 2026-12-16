@@ -33,7 +33,13 @@ pub struct AgySession {
 impl AgySession {
     pub fn new(program: PathBuf, opts: StartOptions, events: Sender<ChatEvent>) -> Self {
         let conversation = Arc::new(Mutex::new(opts.resume.clone()));
-        Self { program, opts, events, conversation, current: None }
+        Self {
+            program,
+            opts,
+            events,
+            conversation,
+            current: None,
+        }
     }
 
     pub fn args(opts: &StartOptions, conversation: Option<&str>, prompt: &str) -> Vec<OsString> {
@@ -69,8 +75,18 @@ impl Session for AgySession {
         }
         let conversation = self.conversation.lock().unwrap().clone();
         let args = Self::args(&self.opts, conversation.as_deref(), text);
-        let parser = AgyParser { conversation: self.conversation.clone(), ..Default::default() };
-        let process = Process::spawn(&self.program, &args, &self.opts.cwd, &[], parser, self.events.clone())?;
+        let parser = AgyParser {
+            conversation: self.conversation.clone(),
+            ..Default::default()
+        };
+        let process = Process::spawn(
+            &self.program,
+            &args,
+            &self.opts.cwd,
+            &[],
+            parser,
+            self.events.clone(),
+        )?;
         process.writer.close();
         self.current = Some(process);
         Ok(())
@@ -96,40 +112,67 @@ pub struct AgyParser {
 }
 
 fn first_str<'a>(v: &'a Value, paths: &[&str]) -> Option<&'a str> {
-    paths.iter().find_map(|p| v.pointer(p).and_then(Value::as_str).filter(|s| !s.is_empty()))
+    paths.iter().find_map(|p| {
+        v.pointer(p)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    })
 }
 
 impl LineParser for AgyParser {
     fn line(&mut self, line: &str, out: &mut Vec<ChatEvent>, _: &Writer) {
-        let Ok(d) = serde_json::from_str::<Value>(line) else { return };
+        let Ok(d) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
         if !self.session_sent
             && let Some(id) = first_str(
                 &d,
-                &["/conversation_id", "/conversationId", "/session_id", "/sessionId", "/init/conversation_id", "/result/conversation_id"],
+                &[
+                    "/conversation_id",
+                    "/conversationId",
+                    "/session_id",
+                    "/sessionId",
+                    "/init/conversation_id",
+                    "/result/conversation_id",
+                ],
             )
         {
             self.session_sent = true;
             *self.conversation.lock().unwrap() = Some(id.to_string());
-            out.push(ChatEvent::Session { id: id.to_string(), model: None });
+            out.push(ChatEvent::Session {
+                id: id.to_string(),
+                model: None,
+            });
         }
-        let kind = d.get("event").or(d.get("type")).and_then(Value::as_str).unwrap_or("");
+        let kind = d
+            .get("event")
+            .or(d.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
         if kind == "result" {
             self.saw_result = true;
             let r = d.get("result").unwrap_or(&d);
             let failed = r.get("status").and_then(Value::as_str) == Some("ERROR")
                 || r.get("finished_reason").and_then(Value::as_str) == Some("error");
             if failed {
-                let err = r.get("error").and_then(Value::as_str).unwrap_or("Antigravity failed");
+                let err = r
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Antigravity failed");
                 let hint = if err.contains("authentication") {
                     " Run `agy` in a terminal once to sign in."
                 } else {
                     ""
                 };
-                out.push(ChatEvent::Error { message: format!("{err}.{hint}") });
+                out.push(ChatEvent::Error {
+                    message: format!("{err}.{hint}"),
+                });
             } else if !self.saw_text
                 && let Some(t) = first_str(r, &["/response", "/text"])
             {
-                out.push(ChatEvent::Text { text: t.to_string() });
+                out.push(ChatEvent::Text {
+                    text: t.to_string(),
+                });
             }
             let u = &r["usage"];
             let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
@@ -140,26 +183,50 @@ impl LineParser for AgyParser {
                     cache_read_tokens: n("cache_read_tokens"),
                     ..Default::default()
                 }),
-                stop_reason: r.get("finished_reason").and_then(Value::as_str).map(str::to_string),
+                stop_reason: r
+                    .get("finished_reason")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
             });
             return;
         }
         // Tool updates.
-        let tool = ["/tool_info", "/tool", "/step/tool_info", "/step_update/tool_info"]
-            .iter()
-            .find_map(|p| d.pointer(p).filter(|v| v.is_object()));
+        let tool = [
+            "/tool_info",
+            "/tool",
+            "/step/tool_info",
+            "/step_update/tool_info",
+        ]
+        .iter()
+        .find_map(|p| d.pointer(p).filter(|v| v.is_object()));
         if let Some(t) = tool {
-            let id = first_str(t, &["/id", "/call_id", "/callId"]).unwrap_or("tool").to_string();
-            let name = first_str(t, &["/name", "/tool_name"]).unwrap_or("tool").to_string();
-            let input = t.get("parameters").or(t.get("input")).cloned().unwrap_or(Value::Null);
-            out.push(ChatEvent::ToolStart { id: id.clone(), name, input });
+            let id = first_str(t, &["/id", "/call_id", "/callId"])
+                .unwrap_or("tool")
+                .to_string();
+            let name = first_str(t, &["/name", "/tool_name"])
+                .unwrap_or("tool")
+                .to_string();
+            let input = t
+                .get("parameters")
+                .or(t.get("input"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            out.push(ChatEvent::ToolStart {
+                id: id.clone(),
+                name,
+                input,
+            });
             let status = t.get("status").and_then(Value::as_str);
             let output = t.get("output").or(t.get("result"));
             if output.is_some() || matches!(status, Some("completed") | Some("failed")) {
                 out.push(ChatEvent::ToolEnd {
                     id,
                     output: output
-                        .map(|o| o.as_str().map(str::to_string).unwrap_or_else(|| o.to_string()))
+                        .map(|o| {
+                            o.as_str()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| o.to_string())
+                        })
                         .unwrap_or_default(),
                     is_error: status == Some("failed"),
                 });
@@ -168,16 +235,28 @@ impl LineParser for AgyParser {
         }
         if kind.contains("thinking") || kind.contains("thought") {
             if let Some(t) = first_str(&d, &["/text", "/delta", "/content", "/content/text"]) {
-                out.push(ChatEvent::ThinkingDelta { text: t.to_string() });
+                out.push(ChatEvent::ThinkingDelta {
+                    text: t.to_string(),
+                });
             }
             return;
         }
         if let Some(t) = first_str(
             &d,
-            &["/text", "/delta", "/content", "/content/text", "/step/content/text", "/step_update/content/text", "/message/content"],
+            &[
+                "/text",
+                "/delta",
+                "/content",
+                "/content/text",
+                "/step/content/text",
+                "/step_update/content/text",
+                "/message/content",
+            ],
         ) {
             self.saw_text = true;
-            out.push(ChatEvent::TextDelta { text: t.to_string() });
+            out.push(ChatEvent::TextDelta {
+                text: t.to_string(),
+            });
         }
     }
 
@@ -185,7 +264,10 @@ impl LineParser for AgyParser {
         if self.saw_result {
             return;
         }
-        let mut msg = format!("agy exited ({})", code.map_or("signal".into(), |c| c.to_string()));
+        let mut msg = format!(
+            "agy exited ({})",
+            code.map_or("signal".into(), |c| c.to_string())
+        );
         let tail = stderr_tail.trim();
         if tail.contains("Authentication required") {
             msg = "Antigravity isn't signed in. Run `agy` in a terminal once to sign in.".into();
@@ -196,7 +278,10 @@ impl LineParser for AgyParser {
         if code != Some(0) || !tail.is_empty() {
             out.push(ChatEvent::Error { message: msg });
         }
-        out.push(ChatEvent::TurnDone { usage: None, stop_reason: None });
+        out.push(ChatEvent::TurnDone {
+            usage: None,
+            stop_reason: None,
+        });
     }
 }
 

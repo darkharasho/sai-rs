@@ -18,7 +18,11 @@ actions!(git, [Commit, Push, Pull, Refresh, GenerateCommitMessage]);
 
 pub enum GitEvent {
     /// Show this file's diff (staged or working tree).
-    OpenDiff { path: PathBuf, staged: bool, untracked: bool },
+    OpenDiff {
+        path: PathBuf,
+        staged: bool,
+        untracked: bool,
+    },
 }
 
 impl EventEmitter<GitEvent> for GitPanel {}
@@ -49,7 +53,8 @@ fn change_color(t: &Theme, c: &Change) -> gpui::Rgba {
 
 impl GitPanel {
     pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let message = cx.new(|cx| TextInput::new("Commit message (Enter to commit)", cx).multiline());
+        let message =
+            cx.new(|cx| TextInput::new("Commit message (Enter to commit)", cx).multiline());
         let subs = vec![cx.subscribe_in(&message, window, |this, _, ev, _, cx| {
             if let InputEvent::Submit = ev {
                 this.commit(cx);
@@ -122,11 +127,16 @@ impl GitPanel {
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        let Some(root) = self.root.clone().or_else(|| sai_git::repo_root(&self.cwd)) else { return };
+        let Some(root) = self.root.clone().or_else(|| sai_git::repo_root(&self.cwd)) else {
+            return;
+        };
         self.root = Some(root.clone());
         cx.spawn(async move |this, cx| {
             let dir = root.clone();
-            let st = cx.background_executor().spawn(async move { sai_git::status(&dir) }).await;
+            let st = cx
+                .background_executor()
+                .spawn(async move { sai_git::status(&dir) })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 // The user switched repos while this ran.
                 if this.root.as_ref() != Some(&root) {
@@ -149,20 +159,37 @@ impl GitPanel {
         op: impl FnOnce(PathBuf) -> std::io::Result<String> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        let Some(root) = self.root.clone() else { return };
+        let Some(root) = self.root.clone() else {
+            return;
+        };
         self.busy = Some(what.into());
         self.notice = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let res = cx.background_executor().spawn(async move { op(root) }).await;
+            let res = cx
+                .background_executor()
+                .spawn(async move { op(root) })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = None;
                 this.notice = Some(match res {
                     Ok(out) => {
-                        let first = out.lines().find(|l| !l.trim().is_empty()).unwrap_or(what).to_string();
+                        let first = out
+                            .lines()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or(what)
+                            .to_string();
                         (first.into(), false)
                     }
-                    Err(e) => (e.to_string().lines().last().unwrap_or("failed").to_string().into(), true),
+                    Err(e) => (
+                        e.to_string()
+                            .lines()
+                            .last()
+                            .unwrap_or("failed")
+                            .to_string()
+                            .into(),
+                        true,
+                    ),
                 });
                 this.refresh(cx);
             });
@@ -173,14 +200,26 @@ impl GitPanel {
     fn toggle_stage(&mut self, f: &FileStatus, cx: &mut Context<Self>) {
         let path = f.path.clone();
         if f.staged.is_some() && f.unstaged.is_none() {
-            self.run("Unstaging", move |r| sai_git::unstage(&r, &[&path]).map(|_| String::new()), cx);
+            self.run(
+                "Unstaging",
+                move |r| sai_git::unstage(&r, &[&path]).map(|_| String::new()),
+                cx,
+            );
         } else {
-            self.run("Staging", move |r| sai_git::stage(&r, &[&path]).map(|_| String::new()), cx);
+            self.run(
+                "Staging",
+                move |r| sai_git::stage(&r, &[&path]).map(|_| String::new()),
+                cx,
+            );
         }
     }
 
     fn stage_all(&mut self, cx: &mut Context<Self>) {
-        self.run("Staging", |r| sai_git::stage_all(&r).map(|_| String::new()), cx);
+        self.run(
+            "Staging",
+            |r| sai_git::stage_all(&r).map(|_| String::new()),
+            cx,
+        );
     }
 
     fn discard(&mut self, f: &FileStatus, window: &mut Window, cx: &mut Context<Self>) {
@@ -189,14 +228,22 @@ impl GitPanel {
         let answer = window.prompt(
             PromptLevel::Warning,
             &format!("Discard changes to {path}?"),
-            Some(if untracked { "The file will be deleted." } else { "This can't be undone." }),
+            Some(if untracked {
+                "The file will be deleted."
+            } else {
+                "This can't be undone."
+            }),
             &["Discard", "Cancel"],
             cx,
         );
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
                 let _ = this.update(cx, |this, cx| {
-                    this.run("Discarding", move |r| sai_git::discard(&r, &path, untracked).map(|_| String::new()), cx)
+                    this.run(
+                        "Discarding",
+                        move |r| sai_git::discard(&r, &path, untracked).map(|_| String::new()),
+                        cx,
+                    )
                 });
             }
         })
@@ -220,7 +267,9 @@ impl GitPanel {
     }
 
     fn generate_message(&mut self, cx: &mut Context<Self>) {
-        let Some(root) = self.root.clone() else { return };
+        let Some(root) = self.root.clone() else {
+            return;
+        };
         let Some(claude) = sai_chat::process::find_binary("claude") else {
             self.notice = Some(("Commit messages need the claude CLI".into(), true));
             cx.notify();
@@ -239,7 +288,7 @@ impl GitPanel {
                     let diff: String = diff.chars().take(60_000).collect();
                     let prompt = "Write a git commit message for the staged diff on stdin. First line: imperative summary under 72 chars. Then a blank line and 1-4 short bullet points only if useful. Output only the message: no code fences, no trailers or sign-offs.";
                     use std::io::Write;
-                    let mut child = std::process::Command::new(claude)
+                    let mut child = sai_host::command(claude, &[])
                         .args(["-p", prompt, "--model", "haiku", "--output-format", "text"])
                         .current_dir(&root)
                         .stdin(std::process::Stdio::piped())
@@ -266,7 +315,12 @@ impl GitPanel {
         .detach();
     }
 
-    fn button(t: &Theme, id: &'static str, text: &'static str, primary: bool) -> gpui::Stateful<gpui::Div> {
+    fn button(
+        t: &Theme,
+        id: &'static str,
+        text: &'static str,
+        primary: bool,
+    ) -> gpui::Stateful<gpui::Div> {
         div()
             .id(id)
             .h(px(22.))
@@ -275,15 +329,37 @@ impl GitPanel {
             .items_center()
             .cursor_pointer()
             .when(primary, |d| d.bg(t.accent))
-            .when(!primary, |d| d.border_1().border_color(t.line).hover(|d| d.bg(t.highlight)))
+            .when(!primary, |d| {
+                d.border_1()
+                    .border_color(t.line)
+                    .hover(|d| d.bg(t.highlight))
+            })
             .child(label(text, if primary { t.accent_ink } else { t.muted }))
     }
 
-    fn file_row(&self, t: &Theme, f: &FileStatus, staged_section: bool, ix: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let change = if staged_section { f.staged.clone() } else { f.unstaged.clone() }.unwrap_or(Change::Modified);
+    fn file_row(
+        &self,
+        t: &Theme,
+        f: &FileStatus,
+        staged_section: bool,
+        ix: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let change = if staged_section {
+            f.staged.clone()
+        } else {
+            f.unstaged.clone()
+        }
+        .unwrap_or(Change::Modified);
         let color = change_color(t, &change);
-        let name = Path::new(&f.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let dir = Path::new(&f.path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = Path::new(&f.path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let dir = Path::new(&f.path)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let open = f.clone();
         let toggle = f.clone();
         let disc = f.clone();
@@ -300,11 +376,23 @@ impl GitPanel {
             .cursor_pointer()
             .hover(|d| d.bg(t.raised))
             .on_click(cx.listener(move |_, _, _, cx| {
-                cx.emit(GitEvent::OpenDiff { path: root.join(&open.path), staged: staged_section, untracked });
+                cx.emit(GitEvent::OpenDiff {
+                    path: root.join(&open.path),
+                    staged: staged_section,
+                    untracked,
+                });
             }))
             .child(div().w(px(10.)).text_color(color).child(change.letter()))
             .child(div().text_color(t.fg).whitespace_nowrap().child(name))
-            .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_color(t.faint).child(dir))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_color(t.faint)
+                    .child(dir),
+            )
             .when(!staged_section, |d| {
                 d.child(
                     div()
@@ -348,14 +436,36 @@ impl Render for GitPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.global::<Theme>();
         if self.root.is_none() {
-            return div().p(px(12.)).text_color(t.faint).child("Not a git repository.").into_any_element();
+            return div()
+                .p(px(12.))
+                .text_color(t.faint)
+                .child("Not a git repository.")
+                .into_any_element();
         }
         let s = &self.status;
-        let staged: Vec<FileStatus> = s.files.iter().filter(|f| f.staged.is_some()).cloned().collect();
-        let unstaged: Vec<FileStatus> = s.files.iter().filter(|f| f.unstaged.is_some()).cloned().collect();
+        let staged: Vec<FileStatus> = s
+            .files
+            .iter()
+            .filter(|f| f.staged.is_some())
+            .cloned()
+            .collect();
+        let unstaged: Vec<FileStatus> = s
+            .files
+            .iter()
+            .filter(|f| f.unstaged.is_some())
+            .cloned()
+            .collect();
         let branch = s.branch.clone().unwrap_or_else(|| "detached".into());
-        let staged_rows: Vec<_> = staged.iter().enumerate().map(|(i, f)| self.file_row(&t, f, true, i, cx)).collect();
-        let unstaged_rows: Vec<_> = unstaged.iter().enumerate().map(|(i, f)| self.file_row(&t, f, false, i, cx)).collect();
+        let staged_rows: Vec<_> = staged
+            .iter()
+            .enumerate()
+            .map(|(i, f)| self.file_row(&t, f, true, i, cx))
+            .collect();
+        let unstaged_rows: Vec<_> = unstaged
+            .iter()
+            .enumerate()
+            .map(|(i, f)| self.file_row(&t, f, false, i, cx))
+            .collect();
         let sync = match (s.ahead, s.behind) {
             (0, 0) => String::new(),
             (a, b) => format!("↑{a} ↓{b}"),
@@ -423,8 +533,16 @@ impl Render for GitPanel {
                     )
                     .child(div().text_color(t.faint).child(sync))
                     .child(div().flex_1())
-                    .child(Self::button(&t, "pull", "Pull", false).on_click(cx.listener(|this, _, _, cx| this.run("Pulling", |r| sai_git::pull(&r), cx))))
-                    .child(Self::button(&t, "push", "Push", false).on_click(cx.listener(|this, _, _, cx| this.run("Pushing", |r| sai_git::push(&r), cx)))),
+                    .child(Self::button(&t, "pull", "Pull", false).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.run("Pulling", |r| sai_git::pull(&r), cx)
+                        }),
+                    ))
+                    .child(
+                        Self::button(&t, "push", "Push", false).on_click(cx.listener(
+                            |this, _, _, cx| this.run("Pushing", |r| sai_git::push(&r), cx),
+                        )),
+                    ),
             )
             .child(
                 div()
@@ -448,13 +566,27 @@ impl Render for GitPanel {
                         div()
                             .flex()
                             .gap(px(6.))
-                            .child(Self::button(&t, "commit", "Commit", true).on_click(cx.listener(|this, _, _, cx| this.commit(cx))))
-                            .child(Self::button(&t, "gen", "Write message", false).on_click(cx.listener(|this, _, _, cx| this.generate_message(cx))))
+                            .child(
+                                Self::button(&t, "commit", "Commit", true)
+                                    .on_click(cx.listener(|this, _, _, cx| this.commit(cx))),
+                            )
+                            .child(
+                                Self::button(&t, "gen", "Write message", false).on_click(
+                                    cx.listener(|this, _, _, cx| this.generate_message(cx)),
+                                ),
+                            )
                             .child(div().flex_1())
-                            .children(self.busy.clone().map(|b| div().text_color(t.accent).child(format!("{b}…")))),
+                            .children(
+                                self.busy
+                                    .clone()
+                                    .map(|b| div().text_color(t.accent).child(format!("{b}…"))),
+                            ),
                     )
                     .children(self.notice.clone().map(|(n, err)| {
-                        div().text_size(px(11.)).text_color(if err { t.red } else { t.muted }).child(n)
+                        div()
+                            .text_size(px(11.))
+                            .text_color(if err { t.red } else { t.muted })
+                            .child(n)
                     })),
             )
             .child(
@@ -464,8 +596,13 @@ impl Render for GitPanel {
                     .overflow_y_scroll()
                     .py(px(4.))
                     .when(!staged.is_empty(), |d| {
-                        d.child(div().px(px(12.)).py(px(4.)).child(label(format!("Staged · {}", staged.len()), t.muted)))
-                            .children(staged_rows)
+                        d.child(
+                            div()
+                                .px(px(12.))
+                                .py(px(4.))
+                                .child(label(format!("Staged · {}", staged.len()), t.muted)),
+                        )
+                        .children(staged_rows)
                     })
                     .child(
                         div()
@@ -488,7 +625,12 @@ impl Render for GitPanel {
                     )
                     .children(unstaged_rows)
                     .when(staged.is_empty() && unstaged.is_empty(), |d| {
-                        d.child(div().px(px(12.)).text_color(t.faint).child("Working tree clean."))
+                        d.child(
+                            div()
+                                .px(px(12.))
+                                .text_color(t.faint)
+                                .child("Working tree clean."),
+                        )
                     }),
             )
             .font_family(FONT_MONO)

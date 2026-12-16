@@ -56,9 +56,15 @@ pub fn split(user_text: &str) -> (Vec<Sent>, &str) {
     let mut out: Vec<Sent> = Vec::new();
     let mut in_quote = false;
     for line in body.lines() {
-        if let Some(q) = line.strip_prefix("> ").or_else(|| (line == ">").then_some("")) {
+        if let Some(q) = line
+            .strip_prefix("> ")
+            .or_else(|| (line == ">").then_some(""))
+        {
             if !in_quote {
-                out.push(Sent { quote: String::new(), text: String::new() });
+                out.push(Sent {
+                    quote: String::new(),
+                    text: String::new(),
+                });
                 in_quote = true;
             }
             let c = out.last_mut().expect("pushed above");
@@ -115,7 +121,11 @@ fn kind(tool: &str) -> Kind {
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
-    if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
 }
 
 /// "Thought 2 times, read 3 files, ran 1 command" for a run of thinking
@@ -123,13 +133,24 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 pub fn activity_summary(items: &[Item]) -> String {
     let mut thought = 0;
     let mut counts = [0usize; 7];
-    let order = [Kind::Read, Kind::Search, Kind::Command, Kind::Edit, Kind::Web, Kind::Agent, Kind::Other];
+    let order = [
+        Kind::Read,
+        Kind::Search,
+        Kind::Command,
+        Kind::Edit,
+        Kind::Web,
+        Kind::Agent,
+        Kind::Other,
+    ];
     for item in items {
         match item {
             Item::Thinking(t) if !t.trim().is_empty() => thought += 1,
             Item::Tool { name, .. } => {
                 let k = kind(name);
-                counts[order.iter().position(|o| *o == k).expect("all kinds listed")] += 1;
+                counts[order
+                    .iter()
+                    .position(|o| *o == k)
+                    .expect("all kinds listed")] += 1;
             }
             _ => {}
         }
@@ -179,8 +200,14 @@ mod tests {
     #[test]
     fn round_trip() {
         let comments = vec![
-            Sent { quote: "Use a rope.\nIt's fast.".into(), text: "Why not a gap buffer?".into() },
-            Sent { quote: "- step two".into(), text: "Skip this\nfor now".into() },
+            Sent {
+                quote: "Use a rope.\nIt's fast.".into(),
+                text: "Why not a gap buffer?".into(),
+            },
+            Sent {
+                quote: "- step two".into(),
+                text: "Skip this\nfor now".into(),
+            },
         ];
         let msg = compose(&comments, "Also, rename the crate.");
         assert!(msg.starts_with(HEADER));
@@ -191,7 +218,10 @@ mod tests {
 
     #[test]
     fn comments_alone_and_plain_messages() {
-        let comments = vec![Sent { quote: "x".into(), text: "y".into() }];
+        let comments = vec![Sent {
+            quote: "x".into(),
+            text: "y".into(),
+        }];
         let msg = compose(&comments, "  ");
         let (back, rest) = split(&msg);
         assert_eq!(back, comments);

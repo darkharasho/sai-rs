@@ -28,7 +28,12 @@ pub enum Item {
         output: String,
         status: ToolStatus,
     },
-    Approval { id: String, title: String, detail: String, state: ApprovalState },
+    Approval {
+        id: String,
+        title: String,
+        detail: String,
+        state: ApprovalState,
+    },
     Notice(String),
     Error(String),
 }
@@ -81,7 +86,10 @@ impl Transcript {
             ChatEvent::ToolStart { id, name, input } => {
                 // Some providers announce a tool twice (streamed, then final);
                 // update in place.
-                if let Some(Item::Tool { input: i, name: n, .. }) = self.tool_mut(id) {
+                if let Some(Item::Tool {
+                    input: i, name: n, ..
+                }) = self.tool_mut(id)
+                {
                     *i = input.clone();
                     *n = name.clone();
                 } else {
@@ -99,10 +107,22 @@ impl Transcript {
                     output.push_str(text);
                 }
             }
-            ChatEvent::ToolEnd { id, output, is_error } => {
-                let status = if *is_error { ToolStatus::Failed } else { ToolStatus::Done };
+            ChatEvent::ToolEnd {
+                id,
+                output,
+                is_error,
+            } => {
+                let status = if *is_error {
+                    ToolStatus::Failed
+                } else {
+                    ToolStatus::Done
+                };
                 match self.tool_mut(id) {
-                    Some(Item::Tool { output: o, status: s, .. }) => {
+                    Some(Item::Tool {
+                        output: o,
+                        status: s,
+                        ..
+                    }) => {
                         if !output.is_empty() {
                             *o = output.clone();
                         }
@@ -117,7 +137,9 @@ impl Transcript {
                     }),
                 }
             }
-            ChatEvent::Approval { id, title, detail, .. } => self.items.push(Item::Approval {
+            ChatEvent::Approval {
+                id, title, detail, ..
+            } => self.items.push(Item::Approval {
                 id: id.clone(),
                 title: title.clone(),
                 detail: detail.clone(),
@@ -128,7 +150,11 @@ impl Transcript {
                     if let Item::Approval { id: i, state, .. } = item
                         && i == id
                     {
-                        *state = if *allow { ApprovalState::Allowed } else { ApprovalState::Denied };
+                        *state = if *allow {
+                            ApprovalState::Allowed
+                        } else {
+                            ApprovalState::Denied
+                        };
                         break;
                     }
                 }
@@ -157,7 +183,10 @@ impl Transcript {
                 self.exited = true;
                 let clean = matches!(code, Some(0) | None) && stderr_tail.trim().is_empty();
                 if !clean {
-                    let mut msg = format!("Provider exited ({})", code.map_or("signal".into(), |c| c.to_string()));
+                    let mut msg = format!(
+                        "Provider exited ({})",
+                        code.map_or("signal".into(), |c| c.to_string())
+                    );
                     if !stderr_tail.trim().is_empty() {
                         msg.push_str(":\n");
                         msg.push_str(stderr_tail.trim());
@@ -177,7 +206,10 @@ impl Transcript {
     }
 
     fn tool_mut(&mut self, id: &str) -> Option<&mut Item> {
-        self.items.iter_mut().rev().find(|i| matches!(i, Item::Tool { id: t, .. } if t == id))
+        self.items
+            .iter_mut()
+            .rev()
+            .find(|i| matches!(i, Item::Tool { id: t, .. } if t == id))
     }
 
     /// Short title for the chat list: the first user message's first line.
@@ -201,26 +233,47 @@ mod tests {
         t.apply(&ChatEvent::TextDelta { text: "Hel".into() });
         t.apply(&ChatEvent::TextDelta { text: "lo".into() });
         assert_eq!(t.items[1], Item::Assistant("Hello".into()));
-        t.apply(&ChatEvent::Text { text: "Hello!".into() });
+        t.apply(&ChatEvent::Text {
+            text: "Hello!".into(),
+        });
         assert_eq!(t.items.len(), 2);
         assert_eq!(t.items[1], Item::Assistant("Hello!".into()));
         assert!(t.busy);
-        t.apply(&ChatEvent::TurnDone { usage: None, stop_reason: None });
+        t.apply(&ChatEvent::TurnDone {
+            usage: None,
+            stop_reason: None,
+        });
         assert!(!t.busy);
     }
 
     #[test]
     fn tools_update_in_place() {
         let mut t = Transcript::default();
-        t.apply(&ChatEvent::ToolStart { id: "1".into(), name: "Bash".into(), input: json!({}) });
+        t.apply(&ChatEvent::ToolStart {
+            id: "1".into(),
+            name: "Bash".into(),
+            input: json!({}),
+        });
         t.apply(&ChatEvent::ToolStart {
             id: "1".into(),
             name: "Bash".into(),
             input: json!({"command": "ls"}),
         });
-        t.apply(&ChatEvent::ToolEnd { id: "1".into(), output: "a\nb".into(), is_error: false });
+        t.apply(&ChatEvent::ToolEnd {
+            id: "1".into(),
+            output: "a\nb".into(),
+            is_error: false,
+        });
         assert_eq!(t.items.len(), 1);
-        let Item::Tool { input, output, status, .. } = &t.items[0] else { panic!() };
+        let Item::Tool {
+            input,
+            output,
+            status,
+            ..
+        } = &t.items[0]
+        else {
+            panic!()
+        };
         assert_eq!(input["command"], "ls");
         assert_eq!(output, "a\nb");
         assert_eq!(*status, ToolStatus::Done);
@@ -230,7 +283,11 @@ mod tests {
     fn text_after_tool_starts_new_block() {
         let mut t = Transcript::default();
         t.apply(&ChatEvent::TextDelta { text: "a".into() });
-        t.apply(&ChatEvent::ToolStart { id: "1".into(), name: "X".into(), input: json!(null) });
+        t.apply(&ChatEvent::ToolStart {
+            id: "1".into(),
+            name: "X".into(),
+            input: json!(null),
+        });
         t.apply(&ChatEvent::TextDelta { text: "b".into() });
         assert_eq!(t.items.len(), 3);
     }

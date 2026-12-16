@@ -42,8 +42,17 @@ impl Editor {
             f(self, window, cx);
             return;
         }
-        let mut sels: Vec<(Sel, bool)> = std::mem::take(&mut self.extra).into_iter().map(|s| (s, false)).collect();
-        sels.push((Sel { anchor: self.anchor, cursor: self.cursor }, true));
+        let mut sels: Vec<(Sel, bool)> = std::mem::take(&mut self.extra)
+            .into_iter()
+            .map(|s| (s, false))
+            .collect();
+        sels.push((
+            Sel {
+                anchor: self.anchor,
+                cursor: self.cursor,
+            },
+            true,
+        ));
         sels.sort_by_key(|(s, _)| std::cmp::Reverse(s.start()));
         self.buffer.begin_batch();
         let mut done: Vec<(Sel, bool)> = Vec::with_capacity(sels.len());
@@ -61,7 +70,13 @@ impl Editor {
                     d.cursor = shift(d.cursor, delta);
                 }
             }
-            done.push((Sel { anchor: self.anchor, cursor: self.cursor }, primary));
+            done.push((
+                Sel {
+                    anchor: self.anchor,
+                    cursor: self.cursor,
+                },
+                primary,
+            ));
         }
         self.buffer.end_batch();
         self.goal_col = None;
@@ -75,17 +90,32 @@ impl Editor {
         let mut merged: Vec<(Sel, bool)> = Vec::with_capacity(all.len());
         for (s, p) in all {
             if let Some((last, lp)) = merged.last_mut()
-                && (s.start() < last.end() || s == *last || (s.start() == last.end() && s.start() == s.end()))
+                && (s.start() < last.end()
+                    || s == *last
+                    || (s.start() == last.end() && s.start() == s.end()))
             {
                 let (a, b) = (last.start().min(s.start()), last.end().max(s.end()));
                 let forward = last.cursor >= last.anchor;
-                *last = if forward { Sel { anchor: a, cursor: b } } else { Sel { anchor: b, cursor: a } };
+                *last = if forward {
+                    Sel {
+                        anchor: a,
+                        cursor: b,
+                    }
+                } else {
+                    Sel {
+                        anchor: b,
+                        cursor: a,
+                    }
+                };
                 *lp |= p;
                 continue;
             }
             merged.push((s, p));
         }
-        let primary = merged.iter().position(|(_, p)| *p).unwrap_or(merged.len() - 1);
+        let primary = merged
+            .iter()
+            .position(|(_, p)| *p)
+            .unwrap_or(merged.len() - 1);
         let (p, _) = merged.remove(primary);
         self.anchor = p.anchor;
         self.cursor = p.cursor;
@@ -105,8 +135,20 @@ impl Editor {
     /// Add a cursor at `pos` (alt-click); the old primary becomes extra.
     pub(super) fn add_cursor_at(&mut self, pos: usize, cx: &mut Context<Self>) {
         let mut all: Vec<(Sel, bool)> = self.extra.drain(..).map(|s| (s, false)).collect();
-        all.push((Sel { anchor: self.anchor, cursor: self.cursor }, false));
-        all.push((Sel { anchor: pos, cursor: pos }, true));
+        all.push((
+            Sel {
+                anchor: self.anchor,
+                cursor: self.cursor,
+            },
+            false,
+        ));
+        all.push((
+            Sel {
+                anchor: pos,
+                cursor: pos,
+            },
+            true,
+        ));
         self.set_cursors(all);
         cx.notify();
     }
@@ -115,7 +157,13 @@ impl Editor {
     pub(super) fn add_cursor_vertical(&mut self, down: bool, cx: &mut Context<Self>) {
         let mut cursors: Vec<usize> = self.extra.iter().map(|s| s.cursor).collect();
         cursors.push(self.cursor);
-        let edge = if down { cursors.iter().max() } else { cursors.iter().min() }.copied().unwrap_or(self.cursor);
+        let edge = if down {
+            cursors.iter().max()
+        } else {
+            cursors.iter().min()
+        }
+        .copied()
+        .unwrap_or(self.cursor);
         let (line, _) = self.buffer.char_to_line_col(edge);
         let target = if down {
             if line + 1 >= self.buffer.line_count() {
@@ -126,11 +174,25 @@ impl Editor {
             let Some(l) = line.checked_sub(1) else { return };
             l
         };
-        let col = self.goal_col.unwrap_or_else(|| self.display_col(self.cursor));
+        let col = self
+            .goal_col
+            .unwrap_or_else(|| self.display_col(self.cursor));
         let pos = self.char_at_display_col(target, col);
         let mut all: Vec<(Sel, bool)> = self.extra.drain(..).map(|s| (s, false)).collect();
-        all.push((Sel { anchor: self.anchor, cursor: self.cursor }, true));
-        all.push((Sel { anchor: pos, cursor: pos }, false));
+        all.push((
+            Sel {
+                anchor: self.anchor,
+                cursor: self.cursor,
+            },
+            true,
+        ));
+        all.push((
+            Sel {
+                anchor: pos,
+                cursor: pos,
+            },
+            false,
+        ));
         self.set_cursors(all);
         self.goal_col = Some(col);
         self.autoscroll = true;
@@ -158,8 +220,19 @@ impl Editor {
             return;
         }
         let text = self.buffer.slice_string(sel.clone());
-        let taken: Vec<usize> = self.extra.iter().map(|s| s.start()).chain([sel.start]).collect();
-        let last_end = self.extra.iter().map(|s| s.end()).chain([sel.end]).max().unwrap_or(sel.end);
+        let taken: Vec<usize> = self
+            .extra
+            .iter()
+            .map(|s| s.start())
+            .chain([sel.start])
+            .collect();
+        let last_end = self
+            .extra
+            .iter()
+            .map(|s| s.end())
+            .chain([sel.end])
+            .max()
+            .unwrap_or(sel.end);
         let hits = self.buffer.find_all(&text, true, 100_000);
         let next = hits
             .iter()
@@ -168,8 +241,20 @@ impl Editor {
             .cloned();
         let Some(m) = next else { return };
         let mut all: Vec<(Sel, bool)> = self.extra.drain(..).map(|s| (s, false)).collect();
-        all.push((Sel { anchor: self.anchor, cursor: self.cursor }, false));
-        all.push((Sel { anchor: m.start, cursor: m.end }, true));
+        all.push((
+            Sel {
+                anchor: self.anchor,
+                cursor: self.cursor,
+            },
+            false,
+        ));
+        all.push((
+            Sel {
+                anchor: m.start,
+                cursor: m.end,
+            },
+            true,
+        ));
         self.set_cursors(all);
         self.autoscroll = true;
         cx.notify();
@@ -177,7 +262,12 @@ impl Editor {
 
     /// Extra selections and cursors on one line, in display columns:
     /// (selection rects, cursor columns).
-    pub(super) fn extra_on_line(&self, line_start: usize, line_len: usize, map: &[usize]) -> (Vec<(f32, f32)>, Vec<f32>) {
+    pub(super) fn extra_on_line(
+        &self,
+        line_start: usize,
+        line_len: usize,
+        map: &[usize],
+    ) -> (Vec<(f32, f32)>, Vec<f32>) {
         let le = line_start + line_len;
         let col = |p: usize| map.get(p - line_start).copied().unwrap_or(0) as f32;
         let mut rects = Vec::new();

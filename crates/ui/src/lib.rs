@@ -37,12 +37,7 @@ pub fn keycap(t: &Theme, text: impl Into<SharedString>) -> Div {
 }
 
 /// `01/ CHAT` style header strip with an optional keycap on the right.
-pub fn panel_header(
-    t: &Theme,
-    number: &str,
-    title: &str,
-    right: Option<impl IntoElement>,
-) -> Div {
+pub fn panel_header(t: &Theme, number: &str, title: &str, right: Option<impl IntoElement>) -> Div {
     div()
         .flex_none()
         .h(px(30.))
@@ -69,6 +64,22 @@ pub fn crosshair(t: &Theme) -> Div {
     div()
         .absolute()
         .size(px(9.))
-        .child(div().absolute().left(px(4.)).top_0().w(px(1.)).h(px(9.)).bg(t.line_strong))
-        .child(div().absolute().top(px(4.)).left_0().h(px(1.)).w(px(9.)).bg(t.line_strong))
+        .child(
+            div()
+                .absolute()
+                .left(px(4.))
+                .top_0()
+                .w(px(1.))
+                .h(px(9.))
+                .bg(t.line_strong),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(4.))
+                .left_0()
+                .h(px(1.))
+                .w(px(9.))
+                .bg(t.line_strong),
+        )
 }

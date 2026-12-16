@@ -38,7 +38,10 @@ fn set_status(cx: &mut App, s: impl Into<SharedString>) {
 pub fn init(cx: &mut App) {
     let account = sai_github::load_account();
     let signed_in = account.is_some();
-    cx.set_global(GithubState { account, ..Default::default() });
+    cx.set_global(GithubState {
+        account,
+        ..Default::default()
+    });
     cx.on_action(|_: &SignIn, cx| sign_in(cx));
     cx.on_action(|_: &SignOut, cx| {
         let _ = sai_github::sign_out();
@@ -72,7 +75,10 @@ fn sign_in(cx: &mut App) {
     }
     set_status(cx, "Contacting GitHub…");
     cx.spawn(async move |cx| {
-        let code = cx.background_executor().spawn(async { sai_github::start_device_flow() }).await;
+        let code = cx
+            .background_executor()
+            .spawn(async { sai_github::start_device_flow() })
+            .await;
         let code = match code {
             Ok(c) => c,
             Err(e) => {
@@ -84,12 +90,20 @@ fn sign_in(cx: &mut App) {
             cx.write_to_clipboard(ClipboardItem::new_string(code.user_code.clone()));
             cx.open_url(&code.verification_uri);
             cx.update_global::<GithubState, _>(|g, _| g.pending = Some(code.clone()));
-            set_status(cx, format!("Enter {} at github.com/login/device (copied)", code.user_code));
+            set_status(
+                cx,
+                format!(
+                    "Enter {} at github.com/login/device (copied)",
+                    code.user_code
+                ),
+            );
         });
         let mut interval = code.interval.max(5);
         let deadline = std::time::Instant::now() + Duration::from_secs(code.expires_in);
         loop {
-            cx.background_executor().timer(Duration::from_secs(interval)).await;
+            cx.background_executor()
+                .timer(Duration::from_secs(interval))
+                .await;
             if std::time::Instant::now() > deadline {
                 cx.update(|cx| {
                     cx.update_global::<GithubState, _>(|g, _| g.pending = None);
@@ -98,7 +112,10 @@ fn sign_in(cx: &mut App) {
                 return;
             }
             let c = code.clone();
-            let poll = cx.background_executor().spawn(async move { sai_github::poll_device_flow(&c) }).await;
+            let poll = cx
+                .background_executor()
+                .spawn(async move { sai_github::poll_device_flow(&c) })
+                .await;
             match poll {
                 Ok(Poll::Pending) | Err(_) => continue,
                 Ok(Poll::SlowDown) => interval += 5,
@@ -110,7 +127,10 @@ fn sign_in(cx: &mut App) {
                     return;
                 }
                 Ok(Poll::Token(token)) => {
-                    let acct = cx.background_executor().spawn(async move { sai_github::account_for(token) }).await;
+                    let acct = cx
+                        .background_executor()
+                        .spawn(async move { sai_github::account_for(token) })
+                        .await;
                     cx.update(|cx| {
                         cx.update_global::<GithubState, _>(|g, _| g.pending = None);
                         match acct {

@@ -48,7 +48,9 @@ struct Listener {
 impl EventListener for Listener {
     fn send_event(&self, event: Event) {
         let ev = match event {
-            Event::Wakeup | Event::MouseCursorDirty | Event::CursorBlinkingChange => TermEvent::Wakeup,
+            Event::Wakeup | Event::MouseCursorDirty | Event::CursorBlinkingChange => {
+                TermEvent::Wakeup
+            }
             Event::Title(t) => TermEvent::Title(t),
             Event::ResetTitle => TermEvent::Title(String::new()),
             Event::Bell => TermEvent::Bell,
@@ -149,7 +151,12 @@ fn indexed(i: u8, p: &Palette) -> u32 {
     }
 }
 
-fn resolve(c: Color, p: &Palette, colors: &alacritty_terminal::term::color::Colors, bold: bool) -> Option<u32> {
+fn resolve(
+    c: Color,
+    p: &Palette,
+    colors: &alacritty_terminal::term::color::Colors,
+    bold: bool,
+) -> Option<u32> {
     match c {
         Color::Spec(rgb_) => Some(rgb(rgb_)),
         Color::Indexed(i) => {
@@ -170,7 +177,9 @@ fn resolve(c: Color, p: &Palette, colors: &alacritty_terminal::term::color::Colo
                     let ix = if bold && ix < 8 { ix + 8 } else { ix };
                     Some(p.ansi[ix])
                 }
-                _ if (NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize).contains(&ix) => {
+                _ if (NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize)
+                    .contains(&ix) =>
+                {
                     Some(p.ansi[ix - NamedColor::DimBlack as usize])
                 }
                 _ => Some(p.fg),
@@ -183,6 +192,9 @@ fn resolve(c: Color, p: &Palette, colors: &alacritty_terminal::term::color::Colo
 pub fn default_shell() -> Option<String> {
     #[cfg(unix)]
     {
+        if sai_host::flatpak() {
+            return sai_host::host_shell().or_else(|| Some("/bin/sh".into()));
+        }
         std::env::var("SHELL").ok().filter(|s| !s.is_empty())
     }
     #[cfg(windows)]
@@ -192,17 +204,39 @@ pub fn default_shell() -> Option<String> {
 }
 
 impl Terminal {
-    pub fn spawn(cwd: PathBuf, shell: Option<String>, cols: usize, rows: usize) -> io::Result<Self> {
-        let size = Size { cols: cols.max(2), rows: rows.max(2) };
+    pub fn spawn(
+        cwd: PathBuf,
+        shell: Option<String>,
+        cols: usize,
+        rows: usize,
+    ) -> io::Result<Self> {
+        let size = Size {
+            cols: cols.max(2),
+            rows: rows.max(2),
+        };
         let (tx, rx) = async_channel::bounded(256);
         let pty_slot = Arc::new(Mutex::new(None));
-        let listener = Listener { tx, pty: pty_slot.clone() };
+        let listener = Listener {
+            tx,
+            pty: pty_slot.clone(),
+        };
         let mut env = HashMap::new();
         env.insert("TERM".to_string(), "xterm-256color".to_string());
         env.insert("COLORTERM".to_string(), "truecolor".to_string());
         env.insert("TERM_PROGRAM".to_string(), "sai-rs".to_string());
+        // In a Flatpak the shell runs on the host; the env has to go along.
+        let shell = shell.or_else(default_shell).map(|s| {
+            let vars: Vec<(&str, &str)> =
+                env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let (program, args) = sai_host::wrap(std::ffi::OsStr::new(&s), &vars);
+            let args = args
+                .into_iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            tty::Shell::new(program.to_string_lossy().into_owned(), args)
+        });
         let options = tty::Options {
-            shell: shell.or_else(default_shell).map(|s| tty::Shell::new(s, Vec::new())),
+            shell,
             working_directory: Some(cwd),
             drain_on_exit: true,
             env,
@@ -216,12 +250,22 @@ impl Terminal {
             cell_height: 16,
         };
         let pty = tty::new(&options, window, 0)?;
-        let term = Arc::new(FairMutex::new(Term::new(Config::default(), &size, listener.clone())));
+        let term = Arc::new(FairMutex::new(Term::new(
+            Config::default(),
+            &size,
+            listener.clone(),
+        )));
         let event_loop = EventLoop::new(term.clone(), listener, pty, true, false)?;
         let sender = event_loop.channel();
         *pty_slot.lock().unwrap() = Some(sender.clone());
         event_loop.spawn();
-        Ok(Self { term, sender, size, events: rx, search: Mutex::new(None) })
+        Ok(Self {
+            term,
+            sender,
+            size,
+            events: rx,
+            search: Mutex::new(None),
+        })
     }
 
     pub fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
@@ -276,7 +320,10 @@ impl Terminal {
     fn point(&self, row: usize, col: usize) -> Point {
         let term = self.term.lock();
         let offset = term.grid().display_offset() as i32;
-        Point::new(Line(row as i32 - offset), Column(col.min(self.size.cols - 1)))
+        Point::new(
+            Line(row as i32 - offset),
+            Column(col.min(self.size.cols - 1)),
+        )
     }
 
     pub fn start_selection(&self, row: usize, col: usize, kind: u8) {
@@ -306,7 +353,9 @@ impl Terminal {
         if let Some(h) = grid[p].hyperlink() {
             return Some(h.uri().to_string());
         }
-        let line: String = (0..self.size.cols).map(|c| grid[Point::new(p.line, Column(c))].c).collect();
+        let line: String = (0..self.size.cols)
+            .map(|c| grid[Point::new(p.line, Column(c))].c)
+            .collect();
         url_at(&line, col)
     }
 
@@ -319,22 +368,33 @@ impl Terminal {
         }
         let mut state = self.search.lock().unwrap_or_else(|e| e.into_inner());
         if state.as_ref().is_none_or(|(q, _, _)| q != query) {
-            let Ok(regex) = RegexSearch::new(&escape_regex(query)) else { return false };
+            let Ok(regex) = RegexSearch::new(&escape_regex(query)) else {
+                return false;
+            };
             *state = Some((query.to_string(), regex, None));
         }
         let (_, regex, last) = state.as_mut().expect("set above");
         let mut term = self.term.lock();
-        let dir = if older { Direction::Left } else { Direction::Right };
+        let dir = if older {
+            Direction::Left
+        } else {
+            Direction::Right
+        };
         let origin = match last.as_ref() {
             Some(m) if older => m.start().sub(&*term, Boundary::Grid, 1),
             Some(m) => m.end().add(&*term, Boundary::Grid, 1),
             None => {
                 // Start at the bottom of the screen going up.
-                Point::new(Line(term.screen_lines() as i32 - 1), Column(self.size.cols.saturating_sub(1)))
+                Point::new(
+                    Line(term.screen_lines() as i32 - 1),
+                    Column(self.size.cols.saturating_sub(1)),
+                )
             }
         };
         let side = if older { Side::Right } else { Side::Left };
-        let Some(m) = term.search_next(regex, origin, dir, side, None) else { return false };
+        let Some(m) = term.search_next(regex, origin, dir, side, None) else {
+            return false;
+        };
         term.scroll_to_point(*m.start());
         let mut sel = Selection::new(SelectionType::Simple, *m.start(), Side::Left);
         sel.update(*m.end(), Side::Right);
@@ -353,7 +413,10 @@ impl Terminal {
     }
 
     pub fn selection_text(&self) -> Option<String> {
-        self.term.lock().selection_to_string().filter(|s| !s.is_empty())
+        self.term
+            .lock()
+            .selection_to_string()
+            .filter(|s| !s.is_empty())
     }
 
     pub fn snapshot(&self, p: &Palette) -> Snapshot {
@@ -384,13 +447,27 @@ impl Terminal {
             if cell.flags.contains(Flags::DIM) {
                 fg = dim(fg);
             }
-            let width = if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
-            let ch = if cell.flags.contains(Flags::HIDDEN) || cell.c == '\0' { ' ' } else { cell.c };
+            let width = if cell.flags.contains(Flags::WIDE_CHAR) {
+                2
+            } else {
+                1
+            };
+            let ch = if cell.flags.contains(Flags::HIDDEN) || cell.c == '\0' {
+                ' '
+            } else {
+                cell.c
+            };
             let italic = cell.flags.contains(Flags::ITALIC);
             let underline = cell.flags.intersects(Flags::ALL_UNDERLINES);
             let line = &mut rows[row];
             match line.last_mut() {
-                Some(r) if r.fg == fg && r.bg == bg && r.bold == bold && r.italic == italic && r.underline == underline => {
+                Some(r)
+                    if r.fg == fg
+                        && r.bg == bg
+                        && r.bold == bold
+                        && r.italic == italic
+                        && r.underline == underline =>
+                {
                     r.text.push(ch);
                     if let Some(z) = cell.zerowidth() {
                         r.text.extend(z);
@@ -402,14 +479,23 @@ impl Terminal {
                     if let Some(z) = cell.zerowidth() {
                         text.extend(z);
                     }
-                    line.push(Run { text, cols: width, fg, bg, bold, italic, underline });
+                    line.push(Run {
+                        text,
+                        cols: width,
+                        fg,
+                        bg,
+                        bold,
+                        italic,
+                        underline,
+                    });
                 }
             }
         }
         let cursor_point = content.cursor.point;
         let crow = cursor_point.line.0 + offset as i32;
-        let cursor = (content.cursor.shape != CursorShape::Hidden && crow >= 0 && (crow as usize) < rows_n)
-            .then_some((crow as usize, cursor_point.column.0));
+        let cursor =
+            (content.cursor.shape != CursorShape::Hidden && crow >= 0 && (crow as usize) < rows_n)
+                .then_some((crow as usize, cursor_point.column.0));
         let selection = content
             .selection
             .map(|sel| {
@@ -417,8 +503,16 @@ impl Terminal {
                 let start_row = sel.start.line.0 + offset as i32;
                 let end_row = sel.end.line.0 + offset as i32;
                 for r in start_row.max(0)..=end_row.min(rows_n as i32 - 1) {
-                    let a = if r == start_row || sel.is_block { sel.start.column.0 } else { 0 };
-                    let b = if r == end_row || sel.is_block { sel.end.column.0 + 1 } else { cols };
+                    let a = if r == start_row || sel.is_block {
+                        sel.start.column.0
+                    } else {
+                        0
+                    };
+                    let b = if r == end_row || sel.is_block {
+                        sel.end.column.0 + 1
+                    } else {
+                        cols
+                    };
                     spans.push((r as usize, a..b.min(cols)));
                 }
                 spans
@@ -448,7 +542,14 @@ impl Drop for Terminal {
 }
 
 /// Bytes a key press sends to the PTY. `key` uses GPUI's key names.
-pub fn key_bytes(key: &str, ctrl: bool, alt: bool, shift: bool, app_cursor: bool, text: Option<&str>) -> Option<Vec<u8>> {
+pub fn key_bytes(
+    key: &str,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    app_cursor: bool,
+    text: Option<&str>,
+) -> Option<Vec<u8>> {
     let csi = |s: &str| format!("\x1b[{s}").into_bytes();
     let ss3 = |s: &str| format!("\x1bO{s}").into_bytes();
     let modifier = 1 + u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(ctrl);
@@ -461,7 +562,13 @@ pub fn key_bytes(key: &str, ctrl: bool, alt: bool, shift: bool, app_cursor: bool
             csi(c)
         }
     };
-    let tilde = |n: u8| if modifier > 1 { csi(&format!("{n};{modifier}~")) } else { csi(&format!("{n}~")) };
+    let tilde = |n: u8| {
+        if modifier > 1 {
+            csi(&format!("{n};{modifier}~"))
+        } else {
+            csi(&format!("{n}~"))
+        }
+    };
     let mut out = match key {
         "enter" => b"\r".to_vec(),
         "tab" if shift => csi("Z"),
@@ -508,7 +615,11 @@ pub fn key_bytes(key: &str, ctrl: bool, alt: bool, shift: bool, app_cursor: bool
         }
         _ => text.filter(|t| !t.is_empty())?.as_bytes().to_vec(),
     };
-    if alt && !ctrl && !matches!(key, "up" | "down" | "left" | "right" | "home" | "end") && !key.starts_with('f') {
+    if alt
+        && !ctrl
+        && !matches!(key, "up" | "down" | "left" | "right" | "home" | "end")
+        && !key.starts_with('f')
+    {
         out.insert(0, 0x1b);
     }
     Some(out)
@@ -648,18 +759,44 @@ mod tests {
 
     #[test]
     fn keys_map_to_escape_sequences() {
-        assert_eq!(key_bytes("enter", false, false, false, false, None).unwrap(), b"\r");
-        assert_eq!(key_bytes("c", true, false, false, false, Some("c")).unwrap(), vec![3]);
-        assert_eq!(key_bytes("up", false, false, false, false, None).unwrap(), b"\x1b[A");
-        assert_eq!(key_bytes("up", false, false, false, true, None).unwrap(), b"\x1bOA");
-        assert_eq!(key_bytes("left", true, false, false, false, None).unwrap(), b"\x1b[1;5D");
-        assert_eq!(key_bytes("b", false, true, false, false, Some("b")).unwrap(), b"\x1bb");
-        assert_eq!(key_bytes("a", false, false, false, false, Some("A")).unwrap(), b"A");
+        assert_eq!(
+            key_bytes("enter", false, false, false, false, None).unwrap(),
+            b"\r"
+        );
+        assert_eq!(
+            key_bytes("c", true, false, false, false, Some("c")).unwrap(),
+            vec![3]
+        );
+        assert_eq!(
+            key_bytes("up", false, false, false, false, None).unwrap(),
+            b"\x1b[A"
+        );
+        assert_eq!(
+            key_bytes("up", false, false, false, true, None).unwrap(),
+            b"\x1bOA"
+        );
+        assert_eq!(
+            key_bytes("left", true, false, false, false, None).unwrap(),
+            b"\x1b[1;5D"
+        );
+        assert_eq!(
+            key_bytes("b", false, true, false, false, Some("b")).unwrap(),
+            b"\x1bb"
+        );
+        assert_eq!(
+            key_bytes("a", false, false, false, false, Some("A")).unwrap(),
+            b"A"
+        );
     }
 
     #[test]
     fn color_cube() {
-        let p = Palette { ansi: [0; 16], fg: 1, bg: 2, cursor: 3 };
+        let p = Palette {
+            ansi: [0; 16],
+            fg: 1,
+            bg: 2,
+            cursor: 3,
+        };
         assert_eq!(indexed(16, &p), 0);
         assert_eq!(indexed(231, &p), 0xffffff);
         assert_eq!(indexed(232, &p), 0x080808);
@@ -670,7 +807,12 @@ mod tests {
     fn runs_a_shell_command() {
         let t = Terminal::spawn(std::env::temp_dir(), Some("/bin/sh".into()), 80, 24).unwrap();
         t.write(b"echo sai-term-$((40+2))\r".to_vec());
-        let p = Palette { ansi: [0; 16], fg: 0xffffff, bg: 0, cursor: 0xffffff };
+        let p = Palette {
+            ansi: [0; 16],
+            fg: 0xffffff,
+            bg: 0,
+            cursor: 0xffffff,
+        };
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let snap = t.snapshot(&p);
@@ -692,28 +834,61 @@ mod tests {
     fn mouse_reports() {
         use super::{MouseEvent::*, TermMode, mouse_report};
         let sgr = TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE;
-        assert_eq!(mouse_report(sgr, Press(0), 4, 9, false, false, false).unwrap(), b"\x1b[<0;5;10M");
-        assert_eq!(mouse_report(sgr, Release(0), 4, 9, false, false, false).unwrap(), b"\x1b[<0;5;10m");
-        assert_eq!(mouse_report(sgr, WheelUp, 0, 0, false, false, true).unwrap(), b"\x1b[<80;1;1M");
+        assert_eq!(
+            mouse_report(sgr, Press(0), 4, 9, false, false, false).unwrap(),
+            b"\x1b[<0;5;10M"
+        );
+        assert_eq!(
+            mouse_report(sgr, Release(0), 4, 9, false, false, false).unwrap(),
+            b"\x1b[<0;5;10m"
+        );
+        assert_eq!(
+            mouse_report(sgr, WheelUp, 0, 0, false, false, true).unwrap(),
+            b"\x1b[<80;1;1M"
+        );
         // Click-only mode ignores motion; drag mode reports it with a button held.
-        assert_eq!(mouse_report(sgr, Move(Some(0)), 1, 1, false, false, false), None);
+        assert_eq!(
+            mouse_report(sgr, Move(Some(0)), 1, 1, false, false, false),
+            None
+        );
         let drag = sgr | TermMode::MOUSE_DRAG;
-        assert_eq!(mouse_report(drag, Move(Some(0)), 1, 1, false, false, false).unwrap(), b"\x1b[<32;2;2M");
-        assert_eq!(mouse_report(drag, Move(None), 1, 1, false, false, false), None);
+        assert_eq!(
+            mouse_report(drag, Move(Some(0)), 1, 1, false, false, false).unwrap(),
+            b"\x1b[<32;2;2M"
+        );
+        assert_eq!(
+            mouse_report(drag, Move(None), 1, 1, false, false, false),
+            None
+        );
         // Legacy X10-style bytes.
         let legacy = TermMode::MOUSE_REPORT_CLICK;
-        assert_eq!(mouse_report(legacy, Press(2), 0, 0, false, false, false).unwrap(), vec![0x1b, b'[', b'M', 34, 33, 33]);
-        assert_eq!(mouse_report(legacy, Release(2), 0, 0, false, false, false).unwrap(), vec![0x1b, b'[', b'M', 35, 33, 33]);
-        assert_eq!(mouse_report(TermMode::empty(), Press(0), 0, 0, false, false, false), None);
+        assert_eq!(
+            mouse_report(legacy, Press(2), 0, 0, false, false, false).unwrap(),
+            vec![0x1b, b'[', b'M', 34, 33, 33]
+        );
+        assert_eq!(
+            mouse_report(legacy, Release(2), 0, 0, false, false, false).unwrap(),
+            vec![0x1b, b'[', b'M', 35, 33, 33]
+        );
+        assert_eq!(
+            mouse_report(TermMode::empty(), Press(0), 0, 0, false, false, false),
+            None
+        );
     }
 
     #[test]
     fn urls_in_text() {
         use super::url_at;
         let line = "see https://example.com/a?b=1. and (http://x.y/z)";
-        assert_eq!(url_at(line, 6).as_deref(), Some("https://example.com/a?b=1"));
+        assert_eq!(
+            url_at(line, 6).as_deref(),
+            Some("https://example.com/a?b=1")
+        );
         assert_eq!(url_at(line, 2), None);
         assert_eq!(url_at(line, 40).as_deref(), Some("http://x.y/z"));
-        assert_eq!(url_at("https://en.wikipedia.org/wiki/Rust_(language) x", 10).as_deref(), Some("https://en.wikipedia.org/wiki/Rust_(language)"));
+        assert_eq!(
+            url_at("https://en.wikipedia.org/wiki/Rust_(language) x", 10).as_deref(),
+            Some("https://en.wikipedia.org/wiki/Rust_(language)")
+        );
     }
 }

@@ -11,7 +11,9 @@ use sai_ui::{keycap, label};
 
 use crate::{
     account::{GithubState, SignIn},
-    provider_auth::{CancelSignIn, OpenSignInPage, PasteSignInCode, ProviderAuth, RefreshSignIns, sign_in_action},
+    provider_auth::{
+        CancelSignIn, OpenSignInPage, PasteSignInCode, ProviderAuth, RefreshSignIns, sign_in_action,
+    },
     titlebar,
 };
 
@@ -39,12 +41,16 @@ pub enum Gate {
 }
 
 fn github_done(cx: &App) -> bool {
-    cx.try_global::<GithubState>().is_some_and(|g| g.account.is_some())
+    cx.try_global::<GithubState>()
+        .is_some_and(|g| g.account.is_some())
 }
 
 fn any_provider(cx: &App) -> bool {
-    cx.try_global::<ProviderAuth>()
-        .is_some_and(|a| ProviderKind::ALL.iter().any(|k| a.status(*k).is_some_and(AuthStatus::signed_in)))
+    cx.try_global::<ProviderAuth>().is_some_and(|a| {
+        ProviderKind::ALL
+            .iter()
+            .any(|k| a.status(*k).is_some_and(AuthStatus::signed_in))
+    })
 }
 
 pub fn gate(cx: &mut App) -> Gate {
@@ -97,7 +103,12 @@ fn button(t: &Theme, id: SharedString, text: &'static str, primary: bool) -> gpu
         .font_family(FONT_MONO)
         .text_size(px(11.))
         .when(primary, |d| d.bg(t.accent).text_color(t.accent_ink))
-        .when(!primary, |d| d.border_1().border_color(t.line).text_color(t.muted).hover(|d| d.bg(t.highlight)))
+        .when(!primary, |d| {
+            d.border_1()
+                .border_color(t.line)
+                .text_color(t.muted)
+                .hover(|d| d.bg(t.highlight))
+        })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(text.to_uppercase())
 }
@@ -137,8 +148,16 @@ fn step_header(t: &Theme, n: &str, title: &str, done: bool, active: bool) -> Div
         .gap(px(10.))
         .font_family(FONT_MONO)
         .text_size(px(11.))
-        .child(div().text_color(if active { t.accent } else { t.faint }).child(format!("{n}/")))
-        .child(div().text_color(if active { t.fg } else { t.faint }).child(title.to_uppercase()))
+        .child(
+            div()
+                .text_color(if active { t.accent } else { t.faint })
+                .child(format!("{n}/")),
+        )
+        .child(
+            div()
+                .text_color(if active { t.fg } else { t.faint })
+                .child(title.to_uppercase()),
+        )
         .child(div().flex_1().h(px(1.)).bg(t.line))
         .child(if done {
             div().text_color(t.green).child("DONE")
@@ -163,7 +182,11 @@ fn row(t: &Theme) -> Div {
 }
 
 fn dot(color: gpui::Rgba) -> Div {
-    div().font_family(FONT_MONO).text_size(px(11.)).text_color(color).child("●")
+    div()
+        .font_family(FONT_MONO)
+        .text_size(px(11.))
+        .text_color(color)
+        .child("●")
 }
 
 fn github_step(t: &Theme, cx: &App) -> Div {
@@ -171,7 +194,13 @@ fn github_step(t: &Theme, cx: &App) -> Div {
     let login = gh.and_then(|g| g.account.as_ref().map(|a| a.login.clone()));
     let pending = gh.and_then(|g| g.pending.clone());
     let status = gh.and_then(|g| g.status.clone());
-    let mut r = row(t).child(dot(if login.is_some() { t.green } else if pending.is_some() { t.accent } else { t.red }));
+    let mut r = row(t).child(dot(if login.is_some() {
+        t.green
+    } else if pending.is_some() {
+        t.accent
+    } else {
+        t.red
+    }));
     r = r.child(
         div()
             .flex_1()
@@ -180,13 +209,21 @@ fn github_step(t: &Theme, cx: &App) -> Div {
             .gap(px(2.))
             .child(label("GitHub", t.fg))
             .child(
-                div().text_size(px(12.)).font_family(FONT_SANS).text_color(t.muted).child(match (&login, &pending) {
-                    (Some(l), _) => SharedString::from(format!("Signed in as @{l}. Settings sync to your private sai-rs-config repo.")),
-                    (None, Some(_)) => status.unwrap_or_else(|| "Waiting for GitHub…".into()),
-                    (None, None) => status
-                        .filter(|s| s.contains("failed") || s.contains("expired"))
-                        .unwrap_or_else(|| "Keeps your settings in a private sai-rs-config repo.".into()),
-                }),
+                div()
+                    .text_size(px(12.))
+                    .font_family(FONT_SANS)
+                    .text_color(t.muted)
+                    .child(match (&login, &pending) {
+                        (Some(l), _) => SharedString::from(format!(
+                            "Signed in as @{l}. Settings sync to your private sai-rs-config repo."
+                        )),
+                        (None, Some(_)) => status.unwrap_or_else(|| "Waiting for GitHub…".into()),
+                        (None, None) => status
+                            .filter(|s| s.contains("failed") || s.contains("expired"))
+                            .unwrap_or_else(|| {
+                                "Keeps your settings in a private sai-rs-config repo.".into()
+                            }),
+                    }),
             ),
     );
     if let Some(code) = pending.filter(|_| login.is_none()) {
@@ -205,28 +242,54 @@ fn github_step(t: &Theme, cx: &App) -> Div {
                     .text_color(t.fg)
                     .child(code.user_code.clone()),
             )
-            .child(button(t, "gh-open".into(), "Open page", false).on_click(move |_, _, cx| cx.open_url(&uri)));
+            .child(
+                button(t, "gh-open".into(), "Open page", false)
+                    .on_click(move |_, _, cx| cx.open_url(&uri)),
+            );
     } else if login.is_none() {
-        r = r.child(action_button(t, "gh-sign-in", "Sign in", Some("G"), true, Box::new(SignIn)));
+        r = r.child(action_button(
+            t,
+            "gh-sign-in",
+            "Sign in",
+            Some("G"),
+            true,
+            Box::new(SignIn),
+        ));
     }
-    div().flex().flex_col().gap(px(10.)).child(step_header(t, "01", "GitHub", login.is_some(), true)).child(r)
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .child(step_header(t, "01", "GitHub", login.is_some(), true))
+        .child(r)
 }
 
 fn provider_step(t: &Theme, unlocked: bool, cx: &App) -> Div {
     let auth = cx.try_global::<ProviderAuth>();
     let any = any_provider(cx);
-    let mut col = div()
+    let mut col = div().flex().flex_col().gap(px(10.)).child(step_header(
+        t,
+        "02",
+        "AI provider · at least one",
+        any,
+        unlocked,
+    ));
+    let mut rows = div()
         .flex()
         .flex_col()
-        .gap(px(10.))
-        .child(step_header(t, "02", "AI provider · at least one", any, unlocked));
-    let mut rows = div().flex().flex_col().gap(px(6.)).when(!unlocked, |d| d.opacity(0.45));
+        .gap(px(6.))
+        .when(!unlocked, |d| d.opacity(0.45));
     for (i, kind) in ProviderKind::ALL.into_iter().enumerate() {
         let status = auth.and_then(|a| a.status(kind).cloned());
-        let pending = auth.and_then(|a| a.pending_for(kind)).map(|p| p.url.is_some());
+        let pending = auth
+            .and_then(|a| a.pending_for(kind))
+            .map(|p| p.url.is_some());
         let message = auth.and_then(|a| a.message.get(&kind).cloned());
         let (color, text): (gpui::Rgba, SharedString) = match (&status, pending) {
-            (_, Some(_)) => (t.accent, message.unwrap_or_else(|| "Finish signing in in your browser".into())),
+            (_, Some(_)) => (
+                t.accent,
+                message.unwrap_or_else(|| "Finish signing in in your browser".into()),
+            ),
             (Some(AuthStatus::SignedIn { method }), _) => (
                 t.green,
                 match method {
@@ -236,7 +299,9 @@ fn provider_step(t: &Theme, unlocked: bool, cx: &App) -> Div {
             ),
             (Some(AuthStatus::SignedOut), _) => (
                 t.red,
-                message.filter(|m| m.contains("failed") || m.contains("nvalid")).unwrap_or_else(|| "Not signed in".into()),
+                message
+                    .filter(|m| m.contains("failed") || m.contains("nvalid"))
+                    .unwrap_or_else(|| "Not signed in".into()),
             ),
             (Some(AuthStatus::Missing), _) => (t.faint, kind.install_hint().into()),
             (Some(AuthStatus::Unknown(e)), _) => (t.yellow, format!("Couldn't check: {e}").into()),
@@ -248,37 +313,75 @@ fn provider_step(t: &Theme, unlocked: bool, cx: &App) -> Div {
             ProviderKind::Antigravity => "Google account",
         };
         let key = ["1", "2", "3"][i];
-        let mut r = row(t)
-            .child(dot(color))
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(8.))
-                            .items_baseline()
-                            .child(label(kind.label(), t.fg))
-                            .child(div().font_family(FONT_MONO).text_size(px(10.)).text_color(t.faint).child(what)),
-                    )
-                    .child(div().text_size(px(12.)).font_family(FONT_SANS).text_color(t.muted).child(text)),
-            );
+        let mut r = row(t).child(dot(color)).child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .items_baseline()
+                        .child(label(kind.label(), t.fg))
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.))
+                                .text_color(t.faint)
+                                .child(what),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_family(FONT_SANS)
+                        .text_color(t.muted)
+                        .child(text),
+                ),
+        );
         if unlocked {
             match (&status, pending) {
                 (_, Some(has_url)) => {
                     if has_url {
-                        r = r.child(action_button(t, format!("open-{key}"), "Open page", None, false, Box::new(OpenSignInPage)));
+                        r = r.child(action_button(
+                            t,
+                            format!("open-{key}"),
+                            "Open page",
+                            None,
+                            false,
+                            Box::new(OpenSignInPage),
+                        ));
                     }
                     if kind == ProviderKind::Claude {
-                        r = r.child(action_button(t, "paste", "Paste code", None, false, Box::new(PasteSignInCode)));
+                        r = r.child(action_button(
+                            t,
+                            "paste",
+                            "Paste code",
+                            None,
+                            false,
+                            Box::new(PasteSignInCode),
+                        ));
                     }
-                    r = r.child(action_button(t, "cancel", "Cancel", None, false, Box::new(CancelSignIn)));
+                    r = r.child(action_button(
+                        t,
+                        "cancel",
+                        "Cancel",
+                        None,
+                        false,
+                        Box::new(CancelSignIn),
+                    ));
                 }
                 (Some(AuthStatus::SignedOut | AuthStatus::Unknown(_)), None) => {
-                    r = r.child(action_button(t, format!("sign-in-{key}"), "Sign in", Some(key), !any, sign_in_action(kind)));
+                    r = r.child(action_button(
+                        t,
+                        format!("sign-in-{key}"),
+                        "Sign in",
+                        Some(key),
+                        !any,
+                        sign_in_action(kind),
+                    ));
                 }
                 _ => {}
             }
@@ -288,7 +391,12 @@ fn provider_step(t: &Theme, unlocked: bool, cx: &App) -> Div {
     col = col.child(rows);
     // After installing a CLI, look again without restarting.
     let needs_recheck = auth.is_some_and(|a| {
-        ProviderKind::ALL.iter().any(|k| matches!(a.status(*k), Some(AuthStatus::Missing | AuthStatus::Unknown(_))))
+        ProviderKind::ALL.iter().any(|k| {
+            matches!(
+                a.status(*k),
+                Some(AuthStatus::Missing | AuthStatus::Unknown(_))
+            )
+        })
     });
     if unlocked && needs_recheck && !any {
         col = col.child(
@@ -304,7 +412,14 @@ fn provider_step(t: &Theme, unlocked: bool, cx: &App) -> Div {
                         .text_color(t.faint)
                         .child("Installed a CLI just now?"),
                 )
-                .child(action_button(t, "recheck", "Check again", None, false, Box::new(RefreshSignIns))),
+                .child(action_button(
+                    t,
+                    "recheck",
+                    "Check again",
+                    None,
+                    false,
+                    Box::new(RefreshSignIns),
+                )),
         );
     }
     col

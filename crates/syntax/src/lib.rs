@@ -85,15 +85,28 @@ fn config(name: &'static str, language: Language, queries: &[&str]) -> Option<La
         .or_else(|_| Query::new(&language, queries.last().copied().unwrap_or("")))
         .ok()?;
     let categories = query.capture_names().iter().map(|n| category(n)).collect();
-    Some(LanguageConfig { name, language, query, categories })
+    Some(LanguageConfig {
+        name,
+        language,
+        query,
+        categories,
+    })
 }
 
 /// Pick a language from a file name. Returns `None` for unknown types.
 pub fn language_for(path: &Path) -> Option<LanguageConfig> {
     let name = path.file_name()?.to_str()?.to_ascii_lowercase();
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
     match (name.as_str(), ext.as_str()) {
-        (_, "rs") => config("Rust", tree_sitter_rust::LANGUAGE.into(), &[tree_sitter_rust::HIGHLIGHTS_QUERY]),
+        (_, "rs") => config(
+            "Rust",
+            tree_sitter_rust::LANGUAGE.into(),
+            &[tree_sitter_rust::HIGHLIGHTS_QUERY],
+        ),
         (_, "js" | "mjs" | "cjs") => config(
             "JavaScript",
             tree_sitter_javascript::LANGUAGE.into(),
@@ -102,12 +115,18 @@ pub fn language_for(path: &Path) -> Option<LanguageConfig> {
         (_, "jsx") => config(
             "JavaScript",
             tree_sitter_javascript::LANGUAGE.into(),
-            &[tree_sitter_javascript::JSX_HIGHLIGHT_QUERY, tree_sitter_javascript::HIGHLIGHT_QUERY],
+            &[
+                tree_sitter_javascript::JSX_HIGHLIGHT_QUERY,
+                tree_sitter_javascript::HIGHLIGHT_QUERY,
+            ],
         ),
         (_, "ts" | "mts" | "cts") => config(
             "TypeScript",
             tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-            &[tree_sitter_javascript::HIGHLIGHT_QUERY, tree_sitter_typescript::HIGHLIGHTS_QUERY],
+            &[
+                tree_sitter_javascript::HIGHLIGHT_QUERY,
+                tree_sitter_typescript::HIGHLIGHTS_QUERY,
+            ],
         ),
         (_, "tsx") => config(
             "TSX",
@@ -118,31 +137,70 @@ pub fn language_for(path: &Path) -> Option<LanguageConfig> {
                 tree_sitter_typescript::HIGHLIGHTS_QUERY,
             ],
         ),
-        (_, "py" | "pyi") => config("Python", tree_sitter_python::LANGUAGE.into(), &[tree_sitter_python::HIGHLIGHTS_QUERY]),
-        (_, "json" | "jsonc") => config("JSON", tree_sitter_json::LANGUAGE.into(), &[tree_sitter_json::HIGHLIGHTS_QUERY]),
-        ("cargo.lock", _) | (_, "toml") => {
-            config("TOML", tree_sitter_toml_ng::LANGUAGE.into(), &[tree_sitter_toml_ng::HIGHLIGHTS_QUERY])
-        }
-        (_, "sh" | "bash" | "zsh") | (".bashrc" | ".zshrc" | ".profile", _) => {
-            config("Shell", tree_sitter_bash::LANGUAGE.into(), &[tree_sitter_bash::HIGHLIGHT_QUERY])
-        }
-        (_, "go") => config("Go", tree_sitter_go::LANGUAGE.into(), &[tree_sitter_go::HIGHLIGHTS_QUERY]),
-        (_, "c" | "h") => config("C", tree_sitter_c::LANGUAGE.into(), &[tree_sitter_c::HIGHLIGHT_QUERY]),
-        (_, "css" | "scss") => config("CSS", tree_sitter_css::LANGUAGE.into(), &[tree_sitter_css::HIGHLIGHTS_QUERY]),
-        (_, "html" | "htm") => config("HTML", tree_sitter_html::LANGUAGE.into(), &[tree_sitter_html::HIGHLIGHTS_QUERY]),
-        (_, "yml" | "yaml") => config("YAML", tree_sitter_yaml::LANGUAGE.into(), &[tree_sitter_yaml::HIGHLIGHTS_QUERY]),
-        (_, "md" | "markdown") => {
-            config("Markdown", tree_sitter_md::LANGUAGE.into(), &[tree_sitter_md::HIGHLIGHT_QUERY_BLOCK])
-        }
+        (_, "py" | "pyi") => config(
+            "Python",
+            tree_sitter_python::LANGUAGE.into(),
+            &[tree_sitter_python::HIGHLIGHTS_QUERY],
+        ),
+        (_, "json" | "jsonc") => config(
+            "JSON",
+            tree_sitter_json::LANGUAGE.into(),
+            &[tree_sitter_json::HIGHLIGHTS_QUERY],
+        ),
+        ("cargo.lock", _) | (_, "toml") => config(
+            "TOML",
+            tree_sitter_toml_ng::LANGUAGE.into(),
+            &[tree_sitter_toml_ng::HIGHLIGHTS_QUERY],
+        ),
+        (_, "sh" | "bash" | "zsh") | (".bashrc" | ".zshrc" | ".profile", _) => config(
+            "Shell",
+            tree_sitter_bash::LANGUAGE.into(),
+            &[tree_sitter_bash::HIGHLIGHT_QUERY],
+        ),
+        (_, "go") => config(
+            "Go",
+            tree_sitter_go::LANGUAGE.into(),
+            &[tree_sitter_go::HIGHLIGHTS_QUERY],
+        ),
+        (_, "c" | "h") => config(
+            "C",
+            tree_sitter_c::LANGUAGE.into(),
+            &[tree_sitter_c::HIGHLIGHT_QUERY],
+        ),
+        (_, "css" | "scss") => config(
+            "CSS",
+            tree_sitter_css::LANGUAGE.into(),
+            &[tree_sitter_css::HIGHLIGHTS_QUERY],
+        ),
+        (_, "html" | "htm") => config(
+            "HTML",
+            tree_sitter_html::LANGUAGE.into(),
+            &[tree_sitter_html::HIGHLIGHTS_QUERY],
+        ),
+        (_, "yml" | "yaml") => config(
+            "YAML",
+            tree_sitter_yaml::LANGUAGE.into(),
+            &[tree_sitter_yaml::HIGHLIGHTS_QUERY],
+        ),
+        (_, "md" | "markdown") => config(
+            "Markdown",
+            tree_sitter_md::LANGUAGE.into(),
+            &[tree_sitter_md::HIGHLIGHT_QUERY_BLOCK],
+        ),
         _ => None,
     }
 }
 
 /// Display name for the status bar, falling back to the extension.
 pub fn language_name(path: &Path) -> String {
-    language_for(path).map(|c| c.name.to_string()).unwrap_or_else(|| {
-        path.extension().and_then(|e| e.to_str()).map(str::to_uppercase).unwrap_or_else(|| "Plain text".into())
-    })
+    language_for(path)
+        .map(|c| c.name.to_string())
+        .unwrap_or_else(|| {
+            path.extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_uppercase)
+                .unwrap_or_else(|| "Plain text".into())
+        })
 }
 
 /// A highlighted span within one line, in char columns.
@@ -160,7 +218,10 @@ pub struct Syntax {
 }
 
 fn ts_point(p: sai_buffer::Point) -> Point {
-    Point { row: p.row, column: p.column }
+    Point {
+        row: p.row,
+        column: p.column,
+    }
 }
 
 impl Syntax {
@@ -174,7 +235,12 @@ impl Syntax {
         parser.set_language(&config.language).ok()?;
         let mut cursor = QueryCursor::new();
         cursor.set_match_limit(256);
-        let mut this = Self { config, parser, tree: None, cursor };
+        let mut this = Self {
+            config,
+            parser,
+            tree: None,
+            cursor,
+        };
         this.reparse(rope);
         Some(this)
     }
@@ -210,7 +276,9 @@ impl Syntax {
             let (chunk, chunk_start, _, _) = rope.chunk_at_byte(byte);
             &chunk.as_bytes()[byte - chunk_start..]
         };
-        self.tree = self.parser.parse_with_options(&mut read, self.tree.as_ref(), None);
+        self.tree = self
+            .parser
+            .parse_with_options(&mut read, self.tree.as_ref(), None);
     }
 
     /// Highlight spans for `lines` (each inner Vec is one line), sorted and
@@ -218,7 +286,9 @@ impl Syntax {
     pub fn highlight_lines(&mut self, rope: &Rope, lines: Range<usize>) -> Vec<Vec<Span>> {
         let count = lines.end.saturating_sub(lines.start);
         let mut out = vec![Vec::new(); count];
-        let Some(tree) = self.tree.as_ref() else { return out };
+        let Some(tree) = self.tree.as_ref() else {
+            return out;
+        };
         if count == 0 || lines.start >= rope.len_lines() {
             return out;
         }
@@ -231,7 +301,9 @@ impl Syntax {
             let r = r.start.min(rope.len_bytes())..r.end.min(rope.len_bytes());
             rope.byte_slice(r).chunks().map(str::as_bytes)
         };
-        let mut captures = self.cursor.captures(&self.config.query, tree.root_node(), provider);
+        let mut captures = self
+            .cursor
+            .captures(&self.config.query, tree.root_node(), provider);
         // (line, start col, end col, highlight, depth) — later, narrower wins.
         let mut raw: Vec<(usize, usize, usize, Highlight)> = Vec::new();
         while let Some((m, ix)) = captures.next() {
@@ -262,7 +334,13 @@ impl Syntax {
         // Paint into per-line cells so inner captures override outer ones.
         for (line, c0, c1, h) in raw {
             let spans = &mut out[line - lines.start];
-            insert_span(spans, Span { cols: c0..c1, highlight: h });
+            insert_span(
+                spans,
+                Span {
+                    cols: c0..c1,
+                    highlight: h,
+                },
+            );
         }
         out
     }
@@ -278,10 +356,16 @@ fn insert_span(spans: &mut Vec<Span>, new: Span) {
             continue;
         }
         if s.cols.start < new.cols.start {
-            result.push(Span { cols: s.cols.start..new.cols.start, highlight: s.highlight });
+            result.push(Span {
+                cols: s.cols.start..new.cols.start,
+                highlight: s.highlight,
+            });
         }
         if s.cols.end > new.cols.end {
-            result.push(Span { cols: new.cols.end..s.cols.end, highlight: s.highlight });
+            result.push(Span {
+                cols: new.cols.end..s.cols.end,
+                highlight: s.highlight,
+            });
         }
     }
     result.push(new);
@@ -297,8 +381,21 @@ mod tests {
     #[test]
     fn all_languages_load() {
         for f in [
-            "a.rs", "a.js", "a.jsx", "a.ts", "a.tsx", "a.py", "a.json", "Cargo.toml", "a.sh", "a.go",
-            "a.c", "a.css", "a.html", "a.yaml", "README.md",
+            "a.rs",
+            "a.js",
+            "a.jsx",
+            "a.ts",
+            "a.tsx",
+            "a.py",
+            "a.json",
+            "Cargo.toml",
+            "a.sh",
+            "a.go",
+            "a.c",
+            "a.css",
+            "a.html",
+            "a.yaml",
+            "README.md",
         ] {
             assert!(language_for(Path::new(f)).is_some(), "{f}");
         }
@@ -311,8 +408,18 @@ mod tests {
         let rope = Rope::from_str(text);
         let mut syn = Syntax::new(language_for(Path::new("x.rs")).unwrap(), &rope).unwrap();
         let lines = syn.highlight_lines(&rope, 0..3);
-        assert!(lines[0].iter().any(|s| s.cols == (0..2) && s.highlight == Highlight::Keyword), "{:?}", lines[0]);
-        assert!(lines[1].iter().any(|s| s.highlight == Highlight::String), "{:?}", lines[1]);
+        assert!(
+            lines[0]
+                .iter()
+                .any(|s| s.cols == (0..2) && s.highlight == Highlight::Keyword),
+            "{:?}",
+            lines[0]
+        );
+        assert!(
+            lines[1].iter().any(|s| s.highlight == Highlight::String),
+            "{:?}",
+            lines[1]
+        );
     }
 
     #[test]
@@ -323,14 +430,33 @@ mod tests {
         syn.edit(&info);
         syn.reparse(buf.rope());
         let lines = syn.highlight_lines(buf.rope(), 0..2);
-        assert!(lines[0].iter().any(|s| s.highlight == Highlight::Comment), "{:?}", lines[0]);
-        assert!(lines[1].iter().any(|s| s.cols == (0..2) && s.highlight == Highlight::Keyword), "{:?}", lines[1]);
+        assert!(
+            lines[0].iter().any(|s| s.highlight == Highlight::Comment),
+            "{:?}",
+            lines[0]
+        );
+        assert!(
+            lines[1]
+                .iter()
+                .any(|s| s.cols == (0..2) && s.highlight == Highlight::Keyword),
+            "{:?}",
+            lines[1]
+        );
     }
 
     #[test]
     fn spans_do_not_overlap() {
-        let mut v = vec![Span { cols: 0..10, highlight: Highlight::String }];
-        insert_span(&mut v, Span { cols: 3..5, highlight: Highlight::Keyword });
+        let mut v = vec![Span {
+            cols: 0..10,
+            highlight: Highlight::String,
+        }];
+        insert_span(
+            &mut v,
+            Span {
+                cols: 3..5,
+                highlight: Highlight::Keyword,
+            },
+        );
         assert_eq!(v.len(), 3);
         assert_eq!(v[1].cols, 3..5);
     }

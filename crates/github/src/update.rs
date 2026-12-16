@@ -43,13 +43,20 @@ pub enum Install {
 pub fn current_install() -> io::Result<Install> {
     let exe = fs::canonicalize(std::env::current_exe()?)?;
     if cfg!(target_os = "linux")
-        && let Some(image) = own_appimage(&exe, std::env::var_os("APPIMAGE"), std::env::var_os("APPDIR"))
+        && let Some(image) = own_appimage(
+            &exe,
+            std::env::var_os("APPIMAGE"),
+            std::env::var_os("APPDIR"),
+        )
     {
         return Ok(Install::AppImage(image));
     }
     if cfg!(target_os = "macos") {
         // .../sai-rs.app/Contents/MacOS/sai-rs
-        let bundle = exe.ancestors().nth(3).filter(|b| b.extension().is_some_and(|e| e == "app"));
+        let bundle = exe
+            .ancestors()
+            .nth(3)
+            .filter(|b| b.extension().is_some_and(|e| e == "app"));
         return match bundle {
             Some(b) => Ok(Install::MacBundle(b.to_path_buf())),
             None => Err(err("not running from an .app bundle")),
@@ -140,7 +147,9 @@ fn pick(json: &serde_json::Value, current: &str, install: &Install) -> Option<Re
 pub fn check(current: &str) -> io::Result<Option<Release>> {
     let install = current_install()?;
     let mut resp = agent()
-        .get(format!("https://api.github.com/repos/{REPO}/releases/latest"))
+        .get(format!(
+            "https://api.github.com/repos/{REPO}/releases/latest"
+        ))
         .header("Accept", "application/vnd.github+json")
         .header("User-Agent", UA)
         .call()
@@ -150,13 +159,22 @@ pub fn check(current: &str) -> io::Result<Option<Release>> {
         404 => return Ok(None),
         s => return Err(err(format!("GitHub returned {s}"))),
     }
-    let json: serde_json::Value = resp.body_mut().read_json().map_err(|e| err(e.to_string()))?;
-    Ok(pick(&json, env_override_version().as_deref().unwrap_or(current), &install))
+    let json: serde_json::Value = resp
+        .body_mut()
+        .read_json()
+        .map_err(|e| err(e.to_string()))?;
+    Ok(pick(
+        &json,
+        env_override_version().as_deref().unwrap_or(current),
+        &install,
+    ))
 }
 
 /// `SAI_RS_UPDATE_FROM=0.0.1` pretends to be an older build, for testing.
 fn env_override_version() -> Option<String> {
-    std::env::var("SAI_RS_UPDATE_FROM").ok().filter(|v| !v.is_empty())
+    std::env::var("SAI_RS_UPDATE_FROM")
+        .ok()
+        .filter(|v| !v.is_empty())
 }
 
 fn download(url: &str) -> io::Result<Vec<u8>> {
@@ -166,7 +184,10 @@ fn download(url: &str) -> io::Result<Vec<u8>> {
         .call()
         .map_err(|e| err(e.to_string()))?;
     if resp.status().as_u16() != 200 {
-        return Err(err(format!("download failed: HTTP {}", resp.status().as_u16())));
+        return Err(err(format!(
+            "download failed: HTTP {}",
+            resp.status().as_u16()
+        )));
     }
     let mut buf = Vec::new();
     resp.body_mut()
@@ -265,14 +286,18 @@ fn apply(install: &Install, archive: &Path, work: &Path) -> io::Result<PathBuf> 
         #[cfg(target_os = "macos")]
         Install::MacBundle(bundle) => {
             let out = work.join("x");
-            run(Command::new("ditto").arg("-x").arg("-k").arg(archive).arg(&out))?;
+            run(Command::new("ditto")
+                .arg("-x")
+                .arg("-k")
+                .arg(archive)
+                .arg(&out))?;
             let new = find(&out, "sai-rs.app").ok_or_else(|| err("no sai-rs.app in the update"))?;
             let old = bundle.with_extension("app.old");
             let _ = fs::remove_dir_all(&old);
             fs::rename(bundle, &old)?;
-            if let Err(e) = fs::rename(&new, bundle).or_else(|_| {
-                run(Command::new("ditto").arg(&new).arg(bundle))
-            }) {
+            if let Err(e) = fs::rename(&new, bundle)
+                .or_else(|_| run(Command::new("ditto").arg(&new).arg(bundle)))
+            {
                 let _ = fs::rename(&old, bundle);
                 return Err(e);
             }
@@ -284,7 +309,11 @@ fn apply(install: &Install, archive: &Path, work: &Path) -> io::Result<PathBuf> 
             let out = work.join("x");
             fs::create_dir_all(&out)?;
             // Windows 10+ ships bsdtar, which reads zip.
-            run(Command::new("tar").arg("-xf").arg(archive).arg("-C").arg(&out))?;
+            run(Command::new("tar")
+                .arg("-xf")
+                .arg(archive)
+                .arg("-C")
+                .arg(&out))?;
             let new = find(&out, "sai-rs.exe").ok_or_else(|| err("no sai-rs.exe in the update"))?;
             // A running exe can be renamed but not overwritten.
             let old = exe.with_extension("exe.old");
@@ -300,11 +329,20 @@ fn apply(install: &Install, archive: &Path, work: &Path) -> io::Result<PathBuf> 
         Install::Exe(exe) => {
             let out = work.join("x");
             fs::create_dir_all(&out)?;
-            run(Command::new("tar").arg("-xzf").arg(archive).arg("-C").arg(&out))?;
-            let new = find(&out, "sai-rs").filter(|p| p.is_file()).ok_or_else(|| err("no sai-rs in the update"))?;
+            run(Command::new("tar")
+                .arg("-xzf")
+                .arg(archive)
+                .arg("-C")
+                .arg(&out))?;
+            let new = find(&out, "sai-rs")
+                .filter(|p| p.is_file())
+                .ok_or_else(|| err("no sai-rs in the update"))?;
             replace_file(&new, exe).map_err(|e| {
                 if e.kind() == io::ErrorKind::PermissionDenied {
-                    err(format!("can't write {}; update it with your package manager", exe.display()))
+                    err(format!(
+                        "can't write {}; update it with your package manager",
+                        exe.display()
+                    ))
                 } else {
                     e
                 }
@@ -335,16 +373,31 @@ mod tests {
         let some = |s: &str| Some(std::ffi::OsString::from(s));
         // Started from another AppImage app's terminal: exe is outside its mount.
         assert_eq!(
-            own_appimage(Path::new("/opt/sai-rs/sai-rs"), some("/home/u/AppImages/sai.appimage"), some("/tmp/.mount_saiX")),
+            own_appimage(
+                Path::new("/opt/sai-rs/sai-rs"),
+                some("/home/u/AppImages/sai.appimage"),
+                some("/tmp/.mount_saiX")
+            ),
             None
         );
         // Our own AppImage: exe inside the mount.
         assert_eq!(
-            own_appimage(Path::new("/tmp/.mount_saiRsY/usr/bin/sai-rs"), some("/home/u/sai-rs-0.1.0-x86_64.AppImage"), some("/tmp/.mount_saiRsY")),
+            own_appimage(
+                Path::new("/tmp/.mount_saiRsY/usr/bin/sai-rs"),
+                some("/home/u/sai-rs-0.1.0-x86_64.AppImage"),
+                some("/tmp/.mount_saiRsY")
+            ),
             Some("/home/u/sai-rs-0.1.0-x86_64.AppImage".into())
         );
         // Inside a mount, but the image is some other app: refuse.
-        assert_eq!(own_appimage(Path::new("/tmp/.m/usr/bin/sai-rs"), some("/home/u/other.AppImage"), some("/tmp/.m")), None);
+        assert_eq!(
+            own_appimage(
+                Path::new("/tmp/.m/usr/bin/sai-rs"),
+                some("/home/u/other.AppImage"),
+                some("/tmp/.m")
+            ),
+            None
+        );
         assert_eq!(own_appimage(Path::new("/x/sai-rs"), None, None), None);
     }
 
@@ -362,9 +415,16 @@ mod tests {
 
     #[test]
     fn sums_parse() {
-        let sums = "abc123  sai-rs-0.2.0-x86_64.AppImage\nDEF456 *sai-rs-0.2.0-windows-x86_64.zip\n";
-        assert_eq!(expected_sum(sums, "sai-rs-0.2.0-x86_64.AppImage").as_deref(), Some("abc123"));
-        assert_eq!(expected_sum(sums, "sai-rs-0.2.0-windows-x86_64.zip").as_deref(), Some("def456"));
+        let sums =
+            "abc123  sai-rs-0.2.0-x86_64.AppImage\nDEF456 *sai-rs-0.2.0-windows-x86_64.zip\n";
+        assert_eq!(
+            expected_sum(sums, "sai-rs-0.2.0-x86_64.AppImage").as_deref(),
+            Some("abc123")
+        );
+        assert_eq!(
+            expected_sum(sums, "sai-rs-0.2.0-windows-x86_64.zip").as_deref(),
+            Some("def456")
+        );
         assert_eq!(expected_sum(sums, "nope"), None);
     }
 

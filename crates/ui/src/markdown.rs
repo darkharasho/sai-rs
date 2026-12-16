@@ -49,12 +49,16 @@ impl Para {
 enum Frame {
     Root,
     Quote,
-    List { next: Option<u64> },
+    List {
+        next: Option<u64>,
+    },
     /// `true` for task-list items (the checkbox replaces the bullet).
     Item(bool),
     Heading(HeadingLevel),
     Table,
-    TableRow { header: bool },
+    TableRow {
+        header: bool,
+    },
     TableCell,
 }
 
@@ -164,7 +168,10 @@ impl<'a> Builder<'a> {
                     .gap(px(8.))
                     .child(
                         div()
-                            .id(SharedString::from(format!("{}-task-{}", self.id_prefix, self.id_counter)))
+                            .id(SharedString::from(format!(
+                                "{}-task-{}",
+                                self.id_prefix, self.id_counter
+                            )))
                             .flex_none()
                             .mt(px((size * 1.55 - box_size) / 2.))
                             .size(px(box_size))
@@ -178,10 +185,17 @@ impl<'a> Builder<'a> {
                             .text_color(t.accent_ink)
                             .when(done, |d| d.child("✓"))
                             .when_some(cb, |d, cb| {
-                                d.cursor_pointer().on_click(move |_, window, cx| cb(offset, window, cx))
+                                d.cursor_pointer()
+                                    .on_click(move |_, window, cx| cb(offset, window, cx))
                             }),
                     )
-                    .child(div().flex_1().min_w(px(0.)).when(done, |d| d.text_color(t.muted)).child(wrapped))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .when(done, |d| d.text_color(t.muted))
+                            .child(wrapped),
+                    )
                     .into_any_element()
             }
             None => wrapped.into_any_element(),
@@ -234,7 +248,15 @@ impl<'a> Builder<'a> {
                             .line_height(px(self.base_size * 1.55))
                             .child(marker),
                     )
-                    .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(3.)).children(children))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .children(children),
+                    )
             }
             Frame::Table => div()
                 .flex()
@@ -265,43 +287,51 @@ impl<'a> Builder<'a> {
         let t = self.t;
         self.id_counter += 1;
         let code = code.strip_suffix('\n').unwrap_or(&code).to_string();
-        let el = div()
-            .flex()
-            .flex_col()
-            .border_1()
-            .border_color(t.line)
-            .bg(t.bg)
-            .when(!lang.is_empty(), |d| {
-                d.child(
+        let el =
+            div()
+                .flex()
+                .flex_col()
+                .border_1()
+                .border_color(t.line)
+                .bg(t.bg)
+                .when(!lang.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .px(px(10.))
+                            .h(px(20.))
+                            .flex()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(t.line)
+                            .font_family(FONT_MONO)
+                            .text_size(px(10.))
+                            .text_color(t.faint)
+                            .child(lang.to_uppercase()),
+                    )
+                })
+                .child(
                     div()
+                        .id(SharedString::from(format!(
+                            "{}-code-{}",
+                            self.id_prefix, self.id_counter
+                        )))
+                        .overflow_x_scroll()
                         .px(px(10.))
-                        .h(px(20.))
-                        .flex()
-                        .items_center()
-                        .border_b_1()
-                        .border_color(t.line)
+                        .py(px(8.))
                         .font_family(FONT_MONO)
-                        .text_size(px(10.))
-                        .text_color(t.faint)
-                        .child(lang.to_uppercase()),
-                )
-            })
-            .child(
-                div()
-                    .id(SharedString::from(format!("{}-code-{}", self.id_prefix, self.id_counter)))
-                    .overflow_x_scroll()
-                    .px(px(10.))
-                    .py(px(8.))
-                    .font_family(FONT_MONO)
-                    .text_size(px(self.base_size * 0.88))
-                    .line_height(px(self.base_size * 1.4))
-                    .text_color(t.fg)
-                    .child(div().whitespace_nowrap().flex().flex_col().children(
-                        code.lines().map(|l| {
-                            div().child(if l.is_empty() { " ".to_string() } else { l.to_string() })
-                        }),
-                    )),
-            );
+                        .text_size(px(self.base_size * 0.88))
+                        .line_height(px(self.base_size * 1.4))
+                        .text_color(t.fg)
+                        .child(div().whitespace_nowrap().flex().flex_col().children(
+                            code.lines().map(|l| {
+                                div().child(if l.is_empty() {
+                                    " ".to_string()
+                                } else {
+                                    l.to_string()
+                                })
+                            }),
+                        )),
+                );
         self.children().push(el.into_any_element());
     }
 }
@@ -334,10 +364,16 @@ pub fn blocks(text: &str) -> Vec<Block> {
                     if matches!(tag, Tag::List(_)) {
                         in_list = true;
                     } else {
-                        out.push(Block { range: trim(range), list_item: false });
+                        out.push(Block {
+                            range: trim(range),
+                            list_item: false,
+                        });
                     }
                 } else if depth == 1 && in_list && matches!(tag, Tag::Item) {
-                    out.push(Block { range: trim(range), list_item: true });
+                    out.push(Block {
+                        range: trim(range),
+                        list_item: true,
+                    });
                 }
                 depth += 1;
             }
@@ -347,13 +383,19 @@ pub fn blocks(text: &str) -> Vec<Block> {
                     in_list = false;
                 }
             }
-            Event::Rule if depth == 0 => out.push(Block { range: trim(range), list_item: false }),
+            Event::Rule if depth == 0 => out.push(Block {
+                range: trim(range),
+                list_item: false,
+            }),
             _ => {}
         }
     }
     out.retain(|b| !text[b.range.clone()].trim().is_empty());
     if out.is_empty() && !text.trim().is_empty() {
-        out.push(Block { range: 0..text.len(), list_item: false });
+        out.push(Block {
+            range: 0..text.len(),
+            list_item: false,
+        });
     }
     out
 }
@@ -409,7 +451,9 @@ pub fn render_interactive(
                 Tag::CodeBlock(kind) => {
                     b.flush_para();
                     let lang = match kind {
-                        CodeBlockKind::Fenced(l) => l.split_whitespace().next().unwrap_or("").to_string(),
+                        CodeBlockKind::Fenced(l) => {
+                            l.split_whitespace().next().unwrap_or("").to_string()
+                        }
                         CodeBlockKind::Indented => String::new(),
                     };
                     b.code = Some((lang, String::new()));
@@ -426,7 +470,9 @@ pub fn render_interactive(
                 Tag::Link { dest_url, .. } => {
                     b.inline.link = true;
                     b.link_url = Some(dest_url.to_string());
-                    b.para.links.push((b.para.text.len()..b.para.text.len(), dest_url.to_string()));
+                    b.para
+                        .links
+                        .push((b.para.text.len()..b.para.text.len(), dest_url.to_string()));
                 }
                 _ => {}
             },
@@ -458,7 +504,10 @@ pub fn render_interactive(
                 b.para.push(&s, style);
             }
             Event::Code(s) => {
-                let style = Inline { code: true, ..b.inline };
+                let style = Inline {
+                    code: true,
+                    ..b.inline
+                };
                 b.para.push(&s, style);
             }
             // Chat models mean their newlines; render soft breaks as breaks.
@@ -482,7 +531,10 @@ pub fn render_interactive(
                 b.children().push(line.into_any_element());
             }
             Event::Html(s) | Event::InlineHtml(s) => {
-                let style = Inline { code: true, ..b.inline };
+                let style = Inline {
+                    code: true,
+                    ..b.inline
+                };
                 b.para.push(&s, style);
             }
             _ => {}

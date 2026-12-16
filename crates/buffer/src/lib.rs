@@ -237,7 +237,10 @@ impl Buffer {
     fn point(&self, char_ix: usize) -> Point {
         let line = self.rope.char_to_line(char_ix);
         let line_byte = self.rope.line_to_byte(line);
-        Point { row: line, column: self.rope.char_to_byte(char_ix) - line_byte }
+        Point {
+            row: line,
+            column: self.rope.char_to_byte(char_ix) - line_byte,
+        }
     }
 
     fn apply(&mut self, at: usize, remove_len: usize, insert: &str) -> EditInfo {
@@ -270,11 +273,19 @@ impl Buffer {
         if query.is_empty() || query.contains('\n') {
             return out;
         }
-        let needle = if case_sensitive { query.to_string() } else { query.to_ascii_lowercase() };
+        let needle = if case_sensitive {
+            query.to_string()
+        } else {
+            query.to_ascii_lowercase()
+        };
         let qlen = query.chars().count();
         for (i, line) in self.rope.lines().enumerate() {
             let line: Cow<'_, str> = line.into();
-            let hay: Cow<'_, str> = if case_sensitive { line.clone() } else { Cow::Owned(line.to_ascii_lowercase()) };
+            let hay: Cow<'_, str> = if case_sensitive {
+                line.clone()
+            } else {
+                Cow::Owned(line.to_ascii_lowercase())
+            };
             let start = self.rope.line_to_char(i);
             let mut from = 0;
             while let Some(b) = hay[from..].find(&needle) {
@@ -303,7 +314,11 @@ impl Buffer {
         let range = range.start.min(len)..range.end.min(len).max(range.start.min(len));
         let removed = self.rope.slice(range.clone()).to_string();
         let info = self.apply(range.start, range.len(), text);
-        let change = Change { at: range.start, removed, inserted: text.to_string() };
+        let change = Change {
+            at: range.start,
+            removed,
+            inserted: text.to_string(),
+        };
         let now = Instant::now();
         let in_batch = self.batch == Some(true);
         if self.batch == Some(false) {
@@ -312,9 +327,12 @@ impl Buffer {
         }
         let merge = in_batch
             || !self.break_group
-            && self.group_until.is_some_and(|t| now < t)
-            && self.redo.is_empty()
-            && self.undo.last().is_some_and(|t| t.cursor_after == cursor_before);
+                && self.group_until.is_some_and(|t| now < t)
+                && self.redo.is_empty()
+                && self
+                    .undo
+                    .last()
+                    .is_some_and(|t| t.cursor_after == cursor_before);
         let id = self.next_id;
         self.next_id += 1;
         if merge {
@@ -324,7 +342,12 @@ impl Buffer {
             // A merged step is a new state (it may have been the saved one).
             t.id = id;
         } else {
-            self.undo.push(Transaction { id, changes: vec![change], cursor_before, cursor_after });
+            self.undo.push(Transaction {
+                id,
+                changes: vec![change],
+                cursor_before,
+                cursor_after,
+            });
         }
         self.group_until = Some(now + GROUP_WINDOW);
         self.break_group = false;
@@ -411,7 +434,10 @@ impl Buffer {
     /// Re-read from disk, dropping history. Used when the file changed
     /// outside the editor and the buffer has no unsaved edits.
     pub fn reload(&mut self) -> io::Result<()> {
-        let path = self.path.clone().ok_or_else(|| io::Error::other("buffer has no path"))?;
+        let path = self
+            .path
+            .clone()
+            .ok_or_else(|| io::Error::other("buffer has no path"))?;
         let fresh = Self::open(&path)?;
         self.rope = fresh.rope;
         self.line_ending = fresh.line_ending;
@@ -424,7 +450,12 @@ impl Buffer {
 
     // Kept for the spike's callers.
     pub fn insert(&mut self, char_ix: usize, text: &str) {
-        self.edit(char_ix..char_ix, text, char_ix, char_ix + text.chars().count());
+        self.edit(
+            char_ix..char_ix,
+            text,
+            char_ix,
+            char_ix + text.chars().count(),
+        );
     }
 
     pub fn remove(&mut self, chars: Range<usize>) {

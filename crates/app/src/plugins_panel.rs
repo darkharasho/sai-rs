@@ -5,8 +5,8 @@
 use std::{io, path::PathBuf, rc::Rc};
 
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, PromptLevel, SharedString, Window, div, prelude::*, px,
-    uniform_list,
+    App, Context, Entity, FocusHandle, Focusable, PromptLevel, SharedString, Window, div,
+    prelude::*, px, uniform_list,
 };
 use sai_chat::plugins::{self, Available, Catalog, Installed};
 use sai_theme::{FONT_MONO, Theme};
@@ -39,8 +39,17 @@ fn matches(q: &str, fields: &[&str]) -> bool {
 impl PluginsPanel {
     pub fn new(project: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filter = cx.new(|cx| TextInput::new("Filter plugins", cx));
-        let subs = vec![cx.subscribe_in(&filter, window, |_, _, _: &InputEvent, _, cx| cx.notify())];
-        Self { project, filter, catalog: None, loading: false, busy: None, notice: None, _subs: subs }
+        let subs =
+            vec![cx.subscribe_in(&filter, window, |_, _, _: &InputEvent, _, cx| cx.notify())];
+        Self {
+            project,
+            filter,
+            catalog: None,
+            loading: false,
+            busy: None,
+            notice: None,
+            _subs: subs,
+        }
     }
 
     /// Load the catalog the first time the panel shows.
@@ -55,7 +64,10 @@ impl PluginsPanel {
         cx.notify();
         let project = self.project.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx.background_executor().spawn(async move { plugins::load(&project) }).await;
+            let res = cx
+                .background_executor()
+                .spawn(async move { plugins::load(&project) })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 this.loading = false;
                 match res {
@@ -85,7 +97,10 @@ impl PluginsPanel {
         cx.notify();
         let project = self.project.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx.background_executor().spawn(async move { op(project) }).await;
+            let res = cx
+                .background_executor()
+                .spawn(async move { op(project) })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = None;
                 this.notice = Some(match res {
@@ -107,13 +122,25 @@ impl PluginsPanel {
         let on = !p.enabled;
         let done = format!("{} {}", if on { "Enabled" } else { "Disabled" }, p.name);
         let doing = if on { "enabling" } else { "disabling" };
-        self.run(p.id.clone(), doing, done, move |dir| plugins::set_enabled(&dir, &p, on), cx);
+        self.run(
+            p.id.clone(),
+            doing,
+            done,
+            move |dir| plugins::set_enabled(&dir, &p, on),
+            cx,
+        );
     }
 
     fn update(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(p) = self.installed(ix) else { return };
         let done = format!("Updated {}", p.name);
-        self.run(p.id.clone(), "updating", done, move |dir| plugins::update(&dir, &p), cx);
+        self.run(
+            p.id.clone(),
+            "updating",
+            done,
+            move |dir| plugins::update(&dir, &p),
+            cx,
+        );
     }
 
     fn uninstall(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -131,7 +158,13 @@ impl PluginsPanel {
             }
             let _ = this.update(cx, |this, cx| {
                 let done = format!("Uninstalled {}", p.name);
-                this.run(p.id.clone(), "uninstalling", done, move |dir| plugins::uninstall(&dir, &p), cx);
+                this.run(
+                    p.id.clone(),
+                    "uninstalling",
+                    done,
+                    move |dir| plugins::uninstall(&dir, &p),
+                    cx,
+                );
             });
         })
         .detach();
@@ -139,12 +172,20 @@ impl PluginsPanel {
 
     fn install(&mut self, a: Available, cx: &mut Context<Self>) {
         let done = format!("Installed {}", a.name);
-        self.run(a.id.clone(), "installing", done, move |dir| plugins::install(&dir, &a.id), cx);
+        self.run(
+            a.id.clone(),
+            "installing",
+            done,
+            move |dir| plugins::install(&dir, &a.id),
+            cx,
+        );
     }
 
     /// Visible rows for the current filter.
     fn rows(&self, q: &str) -> Vec<Row> {
-        let Some(c) = &self.catalog else { return Vec::new() };
+        let Some(c) = &self.catalog else {
+            return Vec::new();
+        };
         let inst: Vec<usize> = (0..c.installed.len())
             .filter(|&i| {
                 let p = &c.installed[i];
@@ -161,7 +202,11 @@ impl PluginsPanel {
         avail.sort_by_key(|&i| !matches(q, &[&c.available[i].name]));
         let mut rows = vec![Row::Header("Installed", inst.len())];
         if inst.is_empty() {
-            rows.push(Row::Note(if q.is_empty() { "No plugins installed." } else { "No match." }));
+            rows.push(Row::Note(if q.is_empty() {
+                "No plugins installed."
+            } else {
+                "No match."
+            }));
         }
         rows.extend(inst.into_iter().map(Row::Installed));
         rows.push(Row::Header("Available", avail.len()));
@@ -177,7 +222,12 @@ impl PluginsPanel {
     }
 }
 
-fn small_button(t: &Theme, id: (&'static str, usize), text: &'static str, primary: bool) -> gpui::Stateful<gpui::Div> {
+fn small_button(
+    t: &Theme,
+    id: (&'static str, usize),
+    text: &'static str,
+    primary: bool,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .h(px(18.))
@@ -186,7 +236,11 @@ fn small_button(t: &Theme, id: (&'static str, usize), text: &'static str, primar
         .items_center()
         .cursor_pointer()
         .when(primary, |d| d.bg(t.accent))
-        .when(!primary, |d| d.border_1().border_color(t.line).hover(|d| d.bg(t.highlight)))
+        .when(!primary, |d| {
+            d.border_1()
+                .border_color(t.line)
+                .hover(|d| d.bg(t.highlight))
+        })
         .child(label(text, if primary { t.accent_ink } else { t.muted }))
 }
 
@@ -258,174 +312,273 @@ impl Render for PluginsPanel {
                                     .child("↻"),
                             ),
                     )
-                    .child(div().text_size(px(11.)).text_color(t.faint).child("Claude Code plugins"))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(t.faint)
+                            .child("Claude Code plugins"),
+                    )
                     .children(status.map(|(text, err)| {
-                        div().text_size(px(11.)).text_color(if err { t.red } else { t.muted }).child(text)
+                        div()
+                            .text_size(px(11.))
+                            .text_color(if err { t.red } else { t.muted })
+                            .child(text)
                     })),
             )
             .child(
-                uniform_list("plugins", count, move |range: std::ops::Range<usize>, _, _| {
-                    range
-                        .map(|ix| {
-                            let base = div().id(("plugin-row", ix)).relative().w_full().h(px(40.)).px(px(10.)).flex().flex_col().justify_center();
-                            match rows[ix].clone() {
-                                Row::Header(title, n) => base
-                                    .justify_end()
-                                    .pb(px(4.))
-                                    .child(label(format!("{title} · {n}"), t.faint))
-                                    .into_any_element(),
-                                Row::Note(text) => {
-                                    base.child(div().text_size(px(11.)).text_color(t.faint).child(text)).into_any_element()
-                                }
-                                Row::Installed(i) => {
-                                    let p = &catalog.installed[i];
-                                    let working = busy.as_ref().is_some_and(|(id, _)| *id == p.id);
-                                    let (e1, e2, e3) = (entity.clone(), entity.clone(), entity.clone());
-                                    let mut meta = format!("{} · v{} · {}", p.marketplace, p.version, p.active_scope);
-                                    if !p.mcp_servers.is_empty() {
-                                        meta.push_str(&format!(" · {} MCP", p.mcp_servers.len()));
-                                    }
-                                    base.group("plugin-row")
-                                        .hover(|d| d.bg(t.raised))
+                uniform_list(
+                    "plugins",
+                    count,
+                    move |range: std::ops::Range<usize>, _, _| {
+                        range
+                            .map(|ix| {
+                                let base = div()
+                                    .id(("plugin-row", ix))
+                                    .relative()
+                                    .w_full()
+                                    .h(px(40.))
+                                    .px(px(10.))
+                                    .flex()
+                                    .flex_col()
+                                    .justify_center();
+                                match rows[ix].clone() {
+                                    Row::Header(title, n) => base
+                                        .justify_end()
+                                        .pb(px(4.))
+                                        .child(label(format!("{title} · {n}"), t.faint))
+                                        .into_any_element(),
+                                    Row::Note(text) => base
                                         .child(
                                             div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.))
-                                                .child(
-                                                    div()
-                                                        .flex_none()
-                                                        .size(px(6.))
-                                                        .rounded_full()
-                                                        .bg(if p.enabled { t.green } else { t.faint }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .overflow_hidden()
-                                                        .whitespace_nowrap()
-                                                        .text_color(if p.enabled { t.fg } else { t.muted })
-                                                        .child(p.name.clone()),
-                                                )
-                                                .when(!working && !p.managed(), |d| {
-                                                    // Over the row's text on hover, left of the toggle.
-                                                    d.child(
-                                                        div()
-                                                            .absolute()
-                                                            .top_0()
-                                                            .bottom_0()
-                                                            .right(px(44.))
-                                                            .pl(px(6.))
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap(px(4.))
-                                                            .bg(t.raised)
-                                                            .invisible()
-                                                            .group_hover("plugin-row", |d| d.visible())
-                                                            .child(
-                                                                small_button(&t, ("plugin-update", ix), "Update", false).on_click(
-                                                                    move |_, _, cx| {
-                                                                        let _ = e2.update(cx, |this, cx| this.update(i, cx));
-                                                                    },
-                                                                ),
-                                                            )
-                                                            .child(
-                                                                small_button(&t, ("plugin-remove", ix), "×", false).on_click(
-                                                                    move |_, window, cx| {
-                                                                        let _ = e3.update(cx, |this, cx| this.uninstall(i, window, cx));
-                                                                    },
-                                                                ),
-                                                            ),
-                                                    )
+                                                .text_size(px(11.))
+                                                .text_color(t.faint)
+                                                .child(text),
+                                        )
+                                        .into_any_element(),
+                                    Row::Installed(i) => {
+                                        let p = &catalog.installed[i];
+                                        let working =
+                                            busy.as_ref().is_some_and(|(id, _)| *id == p.id);
+                                        let (e1, e2, e3) =
+                                            (entity.clone(), entity.clone(), entity.clone());
+                                        let mut meta = format!(
+                                            "{} · v{} · {}",
+                                            p.marketplace, p.version, p.active_scope
+                                        );
+                                        if !p.mcp_servers.is_empty() {
+                                            meta.push_str(&format!(
+                                                " · {} MCP",
+                                                p.mcp_servers.len()
+                                            ));
+                                        }
+                                        base.group("plugin-row")
+                                            .hover(|d| d.bg(t.raised))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.))
                                                     .child(
-                                                        small_button(&t, ("plugin-toggle", ix), if p.enabled { "On" } else { "Off" }, p.enabled)
-                                                            .on_click(move |_, _, cx| {
-                                                                let _ = e1.update(cx, |this, cx| this.toggle(i, cx));
+                                                        div()
+                                                            .flex_none()
+                                                            .size(px(6.))
+                                                            .rounded_full()
+                                                            .bg(if p.enabled {
+                                                                t.green
+                                                            } else {
+                                                                t.faint
                                                             }),
                                                     )
-                                                })
-                                                .when(working, |d| d.child(label("…", t.accent))),
-                                        )
-                                        .child(
-                                            div()
-                                                .pl(px(12.))
-                                                .text_size(px(11.))
-                                                .text_color(t.faint)
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .child(meta),
-                                        )
-                                        .into_any_element()
-                                }
-                                Row::Available(i) => {
-                                    let a = catalog.available[i].clone();
-                                    let working = busy.as_ref().is_some_and(|(id, _)| *id == a.id);
-                                    let e = entity.clone();
-                                    let desc = if a.description.is_empty() {
-                                        a.marketplace.clone()
-                                    } else {
-                                        format!("{} · {}", a.marketplace, a.description)
-                                    };
-                                    let installs = match a.installs {
-                                        0 => String::new(),
-                                        n if n >= 1000 => format!("{:.1}k", n as f64 / 1000.),
-                                        n => n.to_string(),
-                                    };
-                                    base.group("plugin-row")
-                                        .hover(|d| d.bg(t.raised))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.))
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .overflow_hidden()
-                                                        .whitespace_nowrap()
-                                                        .text_color(t.fg)
-                                                        .child(a.name.clone()),
-                                                )
-                                                .child(div().text_size(px(11.)).text_color(t.faint).child(installs))
-                                                .when(!working, |d| {
-                                                    d.child(
+                                                    .child(
                                                         div()
-                                                            .absolute()
-                                                            .top_0()
-                                                            .bottom_0()
-                                                            .right(px(10.))
-                                                            .pl(px(6.))
-                                                            .flex()
-                                                            .items_center()
-                                                            .bg(t.raised)
-                                                            .invisible()
-                                                            .group_hover("plugin-row", |d| d.visible())
-                                                            .child(
-                                                            small_button(&t, ("plugin-install", ix), "Install", true).on_click(
-                                                                move |_, _, cx| {
-                                                                    let a = a.clone();
-                                                                    let _ = e.update(cx, |this, cx| this.install(a, cx));
-                                                                },
-                                                            ),
-                                                        ),
+                                                            .flex_1()
+                                                            .overflow_hidden()
+                                                            .whitespace_nowrap()
+                                                            .text_color(if p.enabled {
+                                                                t.fg
+                                                            } else {
+                                                                t.muted
+                                                            })
+                                                            .child(p.name.clone()),
                                                     )
-                                                })
-                                                .when(working, |d| d.child(label("…", t.accent))),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.))
-                                                .text_color(t.faint)
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .child(desc),
-                                        )
-                                        .into_any_element()
+                                                    .when(!working && !p.managed(), |d| {
+                                                        // Over the row's text on hover, left of the toggle.
+                                                        d.child(
+                                                            div()
+                                                                .absolute()
+                                                                .top_0()
+                                                                .bottom_0()
+                                                                .right(px(44.))
+                                                                .pl(px(6.))
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(4.))
+                                                                .bg(t.raised)
+                                                                .invisible()
+                                                                .group_hover("plugin-row", |d| {
+                                                                    d.visible()
+                                                                })
+                                                                .child(
+                                                                    small_button(
+                                                                        &t,
+                                                                        ("plugin-update", ix),
+                                                                        "Update",
+                                                                        false,
+                                                                    )
+                                                                    .on_click(move |_, _, cx| {
+                                                                        let _ = e2.update(
+                                                                            cx,
+                                                                            |this, cx| {
+                                                                                this.update(i, cx)
+                                                                            },
+                                                                        );
+                                                                    }),
+                                                                )
+                                                                .child(
+                                                                    small_button(
+                                                                        &t,
+                                                                        ("plugin-remove", ix),
+                                                                        "×",
+                                                                        false,
+                                                                    )
+                                                                    .on_click(
+                                                                        move |_, window, cx| {
+                                                                            let _ = e3.update(
+                                                                                cx,
+                                                                                |this, cx| {
+                                                                                    this.uninstall(
+                                                                                        i, window,
+                                                                                        cx,
+                                                                                    )
+                                                                                },
+                                                                            );
+                                                                        },
+                                                                    ),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            small_button(
+                                                                &t,
+                                                                ("plugin-toggle", ix),
+                                                                if p.enabled {
+                                                                    "On"
+                                                                } else {
+                                                                    "Off"
+                                                                },
+                                                                p.enabled,
+                                                            )
+                                                            .on_click(move |_, _, cx| {
+                                                                let _ = e1
+                                                                    .update(cx, |this, cx| {
+                                                                        this.toggle(i, cx)
+                                                                    });
+                                                            }),
+                                                        )
+                                                    })
+                                                    .when(working, |d| {
+                                                        d.child(label("…", t.accent))
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .pl(px(12.))
+                                                    .text_size(px(11.))
+                                                    .text_color(t.faint)
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .child(meta),
+                                            )
+                                            .into_any_element()
+                                    }
+                                    Row::Available(i) => {
+                                        let a = catalog.available[i].clone();
+                                        let working =
+                                            busy.as_ref().is_some_and(|(id, _)| *id == a.id);
+                                        let e = entity.clone();
+                                        let desc = if a.description.is_empty() {
+                                            a.marketplace.clone()
+                                        } else {
+                                            format!("{} · {}", a.marketplace, a.description)
+                                        };
+                                        let installs = match a.installs {
+                                            0 => String::new(),
+                                            n if n >= 1000 => format!("{:.1}k", n as f64 / 1000.),
+                                            n => n.to_string(),
+                                        };
+                                        base.group("plugin-row")
+                                            .hover(|d| d.bg(t.raised))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .overflow_hidden()
+                                                            .whitespace_nowrap()
+                                                            .text_color(t.fg)
+                                                            .child(a.name.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .text_color(t.faint)
+                                                            .child(installs),
+                                                    )
+                                                    .when(!working, |d| {
+                                                        d.child(
+                                                            div()
+                                                                .absolute()
+                                                                .top_0()
+                                                                .bottom_0()
+                                                                .right(px(10.))
+                                                                .pl(px(6.))
+                                                                .flex()
+                                                                .items_center()
+                                                                .bg(t.raised)
+                                                                .invisible()
+                                                                .group_hover("plugin-row", |d| {
+                                                                    d.visible()
+                                                                })
+                                                                .child(
+                                                                    small_button(
+                                                                        &t,
+                                                                        ("plugin-install", ix),
+                                                                        "Install",
+                                                                        true,
+                                                                    )
+                                                                    .on_click(move |_, _, cx| {
+                                                                        let a = a.clone();
+                                                                        let _ = e.update(
+                                                                            cx,
+                                                                            |this, cx| {
+                                                                                this.install(a, cx)
+                                                                            },
+                                                                        );
+                                                                    }),
+                                                                ),
+                                                        )
+                                                    })
+                                                    .when(working, |d| {
+                                                        d.child(label("…", t.accent))
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(t.faint)
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .child(desc),
+                                            )
+                                            .into_any_element()
+                                    }
                                 }
-                            }
-                        })
-                        .collect()
-                })
+                            })
+                            .collect()
+                    },
+                )
                 .flex_1(),
             )
     }

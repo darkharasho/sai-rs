@@ -95,7 +95,11 @@ fn split_id(id: &str) -> (String, String) {
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
-    a == b || std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(b).ok()).is_some_and(|(a, b)| a == b)
+    a == b
+        || std::fs::canonicalize(a)
+            .ok()
+            .zip(std::fs::canonicalize(b).ok())
+            .is_some_and(|(a, b)| a == b)
 }
 
 /// Parse `claude plugin list --json --available`. One row per plugin id,
@@ -103,9 +107,18 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 pub fn parse(json: &str, project: &Path) -> serde_json::Result<Catalog> {
     let raw: RawList = serde_json::from_str(json)?;
     let applies = |p: &RawInstalled| {
-        p.scope == "user" || p.scope == "managed" || p.project_path.as_deref().is_some_and(|d| same_dir(d, project))
+        p.scope == "user"
+            || p.scope == "managed"
+            || p.project_path
+                .as_deref()
+                .is_some_and(|d| same_dir(d, project))
     };
-    let rank = |s: &str| SCOPE_PRECEDENCE.iter().position(|x| *x == s).unwrap_or(SCOPE_PRECEDENCE.len());
+    let rank = |s: &str| {
+        SCOPE_PRECEDENCE
+            .iter()
+            .position(|x| *x == s)
+            .unwrap_or(SCOPE_PRECEDENCE.len())
+    };
     let mut groups: Vec<(String, Vec<RawInstalled>)> = Vec::new();
     for p in raw.installed.into_iter().filter(applies) {
         match groups.iter_mut().find(|(id, _)| *id == p.id) {
@@ -137,18 +150,29 @@ pub fn parse(json: &str, project: &Path) -> serde_json::Result<Catalog> {
         .into_iter()
         .filter(|a| !installed.iter().any(|i| i.id == a.plugin_id))
         .map(|a| Available {
-            name: if a.name.is_empty() { split_id(&a.plugin_id).0 } else { a.name },
+            name: if a.name.is_empty() {
+                split_id(&a.plugin_id).0
+            } else {
+                a.name
+            },
             id: a.plugin_id,
             description: a.description,
             marketplace: a.marketplace_name,
             installs: a.install_count,
         })
         .collect();
-    available.sort_by(|a, b| b.installs.cmp(&a.installs).then_with(|| a.name.cmp(&b.name)));
+    available.sort_by(|a, b| {
+        b.installs
+            .cmp(&a.installs)
+            .then_with(|| a.name.cmp(&b.name))
+    });
     // A marketplace can be registered twice; keep each id once (most installs).
     let mut seen = std::collections::HashSet::new();
     available.retain(|a| seen.insert(a.id.clone()));
-    Ok(Catalog { installed, available })
+    Ok(Catalog {
+        installed,
+        available,
+    })
 }
 
 /// Run `claude plugin <args>` in `project`. Errors carry the CLI's message.
@@ -160,7 +184,12 @@ pub fn run(project: &Path, args: &[&str]) -> io::Result<String> {
         return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
     }
     let err = String::from_utf8_lossy(&out.stderr);
-    let msg = err.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or("the claude CLI failed");
+    let msg = err
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .last()
+        .unwrap_or("the claude CLI failed");
     Err(io::Error::other(msg.to_string()))
 }
 
@@ -178,7 +207,9 @@ pub fn install(project: &Path, id: &str) -> io::Result<String> {
 /// Uninstall from every scope that applies here, so it's really gone.
 pub fn uninstall(project: &Path, p: &Installed) -> io::Result<String> {
     if p.managed() {
-        return Err(io::Error::other("managed by your organization; it can't be uninstalled here"));
+        return Err(io::Error::other(
+            "managed by your organization; it can't be uninstalled here",
+        ));
     }
     let mut out = String::new();
     for scope in &p.scopes {
@@ -192,7 +223,15 @@ pub fn set_enabled(project: &Path, p: &Installed, on: bool) -> io::Result<String
     if p.active_scope == "managed" {
         return Err(io::Error::other("managed by your organization"));
     }
-    run(project, &[if on { "enable" } else { "disable" }, &p.id, "--scope", &p.active_scope])
+    run(
+        project,
+        &[
+            if on { "enable" } else { "disable" },
+            &p.id,
+            "--scope",
+            &p.active_scope,
+        ],
+    )
 }
 
 pub fn update(project: &Path, p: &Installed) -> io::Result<String> {
@@ -224,7 +263,10 @@ mod tests {
         let ids: Vec<&str> = c.installed.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(ids, ["a@m1", "c@m1"]);
         let a = &c.installed[0];
-        assert_eq!((a.active_scope.as_str(), a.enabled, a.version.as_str()), ("project", false, "1.1"));
+        assert_eq!(
+            (a.active_scope.as_str(), a.enabled, a.version.as_str()),
+            ("project", false, "1.1")
+        );
         assert_eq!(a.scopes, ["project", "user"]);
         assert_eq!((a.name.as_str(), a.marketplace.as_str()), ("a", "m1"));
         // b is installed for another project only and no marketplace offers it.

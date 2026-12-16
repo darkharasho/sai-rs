@@ -44,7 +44,9 @@ pub const MAX_MATCHES: usize = 20_000;
 
 fn matcher(q: &Query) -> Result<RegexMatcher, String> {
     let mut b = RegexMatcherBuilder::new();
-    b.case_insensitive(!q.case_sensitive).word(q.whole_word).line_terminator(Some(b'\n'));
+    b.case_insensitive(!q.case_sensitive)
+        .word(q.whole_word)
+        .line_terminator(Some(b'\n'));
     if !q.case_sensitive && q.text.chars().any(char::is_uppercase) {
         // Smart case: an uppercase letter means the user cares.
         b.case_insensitive(false);
@@ -85,10 +87,14 @@ pub fn search(
             .line_number(true)
             .build();
         Box::new(move |entry| {
-            if cancel_ref.load(Ordering::Relaxed) || total_ref.load(Ordering::Relaxed) >= MAX_MATCHES {
+            if cancel_ref.load(Ordering::Relaxed)
+                || total_ref.load(Ordering::Relaxed) >= MAX_MATCHES
+            {
                 return ignore::WalkState::Quit;
             }
-            let Ok(entry) = entry else { return ignore::WalkState::Continue };
+            let Ok(entry) = entry else {
+                return ignore::WalkState::Continue;
+            };
             if !entry.file_type().is_some_and(|t| t.is_file()) {
                 return ignore::WalkState::Continue;
             }
@@ -97,19 +103,30 @@ pub fn search(
                 m,
                 entry.path(),
                 UTF8(|line_no, line| {
-                    let text: String = line.trim_end_matches(['\n', '\r']).chars().take(400).collect();
+                    let text: String = line
+                        .trim_end_matches(['\n', '\r'])
+                        .chars()
+                        .take(400)
+                        .collect();
                     let mut ranges = Vec::new();
                     let _ = m.find_iter(text.as_bytes(), |r| {
                         ranges.push(r.start()..r.end());
                         ranges.len() < 50
                     });
-                    found.push(LineMatch { line: line_no, text, ranges });
+                    found.push(LineMatch {
+                        line: line_no,
+                        text,
+                        ranges,
+                    });
                     Ok(found.len() < 1000)
                 }),
             );
             if !found.is_empty() {
                 total_ref.fetch_add(found.len(), Ordering::Relaxed);
-                on_file(FileMatches { path: entry.into_path(), matches: found });
+                on_file(FileMatches {
+                    path: entry.into_path(),
+                    matches: found,
+                });
             }
             ignore::WalkState::Continue
         })
@@ -150,7 +167,11 @@ mod tests {
     use std::sync::Mutex;
 
     fn fixture() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("sai-search-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let dir = std::env::temp_dir().join(format!(
+            "sai-search-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("ignored")).unwrap();
         std::fs::write(dir.join(".gitignore"), "ignored/\n").unwrap();
@@ -163,7 +184,10 @@ mod tests {
     fn finds_matches_respecting_gitignore() {
         let dir = fixture();
         let found = Mutex::new(Vec::new());
-        let q = Query { text: "hello".into(), ..Default::default() };
+        let q = Query {
+            text: "hello".into(),
+            ..Default::default()
+        };
         let n = search(&dir, &q, Arc::default(), |f| found.lock().unwrap().push(f)).unwrap();
         assert_eq!(n, 2);
         let found = found.into_inner().unwrap();
@@ -177,19 +201,50 @@ mod tests {
     fn smart_case_and_regex() {
         let dir = fixture();
         let count = |q: Query| search(&dir, &q, Arc::default(), |_| {}).unwrap();
-        assert_eq!(count(Query { text: "Hello".into(), ..Default::default() }), 1);
-        assert_eq!(count(Query { text: "h.llo".into(), regex: true, ..Default::default() }), 2);
-        assert!(search(&dir, &Query { text: "(".into(), regex: true, ..Default::default() }, Arc::default(), |_| {}).is_err());
+        assert_eq!(
+            count(Query {
+                text: "Hello".into(),
+                ..Default::default()
+            }),
+            1
+        );
+        assert_eq!(
+            count(Query {
+                text: "h.llo".into(),
+                regex: true,
+                ..Default::default()
+            }),
+            2
+        );
+        assert!(
+            search(
+                &dir,
+                &Query {
+                    text: "(".into(),
+                    regex: true,
+                    ..Default::default()
+                },
+                Arc::default(),
+                |_| {}
+            )
+            .is_err()
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn replace_all_in_file() {
         let dir = fixture();
-        let q = Query { text: "hello".into(), ..Default::default() };
+        let q = Query {
+            text: "hello".into(),
+            ..Default::default()
+        };
         let n = replace_in_file(&dir.join("a.txt"), &q, "bye").unwrap();
         assert_eq!(n, 2);
-        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "bye world\nbye there\nnothing\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "bye world\nbye there\nnothing\n"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

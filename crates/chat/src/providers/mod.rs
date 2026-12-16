@@ -111,9 +111,7 @@ pub fn start(
     Ok(match kind {
         ProviderKind::Claude => Box::new(claude::ClaudeSession::start(&program, opts, events)?),
         ProviderKind::Codex => Box::new(codex::CodexSession::start(&program, opts, events)?),
-        ProviderKind::Antigravity => {
-            Box::new(antigravity::AgySession::new(program, opts, events))
-        }
+        ProviderKind::Antigravity => Box::new(antigravity::AgySession::new(program, opts, events)),
     })
 }
 
@@ -130,9 +128,9 @@ pub fn summarize_input(name: &str, input: &serde_json::Value) -> String {
         _ => None,
     };
     out.or_else(|| {
-        input.as_object().and_then(|o| {
-            o.values().find_map(|v| v.as_str().map(str::to_string))
-        })
+        input
+            .as_object()
+            .and_then(|o| o.values().find_map(|v| v.as_str().map(str::to_string)))
     })
     .unwrap_or_default()
     .lines()

@@ -50,7 +50,13 @@ struct State {
 }
 
 impl State {
-    fn request(&mut self, w: &Writer, method: &str, params: Value, kind: Pending) -> io::Result<()> {
+    fn request(
+        &mut self,
+        w: &Writer,
+        method: &str,
+        params: Value,
+        kind: Pending,
+    ) -> io::Result<()> {
         let id = self.next_id;
         self.next_id += 1;
         self.pending.insert(id, kind);
@@ -60,7 +66,12 @@ impl State {
     fn turn_params(&self, text: &str) -> Value {
         let cwd = self.opts.cwd.to_string_lossy().to_string();
         let roots: Vec<String> = std::iter::once(cwd.clone())
-            .chain(self.opts.extra_dirs.iter().map(|d| d.to_string_lossy().into_owned()))
+            .chain(
+                self.opts
+                    .extra_dirs
+                    .iter()
+                    .map(|d| d.to_string_lossy().into_owned()),
+            )
             .collect();
         let (approval, sandbox) = match self.opts.approvals {
             ApprovalMode::Ask | ApprovalMode::AutoEdits => (
@@ -95,7 +106,11 @@ pub struct CodexSession {
 }
 
 impl CodexSession {
-    pub fn start(program: &Path, opts: StartOptions, events: Sender<ChatEvent>) -> io::Result<Self> {
+    pub fn start(
+        program: &Path,
+        opts: StartOptions,
+        events: Sender<ChatEvent>,
+    ) -> io::Result<Self> {
         let cwd = opts.cwd.clone();
         let mut args: Vec<std::ffi::OsString> = vec!["app-server".into()];
         args.extend(opts.extra_args.iter().map(Into::into));
@@ -109,7 +124,10 @@ impl CodexSession {
             interrupt_queued: false,
             approvals: HashMap::new(),
         }));
-        let parser = CodexParser { state: state.clone(), ..Default::default() };
+        let parser = CodexParser {
+            state: state.clone(),
+            ..Default::default()
+        };
         let process = Process::spawn(program, &args, &cwd, &[], parser, events)?;
         state.lock().unwrap().request(
             &process.writer,
@@ -152,12 +170,16 @@ impl Session for CodexSession {
             return Ok(());
         };
         let result = match kind {
-            ApprovalKind::Decision => json!({ "decision": if allow { "accept" } else { "decline" } }),
+            ApprovalKind::Decision => {
+                json!({ "decision": if allow { "accept" } else { "decline" } })
+            }
             ApprovalKind::Permissions(requested) => {
                 json!({ "permissions": if allow { requested } else { json!([]) } })
             }
         };
-        self.process.writer.write_json(&json!({ "id": raw_id, "result": result }))
+        self.process
+            .writer
+            .write_json(&json!({ "id": raw_id, "result": result }))
     }
 }
 
@@ -202,21 +224,29 @@ impl CodexParser {
     fn text(&mut self, item_id: &str, text: &str, out: &mut Vec<ChatEvent>) {
         if self.last_text_item.as_deref() != Some(item_id) {
             if self.text_since_tool {
-                out.push(ChatEvent::TextDelta { text: "\n\n".into() });
+                out.push(ChatEvent::TextDelta {
+                    text: "\n\n".into(),
+                });
             }
             self.last_text_item = Some(item_id.to_string());
         }
         self.text_since_tool = true;
-        out.push(ChatEvent::TextDelta { text: text.to_string() });
+        out.push(ChatEvent::TextDelta {
+            text: text.to_string(),
+        });
     }
 
     fn tool_start(&mut self, item: &Value, out: &mut Vec<ChatEvent>) {
         let id = s(item, "id").unwrap_or_default();
         let (name, input) = match item.get("type").and_then(Value::as_str) {
-            Some("commandExecution") => {
-                ("Bash".to_string(), json!({ "command": s(item, "command").unwrap_or_default() }))
-            }
-            Some("fileChange") => ("Edit".to_string(), item.get("changes").cloned().unwrap_or(Value::Null)),
+            Some("commandExecution") => (
+                "Bash".to_string(),
+                json!({ "command": s(item, "command").unwrap_or_default() }),
+            ),
+            Some("fileChange") => (
+                "Edit".to_string(),
+                item.get("changes").cloned().unwrap_or(Value::Null),
+            ),
             Some("mcpToolCall") => (
                 format!(
                     "mcp__{}__{}",
@@ -225,8 +255,14 @@ impl CodexParser {
                 ),
                 item.get("arguments").cloned().unwrap_or(Value::Null),
             ),
-            Some("webSearch") => ("WebSearch".to_string(), json!({ "query": s(item, "query") })),
-            Some("todoList") => ("TodoWrite".to_string(), item.get("items").cloned().unwrap_or(Value::Null)),
+            Some("webSearch") => (
+                "WebSearch".to_string(),
+                json!({ "query": s(item, "query") }),
+            ),
+            Some("todoList") => (
+                "TodoWrite".to_string(),
+                item.get("items").cloned().unwrap_or(Value::Null),
+            ),
             _ => return,
         };
         self.text_since_tool = false;
@@ -281,7 +317,8 @@ impl CodexParser {
             let _ = w.write_json(&json!({ "id": id, "result": result }));
         };
         match method {
-            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval"
+            "item/commandExecution/requestApproval"
+            | "item/fileChange/requestApproval"
             | "item/permissions/requestApproval" => {
                 let key = id.to_string();
                 let (title, detail, kind) = match method {
@@ -299,13 +336,26 @@ impl CodexParser {
                     ),
                     _ => (
                         "Allow permissions?".to_string(),
-                        p.get("permissions").map(|v| v.to_string()).unwrap_or_default(),
-                        ApprovalKind::Permissions(p.get("permissions").cloned().unwrap_or(json!([]))),
+                        p.get("permissions")
+                            .map(|v| v.to_string())
+                            .unwrap_or_default(),
+                        ApprovalKind::Permissions(
+                            p.get("permissions").cloned().unwrap_or(json!([])),
+                        ),
                     ),
                 };
-                self.state.lock().unwrap().approvals.insert(key.clone(), (id.clone(), kind));
+                self.state
+                    .lock()
+                    .unwrap()
+                    .approvals
+                    .insert(key.clone(), (id.clone(), kind));
                 let tool = method.split('/').nth(1).unwrap_or("").to_string();
-                out.push(ChatEvent::Approval { id: key, title, detail, tool });
+                out.push(ChatEvent::Approval {
+                    id: key,
+                    title,
+                    detail,
+                    tool,
+                });
             }
             "item/tool/requestUserInput" => reply(json!({ "answers": {} })),
             "mcpServer/elicitation/request" => reply(json!({ "action": "decline" })),
@@ -323,14 +373,26 @@ impl CodexParser {
     }
 
     fn response(&mut self, d: &Value, out: &mut Vec<ChatEvent>, w: &Writer) {
-        let Some(id) = d.get("id").and_then(Value::as_u64) else { return };
+        let Some(id) = d.get("id").and_then(Value::as_u64) else {
+            return;
+        };
         let mut st = self.state.lock().unwrap();
-        let Some(kind) = st.pending.remove(&id) else { return };
+        let Some(kind) = st.pending.remove(&id) else {
+            return;
+        };
         if let Some(err) = d.get("error") {
-            let msg = err.get("message").and_then(Value::as_str).unwrap_or("request failed");
-            out.push(ChatEvent::Error { message: format!("Codex: {msg}") });
+            let msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("request failed");
+            out.push(ChatEvent::Error {
+                message: format!("Codex: {msg}"),
+            });
             if kind == Pending::Turn {
-                out.push(ChatEvent::TurnDone { usage: None, stop_reason: Some("error".into()) });
+                out.push(ChatEvent::TurnDone {
+                    usage: None,
+                    stop_reason: Some("error".into()),
+                });
             }
             return;
         }
@@ -346,8 +408,16 @@ impl CodexParser {
                 let _ = st.request(w, method, params, Pending::Thread);
             }
             Pending::Thread => {
-                let id = r.pointer("/thread/id").or(r.get("id")).and_then(Value::as_str).map(str::to_string);
-                let model = r.get("model").or(r.pointer("/thread/model")).and_then(Value::as_str).map(str::to_string);
+                let id = r
+                    .pointer("/thread/id")
+                    .or(r.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let model = r
+                    .get("model")
+                    .or(r.pointer("/thread/model"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 if let Some(id) = id {
                     st.thread_id = Some(id.clone());
                     out.push(ChatEvent::Session { id, model });
@@ -357,11 +427,20 @@ impl CodexParser {
                 }
             }
             Pending::Turn => {
-                st.turn_id = r.pointer("/turn/id").or(r.get("id")).and_then(Value::as_str).map(str::to_string);
+                st.turn_id = r
+                    .pointer("/turn/id")
+                    .or(r.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 if std::mem::take(&mut st.interrupt_queued)
                     && let (Some(thread), Some(turn)) = (st.thread_id.clone(), st.turn_id.clone())
                 {
-                    let _ = st.request(w, "turn/interrupt", json!({ "threadId": thread, "turnId": turn }), Pending::Other);
+                    let _ = st.request(
+                        w,
+                        "turn/interrupt",
+                        json!({ "threadId": thread, "turnId": turn }),
+                        Pending::Other,
+                    );
                 }
             }
             Pending::Other => {}
@@ -371,7 +450,9 @@ impl CodexParser {
 
 impl LineParser for CodexParser {
     fn line(&mut self, line: &str, out: &mut Vec<ChatEvent>, w: &Writer) {
-        let Ok(d) = serde_json::from_str::<Value>(line) else { return };
+        let Ok(d) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
         let method = d.get("method").and_then(Value::as_str).map(str::to_string);
         let has_id = d.get("id").is_some_and(|v| !v.is_null());
         match (method, has_id) {
@@ -389,7 +470,9 @@ impl LineParser for CodexParser {
                     }
                     "item/reasoning/summaryTextDelta" => {
                         if let Some(t) = p.get("delta").and_then(Value::as_str) {
-                            out.push(ChatEvent::ThinkingDelta { text: t.to_string() });
+                            out.push(ChatEvent::ThinkingDelta {
+                                text: t.to_string(),
+                            });
                         }
                     }
                     "item/commandExecution/outputDelta" => {
@@ -434,12 +517,17 @@ impl LineParser for CodexParser {
                                 .pointer("/error/message")
                                 .and_then(Value::as_str)
                                 .unwrap_or("turn failed");
-                            out.push(ChatEvent::Error { message: msg.to_string() });
+                            out.push(ChatEvent::Error {
+                                message: msg.to_string(),
+                            });
                         }
                         self.state.lock().unwrap().turn_id = None;
                         self.last_text_item = None;
                         self.text_since_tool = false;
-                        out.push(ChatEvent::TurnDone { usage: self.usage.take(), stop_reason: Some(status) });
+                        out.push(ChatEvent::TurnDone {
+                            usage: self.usage.take(),
+                            stop_reason: Some(status),
+                        });
                     }
                     "error" => {
                         let msg = p
@@ -447,7 +535,9 @@ impl LineParser for CodexParser {
                             .or(p.get("message"))
                             .and_then(Value::as_str)
                             .unwrap_or("Codex error");
-                        out.push(ChatEvent::Error { message: msg.to_string() });
+                        out.push(ChatEvent::Error {
+                            message: msg.to_string(),
+                        });
                     }
                     _ => {}
                 }
@@ -479,11 +569,31 @@ mod tests {
         ] {
             p.line(l, &mut out, &w);
         }
-        assert_eq!(out[0], ChatEvent::TextDelta { text: "I'll run".into() });
-        assert!(matches!(&out[1], ChatEvent::ToolStart { name, input, .. } if name == "Bash" && input["command"].as_str().unwrap().contains("touch")));
-        assert!(matches!(&out[2], ChatEvent::ToolEnd { is_error: false, .. }));
-        assert_eq!(out[3], ChatEvent::TextDelta { text: "done".into() });
-        let ChatEvent::TurnDone { usage: Some(u), .. } = &out[4] else { panic!("{:?}", out[4]) };
+        assert_eq!(
+            out[0],
+            ChatEvent::TextDelta {
+                text: "I'll run".into()
+            }
+        );
+        assert!(
+            matches!(&out[1], ChatEvent::ToolStart { name, input, .. } if name == "Bash" && input["command"].as_str().unwrap().contains("touch"))
+        );
+        assert!(matches!(
+            &out[2],
+            ChatEvent::ToolEnd {
+                is_error: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            out[3],
+            ChatEvent::TextDelta {
+                text: "done".into()
+            }
+        );
+        let ChatEvent::TurnDone { usage: Some(u), .. } = &out[4] else {
+            panic!("{:?}", out[4])
+        };
         assert_eq!(u.context_window, Some(258400));
         assert_eq!(out.len(), 5);
     }
@@ -498,7 +608,9 @@ mod tests {
             &mut out,
             &w,
         );
-        assert!(matches!(&out[0], ChatEvent::Approval { id, detail, .. } if id == "7" && detail == "rm -rf build"));
+        assert!(
+            matches!(&out[0], ChatEvent::Approval { id, detail, .. } if id == "7" && detail == "rm -rf build")
+        );
         assert!(p.state.lock().unwrap().approvals.contains_key("7"));
     }
 }

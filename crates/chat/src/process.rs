@@ -72,15 +72,12 @@ impl Process {
         parser: impl LineParser,
         events: Sender<ChatEvent>,
     ) -> io::Result<Self> {
-        let mut cmd = Command::new(program);
+        let mut cmd = sai_host::command(program, env);
         cmd.args(args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        for (k, v) in env {
-            cmd.env(k, v);
-        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -96,72 +93,89 @@ impl Process {
         let tail = Arc::new(Mutex::new(VecDeque::<String>::new()));
         let stderr_thread = {
             let tail = tail.clone();
-            thread::Builder::new().name("provider-stderr".into()).spawn(move || {
-                for line in BufReader::new(stderr).lines() {
-                    let Ok(line) = line else { break };
-                    let mut t = tail.lock().unwrap();
-                    if t.len() == STDERR_TAIL_LINES {
-                        t.pop_front();
+            thread::Builder::new()
+                .name("provider-stderr".into())
+                .spawn(move || {
+                    for line in BufReader::new(stderr).lines() {
+                        let Ok(line) = line else { break };
+                        let mut t = tail.lock().unwrap();
+                        if t.len() == STDERR_TAIL_LINES {
+                            t.pop_front();
+                        }
+                        t.push_back(line);
                     }
-                    t.push_back(line);
-                }
-            })?
+                })?
         };
 
         {
             let writer = writer.clone();
             let child = child.clone();
-            thread::Builder::new().name("provider-stdout".into()).spawn(move || {
-                let mut parser = parser;
-                // SAI_RS_PROVIDER_LOG=<file> appends every raw line, for debugging.
-                let mut tap = std::env::var_os("SAI_RS_PROVIDER_LOG").and_then(|p| {
-                    std::fs::OpenOptions::new().create(true).append(true).open(p).ok()
-                });
-                let mut reader = BufReader::with_capacity(1 << 16, stdout);
-                let mut buf = Vec::new();
-                let mut out = Vec::new();
-                loop {
-                    buf.clear();
-                    match (&mut reader).take(MAX_LINE as u64).read_until(b'\n', &mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {}
-                    }
-                    if buf.last() != Some(&b'\n') && buf.len() >= MAX_LINE {
-                        // Skip the rest of an oversized line.
-                        let mut sink = Vec::new();
-                        let _ = reader.read_until(b'\n', &mut sink);
-                        continue;
-                    }
-                    if let Some(f) = tap.as_mut() {
-                        let _ = f.write_all(&buf);
-                    }
-                    let line = String::from_utf8_lossy(&buf);
-                    let line = line.trim();
-                    if line.is_empty() {
-                        continue;
-                    }
-                    parser.line(line, &mut out, &writer);
-                    for ev in out.drain(..) {
-                        if events.send_blocking(ev).is_err() {
-                            return; // UI side is gone.
+            thread::Builder::new()
+                .name("provider-stdout".into())
+                .spawn(move || {
+                    let mut parser = parser;
+                    // SAI_RS_PROVIDER_LOG=<file> appends every raw line, for debugging.
+                    let mut tap = std::env::var_os("SAI_RS_PROVIDER_LOG").and_then(|p| {
+                        std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(p)
+                            .ok()
+                    });
+                    let mut reader = BufReader::with_capacity(1 << 16, stdout);
+                    let mut buf = Vec::new();
+                    let mut out = Vec::new();
+                    loop {
+                        buf.clear();
+                        match (&mut reader)
+                            .take(MAX_LINE as u64)
+                            .read_until(b'\n', &mut buf)
+                        {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                        if buf.last() != Some(&b'\n') && buf.len() >= MAX_LINE {
+                            // Skip the rest of an oversized line.
+                            let mut sink = Vec::new();
+                            let _ = reader.read_until(b'\n', &mut sink);
+                            continue;
+                        }
+                        if let Some(f) = tap.as_mut() {
+                            let _ = f.write_all(&buf);
+                        }
+                        let line = String::from_utf8_lossy(&buf);
+                        let line = line.trim();
+                        if line.is_empty() {
+                            continue;
+                        }
+                        parser.line(line, &mut out, &writer);
+                        for ev in out.drain(..) {
+                            if events.send_blocking(ev).is_err() {
+                                return; // UI side is gone.
+                            }
                         }
                     }
-                }
-                writer.close();
-                let code = child.lock().unwrap().wait().ok().and_then(|s| s.code());
-                let _ = stderr_thread.join();
-                let stderr_tail = tail.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n");
-                parser.finish(code, stderr_tail, &mut out);
-                for ev in out.drain(..) {
-                    let _ = events.send_blocking(ev);
-                }
-            })?;
+                    writer.close();
+                    let code = child.lock().unwrap().wait().ok().and_then(|s| s.code());
+                    let _ = stderr_thread.join();
+                    let stderr_tail = tail
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    parser.finish(code, stderr_tail, &mut out);
+                    for ev in out.drain(..) {
+                        let _ = events.send_blocking(ev);
+                    }
+                })?;
         }
         Ok(Self { child, writer })
     }
 
     pub fn kill(&self) {
-        let _ = self.child.lock().unwrap().kill();
+        sai_host::terminate(&mut self.child.lock().unwrap());
     }
 
     /// Send SIGINT on Unix (CLIs treat it as "stop this turn"); kill elsewhere.
@@ -169,7 +183,10 @@ impl Process {
         #[cfg(unix)]
         {
             let pid = self.child.lock().unwrap().id();
-            let _ = Command::new("kill").arg("-INT").arg(pid.to_string()).status();
+            let _ = Command::new("kill")
+                .arg("-INT")
+                .arg(pid.to_string())
+                .status();
         }
         #[cfg(not(unix))]
         self.kill();
@@ -186,12 +203,19 @@ impl Drop for Process {
 /// Find a provider binary on PATH, plus common install spots PATH may miss
 /// when the app is launched from a desktop entry.
 pub fn find_binary(name: &str) -> Option<std::path::PathBuf> {
+    if let Some(p) = sai_host::find_on_host(name) {
+        return Some(p);
+    }
     if let Ok(p) = which::which(name) {
         return Some(p);
     }
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
     let home = Path::new(&home);
-    let exe = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+    let exe = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
     let candidates = [
         home.join(".local/bin").join(&exe),
         home.join(".claude/local").join(&exe),

@@ -15,9 +15,9 @@ use gpui::{
     App, Bounds, Context, Entity, IntoElement, MouseButton, ParentElement, Pixels, Render,
     SharedString, Styled, Task, Window, canvas, div, prelude::*, px,
 };
-use sai_ui::{InputEvent, TextInput};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use sai_theme::{FONT_MONO, Theme};
+use sai_ui::{InputEvent, TextInput};
 use wry::{
     Rect, WebView, WebViewBuilder,
     dpi::{LogicalPosition, LogicalSize},
@@ -50,7 +50,9 @@ fn ensure_platform(cx: &mut App) -> Result<(), String> {
     // pumped. ~120 Hz keeps page input and painting responsive.
     cx.spawn(async move |cx| {
         loop {
-            cx.background_executor().timer(Duration::from_millis(8)).await;
+            cx.background_executor()
+                .timer(Duration::from_millis(8))
+                .await;
             while gtk::events_pending() {
                 gtk::main_iteration_do(false);
             }
@@ -70,7 +72,8 @@ fn open_externally(content: &WebContent, cx: &mut App) {
     match content {
         WebContent::Url(u) => cx.open_url(u),
         WebContent::Html(h) => {
-            let path = std::env::temp_dir().join(format!("sai-rs-pane-{}.html", std::process::id()));
+            let path =
+                std::env::temp_dir().join(format!("sai-rs-pane-{}.html", std::process::id()));
             match std::fs::write(&path, h) {
                 Ok(()) => cx.open_url(&file_url(&path)),
                 Err(e) => eprintln!("sai-webview: write {}: {e}", path.display()),
@@ -120,7 +123,10 @@ pub fn prefer_x11_for_webviews() -> bool {
 
 enum State {
     Pending,
-    Live { webview: Box<WebView>, last: Option<Bounds<Pixels>> },
+    Live {
+        webview: Box<WebView>,
+        last: Option<Bounds<Pixels>>,
+    },
     Unsupported(SharedString),
 }
 
@@ -162,7 +168,9 @@ impl WebPane {
 
     /// Go to what the user typed: a URL, a bare host, or a search.
     pub fn navigate(&mut self, input: &str, cx: &mut Context<Self>) {
-        let Some(url) = normalize_url(input) else { return };
+        let Some(url) = normalize_url(input) else {
+            return;
+        };
         self.content = WebContent::Url(url.clone());
         if let State::Live { webview, .. } = &self.state {
             let _ = webview.load_url(&url);
@@ -191,14 +199,18 @@ impl WebPane {
                 i.set_text(url, cx);
                 i
             });
-            self._subs.push(cx.subscribe_in(&input, window, |this, input, ev: &InputEvent, window, cx| {
-                if let InputEvent::Submit = ev {
-                    let text = input.read(cx).text().to_string();
-                    this.navigate(&text, cx);
-                    // Hand focus back so keys reach the page.
-                    window.blur(cx);
-                }
-            }));
+            self._subs.push(cx.subscribe_in(
+                &input,
+                window,
+                |this, input, ev: &InputEvent, window, cx| {
+                    if let InputEvent::Submit = ev {
+                        let text = input.read(cx).text().to_string();
+                        this.navigate(&text, cx);
+                        // Hand focus back so keys reach the page.
+                        window.blur(cx);
+                    }
+                },
+            ));
             self.address = Some(input);
         }
         if self._nav.is_none() {
@@ -286,19 +298,22 @@ impl WebPane {
         if let Err(e) = ensure_platform(cx) {
             return State::Unsupported(e.into());
         }
-        let builder = WebViewBuilder::new().with_bounds(rect(bounds)).with_on_page_load_handler(
-            move |event, url| {
+        let builder = WebViewBuilder::new()
+            .with_bounds(rect(bounds))
+            .with_on_page_load_handler(move |event, url| {
                 if let wry::PageLoadEvent::Started = event {
                     let _ = nav.try_send(url);
                 }
-            },
-        );
+            });
         let builder = match content {
             WebContent::Url(u) => builder.with_url(u),
             WebContent::Html(h) => builder.with_html(h),
         };
         match builder.build_as_child(&ParentHandle(raw)) {
-            Ok(webview) => State::Live { webview: Box::new(webview), last: Some(bounds) },
+            Ok(webview) => State::Live {
+                webview: Box::new(webview),
+                last: Some(bounds),
+            },
             Err(e) => State::Unsupported(format!("webview failed: {e}").into()),
         }
     }
@@ -337,16 +352,24 @@ pub fn normalize_url(input: &str) -> Option<String> {
     }
     let host = s.split('/').next().unwrap_or("");
     let looks_like_host = !s.contains(' ')
-        && (host.contains('.') || host.starts_with("localhost") || host.parse::<std::net::IpAddr>().is_ok()
+        && (host.contains('.')
+            || host.starts_with("localhost")
+            || host.parse::<std::net::IpAddr>().is_ok()
             || host.split(':').next().is_some_and(|h| h == "localhost"));
     if looks_like_host {
-        let scheme = if host.starts_with("localhost") || host.starts_with("127.") { "http" } else { "https" };
+        let scheme = if host.starts_with("localhost") || host.starts_with("127.") {
+            "http"
+        } else {
+            "https"
+        };
         return Some(format!("{scheme}://{s}"));
     }
     let q: String = s
         .bytes()
         .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
             b' ' => "+".to_string(),
             _ => format!("%{b:02X}"),
         })
@@ -403,8 +426,14 @@ impl Render for WebPane {
             .border_color(t.line)
             .font_family(FONT_MONO)
             .text_size(px(12.))
-            .child(tool("web-back", "‹").on_click(cx.listener(|this, _, _, _| this.script("history.back()"))))
-            .child(tool("web-fwd", "›").on_click(cx.listener(|this, _, _, _| this.script("history.forward()"))))
+            .child(
+                tool("web-back", "‹")
+                    .on_click(cx.listener(|this, _, _, _| this.script("history.back()"))),
+            )
+            .child(
+                tool("web-fwd", "›")
+                    .on_click(cx.listener(|this, _, _, _| this.script("history.forward()"))),
+            )
             .child(tool("web-reload", "↻").on_click(cx.listener(|this, _, _, _| this.reload())))
             .child(
                 div()
@@ -478,10 +507,22 @@ mod tests {
 
     #[test]
     fn addresses() {
-        assert_eq!(normalize_url("https://zed.dev/x").as_deref(), Some("https://zed.dev/x"));
-        assert_eq!(normalize_url("delta.dev/docs").as_deref(), Some("https://delta.dev/docs"));
-        assert_eq!(normalize_url("localhost:3000").as_deref(), Some("http://localhost:3000"));
-        assert_eq!(normalize_url("rust gpui").as_deref(), Some("https://duckduckgo.com/?q=rust+gpui"));
+        assert_eq!(
+            normalize_url("https://zed.dev/x").as_deref(),
+            Some("https://zed.dev/x")
+        );
+        assert_eq!(
+            normalize_url("delta.dev/docs").as_deref(),
+            Some("https://delta.dev/docs")
+        );
+        assert_eq!(
+            normalize_url("localhost:3000").as_deref(),
+            Some("http://localhost:3000")
+        );
+        assert_eq!(
+            normalize_url("rust gpui").as_deref(),
+            Some("https://duckduckgo.com/?q=rust+gpui")
+        );
         assert_eq!(normalize_url("  "), None);
     }
 }

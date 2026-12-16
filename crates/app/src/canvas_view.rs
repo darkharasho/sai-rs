@@ -16,7 +16,11 @@ use crate::app_settings::AppSettings;
 
 /// The user changed a canvas (agents hear about it with the next message).
 pub enum CanvasEvent {
-    TaskToggled { canvas: String, task: String, done: bool },
+    TaskToggled {
+        canvas: String,
+        task: String,
+        done: bool,
+    },
 }
 
 impl EventEmitter<CanvasEvent> for CanvasView {}
@@ -39,7 +43,13 @@ pub fn sanitize(name: &str) -> String {
         .trim()
         .trim_end_matches(".md")
         .chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
     if s.is_empty() { "canvas".into() } else { s }
 }
@@ -54,7 +64,9 @@ impl CanvasView {
         let watch_path = path.clone();
         let watch = cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_millis(700)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(700))
+                    .await;
                 let now = mtime(&watch_path);
                 let alive = this.update(cx, |this, cx| {
                     if now != this.mtime {
@@ -66,7 +78,13 @@ impl CanvasView {
                 }
             }
         });
-        Self { mtime: mtime(&path), path, content, scroll: ScrollHandle::new(), _watch: watch }
+        Self {
+            mtime: mtime(&path),
+            path,
+            content,
+            scroll: ScrollHandle::new(),
+            _watch: watch,
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -79,7 +97,10 @@ impl CanvasView {
             .find_map(|l| l.strip_prefix("# "))
             .map(|t| t.trim().to_string())
             .unwrap_or_else(|| {
-                self.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+                self.path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default()
             })
     }
 
@@ -107,7 +128,11 @@ impl CanvasView {
         // The task's text: the rest of its line after "[x]".
         let rest = &self.content[offset + 3..];
         let task = rest.lines().next().unwrap_or("").trim().to_string();
-        cx.emit(CanvasEvent::TaskToggled { canvas: self.title(), task, done: new == "x" });
+        cx.emit(CanvasEvent::TaskToggled {
+            canvas: self.title(),
+            task,
+            done: new == "x",
+        });
         cx.notify();
     }
 }
@@ -126,13 +151,9 @@ impl Render for CanvasView {
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .bg(t.bg)
-            .child(
-                div()
-                    .max_w(px(860.))
-                    .px(px(28.))
-                    .py(px(22.))
-                    .child(markdown::render_interactive(&self.content, "canvas", size, &t, Some(on_task))),
-            )
+            .child(div().max_w(px(860.)).px(px(28.)).py(px(22.)).child(
+                markdown::render_interactive(&self.content, "canvas", size, &t, Some(on_task)),
+            ))
     }
 }
 

@@ -3,7 +3,10 @@
 
 use std::ops::Range;
 
-use gpui::{AnyElement, Context, Entity, Focusable, MouseButton, SharedString, Subscription, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, Context, Entity, Focusable, MouseButton, SharedString, Subscription, Window, div,
+    prelude::*, px,
+};
 use sai_theme::{FONT_MONO, Theme};
 use sai_ui::{InputEvent, TextInput, keycap, label};
 
@@ -31,7 +34,12 @@ pub struct Find {
 }
 
 impl Editor {
-    pub(super) fn open_find(&mut self, with_replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_find(
+        &mut self,
+        with_replace: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let sel = self.selection();
         let prefill = (!sel.is_empty() && sel.len() <= 200)
             .then(|| self.buffer.slice_string(sel.clone()))
@@ -74,7 +82,11 @@ impl Editor {
         if let Some(p) = prefill {
             f.query.update(cx, |q, cx| q.set_text(p, cx));
         }
-        let target = if with_replace && !f.query.read(cx).text().is_empty() { &f.replace } else { &f.query };
+        let target = if with_replace && !f.query.read(cx).text().is_empty() {
+            &f.replace
+        } else {
+            &f.query
+        };
         let handle = target.focus_handle(cx);
         window.focus(&handle, cx);
         self.sync_query(cx);
@@ -117,7 +129,13 @@ impl Editor {
         }
         let n = f.matches.len();
         let i = if forward {
-            let i = f.matches.partition_point(|m| if strictly { m.start <= pos } else { m.start < pos });
+            let i = f.matches.partition_point(|m| {
+                if strictly {
+                    m.start <= pos
+                } else {
+                    m.start < pos
+                }
+            });
             if i == n { 0 } else { i }
         } else {
             let i = f.matches.partition_point(|m| m.start < pos);
@@ -128,7 +146,9 @@ impl Editor {
 
     fn select_match(&mut self, i: usize, cx: &mut Context<Self>) {
         let Some(f) = self.find.as_mut() else { return };
-        let Some(m) = f.matches.get(i).cloned() else { return };
+        let Some(m) = f.matches.get(i).cloned() else {
+            return;
+        };
         f.current = Some(i);
         self.extra.clear();
         self.anchor = m.start;
@@ -268,25 +288,43 @@ impl Editor {
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .child(button("find-toggle-replace", if f.show_replace { "▾" } else { "▸" }.into(), false).on_click(
-                            cx.listener(|this, _, _, cx| {
+                        .child(
+                            button(
+                                "find-toggle-replace",
+                                if f.show_replace { "▾" } else { "▸" }.into(),
+                                false,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(f) = this.find.as_mut() {
                                     f.show_replace = !f.show_replace;
                                 }
                                 cx.notify();
-                            }),
-                        ))
+                            })),
+                        )
                         .child(field(&f.query).when(no_match, |d| d.border_color(t.red)))
                         .child(
                             button("find-case", "Aa".into(), f.case_sensitive)
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_case(cx))),
                         )
-                        .child(button("find-prev", "↑".into(), false).on_click(cx.listener(|this, _, _, cx| this.step(false, cx))))
-                        .child(button("find-next", "↓".into(), false).on_click(cx.listener(|this, _, _, cx| this.step(true, cx))))
-                        .child(div().min_w(px(70.)).text_color(if no_match { t.red } else { t.faint }).child(count))
+                        .child(
+                            button("find-prev", "↑".into(), false)
+                                .on_click(cx.listener(|this, _, _, cx| this.step(false, cx))),
+                        )
+                        .child(
+                            button("find-next", "↓".into(), false)
+                                .on_click(cx.listener(|this, _, _, cx| this.step(true, cx))),
+                        )
+                        .child(
+                            div()
+                                .min_w(px(70.))
+                                .text_color(if no_match { t.red } else { t.faint })
+                                .child(count),
+                        )
                         .child(div().flex_1())
                         .child(keycap(t, "esc"))
-                        .child(button("find-close", "✕".into(), false).on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx)))),
+                        .child(button("find-close", "✕".into(), false).on_click(
+                            cx.listener(|this, _, window, cx| this.close_find(window, cx)),
+                        )),
                 )
                 .when(f.show_replace, |d| {
                     d.child(
@@ -300,7 +338,9 @@ impl Editor {
                                 button("replace-one", "Replace".into(), false)
                                     .border_1()
                                     .border_color(t.line)
-                                    .on_click(cx.listener(|this, _, _, cx| this.replace_current(cx))),
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.replace_current(cx)),
+                                    ),
                             )
                             .child(
                                 button("replace-all", "All".into(), false)
@@ -317,8 +357,15 @@ impl Editor {
 
     /// Match highlights on one line: (start col, end col, current) in
     /// display columns, using the line's char→column `map`.
-    pub(super) fn match_cols(&self, line_start: usize, line_len: usize, map: &[usize]) -> Vec<(f32, f32, bool)> {
-        let Some(f) = self.find.as_ref() else { return Vec::new() };
+    pub(super) fn match_cols(
+        &self,
+        line_start: usize,
+        line_len: usize,
+        map: &[usize],
+    ) -> Vec<(f32, f32, bool)> {
+        let Some(f) = self.find.as_ref() else {
+            return Vec::new();
+        };
         let line_end = line_start + line_len;
         let first = f.matches.partition_point(|m| m.end <= line_start);
         f.matches[first..]
@@ -326,8 +373,14 @@ impl Editor {
             .enumerate()
             .take_while(|(_, m)| m.start < line_end)
             .map(|(k, m)| {
-                let a = map.get(m.start.saturating_sub(line_start)).copied().unwrap_or(0) as f32;
-                let b = map.get(m.end.min(line_end) - line_start).copied().unwrap_or(0) as f32;
+                let a = map
+                    .get(m.start.saturating_sub(line_start))
+                    .copied()
+                    .unwrap_or(0) as f32;
+                let b = map
+                    .get(m.end.min(line_end) - line_start)
+                    .copied()
+                    .unwrap_or(0) as f32;
                 (a, b, f.current == Some(first + k))
             })
             .collect()

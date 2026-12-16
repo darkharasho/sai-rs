@@ -71,7 +71,11 @@ pub fn keys_for(window: &gpui::Window, action: &dyn Action, cx: &App) -> String 
     if !text.contains("::") {
         return text;
     }
-    let primary = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
+    let primary = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
     defaults()
         .into_iter()
         .filter(|(_, a, _)| a.name() == action.name())
@@ -108,7 +112,11 @@ fn defaults() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)> {
         ("ctrl-pageup", Box::new(PrevTab), w),
         ("secondary-e", Box::new(FocusEditor), w),
         ("escape", Box::new(crate::chat_view::StopTurn), Some("Chat")),
-        ("secondary-shift-.", Box::new(crate::chat_view::CycleProvider), Some("Chat")),
+        (
+            "secondary-shift-.",
+            Box::new(crate::chat_view::CycleProvider),
+            Some("Chat"),
+        ),
         ("secondary-shift-c", Box::new(ShowChats), w),
         ("secondary-shift-e", Box::new(ShowFiles), w),
         ("secondary-shift-g", Box::new(ShowGit), w),
@@ -139,8 +147,15 @@ fn defaults() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)> {
     // Shells need these ctrl keys (word delete, clear, history…). On macOS
     // the app uses cmd, so there's no clash.
     if !cfg!(target_os = "macos") {
-        for keys in ["ctrl-a", "ctrl-b", "ctrl-e", "ctrl-l", "ctrl-n", "ctrl-p", "ctrl-q", "ctrl-w", "ctrl-,"] {
-            v.push((keys, Box::new(NoAction), Some(crate::terminal_view::CONTEXT)));
+        for keys in [
+            "ctrl-a", "ctrl-b", "ctrl-e", "ctrl-l", "ctrl-n", "ctrl-p", "ctrl-q", "ctrl-w",
+            "ctrl-,",
+        ] {
+            v.push((
+                keys,
+                Box::new(NoAction),
+                Some(crate::terminal_view::CONTEXT),
+            ));
         }
     }
     v
@@ -148,7 +163,11 @@ fn defaults() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)> {
 
 fn predicate(context: Option<&str>) -> Result<Option<Rc<KeyBindingContextPredicate>>, String> {
     context
-        .map(|c| KeyBindingContextPredicate::parse(c).map(Rc::new).map_err(|e| e.to_string()))
+        .map(|c| {
+            KeyBindingContextPredicate::parse(c)
+                .map(Rc::new)
+                .map_err(|e| e.to_string())
+        })
         .transpose()
 }
 
@@ -209,7 +228,10 @@ pub fn humanize(name: &str) -> String {
 mod tests {
     #[test]
     fn humanize_names() {
-        assert_eq!(super::humanize("workspace::ToggleSidebar"), "Toggle Sidebar");
+        assert_eq!(
+            super::humanize("workspace::ToggleSidebar"),
+            "Toggle Sidebar"
+        );
         assert_eq!(super::humanize("Quit"), "Quit");
     }
 }

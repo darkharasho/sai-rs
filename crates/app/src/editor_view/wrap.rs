@@ -41,7 +41,10 @@ pub fn wrap_line(disp: &str, cols: usize) -> Vec<Range<usize>> {
     let mut start = 0;
     while n - start > cols {
         let hard = start + cols;
-        let soft = (start + cols / 2..hard).rev().find(|&i| chars[i] == ' ').map(|i| i + 1);
+        let soft = (start + cols / 2..hard)
+            .rev()
+            .find(|&i| chars[i] == ' ')
+            .map(|i| i + 1);
         let end = soft.unwrap_or(hard);
         out.push(start..end);
         start = end;
@@ -76,13 +79,26 @@ impl Editor {
             first_row.push(rows.len());
             let spans = wrap_line(&disp, cols);
             let last = spans.len() - 1;
-            rows.extend(spans.into_iter().enumerate().map(|(i, r)| Row { line, start: r.start, end: r.end, last: i == last }));
+            rows.extend(spans.into_iter().enumerate().map(|(i, r)| Row {
+                line,
+                start: r.start,
+                end: r.end,
+                last: i == last,
+            }));
         }
-        self.wrap = WrapMap { key: Some(key), rows, first_row };
+        self.wrap = WrapMap {
+            key: Some(key),
+            rows,
+            first_row,
+        };
     }
 
     pub(super) fn row_count(&self) -> usize {
-        if self.wrapping() && self.wrap.key.is_some() { self.wrap.rows.len() } else { self.buffer.line_count() }
+        if self.wrapping() && self.wrap.key.is_some() {
+            self.wrap.rows.len()
+        } else {
+            self.buffer.line_count()
+        }
     }
 
     pub(super) fn row(&self, r: usize) -> Row {
@@ -91,7 +107,12 @@ impl Editor {
         {
             return *row;
         }
-        Row { line: r, start: 0, end: usize::MAX, last: true }
+        Row {
+            line: r,
+            start: 0,
+            end: usize::MAX,
+            last: true,
+        }
     }
 
     /// The row showing char offset `pos`.
@@ -123,10 +144,17 @@ impl Editor {
 
     /// Up/down by display rows while wrapping. `goal` is the column within
     /// the row to aim for.
-    pub(super) fn vertical_wrapped(&mut self, delta: isize, select: bool, cx: &mut gpui::Context<Self>) {
+    pub(super) fn vertical_wrapped(
+        &mut self,
+        delta: isize,
+        select: bool,
+        cx: &mut gpui::Context<Self>,
+    ) {
         let r = self.row_of(self.cursor);
         let here = self.row(r);
-        let goal = self.goal_col.unwrap_or_else(|| self.display_col(self.cursor).saturating_sub(here.start));
+        let goal = self
+            .goal_col
+            .unwrap_or_else(|| self.display_col(self.cursor).saturating_sub(here.start));
         let last = self.row_count().saturating_sub(1) as isize;
         let target = r as isize + delta;
         let pos = if target < 0 {
@@ -136,7 +164,11 @@ impl Editor {
         } else {
             let row = self.row(target as usize);
             // Off the end of a wrapped (not last) row would land on the next row.
-            let max = if row.last { row.end } else { row.end.saturating_sub(1) };
+            let max = if row.last {
+                row.end
+            } else {
+                row.end.saturating_sub(1)
+            };
             self.char_at_display_col(row.line, (row.start + goal).min(max))
         };
         self.set_cursor(pos, select, cx);
@@ -151,7 +183,10 @@ mod tests {
     #[test]
     fn wraps_at_spaces_when_it_can() {
         assert_eq!(wrap_line("short", 10), vec![0..5]);
-        assert_eq!(wrap_line("hello world again", 10), vec![0..6, 6..12, 12..17]);
+        assert_eq!(
+            wrap_line("hello world again", 10),
+            vec![0..6, 6..12, 12..17]
+        );
         // No space in the second half: hard break.
         assert_eq!(wrap_line("abcdefghijklmnop", 6), vec![0..6, 6..12, 12..16]);
         assert_eq!(wrap_line("", 10), vec![0..0]);

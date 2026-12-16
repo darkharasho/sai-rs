@@ -49,10 +49,12 @@ impl SearchPanel {
     pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let query = cx.new(|cx| TextInput::new("Search the project", cx));
         let replace = cx.new(|cx| TextInput::new("Replace with", cx));
-        let subs = vec![cx.subscribe_in(&query, window, |this, _, ev, _, cx| match ev {
-            InputEvent::Changed => this.schedule(cx, 250),
-            InputEvent::Submit => this.schedule(cx, 0),
-        })];
+        let subs = vec![
+            cx.subscribe_in(&query, window, |this, _, ev, _, cx| match ev {
+                InputEvent::Changed => this.schedule(cx, 250),
+                InputEvent::Submit => this.schedule(cx, 0),
+            }),
+        ];
         Self {
             roots: vec![root],
             query,
@@ -104,24 +106,24 @@ impl SearchPanel {
             return;
         }
         self._search = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(delay_ms)).await;
+            cx.background_executor()
+                .timer(Duration::from_millis(delay_ms))
+                .await;
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
             let (tx, rx) = async_channel::unbounded::<FileMatches>();
             let c2 = cancel.clone();
-            let worker = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut total = 0;
-                    for root in &roots {
-                        let tx = tx.clone();
-                        total += sai_search::search(root, &q, c2.clone(), move |f| {
-                            let _ = tx.send_blocking(f);
-                        })?;
-                    }
-                    Ok::<usize, String>(total)
-                });
+            let worker = cx.background_executor().spawn(async move {
+                let mut total = 0;
+                for root in &roots {
+                    let tx = tx.clone();
+                    total += sai_search::search(root, &q, c2.clone(), move |f| {
+                        let _ = tx.send_blocking(f);
+                    })?;
+                }
+                Ok::<usize, String>(total)
+            });
             while let Ok(f) = rx.recv().await {
                 let mut batch = vec![f];
                 while let Ok(more) = rx.try_recv() {
@@ -179,7 +181,12 @@ impl SearchPanel {
             }
             let n = cx
                 .background_executor()
-                .spawn(async move { files.iter().filter_map(|f| sai_search::replace_in_file(f, &q, &with).ok()).sum::<usize>() })
+                .spawn(async move {
+                    files
+                        .iter()
+                        .filter_map(|f| sai_search::replace_in_file(f, &q, &with).ok())
+                        .sum::<usize>()
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.error = Some(format!("Replaced {n} matches").into());
@@ -208,29 +215,38 @@ impl Focusable for SearchPanel {
 /// `p` relative to its workspace folder; prefixed with the folder's name
 /// when there are several.
 fn rel(roots: &[PathBuf], p: &Path) -> String {
-    let Some(root) = roots.iter().filter(|r| p.starts_with(r)).max_by_key(|r| r.components().count()) else {
+    let Some(root) = roots
+        .iter()
+        .filter(|r| p.starts_with(r))
+        .max_by_key(|r| r.components().count())
+    else {
         return p.to_string_lossy().into_owned();
     };
     let r = p.strip_prefix(root).unwrap_or(p);
-    if roots.len() > 1 { Path::new(&crate::file_tree::folder_name(root)).join(r) } else { r.to_path_buf() }
-        .to_string_lossy()
-        .into_owned()
+    if roots.len() > 1 {
+        Path::new(&crate::file_tree::folder_name(root)).join(r)
+    } else {
+        r.to_path_buf()
+    }
+    .to_string_lossy()
+    .into_owned()
 }
 
 impl Render for SearchPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.global::<Theme>();
-        let toggle = |id: &'static str, text: &'static str, on: bool, which: u8, cx: &mut Context<Self>| {
-            div()
-                .id(id)
-                .px(px(4.))
-                .border_1()
-                .border_color(if on { t.accent } else { t.line })
-                .text_color(if on { t.accent } else { t.faint })
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle(which, cx)))
-                .child(text)
-        };
+        let toggle =
+            |id: &'static str, text: &'static str, on: bool, which: u8, cx: &mut Context<Self>| {
+                div()
+                    .id(id)
+                    .px(px(4.))
+                    .border_1()
+                    .border_color(if on { t.accent } else { t.line })
+                    .text_color(if on { t.accent } else { t.faint })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(which, cx)))
+                    .child(text)
+            };
         let rows = self.flat_rows();
         let count = rows.len();
         let results = self.results.clone();
@@ -254,7 +270,17 @@ impl Render for SearchPanel {
                             .flex()
                             .gap(px(4.))
                             .items_center()
-                            .child(div().flex_1().px(px(6.)).py(px(2.)).border_1().border_color(t.line).bg(t.bg).text_color(t.fg).child(self.query.clone()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .border_1()
+                                    .border_color(t.line)
+                                    .bg(t.bg)
+                                    .text_color(t.fg)
+                                    .child(self.query.clone()),
+                            )
                             .child(toggle("case", "Aa", self.case_sensitive, 0, cx))
                             .child(toggle("word", "W", self.whole_word, 1, cx))
                             .child(toggle("regex", ".*", self.regex, 2, cx)),
@@ -264,7 +290,17 @@ impl Render for SearchPanel {
                             .flex()
                             .gap(px(4.))
                             .items_center()
-                            .child(div().flex_1().px(px(6.)).py(px(2.)).border_1().border_color(t.line).bg(t.bg).text_color(t.fg).child(self.replace.clone()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .border_1()
+                                    .border_color(t.line)
+                                    .bg(t.bg)
+                                    .text_color(t.fg)
+                                    .child(self.replace.clone()),
+                            )
                             .child(
                                 div()
                                     .id("replace-all")
@@ -273,77 +309,114 @@ impl Render for SearchPanel {
                                     .border_color(t.line)
                                     .cursor_pointer()
                                     .hover(|d| d.bg(t.highlight))
-                                    .on_click(cx.listener(|this, _, window, cx| this.replace_all(window, cx)))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.replace_all(window, cx)
+                                    }))
                                     .child(label("All", t.muted)),
                             ),
                     )
-                    .child(
-                        div().text_size(px(11.)).text_color(t.faint).child(match (&self.error, self.running) {
+                    .child(div().text_size(px(11.)).text_color(t.faint).child(
+                        match (&self.error, self.running) {
                             (Some(e), _) => e.to_string(),
                             (None, true) => format!("Searching… {} matches", self.total),
-                            (None, false) if self.total > 0 => format!("{} matches in {} files", self.total, self.results.len()),
+                            (None, false) if self.total > 0 => {
+                                format!("{} matches in {} files", self.total, self.results.len())
+                            }
                             _ => String::new(),
-                        }),
-                    ),
+                        },
+                    )),
             )
             .child(
-                uniform_list("search-results", count, move |range: std::ops::Range<usize>, _, _| {
-                    range
-                        .map(|ix| match rows[ix] {
-                            Row::File(fi) => {
-                                let (path, m) = (&results[fi].path, &results[fi].matches);
-                                div()
-                                    .px(px(10.))
-                                    .pt(px(4.))
-                                    .flex()
-                                    .gap(px(6.))
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
-                                    .child(div().text_color(t.fg).child(rel(&roots, path)))
-                                    .child(div().text_color(t.faint).child(m.len().to_string()))
-                                    .into_any_element()
-                            }
-                            Row::Line(fi, li) => {
-                                let path = &results[fi].path;
-                                let hit = &results[fi].matches[li];
-                                let (line, text, ranges) = (&hit.line, &hit.text, &hit.ranges);
-                                let path = path.clone();
-                                let line_no = *line;
-                                let entity = entity.clone();
-                                // Highlight the first match within the preview.
-                                let trimmed = text.trim_start();
-                                let cut = text.len() - trimmed.len();
-                                let (a, b) = ranges
-                                    .first()
-                                    .map(|r| (r.start.saturating_sub(cut).min(trimmed.len()), r.end.saturating_sub(cut).min(trimmed.len())))
-                                    .unwrap_or((0, 0));
-                                let (a, b) = if trimmed.is_char_boundary(a) && trimmed.is_char_boundary(b) { (a, b) } else { (0, 0) };
-                                div()
-                                    .id(("hit", ix))
-                                    .pl(px(18.))
-                                    .pr(px(8.))
-                                    .flex()
-                                    .gap(px(8.))
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
-                                    .cursor_pointer()
-                                    .hover(|d| d.bg(t.raised))
-                                    .on_click(move |_, _, cx| {
-                                        let _ = entity.update(cx, |_, cx| cx.emit(SearchEvent::Open { path: path.clone(), line: line_no }));
-                                    })
-                                    .child(div().text_color(t.faint).child(line.to_string()))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .child(div().text_color(t.muted).child(trimmed[..a].to_string()))
-                                            .child(div().text_color(t.accent).bg(t.highlight).child(trimmed[a..b].to_string()))
-                                            .child(div().text_color(t.muted).child(trimmed[b..].to_string())),
-                                    )
-                                    .into_any_element()
-                            }
-                        })
-                        .collect()
-                })
+                uniform_list(
+                    "search-results",
+                    count,
+                    move |range: std::ops::Range<usize>, _, _| {
+                        range
+                            .map(|ix| match rows[ix] {
+                                Row::File(fi) => {
+                                    let (path, m) = (&results[fi].path, &results[fi].matches);
+                                    div()
+                                        .px(px(10.))
+                                        .pt(px(4.))
+                                        .flex()
+                                        .gap(px(6.))
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .child(div().text_color(t.fg).child(rel(&roots, path)))
+                                        .child(div().text_color(t.faint).child(m.len().to_string()))
+                                        .into_any_element()
+                                }
+                                Row::Line(fi, li) => {
+                                    let path = &results[fi].path;
+                                    let hit = &results[fi].matches[li];
+                                    let (line, text, ranges) = (&hit.line, &hit.text, &hit.ranges);
+                                    let path = path.clone();
+                                    let line_no = *line;
+                                    let entity = entity.clone();
+                                    // Highlight the first match within the preview.
+                                    let trimmed = text.trim_start();
+                                    let cut = text.len() - trimmed.len();
+                                    let (a, b) = ranges
+                                        .first()
+                                        .map(|r| {
+                                            (
+                                                r.start.saturating_sub(cut).min(trimmed.len()),
+                                                r.end.saturating_sub(cut).min(trimmed.len()),
+                                            )
+                                        })
+                                        .unwrap_or((0, 0));
+                                    let (a, b) = if trimmed.is_char_boundary(a)
+                                        && trimmed.is_char_boundary(b)
+                                    {
+                                        (a, b)
+                                    } else {
+                                        (0, 0)
+                                    };
+                                    div()
+                                        .id(("hit", ix))
+                                        .pl(px(18.))
+                                        .pr(px(8.))
+                                        .flex()
+                                        .gap(px(8.))
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .cursor_pointer()
+                                        .hover(|d| d.bg(t.raised))
+                                        .on_click(move |_, _, cx| {
+                                            let _ = entity.update(cx, |_, cx| {
+                                                cx.emit(SearchEvent::Open {
+                                                    path: path.clone(),
+                                                    line: line_no,
+                                                })
+                                            });
+                                        })
+                                        .child(div().text_color(t.faint).child(line.to_string()))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .child(
+                                                    div()
+                                                        .text_color(t.muted)
+                                                        .child(trimmed[..a].to_string()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_color(t.accent)
+                                                        .bg(t.highlight)
+                                                        .child(trimmed[a..b].to_string()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_color(t.muted)
+                                                        .child(trimmed[b..].to_string()),
+                                                ),
+                                        )
+                                        .into_any_element()
+                                }
+                            })
+                            .collect()
+                    },
+                )
                 .flex_1(),
             )
     }

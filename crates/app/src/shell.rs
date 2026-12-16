@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     AnyView, App, BorrowAppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
-    MouseButton, MouseMoveEvent, PromptLevel, SharedString, Subscription, Window, div,
-    prelude::*, px, relative, uniform_list,
+    MouseButton, MouseMoveEvent, PromptLevel, SharedString, Subscription, Window, div, prelude::*,
+    px, relative, uniform_list,
 };
 use sai_theme::{FONT_MONO, Theme};
 use sai_ui::{crosshair, keycap, label, panel_header};
@@ -16,20 +16,23 @@ use crate::{
     actions::*,
     app_settings::AppSettings,
     canvas_view::{self, CanvasView},
-    diff_view::DiffView,
-    git_panel::{GitEvent, GitPanel},
-    search_panel::{SearchEvent, SearchPanel},
-    terminal_view::TerminalView,
     chat_view::ChatView,
+    diff_view::DiffView,
     editor_view::Editor,
     file_tree::{self, FileTree},
+    git_panel::{GitEvent, GitPanel},
     palette::{Command, CommandPalette, PaletteEvent},
+    search_panel::{SearchEvent, SearchPanel},
+    terminal_view::TerminalView,
     titlebar,
 };
 
 pub enum Tab {
     Editor(Entity<Editor>),
-    Web { view: Entity<WebPane>, title: SharedString },
+    Web {
+        view: Entity<WebPane>,
+        title: SharedString,
+    },
     Canvas(Entity<CanvasView>),
     Terminal(Entity<TerminalView>),
     Diff(Entity<DiffView>),
@@ -101,8 +104,14 @@ pub enum SidebarView {
 }
 
 impl SidebarView {
-    const ALL: [SidebarView; 6] =
-        [Self::Chats, Self::Files, Self::Git, Self::Search, Self::Terminal, Self::Plugins];
+    const ALL: [SidebarView; 6] = [
+        Self::Chats,
+        Self::Files,
+        Self::Git,
+        Self::Search,
+        Self::Terminal,
+        Self::Plugins,
+    ];
 
     /// Stable name for the session file.
     fn id(self) -> &'static str {
@@ -203,23 +212,40 @@ impl Shell {
         let chat = cx.new(|cx| ChatView::new(root.clone(), window, cx));
         let git = cx.new(|cx| GitPanel::new(root.clone(), window, cx));
         let search = cx.new(|cx| SearchPanel::new(root.clone(), window, cx));
-        let plugins = cx.new(|cx| crate::plugins_panel::PluginsPanel::new(root.clone(), window, cx));
+        let plugins =
+            cx.new(|cx| crate::plugins_panel::PluginsPanel::new(root.clone(), window, cx));
         let mut subs = Vec::new();
-        subs.push(cx.subscribe_in(&git, window, |this, git, ev: &GitEvent, window, cx| match ev {
-            GitEvent::OpenDiff { path, staged, untracked } => {
-                let root = git.read(cx).root().map(Path::to_path_buf).unwrap_or_else(|| this.root.clone());
-                this.open_diff(root, path.clone(), *staged, *untracked, window, cx);
-            }
-        }));
-        subs.push(cx.subscribe_in(&search, window, |this, _, ev: &SearchEvent, window, cx| match ev {
-            SearchEvent::Open { path, line } => {
-                this.open_file(path, window, cx);
-                if let Some(Tab::Editor(e)) = this.tabs.get(this.active) {
-                    let line = *line;
-                    e.update(cx, |e, cx| e.goto_line(line, cx));
+        subs.push(cx.subscribe_in(
+            &git,
+            window,
+            |this, git, ev: &GitEvent, window, cx| match ev {
+                GitEvent::OpenDiff {
+                    path,
+                    staged,
+                    untracked,
+                } => {
+                    let root = git
+                        .read(cx)
+                        .root()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| this.root.clone());
+                    this.open_diff(root, path.clone(), *staged, *untracked, window, cx);
                 }
-            }
-        }));
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &search,
+            window,
+            |this, _, ev: &SearchEvent, window, cx| match ev {
+                SearchEvent::Open { path, line } => {
+                    this.open_file(path, window, cx);
+                    if let Some(Tab::Editor(e)) = this.tabs.get(this.active) {
+                        let line = *line;
+                        e.update(cx, |e, cx| e.goto_line(line, cx));
+                    }
+                }
+            },
+        ));
         subs.push(cx.observe(&git, |_, _, cx| cx.notify()));
         subs.push(cx.observe_global_in::<AppSettings>(window, |this, _, cx| {
             this.load_layout(cx);
@@ -295,7 +321,10 @@ impl Shell {
             if self.sidebar_visible && self.sidebar == SidebarView::Plugins {
                 self.plugins.update(cx, |p, cx| p.shown(cx));
             }
-            self.sidebar_width = s.sidebar_width.unwrap_or(self.sidebar_width).clamp(120., 800.);
+            self.sidebar_width = s
+                .sidebar_width
+                .unwrap_or(self.sidebar_width)
+                .clamp(120., 800.);
             self.chat_share = s.chat_share.unwrap_or(self.chat_share).clamp(0.2, 0.8);
             let right_visible = s.right_visible.unwrap_or(self.right_visible);
             let folders: Vec<PathBuf> = s.folders.iter().filter(|f| f.is_dir()).cloned().collect();
@@ -306,7 +335,10 @@ impl Shell {
                 self.open_file(f, window, cx);
             }
             if let Some(f) = s.active.and_then(|i| s.files.get(i))
-                && let Some(ix) = self.tabs.iter().position(|t| t.path(cx).as_deref() == Some(f.as_path()))
+                && let Some(ix) = self
+                    .tabs
+                    .iter()
+                    .position(|t| t.path(cx).as_deref() == Some(f.as_path()))
             {
                 self.activate(ix, window, cx);
             }
@@ -323,7 +355,9 @@ impl Shell {
         }
         self._session_task = Some(cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(3))
+                    .await;
                 let alive = this.update(cx, |this, cx| {
                     let now = this.session(cx);
                     if this.saved_session.as_ref() != Some(&now) {
@@ -406,17 +440,35 @@ impl Shell {
         cx.notify();
     }
 
-    fn command_palette(&mut self, _: &CommandPalette_, window: &mut Window, cx: &mut Context<Self>) {
+    fn command_palette(
+        &mut self,
+        _: &CommandPalette_,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let commands = CommandPalette::collect(window, cx);
-        self.open_picker(commands, "Type a command…", PickerKind::Commands, window, cx);
+        self.open_picker(
+            commands,
+            "Type a command…",
+            PickerKind::Commands,
+            window,
+            cx,
+        );
     }
 
     fn quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
         let (files, labels): (Vec<PathBuf>, Vec<String>) =
-            file_tree::workspace_files(&self.tree.all_folders()).into_iter().unzip();
+            file_tree::workspace_files(&self.tree.all_folders())
+                .into_iter()
+                .unzip();
         let items = labels
             .into_iter()
-            .map(|label| Command { action: Box::new(QuickOpen), title: label.into(), id: "".into(), keys: None })
+            .map(|label| Command {
+                action: Box::new(QuickOpen),
+                title: label.into(),
+                id: "".into(),
+                keys: None,
+            })
             .collect();
         self.open_picker(items, "Open file…", PickerKind::Files(files), window, cx);
     }
@@ -441,7 +493,9 @@ impl Shell {
             prompt: Some("Add".into()),
         });
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = picked.await else { return };
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
             let _ = this.update(cx, |this, cx| {
                 let mut folders = this.tree.folders.clone();
                 let mut skipped = Vec::new();
@@ -458,7 +512,10 @@ impl Shell {
                     }
                 }
                 if !skipped.is_empty() {
-                    this.set_notice(format!("Already in the workspace: {}", skipped.join(", ")), cx);
+                    this.set_notice(
+                        format!("Already in the workspace: {}", skipped.join(", ")),
+                        cx,
+                    );
                 }
                 this.set_folders(folders, cx);
                 this.show(SidebarView::Files, cx);
@@ -467,10 +524,18 @@ impl Shell {
         .detach();
     }
 
-    fn remove_folder_picker(&mut self, _: &RemoveFolderFromWorkspace, window: &mut Window, cx: &mut Context<Self>) {
+    fn remove_folder_picker(
+        &mut self,
+        _: &RemoveFolderFromWorkspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let dirs = self.tree.folders.clone();
         if dirs.is_empty() {
-            self.set_notice("Only the project folder is open; add folders with \"Add folder to workspace\"", cx);
+            self.set_notice(
+                "Only the project folder is open; add folders with \"Add folder to workspace\"",
+                cx,
+            );
             return;
         }
         let items = dirs
@@ -482,21 +547,43 @@ impl Shell {
                 keys: None,
             })
             .collect();
-        self.open_picker(items, "Remove folder from workspace…", PickerKind::Folders(dirs), window, cx);
+        self.open_picker(
+            items,
+            "Remove folder from workspace…",
+            PickerKind::Folders(dirs),
+            window,
+            cx,
+        );
     }
 
     fn remove_folder(&mut self, dir: &Path, cx: &mut Context<Self>) {
-        let folders: Vec<PathBuf> = self.tree.folders.iter().filter(|f| f.as_path() != dir).cloned().collect();
+        let folders: Vec<PathBuf> = self
+            .tree
+            .folders
+            .iter()
+            .filter(|f| f.as_path() != dir)
+            .cloned()
+            .collect();
         self.set_folders(folders, cx);
     }
 
     fn open_recent(&mut self, _: &OpenRecent, window: &mut Window, cx: &mut Context<Self>) {
         use crate::workspace::display_path;
-        let open: Vec<PathBuf> =
-            crate::workspace::open_projects(window.window_handle(), cx).into_iter().map(|(_, p)| p).collect();
+        let open: Vec<PathBuf> = crate::workspace::open_projects(window.window_handle(), cx)
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect();
         let mut dirs: Vec<PathBuf> = open.iter().filter(|d| **d != self.root).cloned().collect();
-        dirs.extend(crate::workspace::recent().into_iter().filter(|d| *d != self.root && !open.contains(d)));
-        let name = |d: &Path| d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        dirs.extend(
+            crate::workspace::recent()
+                .into_iter()
+                .filter(|d| *d != self.root && !open.contains(d)),
+        );
+        let name = |d: &Path| {
+            d.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
         let mut items: Vec<Command> = dirs
             .iter()
             .map(|d| Command {
@@ -512,17 +599,31 @@ impl Shell {
             id: "".into(),
             keys: None,
         });
-        self.open_picker(items, "Switch project…", PickerKind::Projects(dirs), window, cx);
+        self.open_picker(
+            items,
+            "Switch project…",
+            PickerKind::Projects(dirs),
+            window,
+            cx,
+        );
     }
 
-    fn switch_branch_picker(&mut self, _: &SwitchBranch, window: &mut Window, cx: &mut Context<Self>) {
+    fn switch_branch_picker(
+        &mut self,
+        _: &SwitchBranch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(root) = self.git.read(cx).root().map(Path::to_path_buf) else {
             self.set_notice("Not a git repository", cx);
             return;
         };
         let current = self.git.read(cx).branch().map(str::to_string);
         let names: Vec<String> = match sai_git::branches(&root) {
-            Ok(b) => b.into_iter().filter(|b| Some(b) != current.as_ref()).collect(),
+            Ok(b) => b
+                .into_iter()
+                .filter(|b| Some(b) != current.as_ref())
+                .collect(),
             Err(e) => {
                 self.set_notice(format!("Can't list branches: {e}"), cx);
                 return;
@@ -534,21 +635,41 @@ impl Shell {
         }
         let items = names
             .iter()
-            .map(|n| Command { action: Box::new(SwitchBranch), title: n.clone().into(), id: "".into(), keys: None })
+            .map(|n| Command {
+                action: Box::new(SwitchBranch),
+                title: n.clone().into(),
+                id: "".into(),
+                keys: None,
+            })
             .collect();
-        self.open_picker(items, "Switch branch…", PickerKind::Branches(root, names), window, cx);
+        self.open_picker(
+            items,
+            "Switch branch…",
+            PickerKind::Branches(root, names),
+            window,
+            cx,
+        );
     }
 
     fn switch_branch(&mut self, root: PathBuf, name: String, cx: &mut Context<Self>) {
         let git = self.git.clone();
         cx.spawn(async move |this, cx| {
             let n = name.clone();
-            let r = cx.background_executor().spawn(async move { sai_git::switch(&root, &n) }).await;
+            let r = cx
+                .background_executor()
+                .spawn(async move { sai_git::switch(&root, &n) })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 match r {
                     Ok(_) => this.set_notice(format!("Switched to {name}"), cx),
                     // Git's own message says which files block it.
-                    Err(e) => this.set_notice(format!("Can't switch: {}", e.to_string().lines().next().unwrap_or("")), cx),
+                    Err(e) => this.set_notice(
+                        format!(
+                            "Can't switch: {}",
+                            e.to_string().lines().next().unwrap_or("")
+                        ),
+                        cx,
+                    ),
                 }
                 git.update(cx, |g, cx| g.refresh(cx));
             });
@@ -563,8 +684,9 @@ impl Shell {
         if dir == self.root {
             return;
         }
-        if let Some((w, _)) =
-            crate::workspace::open_projects(window.window_handle(), cx).into_iter().find(|(_, p)| *p == dir)
+        if let Some((w, _)) = crate::workspace::open_projects(window.window_handle(), cx)
+            .into_iter()
+            .find(|(_, p)| *p == dir)
         {
             let _ = w.update(cx, |_, window, _| window.activate_window());
             return;
@@ -573,7 +695,10 @@ impl Shell {
         let busy = self.chat.read(cx).busy();
         if dirty || busy {
             crate::workspace::open(dir, |_, _, _| {}, cx).detach();
-            self.set_notice("Opened in a new window: this one has unsaved files or a running chat", cx);
+            self.set_notice(
+                "Opened in a new window: this one has unsaved files or a running chat",
+                cx,
+            );
             return;
         }
         for tab in &self.tabs {
@@ -582,7 +707,10 @@ impl Shell {
             }
         }
         crate::workspace::remember(&dir);
-        let title = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "sai-rs".into());
+        let title = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "sai-rs".into());
         window.set_window_title(&format!("{title} — sai-rs"));
         let backend = self.backend.clone();
         window.defer(cx, move |window, cx| {
@@ -607,16 +735,17 @@ impl Shell {
     pub fn open_file(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         // Canvases open as live Markdown pages, not as text.
         if path.extension().is_some_and(|e| e == "md")
-            && path.parent().is_some_and(|d| d.ends_with(Path::new(".sai").join("canvas")))
+            && path
+                .parent()
+                .is_some_and(|d| d.ends_with(Path::new(".sai").join("canvas")))
         {
             self.open_canvas(path.to_path_buf(), window, cx);
             return;
         }
-        if let Some(ix) = self
-            .tabs
-            .iter()
-            .position(|t| t.path(cx).is_some_and(|p| crate::editor_view::same_file(&p, path)))
-        {
+        if let Some(ix) = self.tabs.iter().position(|t| {
+            t.path(cx)
+                .is_some_and(|p| crate::editor_view::same_file(&p, path))
+        }) {
             self.activate(ix, window, cx);
             return;
         }
@@ -632,7 +761,12 @@ impl Shell {
         }
     }
 
-    pub fn add_editor(&mut self, editor: Entity<Editor>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn add_editor(
+        &mut self,
+        editor: Entity<Editor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         cx.observe(&editor, |_, _, cx| cx.notify()).detach();
         if let Some(p) = editor.read(cx).path() {
             self.tree.reveal(p);
@@ -642,9 +776,18 @@ impl Shell {
         self.activate(ix, window, cx);
     }
 
-    pub fn open_web(&mut self, content: WebContent, title: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_web(
+        &mut self,
+        content: WebContent,
+        title: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let view = cx.new(|_| WebPane::new(content));
-        self.tabs.push(Tab::Web { view, title: title.to_string().into() });
+        self.tabs.push(Tab::Web {
+            view,
+            title: title.to_string().into(),
+        });
         let ix = self.tabs.len() - 1;
         self.activate(ix, window, cx);
     }
@@ -664,7 +807,8 @@ impl Shell {
         cx.subscribe(&view, |this, _, ev: &canvas_view::CanvasEvent, cx| {
             let canvas_view::CanvasEvent::TaskToggled { canvas, task, done } = ev;
             let (canvas, task, done) = (canvas.clone(), task.clone(), *done);
-            this.chat.update(cx, |c, cx| c.note_canvas_task(canvas, task, done, cx));
+            this.chat
+                .update(cx, |c, cx| c.note_canvas_task(canvas, task, done, cx));
         })
         .detach();
         self.tabs.push(Tab::Canvas(view));
@@ -716,7 +860,11 @@ impl Shell {
     }
 
     fn show_terminal(&mut self, _: &ShowTerminal, window: &mut Window, cx: &mut Context<Self>) {
-        match self.tabs.iter().rposition(|t| matches!(t, Tab::Terminal(_))) {
+        match self
+            .tabs
+            .iter()
+            .rposition(|t| matches!(t, Tab::Terminal(_)))
+        {
             Some(ix) => self.activate(ix, window, cx),
             None => self.new_terminal(&NewTerminal, window, cx),
         }
@@ -726,7 +874,9 @@ impl Shell {
         let text = text.into();
         self.notice = Some(text.clone());
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(std::time::Duration::from_secs(6)).await;
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(6))
+                .await;
             let _ = this.update(cx, |this, cx| {
                 if this.notice.as_ref() == Some(&text) {
                     this.notice = None;
@@ -746,34 +896,49 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> sai_bridge::ToolResult {
         use sai_bridge::ToolResult;
-        let arg = |k: &str| call.args.get(k).and_then(|v| v.as_str()).map(str::to_string);
+        let arg = |k: &str| {
+            call.args
+                .get(k)
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        };
         let embeds = sai_webview::can_embed();
         let shown = |what: &str| {
             if embeds {
                 format!("{what} is showing in a sai-rs tab.")
             } else {
-                format!("{what} is in a sai-rs tab; this session can't embed web content, so the tab offers to open it in the browser.")
+                format!(
+                    "{what} is in a sai-rs tab; this session can't embed web content, so the tab offers to open it in the browser."
+                )
             }
         };
         match call.name.as_str() {
             "render_html" => {
-                let Some(html) = arg("html") else { return ToolResult::err("missing `html`") };
+                let Some(html) = arg("html") else {
+                    return ToolResult::err("missing `html`");
+                };
                 let title = arg("title").unwrap_or_else(|| "Preview".into());
                 self.open_web(WebContent::Html(html), &title, window, cx);
                 ToolResult::ok(shown(&format!("\"{title}\"")))
             }
             "render_mermaid" => {
-                let Some(code) = arg("code") else { return ToolResult::err("missing `code`") };
+                let Some(code) = arg("code") else {
+                    return ToolResult::err("missing `code`");
+                };
                 let title = arg("title").unwrap_or_else(|| "Diagram".into());
                 self.open_web(WebContent::Html(mermaid_page(&code)), &title, window, cx);
                 ToolResult::ok(shown(&format!("The diagram \"{title}\"")))
             }
             "open_url" => {
-                let Some(url) = arg("url") else { return ToolResult::err("missing `url`") };
+                let Some(url) = arg("url") else {
+                    return ToolResult::err("missing `url`");
+                };
                 if !(url.starts_with("http://") || url.starts_with("https://")) {
                     return ToolResult::err("only http(s) URLs are allowed");
                 }
-                let title = url.trim_start_matches("https://").trim_start_matches("http://");
+                let title = url
+                    .trim_start_matches("https://")
+                    .trim_start_matches("http://");
                 let title: String = title.chars().take(40).collect();
                 self.open_web(WebContent::Url(url.clone()), &title, window, cx);
                 ToolResult::ok(shown(&url))
@@ -788,11 +953,17 @@ impl Shell {
                     return ToolResult::err(format!("couldn't write canvas: {e}"));
                 }
                 self.open_canvas(path.clone(), window, cx);
-                ToolResult::ok(format!("Canvas saved to {} and open in a tab.", path.display()))
+                ToolResult::ok(format!(
+                    "Canvas saved to {} and open in a tab.",
+                    path.display()
+                ))
             }
             "canvas_read" => {
-                let Some(name) = arg("name") else { return ToolResult::err("missing `name`") };
-                let path = canvas_view::canvas_dir(&self.root).join(format!("{}.md", canvas_view::sanitize(&name)));
+                let Some(name) = arg("name") else {
+                    return ToolResult::err("missing `name`");
+                };
+                let path = canvas_view::canvas_dir(&self.root)
+                    .join(format!("{}.md", canvas_view::sanitize(&name)));
                 match std::fs::read_to_string(&path) {
                     Ok(text) => ToolResult::ok(text),
                     Err(e) => ToolResult::err(format!("no canvas `{name}`: {e}")),
@@ -806,14 +977,20 @@ impl Shell {
                             .filter_map(|e| {
                                 let p = e.path();
                                 (p.extension().is_some_and(|x| x == "md"))
-                                    .then(|| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+                                    .then(|| {
+                                        p.file_stem().map(|s| s.to_string_lossy().into_owned())
+                                    })
                                     .flatten()
                             })
                             .collect()
                     })
                     .unwrap_or_default();
                 names.sort();
-                ToolResult::ok(if names.is_empty() { "No canvases yet.".into() } else { names.join("\n") })
+                ToolResult::ok(if names.is_empty() {
+                    "No canvases yet.".into()
+                } else {
+                    names.join("\n")
+                })
             }
             "notify" => {
                 let msg = arg("message").unwrap_or_default();
@@ -921,7 +1098,12 @@ impl Shell {
         }
     }
 
-    fn toggle_right_pane(&mut self, _: &ToggleRightPane, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_right_pane(
+        &mut self,
+        _: &ToggleRightPane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.right_visible = !self.right_visible;
         self.sync_webviews(cx);
         if !self.right_visible {
@@ -992,7 +1174,12 @@ impl Shell {
     }
 
     fn open_web_demo(&mut self, _: &OpenWebDemo, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_web(WebContent::Html(crate::WEB_SPIKE_HTML.into()), "Web demo", window, cx);
+        self.open_web(
+            WebContent::Html(crate::WEB_SPIKE_HTML.into()),
+            "Web demo",
+            window,
+            cx,
+        );
     }
 
     // ---- resizing ------------------------------------------------------
@@ -1007,7 +1194,12 @@ impl Shell {
         match drag {
             Drag::Sidebar => self.sidebar_width = (x - RAIL_W).clamp(120., 800.),
             Drag::Split => {
-                let left = RAIL_W + if self.sidebar_visible { self.sidebar_width } else { 0. };
+                let left = RAIL_W
+                    + if self.sidebar_visible {
+                        self.sidebar_width
+                    } else {
+                        0.
+                    };
                 let width = f32::from(window.viewport_size().width) - left;
                 if width > 0. {
                     self.chat_share = ((x - left) / width).clamp(0.2, 0.8);
@@ -1080,7 +1272,12 @@ impl Shell {
                     .font_family(FONT_MONO)
                     .text_size(px(12.))
                     .text_color(t.muted)
-                    .child(div().text_color(t.fg).font_weight(FontWeight::BOLD).child("sai-rs"))
+                    .child(
+                        div()
+                            .text_color(t.fg)
+                            .font_weight(FontWeight::BOLD)
+                            .child("sai-rs"),
+                    )
                     .child(div().text_color(t.faint).child("/"))
                     .child(
                         div()
@@ -1093,12 +1290,18 @@ impl Shell {
                             .cursor_pointer()
                             .hover(|d| d.bg(t.highlight).text_color(t.fg))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenRecent), cx))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(OpenRecent), cx)
+                            })
                             .child(project)
                             .child(div().text_color(t.faint).text_size(px(9.)).child("▾")),
                     )
                     .when(!self.tree.folders.is_empty(), |d| {
-                        d.child(div().text_color(t.faint).child(format!("+{}", self.tree.folders.len())))
+                        d.child(
+                            div()
+                                .text_color(t.faint)
+                                .child(format!("+{}", self.tree.folders.len())),
+                        )
                     })
                     .child(div().text_color(t.faint).child("/"))
                     // A file from another workspace folder names that folder.
@@ -1108,7 +1311,13 @@ impl Shell {
                             .and_then(|tab| tab.path(cx))
                             .and_then(|p| self.tree.folder_of(&p))
                             .filter(|f| *f != self.root)
-                            .map(|f| div().flex().gap(px(8.)).child(file_tree::folder_name(&f)).child(div().text_color(t.faint).child("/"))),
+                            .map(|f| {
+                                div()
+                                    .flex()
+                                    .gap(px(8.))
+                                    .child(file_tree::folder_name(&f))
+                                    .child(div().text_color(t.faint).child("/"))
+                            }),
                     )
                     .children(self.tabs.get(self.active).map(|tab| tab.title(cx))),
             )
@@ -1185,7 +1394,11 @@ impl Shell {
                 } else {
                     self.sidebar_visible && self.sidebar == v
                 };
-                let (bg, fg) = if on { (t.fg, t.bg) } else { (t.surface, t.faint) };
+                let (bg, fg) = if on {
+                    (t.fg, t.bg)
+                } else {
+                    (t.surface, t.faint)
+                };
                 div()
                     .id(v.short())
                     .w(px(36.))
@@ -1209,8 +1422,12 @@ impl Shell {
                             // Views with a text field take the keyboard.
                             if this.sidebar_visible {
                                 let h = match v {
-                                    SidebarView::Search => Some(this.search.read(cx).focus_handle(cx)),
-                                    SidebarView::Plugins => Some(this.plugins.read(cx).focus_handle(cx)),
+                                    SidebarView::Search => {
+                                        Some(this.search.read(cx).focus_handle(cx))
+                                    }
+                                    SidebarView::Plugins => {
+                                        Some(this.plugins.read(cx).focus_handle(cx))
+                                    }
                                     _ => None,
                                 };
                                 if let Some(h) = h {
@@ -1230,9 +1447,21 @@ impl Shell {
         let body = match self.sidebar {
             SidebarView::Files => self.file_list(t, cx).into_any_element(),
             SidebarView::Chats => self.chat_list(t, cx).into_any_element(),
-            SidebarView::Git => div().flex_1().min_h(px(0.)).child(self.git.clone()).into_any_element(),
-            SidebarView::Search => div().flex_1().min_h(px(0.)).child(self.search.clone()).into_any_element(),
-            SidebarView::Plugins => div().flex_1().min_h(px(0.)).child(self.plugins.clone()).into_any_element(),
+            SidebarView::Git => div()
+                .flex_1()
+                .min_h(px(0.))
+                .child(self.git.clone())
+                .into_any_element(),
+            SidebarView::Search => div()
+                .flex_1()
+                .min_h(px(0.))
+                .child(self.search.clone())
+                .into_any_element(),
+            SidebarView::Plugins => div()
+                .flex_1()
+                .min_h(px(0.))
+                .child(self.plugins.clone())
+                .into_any_element(),
             v => div()
                 .p(px(12.))
                 .text_color(t.faint)
@@ -1253,7 +1482,12 @@ impl Shell {
             .font_family(FONT_MONO)
             .text_size(px(mono))
             .line_height(px(mono + 8.))
-            .child(panel_header(t, self.sidebar.number(), self.sidebar.title(), Some(keycap(t, keys))))
+            .child(panel_header(
+                t,
+                self.sidebar.number(),
+                self.sidebar.title(),
+                Some(keycap(t, keys)),
+            ))
             .child(body)
     }
 
@@ -1264,65 +1498,82 @@ impl Shell {
         let count = rows.len();
         let root = self.root.clone();
         let shell = cx.entity().downgrade();
-        uniform_list("file-tree", count, move |range: std::ops::Range<usize>, _, _| {
-            range
-                .map(|ix| {
-                    let r = &rows[ix];
-                    let on = active_path.as_deref() == Some(r.path.as_path());
-                    let path = r.path.clone();
-                    let is_dir = r.is_dir;
-                    // Added folders can be removed from their row.
-                    let remove = (r.folder && r.path != root).then(|| {
-                        let (shell, dir) = (shell.clone(), r.path.clone());
-                        div()
-                            .id(("tree-remove", ix))
-                            .px(px(4.))
-                            .text_color(t.faint)
-                            .invisible()
-                            .group_hover("tree-row", |d| d.visible())
-                            .hover(|d| d.text_color(t.fg))
-                            .cursor_pointer()
-                            .on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                let _ = shell.update(cx, |this, cx| this.remove_folder(&dir, cx));
-                            })
-                            .child("×")
-                    });
-                    div()
-                        .id(("tree", ix))
-                        .group("tree-row")
-                        .w_full()
-                        .pl(px(10. + r.depth as f32 * 12.))
-                        .pr(px(8.))
-                        .flex()
-                        .gap(px(6.))
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .cursor_pointer()
-                        .when(on, |d| d.bg(t.highlight))
-                        .hover(|d| d.bg(t.raised))
-                        .on_click(move |_, window, cx| {
-                            window.dispatch_action(
-                                Box::new(OpenPath { path: path.to_string_lossy().into_owned(), is_dir }),
-                                cx,
-                            )
-                        })
-                        .child(
+        uniform_list(
+            "file-tree",
+            count,
+            move |range: std::ops::Range<usize>, _, _| {
+                range
+                    .map(|ix| {
+                        let r = &rows[ix];
+                        let on = active_path.as_deref() == Some(r.path.as_path());
+                        let path = r.path.clone();
+                        let is_dir = r.is_dir;
+                        // Added folders can be removed from their row.
+                        let remove = (r.folder && r.path != root).then(|| {
+                            let (shell, dir) = (shell.clone(), r.path.clone());
                             div()
-                                .w(px(8.))
+                                .id(("tree-remove", ix))
+                                .px(px(4.))
                                 .text_color(t.faint)
-                                .child(if r.is_dir { if r.expanded { "▾" } else { "▸" } } else { "" }),
-                        )
-                        .child(
-                            div()
-                                .when(r.folder, |d| d.flex_1().overflow_hidden())
-                                .text_color(if r.folder { t.accent } else if r.is_dir || on { t.fg } else { t.muted })
-                                .child(if r.folder { r.name.to_uppercase() } else { r.name.clone() }),
-                        )
-                        .children(remove)
-                })
-                .collect()
-        })
+                                .invisible()
+                                .group_hover("tree-row", |d| d.visible())
+                                .hover(|d| d.text_color(t.fg))
+                                .cursor_pointer()
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ =
+                                        shell.update(cx, |this, cx| this.remove_folder(&dir, cx));
+                                })
+                                .child("×")
+                        });
+                        div()
+                            .id(("tree", ix))
+                            .group("tree-row")
+                            .w_full()
+                            .pl(px(10. + r.depth as f32 * 12.))
+                            .pr(px(8.))
+                            .flex()
+                            .gap(px(6.))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .cursor_pointer()
+                            .when(on, |d| d.bg(t.highlight))
+                            .hover(|d| d.bg(t.raised))
+                            .on_click(move |_, window, cx| {
+                                window.dispatch_action(
+                                    Box::new(OpenPath {
+                                        path: path.to_string_lossy().into_owned(),
+                                        is_dir,
+                                    }),
+                                    cx,
+                                )
+                            })
+                            .child(div().w(px(8.)).text_color(t.faint).child(if r.is_dir {
+                                if r.expanded { "▾" } else { "▸" }
+                            } else {
+                                ""
+                            }))
+                            .child(
+                                div()
+                                    .when(r.folder, |d| d.flex_1().overflow_hidden())
+                                    .text_color(if r.folder {
+                                        t.accent
+                                    } else if r.is_dir || on {
+                                        t.fg
+                                    } else {
+                                        t.muted
+                                    })
+                                    .child(if r.folder {
+                                        r.name.to_uppercase()
+                                    } else {
+                                        r.name.clone()
+                                    }),
+                            )
+                            .children(remove)
+                    })
+                    .collect()
+            },
+        )
         .py(px(4.))
         .flex_1()
     }
@@ -1339,7 +1590,9 @@ impl Shell {
 
     fn chat(&self) -> impl IntoElement {
         div()
-            .when(self.right_visible, |d| d.flex_none().w(relative(self.chat_share)))
+            .when(self.right_visible, |d| {
+                d.flex_none().w(relative(self.chat_share))
+            })
             .when(!self.right_visible, |d| d.flex_1().min_w(px(0.)))
             .h_full()
             .child(self.chat.clone())
@@ -1369,11 +1622,18 @@ impl Shell {
                     .border_color(t.line)
                     .cursor_pointer()
                     .hover(|d| d.bg(t.highlight))
-                    .on_click(cx.listener(|this, _, window, cx| this.new_chat(&NewChat, window, cx)))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.new_chat(&NewChat, window, cx)),
+                    )
                     .child(label("+ New chat", t.fg)),
             )
             .when(chats.is_empty(), |d| {
-                d.child(div().px(px(12.)).text_color(t.faint).child("No chats in this project yet."))
+                d.child(
+                    div()
+                        .px(px(12.))
+                        .text_color(t.faint)
+                        .child("No chats in this project yet."),
+                )
             })
             .children(chats.into_iter().enumerate().map(|(i, c)| {
                 let on = c.header.chat_id == current;
@@ -1385,7 +1645,9 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .cursor_pointer()
-                    .when(on, |d| d.bg(t.highlight).border_l_2().border_color(t.accent))
+                    .when(on, |d| {
+                        d.bg(t.highlight).border_l_2().border_color(t.accent)
+                    })
                     .hover(|d| d.bg(t.raised))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.chat.update(cx, |chat, cx| chat.open_saved(&path, cx));
@@ -1398,7 +1660,12 @@ impl Shell {
                             .text_color(if on { t.fg } else { t.muted })
                             .child(c.title),
                     )
-                    .child(div().text_size(px(10.)).text_color(t.faint).child(c.header.provider.to_uppercase()))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(t.faint)
+                            .child(c.header.provider.to_uppercase()),
+                    )
             }))
     }
 
@@ -1431,7 +1698,11 @@ impl Shell {
                     .when(on, |d| d.bg(t.bg).border_t_2().border_color(t.accent))
                     .when(!on, |d| d.hover(|d| d.bg(t.raised)))
                     .on_click(cx.listener(move |this, _, window, cx| this.activate(ix, window, cx)))
-                    .child(div().text_color(if on { t.fg } else { t.muted }).child(tab.title(cx)))
+                    .child(
+                        div()
+                            .text_color(if on { t.fg } else { t.muted })
+                            .child(tab.title(cx)),
+                    )
                     .child(
                         div()
                             .id(("tab-close", ix))
@@ -1469,11 +1740,22 @@ impl Shell {
             .font_family(FONT_MONO)
             .text_size(px(10.))
             .text_color(t.muted)
-            .on_click(cx.listener(|this, _, window, cx| this.toggle_right_pane(&ToggleRightPane, window, cx)))
-            .child(div().h(px(30.)).flex().items_center().text_size(px(12.)).child("«"))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_right_pane(&ToggleRightPane, window, cx)
+            }))
+            .child(
+                div()
+                    .h(px(30.))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.))
+                    .child("«"),
+            )
             .child(div().text_color(t.accent).child("07"))
             .children(["E", "D", "I", "T"].map(|c| div().line_height(px(11.)).child(c)))
-            .when(count > 0, |d| d.child(div().mt(px(6.)).text_color(t.fg).child(count.to_string())))
+            .when(count > 0, |d| {
+                d.child(div().mt(px(6.)).text_color(t.fg).child(count.to_string()))
+            })
     }
 
     fn right_pane(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1491,9 +1773,16 @@ impl Shell {
                     .flex_none()
                     .flex()
                     .when(self.tabs.is_empty(), |d| {
-                        d.child(div().flex_1().child(panel_header(t, "07", "Editor", None::<gpui::Div>)))
+                        d.child(div().flex_1().child(panel_header(
+                            t,
+                            "07",
+                            "Editor",
+                            None::<gpui::Div>,
+                        )))
                     })
-                    .when(!self.tabs.is_empty(), |d| d.child(div().flex_1().min_w(px(0.)).child(self.tab_strip(t, cx))))
+                    .when(!self.tabs.is_empty(), |d| {
+                        d.child(div().flex_1().min_w(px(0.)).child(self.tab_strip(t, cx)))
+                    })
                     .child(
                         div()
                             .id("collapse-right")
@@ -1512,7 +1801,9 @@ impl Shell {
                             .font_family(FONT_MONO)
                             .text_size(px(12.))
                             .text_color(t.muted)
-                            .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleRightPane), cx))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(ToggleRightPane), cx)
+                            })
                             .child("»"),
                     ),
             )
@@ -1530,7 +1821,13 @@ impl Shell {
                             .font_family(FONT_MONO)
                             .text_size(px(12.))
                             .text_color(t.faint)
-                            .child(div().flex().gap(px(8.)).child("Open a file").child(keycap(t, quick)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(8.))
+                                    .child("Open a file")
+                                    .child(keycap(t, quick)),
+                            )
                             .child("or pick one in the Files sidebar.")
                     }),
             )
@@ -1544,7 +1841,11 @@ impl Shell {
         let pos = editor.map(|e| SharedString::from(e.position_label()));
         let lang = editor.map(|e| SharedString::from(e.language()));
         let note = editor.and_then(|e| e.status.clone());
-        let branch = self.git.read(cx).branch().map(|b| SharedString::from(format!("⎇ {b}")));
+        let branch = self
+            .git
+            .read(cx)
+            .branch()
+            .map(|b| SharedString::from(format!("⎇ {b}")));
         let seg = |s: SharedString| {
             div()
                 .h_full()
@@ -1589,36 +1890,52 @@ impl Shell {
                     .child(p)
             }))
             .children(branch.map(seg))
-            .children(note.or_else(|| self.notice.clone()).or_else(|| {
-                cx.try_global::<crate::account::GithubState>().and_then(|g| g.status.clone())
-            }).or_else(|| {
-                cx.try_global::<crate::updater::UpdateState>().and_then(|u| u.status.clone())
-            }).map(|n| div().px(px(10.)).text_color(t.accent).child(n)))
+            .children(
+                note.or_else(|| self.notice.clone())
+                    .or_else(|| {
+                        cx.try_global::<crate::account::GithubState>()
+                            .and_then(|g| g.status.clone())
+                    })
+                    .or_else(|| {
+                        cx.try_global::<crate::updater::UpdateState>()
+                            .and_then(|u| u.status.clone())
+                    })
+                    .map(|n| div().px(px(10.)).text_color(t.accent).child(n)),
+            )
             .child(div().flex_1())
-            .children(cx.try_global::<crate::updater::UpdateState>().and_then(|u| {
-                let restart = u.installed.is_some();
-                u.chip().map(|chip| {
-                    div()
-                        .id("update-chip")
-                        .h_full()
-                        .px(px(10.))
-                        .flex()
-                        .items_center()
-                        .border_l_1()
-                        .border_color(t.line)
-                        .text_color(t.accent)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(t.raised))
-                        .on_click(move |_, window, cx| {
-                            if restart {
-                                window.dispatch_action(Box::new(crate::updater::RestartToUpdate), cx)
-                            } else {
-                                window.dispatch_action(Box::new(crate::updater::InstallUpdate), cx)
-                            }
+            .children(
+                cx.try_global::<crate::updater::UpdateState>()
+                    .and_then(|u| {
+                        let restart = u.installed.is_some();
+                        u.chip().map(|chip| {
+                            div()
+                                .id("update-chip")
+                                .h_full()
+                                .px(px(10.))
+                                .flex()
+                                .items_center()
+                                .border_l_1()
+                                .border_color(t.line)
+                                .text_color(t.accent)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.raised))
+                                .on_click(move |_, window, cx| {
+                                    if restart {
+                                        window.dispatch_action(
+                                            Box::new(crate::updater::RestartToUpdate),
+                                            cx,
+                                        )
+                                    } else {
+                                        window.dispatch_action(
+                                            Box::new(crate::updater::InstallUpdate),
+                                            cx,
+                                        )
+                                    }
+                                })
+                                .child(chip)
                         })
-                        .child(chip)
-                })
-            }))
+                    }),
+            )
             .children(pos.map(seg))
             .children(lang.map(seg))
             .child(seg(self.backend.clone()))
@@ -1687,7 +2004,10 @@ impl Render for Shell {
             .on_action(cx.listener(Self::reveal_config))
             .on_action(cx.listener(Self::open_web_demo))
             .on_mouse_move(cx.listener(Self::on_drag_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.drag = None))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.drag = None),
+            )
             .when(self.drag.is_some(), |d| d.cursor_col_resize())
             .relative()
             .size_full()
@@ -1707,7 +2027,11 @@ impl Render for Shell {
                     .overflow_hidden()
                     .child(self.rail(&t, cx))
                     .when(self.sidebar_visible, |d| {
-                        d.child(self.sidebar(&t, window, cx)).child(self.handle(&t, Drag::Sidebar, cx))
+                        d.child(self.sidebar(&t, window, cx)).child(self.handle(
+                            &t,
+                            Drag::Sidebar,
+                            cx,
+                        ))
                     })
                     .child(
                         div()
@@ -1717,45 +2041,70 @@ impl Render for Shell {
                             .flex()
                             .child(self.chat())
                             .when(self.right_visible, |d| {
-                                d.child(self.handle(&t, Drag::Split, cx)).child(self.right_pane(&t, window, cx))
+                                d.child(self.handle(&t, Drag::Split, cx))
+                                    .child(self.right_pane(&t, window, cx))
                             })
-                            .when(!self.right_visible, |d| d.child(self.collapsed_right(&t, cx))),
-                    ).into_any_element(),
+                            .when(!self.right_visible, |d| {
+                                d.child(self.collapsed_right(&t, cx))
+                            }),
+                    )
+                    .into_any_element(),
                 crate::onboarding::Gate::Needed => crate::onboarding::render(&t, window, cx),
                 crate::onboarding::Gate::Checking => div().flex_1().into_any_element(),
             })
             .child(self.status_bar(&t, cx))
             // Grid crosshairs where the title bar meets the vertical hairlines.
-            .child(crosshair(&t).left(titlebar::leading_inset() + px(RAIL_W - 4.5)).top(px(32. - 4.5)))
-            .when(self.sidebar_visible && gate == crate::onboarding::Gate::Open, |d| {
-                d.child(crosshair(&t).left(px(sidebar_x + HANDLE_W / 2. - 4.5)).top(px(32. - 4.5)))
-            })
+            .child(
+                crosshair(&t)
+                    .left(titlebar::leading_inset() + px(RAIL_W - 4.5))
+                    .top(px(32. - 4.5)),
+            )
+            .when(
+                self.sidebar_visible && gate == crate::onboarding::Gate::Open,
+                |d| {
+                    d.child(
+                        crosshair(&t)
+                            .left(px(sidebar_x + HANDLE_W / 2. - 4.5))
+                            .top(px(32. - 4.5)),
+                    )
+                },
+            )
             .children(titlebar::resize_edges(window))
-            .children(self.palette.as_ref().filter(|_| gate == crate::onboarding::Gate::Open).map(|(p, _, _)| {
-                div()
-                    .id("palette-scrim")
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .justify_center()
-                    .pt(px(72.))
-                    .occlude()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| this.close_palette(window, cx)),
-                    )
-                    .child(
+            .children(
+                self.palette
+                    .as_ref()
+                    .filter(|_| gate == crate::onboarding::Gate::Open)
+                    .map(|(p, _, _)| {
                         div()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(p.clone()),
-                    )
-            }))
+                            .id("palette-scrim")
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .justify_center()
+                            .pt(px(72.))
+                            .occlude()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| this.close_palette(window, cx)),
+                            )
+                            .child(
+                                div()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .child(p.clone()),
+                            )
+                    }),
+            )
     }
 }
 
 /// A self-contained page that renders Mermaid in the app's colours.
 fn mermaid_page(code: &str) -> String {
-    let escaped = code.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let escaped = code
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
     format!(
         r##"<!doctype html><html><head><meta charset="utf-8">
 <style>html,body{{margin:0;background:#070a0c;color:#dcdee0;font-family:"IBM Plex Sans",sans-serif}}

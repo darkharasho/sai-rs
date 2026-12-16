@@ -32,7 +32,10 @@ impl AppSettings {
 
 pub fn init(file: SettingsFile, cx: &mut App) {
     let keymap_errors = actions::apply_keymap(&file.settings.keymap, cx);
-    cx.set_global(AppSettings { file, keymap_errors });
+    cx.set_global(AppSettings {
+        file,
+        keymap_errors,
+    });
 
     // Polling the mtime once a second is cheap and works the same on every
     // platform and filesystem, unlike native watchers.

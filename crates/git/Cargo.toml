@@ -7,3 +7,4 @@ rust-version.workspace = true
 
 [dependencies]
 similar = "2"
+sai-host.workspace = true

@@ -51,18 +51,22 @@ pub struct ToolResult {
 
 impl ToolResult {
     pub fn ok(text: impl Into<String>) -> Self {
-        Self { text: text.into(), is_error: false }
+        Self {
+            text: text.into(),
+            is_error: false,
+        }
     }
     pub fn err(text: impl Into<String>) -> Self {
-        Self { text: text.into(), is_error: true }
+        Self {
+            text: text.into(),
+            is_error: true,
+        }
     }
 }
 
 /// Tool definitions advertised to providers.
 pub fn tools() -> Value {
-    let s = |props: Value, required: &[&str]| {
-        json!({ "type": "object", "properties": props, "required": required })
-    };
+    let s = |props: Value, required: &[&str]| json!({ "type": "object", "properties": props, "required": required });
     json!([
         {
             "name": "render_html",
@@ -114,24 +118,33 @@ pub fn tools() -> Value {
 /// Start listening. Tool calls arrive on the returned receiver.
 pub fn serve() -> io::Result<(BridgeInfo, async_channel::Receiver<ToolCall>)> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
-    let info = BridgeInfo { addr: listener.local_addr()?, token: uuid::Uuid::new_v4().simple().to_string() };
+    let info = BridgeInfo {
+        addr: listener.local_addr()?,
+        token: uuid::Uuid::new_v4().simple().to_string(),
+    };
     let (tx, rx) = async_channel::unbounded();
     let token = Arc::new(info.token.clone());
-    thread::Builder::new().name("mcp-bridge-accept".into()).spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let tx = tx.clone();
-            let token = token.clone();
-            let _ = thread::Builder::new()
-                .name("mcp-bridge-conn".into())
-                .spawn(move || {
-                    let _ = handle_connection(stream, &token, tx);
-                });
-        }
-    })?;
+    thread::Builder::new()
+        .name("mcp-bridge-accept".into())
+        .spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let tx = tx.clone();
+                let token = token.clone();
+                let _ = thread::Builder::new()
+                    .name("mcp-bridge-conn".into())
+                    .spawn(move || {
+                        let _ = handle_connection(stream, &token, tx);
+                    });
+            }
+        })?;
     Ok((info, rx))
 }
 
-fn handle_connection(stream: TcpStream, token: &str, tx: async_channel::Sender<ToolCall>) -> io::Result<()> {
+fn handle_connection(
+    stream: TcpStream,
+    token: &str,
+    tx: async_channel::Sender<ToolCall>,
+) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
@@ -148,7 +161,9 @@ fn handle_connection(stream: TcpStream, token: &str, tx: async_channel::Sender<T
         if reader.read_line(&mut line)? == 0 {
             return Ok(());
         }
-        let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else { continue };
+        let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
         if let Some(resp) = respond(&msg, &tx, window) {
             let mut out = serde_json::to_vec(&resp)?;
             out.push(b'\n');
@@ -159,7 +174,11 @@ fn handle_connection(stream: TcpStream, token: &str, tx: async_channel::Sender<T
 }
 
 /// Answer one JSON-RPC message (None for notifications).
-fn respond(msg: &Value, tx: &async_channel::Sender<ToolCall>, window: Option<u64>) -> Option<Value> {
+fn respond(
+    msg: &Value,
+    tx: &async_channel::Sender<ToolCall>,
+    window: Option<u64>,
+) -> Option<Value> {
     let id = msg.get("id").cloned()?;
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let result = match method {
@@ -172,11 +191,27 @@ fn respond(msg: &Value, tx: &async_channel::Sender<ToolCall>, window: Option<u64
         "ping" => json!({}),
         "tools/list" => json!({ "tools": tools() }),
         "tools/call" => {
-            let name = msg.pointer("/params/name").and_then(Value::as_str).unwrap_or("").to_string();
-            let args = msg.pointer("/params/arguments").cloned().unwrap_or(json!({}));
+            let name = msg
+                .pointer("/params/name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let args = msg
+                .pointer("/params/arguments")
+                .cloned()
+                .unwrap_or(json!({}));
             let (reply, wait) = async_channel::bounded(1);
-            let r = if tx.send_blocking(ToolCall { window, name, args, reply }).is_ok() {
-                wait.recv_blocking().unwrap_or_else(|_| ToolResult::err("sai-rs dropped the call"))
+            let r = if tx
+                .send_blocking(ToolCall {
+                    window,
+                    name,
+                    args,
+                    reply,
+                })
+                .is_ok()
+            {
+                wait.recv_blocking()
+                    .unwrap_or_else(|_| ToolResult::err("sai-rs dropped the call"))
             } else {
                 ToolResult::err("sai-rs isn't running")
             };
@@ -199,7 +234,9 @@ fn respond(msg: &Value, tx: &async_channel::Sender<ToolCall>, window: Option<u64
 /// side closes.
 pub fn run_client() -> io::Result<()> {
     let spec = std::env::var(ENV).map_err(|_| io::Error::other(format!("{ENV} is not set")))?;
-    let (addr, token) = spec.split_once('/').ok_or_else(|| io::Error::other("bad bridge spec"))?;
+    let (addr, token) = spec
+        .split_once('/')
+        .ok_or_else(|| io::Error::other("bad bridge spec"))?;
     let mut stream = TcpStream::connect(addr)?;
     stream.set_nodelay(true)?;
     let window = std::env::var(WINDOW_ENV).unwrap_or_default();
@@ -225,13 +262,19 @@ pub fn run_client() -> io::Result<()> {
 }
 
 /// Claude's `--mcp-config` JSON for this bridge.
-pub fn claude_mcp_config(exe: &str, info: &BridgeInfo, window: u64) -> Value {
+/// `command` and `args` start the bridge (`sai-rs`, or `flatpak run …`).
+pub fn claude_mcp_config(command: &str, args: &[String], info: &BridgeInfo, window: u64) -> Value {
+    let args: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .chain(["mcp-bridge"])
+        .collect();
     json!({
         "mcpServers": {
             SERVER_NAME: {
                 "type": "stdio",
-                "command": exe,
-                "args": ["mcp-bridge"],
+                "command": command,
+                "args": args,
                 "env": { ENV: info.env_value(), WINDOW_ENV: window.to_string() },
             }
         }
@@ -239,15 +282,32 @@ pub fn claude_mcp_config(exe: &str, info: &BridgeInfo, window: u64) -> Value {
 }
 
 /// Codex `-c` overrides for this bridge.
-pub fn codex_overrides(exe: &str, info: &BridgeInfo, window: u64) -> Vec<String> {
+pub fn codex_overrides(
+    command: &str,
+    args: &[String],
+    info: &BridgeInfo,
+    window: u64,
+) -> Vec<String> {
     let q = |s: &str| serde_json::to_string(s).unwrap_or_default();
+    let args: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .chain(["mcp-bridge"])
+        .collect();
     vec![
         "-c".into(),
-        format!("mcp_servers.{SERVER_NAME}.command={}", q(exe)),
+        format!("mcp_servers.{SERVER_NAME}.command={}", q(command)),
         "-c".into(),
-        format!("mcp_servers.{SERVER_NAME}.args=[\"mcp-bridge\"]"),
+        format!(
+            "mcp_servers.{SERVER_NAME}.args={}",
+            serde_json::to_string(&args).unwrap_or_default()
+        ),
         "-c".into(),
-        format!("mcp_servers.{SERVER_NAME}.env={{{ENV}={},{WINDOW_ENV}={}}}", q(&info.env_value()), q(&window.to_string())),
+        format!(
+            "mcp_servers.{SERVER_NAME}.env={{{ENV}={},{WINDOW_ENV}={}}}",
+            q(&info.env_value()),
+            q(&window.to_string())
+        ),
     ]
 }
 
@@ -262,13 +322,18 @@ mod tests {
         thread::spawn(move || {
             while let Ok(call) = rx.recv_blocking() {
                 assert_eq!(call.window, Some(42));
-                let text = format!("{}:{}", call.name, call.args["message"].as_str().unwrap_or(""));
+                let text = format!(
+                    "{}:{}",
+                    call.name,
+                    call.args["message"].as_str().unwrap_or("")
+                );
                 let _ = call.reply.send_blocking(ToolResult::ok(text));
             }
         });
         let mut s = TcpStream::connect(info.addr).unwrap();
         let mut r = BufReader::new(s.try_clone().unwrap());
-        s.write_all(format!("{} 42\n", info.token).as_bytes()).unwrap();
+        s.write_all(format!("{} 42\n", info.token).as_bytes())
+            .unwrap();
         let mut send = |v: Value| {
             s.write_all(format!("{v}\n").as_bytes()).unwrap();
         };
@@ -277,12 +342,16 @@ mod tests {
             r.read_line(&mut l).unwrap();
             serde_json::from_str::<Value>(&l).unwrap()
         };
-        send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}));
+        send(
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}),
+        );
         assert_eq!(read()["result"]["serverInfo"]["name"], "sai-rs");
         send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
         send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
         assert!(read()["result"]["tools"].as_array().unwrap().len() >= 5);
-        send(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"notify","arguments":{"message":"hi"}}}));
+        send(
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"notify","arguments":{"message":"hi"}}}),
+        );
         let resp = read();
         assert_eq!(resp["result"]["content"][0]["text"], "notify:hi");
         assert_eq!(resp["result"]["isError"], false);
@@ -292,7 +361,8 @@ mod tests {
     fn wrong_token_is_dropped() {
         let (info, _rx) = serve().unwrap();
         let mut s = TcpStream::connect(info.addr).unwrap();
-        s.write_all(b"nope\n{\"id\":1,\"method\":\"ping\"}\n").unwrap();
+        s.write_all(b"nope\n{\"id\":1,\"method\":\"ping\"}\n")
+            .unwrap();
         let mut buf = String::new();
         let n = BufReader::new(s).read_line(&mut buf).unwrap();
         assert_eq!(n, 0);
@@ -300,9 +370,16 @@ mod tests {
 
     #[test]
     fn codex_overrides_are_toml() {
-        let info = BridgeInfo { addr: "127.0.0.1:5".parse().unwrap(), token: "t".into() };
-        let o = codex_overrides("/bin/sai-rs", &info, 7);
+        let info = BridgeInfo {
+            addr: "127.0.0.1:5".parse().unwrap(),
+            token: "t".into(),
+        };
+        let o = codex_overrides("/bin/sai-rs", &[], &info, 7);
         assert_eq!(o[1], "mcp_servers.sai-rs.command=\"/bin/sai-rs\"");
-        assert_eq!(o[5], "mcp_servers.sai-rs.env={SAI_RS_BRIDGE=\"127.0.0.1:5/t\",SAI_RS_WINDOW=\"7\"}");
+        assert_eq!(o[3], "mcp_servers.sai-rs.args=[\"mcp-bridge\"]");
+        assert_eq!(
+            o[5],
+            "mcp_servers.sai-rs.env={SAI_RS_BRIDGE=\"127.0.0.1:5/t\",SAI_RS_WINDOW=\"7\"}"
+        );
     }
 }

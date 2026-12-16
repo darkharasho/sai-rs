@@ -6,8 +6,7 @@
 //! the user on Unix.
 
 use std::{
-    fs,
-    io,
+    fs, io,
     path::{Path, PathBuf},
     sync::Once,
     time::Duration,
@@ -89,7 +88,9 @@ pub fn start_device_flow() -> io::Result<DeviceCode> {
         .header("User-Agent", UA)
         .send_form([("client_id", CLIENT_ID), ("scope", "repo read:user")])
         .map_err(|e| err(e.to_string()))?;
-    resp.body_mut().read_json::<DeviceCode>().map_err(|e| err(format!("device flow: {e}")))
+    resp.body_mut()
+        .read_json::<DeviceCode>()
+        .map_err(|e| err(format!("device flow: {e}")))
 }
 
 pub fn poll_device_flow(code: &DeviceCode) -> io::Result<Poll> {
@@ -108,7 +109,10 @@ pub fn poll_device_flow(code: &DeviceCode) -> io::Result<Poll> {
             ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
         ])
         .map_err(|e| err(e.to_string()))?;
-    let r: R = resp.body_mut().read_json().map_err(|e| err(e.to_string()))?;
+    let r: R = resp
+        .body_mut()
+        .read_json()
+        .map_err(|e| err(e.to_string()))?;
     Ok(match (r.access_token, r.error.as_deref()) {
         (Some(t), _) => Poll::Token(t),
         (None, Some("authorization_pending")) | (None, None) => Poll::Pending,
@@ -117,31 +121,62 @@ pub fn poll_device_flow(code: &DeviceCode) -> io::Result<Poll> {
     })
 }
 
-fn api(method: &str, path: &str, token: &str, body: Option<serde_json::Value>) -> io::Result<(u16, serde_json::Value)> {
+fn api(
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Option<serde_json::Value>,
+) -> io::Result<(u16, serde_json::Value)> {
     let url = format!("https://api.github.com{path}");
     let a = agent();
     let auth = format!("Bearer {token}");
     let resp = match (method, body) {
-        ("GET", _) => a.get(&url).header("Authorization", &auth).header("Accept", "application/vnd.github+json").header("User-Agent", UA).call(),
-        ("PUT", Some(b)) => a.put(&url).header("Authorization", &auth).header("Accept", "application/vnd.github+json").header("User-Agent", UA).send_json(b),
-        ("POST", Some(b)) => a.post(&url).header("Authorization", &auth).header("Accept", "application/vnd.github+json").header("User-Agent", UA).send_json(b),
+        ("GET", _) => a
+            .get(&url)
+            .header("Authorization", &auth)
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", UA)
+            .call(),
+        ("PUT", Some(b)) => a
+            .put(&url)
+            .header("Authorization", &auth)
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", UA)
+            .send_json(b),
+        ("POST", Some(b)) => a
+            .post(&url)
+            .header("Authorization", &auth)
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", UA)
+            .send_json(b),
         _ => return Err(err("bad request")),
     };
     let mut resp = resp.map_err(|e| err(e.to_string()))?;
     let status = resp.status().as_u16();
     if status == 401 {
         // The token was revoked or expired; callers sign out on this kind.
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "GitHub sign-in expired or was revoked"));
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "GitHub sign-in expired or was revoked",
+        ));
     }
     let text = resp.body_mut().read_to_string().unwrap_or_default();
     let json = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
     Ok((status, json))
 }
 
-fn api_ok(method: &str, path: &str, token: &str, body: Option<serde_json::Value>) -> io::Result<serde_json::Value> {
+fn api_ok(
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Option<serde_json::Value>,
+) -> io::Result<serde_json::Value> {
     let (status, json) = api(method, path, token, body)?;
     if status >= 400 {
-        let msg = json.get("message").and_then(|m| m.as_str()).unwrap_or("request failed");
+        let msg = json
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("request failed");
         return Err(err(format!("GitHub {status}: {msg}")));
     }
     Ok(json)
@@ -151,7 +186,10 @@ fn api_ok(method: &str, path: &str, token: &str, body: Option<serde_json::Value>
 pub fn account_for(token: String) -> io::Result<Account> {
     let me = api_ok("GET", "/user", &token, None)?;
     Ok(Account {
-        login: me["login"].as_str().ok_or_else(|| err("no login"))?.to_string(),
+        login: me["login"]
+            .as_str()
+            .ok_or_else(|| err("no login"))?
+            .to_string(),
         name: me["name"].as_str().map(str::to_string),
         token,
         remote_sha: None,
@@ -171,7 +209,10 @@ pub fn load_account() -> Option<Account> {
 
 pub fn save_account(a: &Account) -> io::Result<()> {
     let path = account_path();
-    sai_settings::write_atomic(&path, &serde_json::to_vec_pretty(a).map_err(io::Error::other)?)?;
+    sai_settings::write_atomic(
+        &path,
+        &serde_json::to_vec_pretty(a).map_err(io::Error::other)?,
+    )?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -191,7 +232,9 @@ pub fn sign_out() -> io::Result<()> {
 
 /// FNV-1a; only used to notice local edits between syncs.
 pub fn hash(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf29ce484222325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100000001b3))
+    bytes.iter().fold(0xcbf29ce484222325, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -207,7 +250,12 @@ pub enum Plan {
 }
 
 /// Decide what to do from what changed since the last sync.
-pub fn plan(last_remote_sha: Option<&str>, remote_sha: Option<&str>, last_local: Option<u64>, local: u64) -> Plan {
+pub fn plan(
+    last_remote_sha: Option<&str>,
+    remote_sha: Option<&str>,
+    last_local: Option<u64>,
+    local: u64,
+) -> Plan {
     let remote_changed = remote_sha.is_some() && remote_sha != last_remote_sha;
     let local_changed = last_local != Some(local);
     match (remote_sha.is_none(), remote_changed, local_changed) {
@@ -221,7 +269,12 @@ pub fn plan(last_remote_sha: Option<&str>, remote_sha: Option<&str>, last_local:
 }
 
 fn ensure_repo(a: &Account) -> io::Result<()> {
-    let (status, _) = api("GET", &format!("/repos/{}/{SYNC_REPO}", a.login), &a.token, None)?;
+    let (status, _) = api(
+        "GET",
+        &format!("/repos/{}/{SYNC_REPO}", a.login),
+        &a.token,
+        None,
+    )?;
     if status == 200 {
         return Ok(());
     }
@@ -251,7 +304,11 @@ pub fn sync(a: &mut Account, settings_file: &Path) -> io::Result<String> {
     let (status, remote) = api("GET", &path, &a.token, None)?;
     let (remote_sha, remote_text) = if status == 200 {
         let sha = remote["sha"].as_str().map(str::to_string);
-        let content: String = remote["content"].as_str().unwrap_or("").split_whitespace().collect();
+        let content: String = remote["content"]
+            .as_str()
+            .unwrap_or("")
+            .split_whitespace()
+            .collect();
         let text = B64.decode(content).map_err(|e| err(e.to_string()))?;
         (sha, Some(text))
     } else if status == 404 {
@@ -261,7 +318,12 @@ pub fn sync(a: &mut Account, settings_file: &Path) -> io::Result<String> {
     };
     let local = fs::read(settings_file).unwrap_or_default();
     let local_hash = hash(&local);
-    let decision = plan(a.remote_sha.as_deref(), remote_sha.as_deref(), a.local_hash, local_hash);
+    let decision = plan(
+        a.remote_sha.as_deref(),
+        remote_sha.as_deref(),
+        a.local_hash,
+        local_hash,
+    );
     let summary = match decision {
         Plan::UpToDate => "Settings are in sync".to_string(),
         Plan::Pull => {
@@ -312,7 +374,10 @@ mod tests {
         // Edited on another machine.
         assert_eq!(plan(Some("a"), Some("b"), Some(1), 1), Plan::Pull);
         // Both.
-        assert_eq!(plan(Some("a"), Some("b"), Some(1), 2), Plan::ConflictKeepLocal);
+        assert_eq!(
+            plan(Some("a"), Some("b"), Some(1), 2),
+            Plan::ConflictKeepLocal
+        );
     }
 
     #[test]
@@ -334,7 +399,11 @@ mod tests {
     #[test]
     #[ignore]
     fn tls_reaches_github() {
-        let mut r = agent().get("https://api.github.com/zen").header("User-Agent", UA).call().unwrap();
+        let mut r = agent()
+            .get("https://api.github.com/zen")
+            .header("User-Agent", UA)
+            .call()
+            .unwrap();
         assert_eq!(r.status().as_u16(), 200);
         assert!(!r.body_mut().read_to_string().unwrap().is_empty());
     }

@@ -66,12 +66,20 @@ fn list_dir(dir: &Path) -> Vec<(PathBuf, bool)> {
 
 impl FileTree {
     pub fn new(root: PathBuf) -> Self {
-        Self { root, folders: Vec::new(), expanded: HashSet::new(), collapsed: HashSet::new(), cache: HashMap::new() }
+        Self {
+            root,
+            folders: Vec::new(),
+            expanded: HashSet::new(),
+            collapsed: HashSet::new(),
+            cache: HashMap::new(),
+        }
     }
 
     /// Every folder in the workspace, `root` first.
     pub fn all_folders(&self) -> Vec<PathBuf> {
-        std::iter::once(self.root.clone()).chain(self.folders.iter().cloned()).collect()
+        std::iter::once(self.root.clone())
+            .chain(self.folders.iter().cloned())
+            .collect()
     }
 
     fn multi(&self) -> bool {
@@ -80,11 +88,17 @@ impl FileTree {
 
     /// The workspace folder containing `path` (the deepest, if nested).
     pub fn folder_of(&self, path: &Path) -> Option<PathBuf> {
-        self.all_folders().into_iter().filter(|f| path.starts_with(f)).max_by_key(|f| f.components().count())
+        self.all_folders()
+            .into_iter()
+            .filter(|f| path.starts_with(f))
+            .max_by_key(|f| f.components().count())
     }
 
     fn children(&mut self, dir: &Path) -> Vec<(PathBuf, bool)> {
-        let fresh = self.cache.get(dir).is_some_and(|(t, _)| t.elapsed() < STALE_AFTER);
+        let fresh = self
+            .cache
+            .get(dir)
+            .is_some_and(|(t, _)| t.elapsed() < STALE_AFTER);
         if !fresh {
             let list = list_dir(dir);
             self.cache.insert(dir.to_path_buf(), (Instant::now(), list));
@@ -107,7 +121,9 @@ impl FileTree {
 
     /// Expand every ancestor of `path` so it's visible.
     pub fn reveal(&mut self, path: &Path) {
-        let Some(top) = self.folder_of(path) else { return };
+        let Some(top) = self.folder_of(path) else {
+            return;
+        };
         self.collapsed.remove(&top);
         let mut p = path.parent();
         while let Some(dir) = p {
@@ -131,7 +147,14 @@ impl FileTree {
         }
         for f in self.all_folders() {
             let expanded = !self.collapsed.contains(&f);
-            out.push(Row { name: folder_name(&f), path: f.clone(), depth: 0, is_dir: true, expanded, folder: true });
+            out.push(Row {
+                name: folder_name(&f),
+                path: f.clone(),
+                depth: 0,
+                is_dir: true,
+                expanded,
+                folder: true,
+            });
             if expanded {
                 self.push_rows(&f, 1, &mut out);
             }
@@ -143,7 +166,10 @@ impl FileTree {
         for (path, is_dir) in self.children(dir) {
             let expanded = is_dir && self.expanded.contains(&path);
             out.push(Row {
-                name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                name: path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
                 path: path.clone(),
                 depth,
                 is_dir,
@@ -158,7 +184,9 @@ impl FileTree {
 }
 
 pub fn folder_name(dir: &Path) -> String {
-    dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.to_string_lossy().into_owned())
+    dir.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| dir.to_string_lossy().into_owned())
 }
 
 /// Files in every workspace folder for quick open: (full path, label).
@@ -172,7 +200,13 @@ pub fn workspace_files(folders: &[PathBuf]) -> Vec<(PathBuf, String)> {
             if out.len() >= MAX_PROJECT_FILES {
                 return out;
             }
-            let label = if multi { Path::new(&name).join(&rel) } else { rel.clone() }.to_string_lossy().into_owned();
+            let label = if multi {
+                Path::new(&name).join(&rel)
+            } else {
+                rel.clone()
+            }
+            .to_string_lossy()
+            .into_owned();
             out.push((f.join(rel), label));
         }
     }
@@ -229,16 +263,33 @@ mod tests {
         let mut t = FileTree::new(a.clone());
         t.folders.push(b.clone());
         let rows = t.rows();
-        let names: Vec<(&str, usize, bool)> = rows.iter().map(|r| (r.name.as_str(), r.depth, r.folder)).collect();
-        assert_eq!(names, vec![("alpha", 0, true), ("src", 1, false), ("beta", 0, true), ("y.txt", 1, false)]);
+        let names: Vec<(&str, usize, bool)> = rows
+            .iter()
+            .map(|r| (r.name.as_str(), r.depth, r.folder))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("alpha", 0, true),
+                ("src", 1, false),
+                ("beta", 0, true),
+                ("y.txt", 1, false)
+            ]
+        );
         t.toggle(&a);
         assert_eq!(t.rows().len(), 3);
         t.reveal(&a.join("src/x.rs"));
         assert!(t.rows().iter().any(|r| r.name == "x.rs" && r.depth == 2));
         let files = workspace_files(&t.all_folders());
         let label = |p: &str| Path::new(p).to_string_lossy().into_owned();
-        assert!(files.contains(&(a.join("src").join("x.rs"), label(&format!("alpha{0}src{0}x.rs", std::path::MAIN_SEPARATOR)))));
-        assert!(files.contains(&(b.join("y.txt"), label(&format!("beta{}y.txt", std::path::MAIN_SEPARATOR)))));
+        assert!(files.contains(&(
+            a.join("src").join("x.rs"),
+            label(&format!("alpha{0}src{0}x.rs", std::path::MAIN_SEPARATOR))
+        )));
+        assert!(files.contains(&(
+            b.join("y.txt"),
+            label(&format!("beta{}y.txt", std::path::MAIN_SEPARATOR))
+        )));
         std::fs::remove_dir_all(base).unwrap();
     }
 }

@@ -31,7 +31,10 @@ pub fn chats_dir() -> PathBuf {
 }
 
 pub fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 pub struct ChatLog {
@@ -47,16 +50,28 @@ impl ChatLog {
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
         let meta = file.metadata()?;
         if meta.len() == 0 {
-            writeln!(file, "{}", serde_json::to_string(header).map_err(io::Error::other)?)?;
+            writeln!(
+                file,
+                "{}",
+                serde_json::to_string(header).map_err(io::Error::other)?
+            )?;
             file.flush()?;
         }
-        Ok(Self { file, pending_text: String::new(), pending_thinking: String::new() })
+        Ok(Self {
+            file,
+            pending_text: String::new(),
+            pending_thinking: String::new(),
+        })
     }
 
     /// Reopen an existing log to continue a chat.
     pub fn append_to(path: &Path) -> io::Result<Self> {
         let file = OpenOptions::new().append(true).open(path)?;
-        Ok(Self { file, pending_text: String::new(), pending_thinking: String::new() })
+        Ok(Self {
+            file,
+            pending_text: String::new(),
+            pending_thinking: String::new(),
+        })
     }
 
     pub fn record(&mut self, ev: &ChatEvent) -> io::Result<()> {
@@ -157,7 +172,9 @@ pub struct ChatSummary {
 
 /// Saved chats, newest first. Reads only headers and the first user line.
 pub fn list(dir: &Path) -> Vec<ChatSummary> {
-    let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
     let mut out: Vec<ChatSummary> = rd
         .filter_map(Result::ok)
         .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
@@ -176,7 +193,12 @@ pub fn list(dir: &Path) -> Vec<ChatSummary> {
                     _ => None,
                 })
                 .unwrap_or_else(|| "(empty chat)".to_string());
-            Some(ChatSummary { path, header, title, modified })
+            Some(ChatSummary {
+                path,
+                header,
+                title,
+                modified,
+            })
         })
         .collect();
     out.sort_by_key(|c| std::cmp::Reverse(c.modified));
@@ -199,11 +221,25 @@ mod tests {
         };
         {
             let mut log = ChatLog::create(&dir, &header).unwrap();
-            log.record(&ChatEvent::User { text: "hello\nmore".into() }).unwrap();
-            log.record(&ChatEvent::TextDelta { text: "Hi ".into() }).unwrap();
-            log.record(&ChatEvent::TextDelta { text: "there".into() }).unwrap();
-            log.record(&ChatEvent::TurnDone { usage: None, stop_reason: None }).unwrap();
-            log.record(&ChatEvent::TextDelta { text: "unfinished".into() }).unwrap();
+            log.record(&ChatEvent::User {
+                text: "hello\nmore".into(),
+            })
+            .unwrap();
+            log.record(&ChatEvent::TextDelta { text: "Hi ".into() })
+                .unwrap();
+            log.record(&ChatEvent::TextDelta {
+                text: "there".into(),
+            })
+            .unwrap();
+            log.record(&ChatEvent::TurnDone {
+                usage: None,
+                stop_reason: None,
+            })
+            .unwrap();
+            log.record(&ChatEvent::TextDelta {
+                text: "unfinished".into(),
+            })
+            .unwrap();
         }
         let text = fs::read_to_string(dir.join("c1.jsonl")).unwrap();
         assert_eq!(text.lines().count(), 5, "{text}");
@@ -219,7 +255,12 @@ mod tests {
     #[test]
     fn torn_last_line_is_skipped() {
         let dir = std::env::temp_dir().join(format!("sai-chatlog-torn-{}", std::process::id()));
-        let header = Header { chat_id: "c2".into(), provider: "codex".into(), project: "/p".into(), created: 1 };
+        let header = Header {
+            chat_id: "c2".into(),
+            provider: "codex".into(),
+            project: "/p".into(),
+            created: 1,
+        };
         drop(ChatLog::create(&dir, &header).unwrap());
         let path = dir.join("c2.jsonl");
         let mut f = OpenOptions::new().append(true).open(&path).unwrap();

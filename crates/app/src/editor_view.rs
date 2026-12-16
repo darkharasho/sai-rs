@@ -16,8 +16,8 @@ use std::{
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
-    Focusable, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, ScrollStrategy,
-    ScrollEvent, SharedString, StyledText, Task, TextRun, UTF16Selection,
+    Focusable, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, ScrollEvent,
+    ScrollStrategy, SharedString, StyledText, Task, TextRun, UTF16Selection,
     UniformListScrollHandle, Window, actions, canvas, div, font, point, prelude::*, px, size,
     uniform_list,
 };
@@ -152,14 +152,35 @@ pub fn key_bindings() -> Vec<(&'static str, Box<dyn gpui::Action>)> {
         ("secondary-/", Box::new(ToggleComment)),
         ("secondary-s", Box::new(Save)),
         ("secondary-f", Box::new(Find)),
-        (if cfg!(target_os = "macos") { "cmd-alt-f" } else { "ctrl-h" }, Box::new(FindReplace)),
+        (
+            if cfg!(target_os = "macos") {
+                "cmd-alt-f"
+            } else {
+                "ctrl-h"
+            },
+            Box::new(FindReplace),
+        ),
         ("f3", Box::new(FindNext)),
         ("shift-f3", Box::new(FindPrev)),
         ("escape", Box::new(CloseFind)),
         ("alt-z", Box::new(ToggleSoftWrap)),
         ("secondary-d", Box::new(SelectNextOccurrence)),
-        (if cfg!(target_os = "macos") { "cmd-alt-up" } else { "ctrl-alt-up" }, Box::new(AddCursorAbove)),
-        (if cfg!(target_os = "macos") { "cmd-alt-down" } else { "ctrl-alt-down" }, Box::new(AddCursorBelow)),
+        (
+            if cfg!(target_os = "macos") {
+                "cmd-alt-up"
+            } else {
+                "ctrl-alt-up"
+            },
+            Box::new(AddCursorAbove),
+        ),
+        (
+            if cfg!(target_os = "macos") {
+                "cmd-alt-down"
+            } else {
+                "ctrl-alt-down"
+            },
+            Box::new(AddCursorBelow),
+        ),
     ]
 }
 
@@ -257,8 +278,8 @@ impl Editor {
             .path()
             .and_then(sai_syntax::language_for)
             .and_then(|cfg| Syntax::new(cfg, buffer.rope()));
-        let uses_tabs = (0..buffer.line_count().min(2000))
-            .any(|i| buffer.display_line(i).starts_with('\t'));
+        let uses_tabs =
+            (0..buffer.line_count().min(2000)).any(|i| buffer.display_line(i).starts_with('\t'));
         let bench = bench.then(|| Bench {
             started: Instant::now(),
             last: Instant::now(),
@@ -318,7 +339,8 @@ impl Editor {
         self.cursor = pos;
         self.anchor = pos;
         self.goal_col = None;
-        self.scroll.scroll_to_item(self.first_row_of_line(l), ScrollStrategy::Center);
+        self.scroll
+            .scroll_to_item(self.first_row_of_line(l), ScrollStrategy::Center);
         cx.notify();
     }
 
@@ -334,7 +356,9 @@ impl Editor {
     }
 
     pub fn language(&self) -> String {
-        self.path().map(sai_syntax::language_name).unwrap_or_else(|| "Plain text".into())
+        self.path()
+            .map(sai_syntax::language_name)
+            .unwrap_or_else(|| "Plain text".into())
     }
 
     /// "Ln 12, Col 4" for the status bar.
@@ -351,7 +375,9 @@ impl Editor {
     /// Check the file on disk every 2 s; reload if it changed and there are
     /// no unsaved edits, otherwise flag the conflict.
     fn watch_disk(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.buffer.path().map(Path::to_path_buf) else { return };
+        let Some(path) = self.buffer.path().map(Path::to_path_buf) else {
+            return;
+        };
         self._watch = Some(cx.spawn(async move |this, cx| {
             let mut tick = 0u32;
             loop {
@@ -438,27 +464,51 @@ impl Editor {
             }
         };
         if forward {
-            while i < len && self.buffer.char(i).is_some_and(|c| c.is_whitespace() && c != '\n') {
+            while i < len
+                && self
+                    .buffer
+                    .char(i)
+                    .is_some_and(|c| c.is_whitespace() && c != '\n')
+            {
                 i += 1;
             }
-            let Some(c0) = self.buffer.char(i) else { return len };
+            let Some(c0) = self.buffer.char(i) else {
+                return len;
+            };
             if c0 == '\n' {
                 return i + 1;
             }
             let k = class(c0);
-            while i < len && self.buffer.char(i).is_some_and(|c| class(c) == k && c != '\n') {
+            while i < len
+                && self
+                    .buffer
+                    .char(i)
+                    .is_some_and(|c| class(c) == k && c != '\n')
+            {
                 i += 1;
             }
         } else {
-            while i > 0 && self.buffer.char(i - 1).is_some_and(|c| c.is_whitespace() && c != '\n') {
+            while i > 0
+                && self
+                    .buffer
+                    .char(i - 1)
+                    .is_some_and(|c| c.is_whitespace() && c != '\n')
+            {
                 i -= 1;
             }
             if i > 0 && self.buffer.char(i - 1) == Some('\n') {
                 return if i == from { i - 1 } else { i };
             }
-            let Some(c0) = (i > 0).then(|| self.buffer.char(i - 1)).flatten() else { return 0 };
+            let Some(c0) = (i > 0).then(|| self.buffer.char(i - 1)).flatten() else {
+                return 0;
+            };
             let k = class(c0);
-            while i > 0 && self.buffer.char(i - 1).is_some_and(|c| class(c) == k && c != '\n') {
+            while i > 0
+                && self
+                    .buffer
+                    .char(i - 1)
+                    .is_some_and(|c| class(c) == k && c != '\n')
+            {
                 i -= 1;
             }
         }
@@ -471,7 +521,9 @@ impl Editor {
             return;
         }
         let (line, _) = self.buffer.char_to_line_col(self.cursor);
-        let goal = self.goal_col.unwrap_or_else(|| self.display_col(self.cursor));
+        let goal = self
+            .goal_col
+            .unwrap_or_else(|| self.display_col(self.cursor));
         let last = self.buffer.line_count().saturating_sub(1) as isize;
         let target = (line as isize + delta).clamp(0, last) as usize;
         let pos = if delta < 0 && line == 0 {
@@ -548,12 +600,20 @@ impl Editor {
 
     fn move_left(&mut self, _: &MoveLeft, _: &mut Window, cx: &mut Context<Self>) {
         let sel = self.selection();
-        let pos = if sel.is_empty() { self.cursor.saturating_sub(1) } else { sel.start };
+        let pos = if sel.is_empty() {
+            self.cursor.saturating_sub(1)
+        } else {
+            sel.start
+        };
         self.horizontal(pos, false, cx);
     }
     fn move_right(&mut self, _: &MoveRight, _: &mut Window, cx: &mut Context<Self>) {
         let sel = self.selection();
-        let pos = if sel.is_empty() { self.cursor + 1 } else { sel.end };
+        let pos = if sel.is_empty() {
+            self.cursor + 1
+        } else {
+            sel.end
+        };
         self.horizontal(pos, false, cx);
     }
     fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
@@ -612,7 +672,11 @@ impl Editor {
         self.horizontal(self.line_end_pos(), true, cx);
     }
     fn page_rows(&self) -> isize {
-        let h = self.text_bounds.get().map(|b| f32::from(b.size.height)).unwrap_or(600.);
+        let h = self
+            .text_bounds
+            .get()
+            .map(|b| f32::from(b.size.height))
+            .unwrap_or(600.);
         ((h / AppSettings::line_height_or(20.)) as isize - 2).max(1)
     }
     fn page_up(&mut self, _: &PageUp, _: &mut Window, cx: &mut Context<Self>) {
@@ -665,24 +729,39 @@ impl Editor {
     }
     fn delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
         let sel = self.selection();
-        let range = if sel.is_empty() { self.cursor..(self.cursor + 1).min(self.buffer.len_chars()) } else { sel };
+        let range = if sel.is_empty() {
+            self.cursor..(self.cursor + 1).min(self.buffer.len_chars())
+        } else {
+            sel
+        };
         self.replace(range, "", cx);
     }
     fn delete_word_left(&mut self, _: &DeleteWordLeft, _: &mut Window, cx: &mut Context<Self>) {
         let sel = self.selection();
-        let range = if sel.is_empty() { self.word_boundary(self.cursor, false)..self.cursor } else { sel };
+        let range = if sel.is_empty() {
+            self.word_boundary(self.cursor, false)..self.cursor
+        } else {
+            sel
+        };
         self.replace(range, "", cx);
     }
     fn delete_word_right(&mut self, _: &DeleteWordRight, _: &mut Window, cx: &mut Context<Self>) {
         let sel = self.selection();
-        let range = if sel.is_empty() { self.cursor..self.word_boundary(self.cursor, true) } else { sel };
+        let range = if sel.is_empty() {
+            self.cursor..self.word_boundary(self.cursor, true)
+        } else {
+            sel
+        };
         self.replace(range, "", cx);
     }
 
     fn newline(&mut self, _: &Newline, _: &mut Window, cx: &mut Context<Self>) {
         let (line, col) = self.buffer.char_to_line_col(self.selection().start);
         let text = self.buffer.display_line(line);
-        let mut indent: String = text.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+        let mut indent: String = text
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
         let before = text.chars().take(col).collect::<String>();
         if before.trim_end().ends_with(['{', '(', '[', ':']) {
             indent.push_str(&self.indent_unit());
@@ -694,7 +773,11 @@ impl Editor {
 
     fn indent(&mut self, _: &Indent, _: &mut Window, cx: &mut Context<Self>) {
         let lines = self.selected_lines();
-        if lines.len() > 1 || !self.selection().is_empty() && lines.len() == 1 && self.selection().len() >= self.buffer.line_len(lines.start) {
+        if lines.len() > 1
+            || !self.selection().is_empty()
+                && lines.len() == 1
+                && self.selection().len() >= self.buffer.line_len(lines.start)
+        {
             let unit = self.indent_unit();
             self.buffer.break_undo_group();
             let (a, c) = (self.anchor, self.cursor);
@@ -779,13 +862,23 @@ impl Editor {
     }
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         let sel = self.selection();
-        let range = if sel.is_empty() { self.line_range() } else { sel };
+        let range = if sel.is_empty() {
+            self.line_range()
+        } else {
+            sel
+        };
         cx.write_to_clipboard(ClipboardItem::new_string(self.buffer.slice_string(range)));
     }
     fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
         let sel = self.selection();
-        let range = if sel.is_empty() { self.line_range() } else { sel };
-        cx.write_to_clipboard(ClipboardItem::new_string(self.buffer.slice_string(range.clone())));
+        let range = if sel.is_empty() {
+            self.line_range()
+        } else {
+            sel
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            self.buffer.slice_string(range.clone()),
+        ));
         self.buffer.break_undo_group();
         self.replace(range, "", cx);
     }
@@ -823,7 +916,9 @@ impl Editor {
         self.replace(start..end, "", cx);
     }
     fn toggle_comment(&mut self, _: &ToggleComment, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(token) = line_comment(self.buffer.path()) else { return };
+        let Some(token) = line_comment(self.buffer.path()) else {
+            return;
+        };
         let lines = self.selected_lines();
         let all_commented = lines.clone().all(|l| {
             let t = self.buffer.display_line(l);
@@ -832,7 +927,13 @@ impl Editor {
         let indent = lines
             .clone()
             .filter(|l| !self.buffer.display_line(*l).trim().is_empty())
-            .map(|l| self.buffer.display_line(l).chars().take_while(|c| c.is_whitespace()).count())
+            .map(|l| {
+                self.buffer
+                    .display_line(l)
+                    .chars()
+                    .take_while(|c| c.is_whitespace())
+                    .count()
+            })
             .min()
             .unwrap_or(0);
         self.buffer.break_undo_group();
@@ -850,7 +951,9 @@ impl Editor {
                 let info = self.buffer.edit(ls + lead..ls + lead + n, "", c, c);
                 self.note_edit(&info);
             } else {
-                let info = self.buffer.edit(ls + indent..ls + indent, &format!("{token} "), c, c);
+                let info = self
+                    .buffer
+                    .edit(ls + indent..ls + indent, &format!("{token} "), c, c);
                 self.note_edit(&info);
             }
         }
@@ -879,7 +982,9 @@ impl Editor {
 
     /// Char offset under `x` on display row `r`.
     fn hit(&self, r: usize, x: Pixels) -> usize {
-        let Some(b) = self.text_bounds.get() else { return self.cursor };
+        let Some(b) = self.text_bounds.get() else {
+            return self.cursor;
+        };
         let row = self.row(r);
         let rel = f32::from(x - b.left()) - PAD_LEFT + self.scroll_x;
         let mut dcol = row.start + (rel / self.char_w).round().max(0.) as usize;
@@ -890,7 +995,13 @@ impl Editor {
         self.char_at_display_col(row.line, dcol)
     }
 
-    fn mouse_down(&mut self, line: usize, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn mouse_down(
+        &mut self,
+        line: usize,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         window.focus(&self.focus, cx);
         let pos = self.hit(line, ev.position.x);
         self.goal_col = None;
@@ -964,7 +1075,12 @@ impl Editor {
         b.line = (b.line + b.step) % line_count.max(1);
         self.scroll.scroll_to_item(b.line, ScrollStrategy::Top);
         if b.frames.len() >= b.max_frames {
-            let mut f: Vec<f64> = b.frames.iter().skip(10).map(|d| d.as_secs_f64() * 1e3).collect();
+            let mut f: Vec<f64> = b
+                .frames
+                .iter()
+                .skip(10)
+                .map(|d| d.as_secs_f64() * 1e3)
+                .collect();
             f.sort_by(|a, b| a.partial_cmp(b).unwrap());
             let pct = |p: f64| f[((f.len() as f64 - 1.) * p) as usize];
             println!(
@@ -1061,7 +1177,8 @@ impl Editor {
         // A wrapped row shows its line shifted left by the row's start.
         let sx = self.scroll_x + row.start as f32 * cw;
         // Wrapped rows clip at their end column; whole lines don't clip.
-        let clip_w = (row.end != usize::MAX).then(|| (row.end - row.start) as f32 * cw + if row.last { cw } else { 0. });
+        let clip_w = (row.end != usize::MAX)
+            .then(|| (row.end - row.start) as f32 * cw + if row.last { cw } else { 0. });
         let line_start = self.buffer.line_to_char(ix);
         let line_len = self.buffer.line_len(ix);
         let sel = self.selection();
@@ -1090,7 +1207,11 @@ impl Editor {
             .map(|text| (map.last().copied().unwrap_or(0) as f32, text));
         // Keep rects on this row's span of the line.
         let lo = row.start as f32;
-        let hi = if row.last { f32::INFINITY } else { row.end as f32 };
+        let hi = if row.last {
+            f32::INFINITY
+        } else {
+            row.end as f32
+        };
         let clamp = |(a, b): (f32, f32)| {
             let (a, b) = (a.max(lo), b.min(hi));
             (a < b || (row.last && a == b)).then_some((a, b))
@@ -1098,7 +1219,10 @@ impl Editor {
         let sel_rect = sel_rect.and_then(clamp);
         let (extra_rects, extra_carets) = self.extra_on_line(line_start, line_len, &map);
         let extra_rects: Vec<(f32, f32)> = extra_rects.into_iter().filter_map(clamp).collect();
-        let extra_carets: Vec<f32> = extra_carets.into_iter().filter(|c| *c >= lo && (*c < hi || row.last)).collect();
+        let extra_carets: Vec<f32> = extra_carets
+            .into_iter()
+            .filter(|c| *c >= lo && (*c < hi || row.last))
+            .collect();
         let cursor_col = cursor_col.filter(|c| *c >= lo && (*c < hi || row.last));
         let hits: Vec<(f32, f32, bool)> = self
             .match_cols(line_start, line_len, &map)
@@ -1127,13 +1251,17 @@ impl Editor {
                             sai_git::LineMark::Added => bar.top_0().h_full().bg(t.green),
                             sai_git::LineMark::Modified => bar.top_0().h_full().bg(t.accent),
                             // A short red tick on the boundary above.
-                            sai_git::LineMark::DeletedAbove => bar.top(px(-2.)).h(px(5.)).w(px(7.)).bg(t.red),
+                            sai_git::LineMark::DeletedAbove => {
+                                bar.top(px(-2.)).h(px(5.)).w(px(7.)).bg(t.red)
+                            }
                         }
                     }))
                     .text_color(if is_current { t.muted } else { t.faint })
                     .border_r_1()
                     .border_color(t.line)
-                    .when(first_piece, |d| d.child(SharedString::from((ix + 1).to_string())))
+                    .when(first_piece, |d| {
+                        d.child(SharedString::from((ix + 1).to_string()))
+                    })
                     .when(!first_piece, |d| d.child(SharedString::from("·"))),
             )
             .child(
@@ -1145,9 +1273,13 @@ impl Editor {
                     .cursor_text()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.mouse_down(r, ev, window, cx)),
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            this.mouse_down(r, ev, window, cx)
+                        }),
                     )
-                    .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| this.mouse_move(r, ev, cx)))
+                    .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                        this.mouse_move(r, ev, cx)
+                    }))
                     .children(hits.into_iter().map(|(a, b, current)| {
                         div()
                             .absolute()
@@ -1155,7 +1287,10 @@ impl Editor {
                             .h(px(row_h - 2.))
                             .left(px(PAD_LEFT + a * cw - sx))
                             .w(px(((b - a) * cw).max(2.)))
-                            .bg(gpui::Rgba { a: if current { 0.45 } else { 0.18 }, ..t.accent })
+                            .bg(gpui::Rgba {
+                                a: if current { 0.45 } else { 0.18 },
+                                ..t.accent
+                            })
                             .when(current, |d| d.border_1().border_color(t.accent))
                     }))
                     .children(extra_rects.into_iter().map(|(a, b)| {
@@ -1165,7 +1300,10 @@ impl Editor {
                             .h_full()
                             .left(px(PAD_LEFT + a * cw - sx))
                             .w(px(((b - a) * cw).max(2.)))
-                            .bg(gpui::Rgba { a: 0.28, ..t.accent })
+                            .bg(gpui::Rgba {
+                                a: 0.28,
+                                ..t.accent
+                            })
                     }))
                     .children(extra_carets.into_iter().filter(|_| focused).map(|c| {
                         div()
@@ -1183,7 +1321,10 @@ impl Editor {
                             .h_full()
                             .left(px(PAD_LEFT + a * cw - sx))
                             .w(px(((b - a) * cw).max(2.)))
-                            .bg(gpui::Rgba { a: 0.28, ..t.accent })
+                            .bg(gpui::Rgba {
+                                a: 0.28,
+                                ..t.accent
+                            })
                     }))
                     .child(
                         div()
@@ -1192,7 +1333,9 @@ impl Editor {
                             .h_full()
                             // Wrapped rows clip to their own span, starting
                             // after the padding so earlier text can't show.
-                            .when_some(clip_w, |d, w| d.left(px(PAD_LEFT)).w(px(w)).overflow_hidden())
+                            .when_some(clip_w, |d, w| {
+                                d.left(px(PAD_LEFT)).w(px(w)).overflow_hidden()
+                            })
                             .when(clip_w.is_none(), |d| d.left_0().w_full())
                             .child(
                                 div()
@@ -1251,7 +1394,12 @@ impl EntityInputHandler for Editor {
         Some(self.buffer.slice_string(chars))
     }
 
-    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
         let rope = self.buffer.rope();
         let sel = self.selection();
         Some(UTF16Selection {
@@ -1262,7 +1410,9 @@ impl EntityInputHandler for Editor {
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
         let rope = self.buffer.rope();
-        self.marked.as_ref().map(|m| rope.char_to_utf16_cu(m.start)..rope.char_to_utf16_cu(m.end))
+        self.marked
+            .as_ref()
+            .map(|m| rope.char_to_utf16_cu(m.start)..rope.char_to_utf16_cu(m.end))
     }
 
     fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
@@ -1278,7 +1428,9 @@ impl EntityInputHandler for Editor {
     ) {
         if range.is_none() && self.marked.is_none() && self.has_extra_cursors() {
             let text = text.to_string();
-            self.multi(window, cx, |this, _, cx| this.replace(this.selection(), &text, cx));
+            self.multi(window, cx, |this, _, cx| {
+                this.replace(this.selection(), &text, cx)
+            });
             return;
         }
         let rope = self.buffer.rope();
@@ -1319,11 +1471,17 @@ impl EntityInputHandler for Editor {
         let row_h = AppSettings::line_height_or(20.);
         let offset_y = f32::from(self.scroll.0.borrow().base_handle.offset().y);
         let y = b.top() + px(line as f32 * row_h + offset_y);
-        let x = b.left() + px(PAD_LEFT + self.display_col(self.cursor) as f32 * self.char_w - self.scroll_x);
+        let x = b.left()
+            + px(PAD_LEFT + self.display_col(self.cursor) as f32 * self.char_w - self.scroll_x);
         Some(Bounds::new(point(x, y), size(px(self.char_w), px(row_h))))
     }
 
-    fn character_index_for_point(&mut self, _: gpui::Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+    fn character_index_for_point(
+        &mut self,
+        _: gpui::Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
         None
     }
 }
@@ -1346,7 +1504,11 @@ impl Render for Editor {
         let gutter_w = self.buffer.line_count().to_string().len().max(3) as f32 * self.char_w + 22.;
         // Soft wrap: fit rows to the text area (one frame behind a resize).
         if self.wrapping() {
-            let width = self.text_bounds.get().map(|b| f32::from(b.size.width)).unwrap_or(600.);
+            let width = self
+                .text_bounds
+                .get()
+                .map(|b| f32::from(b.size.width))
+                .unwrap_or(600.);
             let cols = ((width - PAD_LEFT - 2. * self.char_w) / self.char_w).max(8.) as usize;
             self.update_wrap(cols);
             self.scroll_x = 0.;
@@ -1356,7 +1518,8 @@ impl Render for Editor {
         let focused = self.focus.is_focused(window);
 
         if std::mem::take(&mut self.autoscroll) {
-            self.scroll.scroll_to_item(cursor_row, ScrollStrategy::Nearest);
+            self.scroll
+                .scroll_to_item(cursor_row, ScrollStrategy::Nearest);
             if let Some(b) = self.text_bounds.get().filter(|_| !self.wrapping()) {
                 let x = PAD_LEFT + self.display_col(self.cursor) as f32 * self.char_w;
                 let w = f32::from(b.size.width);
@@ -1380,22 +1543,56 @@ impl Render for Editor {
         div()
             .key_context(CONTEXT)
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.move_left(a, w, cx))))
-            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.move_right(a, w, cx))))
-            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.move_up(a, w, cx))))
-            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.move_down(a, w, cx))))
-            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.select_left(a, w, cx))))
-            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.select_right(a, w, cx))))
-            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.select_up(a, w, cx))))
-            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.select_down(a, w, cx))))
-            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.word_left(a, w, cx))))
-            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.word_right(a, w, cx))))
-            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.select_word_left(a, w, cx))))
-            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.select_word_right(a, w, cx))))
-            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.line_start(a, w, cx))))
-            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.line_end(a, w, cx))))
-            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.select_line_start(a, w, cx))))
-            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.select_line_end(a, w, cx))))
+            .on_action(cx.listener(|this, a, w, cx| {
+                this.multi(w, cx, |this, w, cx| this.move_left(a, w, cx))
+            }))
+            .on_action(cx.listener(|this, a, w, cx| {
+                this.multi(w, cx, |this, w, cx| this.move_right(a, w, cx))
+            }))
+            .on_action(
+                cx.listener(|this, a, w, cx| {
+                    this.multi(w, cx, |this, w, cx| this.move_up(a, w, cx))
+                }),
+            )
+            .on_action(cx.listener(|this, a, w, cx| {
+                this.multi(w, cx, |this, w, cx| this.move_down(a, w, cx))
+            }))
+            .on_action(cx.listener(|this, a, w, cx| {
+                this.multi(w, cx, |this, w, cx| this.select_left(a, w, cx))
+            }))
+            .on_action(cx.listener(|this, a, w, cx| {
+                this.multi(w, cx, |this, w, cx| this.select_right(a, w, cx))
+            }))
+            .on_action(cx.listener(|this, a, w, cx| {
+                this.multi(w, cx, |this, w, cx| this.select_up(a, w, cx))
+            }))
+            .on_action(cx.listener(|this, a, w, cx| {
+                this.multi(w, cx, |this, w, cx| this.select_down(a, w, cx))
+            }))
+            .on_action(cx.listener(|this, a, w, cx| {
+                this.multi(w, cx, |this, w, cx| this.word_left(a, w, cx))
+            }))
+            .on_action(cx.listener(|this, a, w, cx| {
+                this.multi(w, cx, |this, w, cx| this.word_right(a, w, cx))
+            }))
+            .on_action(cx.listener(|this, a, w, cx| {
+                this.multi(w, cx, |this, w, cx| this.select_word_left(a, w, cx))
+            }))
+            .on_action(cx.listener(|this, a, w, cx| {
+                this.multi(w, cx, |this, w, cx| this.select_word_right(a, w, cx))
+            }))
+            .on_action(cx.listener(|this, a, w, cx| {
+                this.multi(w, cx, |this, w, cx| this.line_start(a, w, cx))
+            }))
+            .on_action(cx.listener(|this, a, w, cx| {
+                this.multi(w, cx, |this, w, cx| this.line_end(a, w, cx))
+            }))
+            .on_action(cx.listener(|this, a, w, cx| {
+                this.multi(w, cx, |this, w, cx| this.select_line_start(a, w, cx))
+            }))
+            .on_action(cx.listener(|this, a, w, cx| {
+                this.multi(w, cx, |this, w, cx| this.select_line_end(a, w, cx))
+            }))
             .on_action(cx.listener(Self::page_up))
             .on_action(cx.listener(Self::page_down))
             .on_action(cx.listener(Self::doc_start))
@@ -1403,24 +1600,50 @@ impl Render for Editor {
             .on_action(cx.listener(Self::select_doc_start))
             .on_action(cx.listener(Self::select_doc_end))
             .on_action(cx.listener(Self::select_all))
-            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.backspace(a, w, cx))))
-            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.delete(a, w, cx))))
-            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.delete_word_left(a, w, cx))))
-            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.delete_word_right(a, w, cx))))
-            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.newline(a, w, cx))))
-            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.indent(a, w, cx))))
-            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.outdent(a, w, cx))))
+            .on_action(cx.listener(|this, a, w, cx| {
+                this.multi(w, cx, |this, w, cx| this.backspace(a, w, cx))
+            }))
+            .on_action(
+                cx.listener(|this, a, w, cx| {
+                    this.multi(w, cx, |this, w, cx| this.delete(a, w, cx))
+                }),
+            )
+            .on_action(cx.listener(|this, a, w, cx| {
+                this.multi(w, cx, |this, w, cx| this.delete_word_left(a, w, cx))
+            }))
+            .on_action(cx.listener(|this, a, w, cx| {
+                this.multi(w, cx, |this, w, cx| this.delete_word_right(a, w, cx))
+            }))
+            .on_action(
+                cx.listener(|this, a, w, cx| {
+                    this.multi(w, cx, |this, w, cx| this.newline(a, w, cx))
+                }),
+            )
+            .on_action(
+                cx.listener(|this, a, w, cx| {
+                    this.multi(w, cx, |this, w, cx| this.indent(a, w, cx))
+                }),
+            )
+            .on_action(
+                cx.listener(|this, a, w, cx| {
+                    this.multi(w, cx, |this, w, cx| this.outdent(a, w, cx))
+                }),
+            )
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
-            .on_action(cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.paste(a, w, cx))))
+            .on_action(
+                cx.listener(|this, a, w, cx| this.multi(w, cx, |this, w, cx| this.paste(a, w, cx))),
+            )
             .on_action(cx.listener(Self::duplicate_line))
             .on_action(cx.listener(Self::delete_line))
             .on_action(cx.listener(Self::toggle_comment))
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(|this, _: &Find, window, cx| this.open_find(false, window, cx)))
-            .on_action(cx.listener(|this, _: &FindReplace, window, cx| this.open_find(true, window, cx)))
+            .on_action(
+                cx.listener(|this, _: &FindReplace, window, cx| this.open_find(true, window, cx)),
+            )
             .on_action(cx.listener(|this, _: &FindNext, _, cx| {
                 if this.find.is_some() {
                     this.step(true, cx)
@@ -1437,9 +1660,17 @@ impl Render for Editor {
                     this.close_find(window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &AddCursorAbove, _, cx| this.add_cursor_vertical(false, cx)))
-            .on_action(cx.listener(|this, _: &AddCursorBelow, _, cx| this.add_cursor_vertical(true, cx)))
-            .on_action(cx.listener(|this, _: &SelectNextOccurrence, _, cx| this.select_next_occurrence(cx)))
+            .on_action(
+                cx.listener(|this, _: &AddCursorAbove, _, cx| this.add_cursor_vertical(false, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &AddCursorBelow, _, cx| this.add_cursor_vertical(true, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &SelectNextOccurrence, _, cx| {
+                    this.select_next_occurrence(cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &ToggleInlineBlame, _, cx| {
                 this.blame_on = !this.blame_on;
                 cx.notify();
@@ -1453,7 +1684,10 @@ impl Render for Editor {
                 cx.notify();
             }))
             .on_scroll(cx.listener(Self::scroll_wheel))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.selecting = false))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.selecting = false),
+            )
             .size_full()
             .relative()
             .flex()
@@ -1484,7 +1718,9 @@ impl Render for Editor {
                             .map(|r| {
                                 let line = this.row(r).line;
                                 let sp = spans.get(line - first).cloned().unwrap_or_default();
-                                this.render_line(r, &sp, &t, font_size, row_h, gw, cursor_row, focused, cx)
+                                this.render_line(
+                                    r, &sp, &t, font_size, row_h, gw, cursor_row, focused, cx,
+                                )
                             })
                             .collect::<Vec<_>>()
                             .tap_time(_t0)

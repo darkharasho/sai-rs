@@ -40,7 +40,9 @@ impl UpdateState {
         } else if self.busy && self.available.is_some() {
             Some("updating…".into())
         } else {
-            self.available.as_ref().map(|r| format!("update {} available", r.version).into())
+            self.available
+                .as_ref()
+                .map(|r| format!("update {} available", r.version).into())
         }
     }
 }
@@ -51,8 +53,12 @@ fn set(cx: &mut App, f: impl FnOnce(&mut UpdateState)) {
 }
 
 pub fn init(cx: &mut App) {
-    update::cleanup();
     cx.set_global(UpdateState::default());
+    // A Flatpak is read-only and updated by `flatpak update`.
+    if sai_host::flatpak() {
+        return;
+    }
+    update::cleanup();
     cx.on_action(|_: &CheckForUpdates, cx| check(true, cx));
     cx.on_action(|_: &InstallUpdate, cx| install(cx));
     cx.on_action(|_: &RestartToUpdate, cx| restart(cx));
@@ -124,14 +130,18 @@ fn install(cx: &mut App) {
     });
     cx.spawn(async move |cx| {
         let version = release.version.clone();
-        let res = cx.background_executor().spawn(async move { update::install(&release) }).await;
+        let res = cx
+            .background_executor()
+            .spawn(async move { update::install(&release) })
+            .await;
         cx.update(|cx| {
             set(cx, |s| {
                 s.busy = false;
                 match res {
                     Ok(program) => {
                         s.installed = Some(program);
-                        s.status = Some(format!("sai-rs {version} installed; restart to use it").into());
+                        s.status =
+                            Some(format!("sai-rs {version} installed; restart to use it").into());
                     }
                     Err(e) => s.status = Some(format!("Update failed: {e}").into()),
                 }
@@ -157,6 +167,8 @@ fn restart(cx: &mut App) {
     }
     match cmd.spawn() {
         Ok(_) => cx.quit(),
-        Err(e) => set(cx, |s| s.status = Some(format!("Couldn't start the new version: {e}").into())),
+        Err(e) => set(cx, |s| {
+            s.status = Some(format!("Couldn't start the new version: {e}").into())
+        }),
     }
 }

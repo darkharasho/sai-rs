@@ -3,8 +3,8 @@
 //! Windows keep their native dialogs.
 
 use gpui::{
-    App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, PromptButton, PromptHandle, PromptLevel,
-    PromptResponse, RenderablePromptHandle, Window, div, prelude::*, px, rgba,
+    App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, PromptButton, PromptHandle,
+    PromptLevel, PromptResponse, RenderablePromptHandle, Window, div, prelude::*, px, rgba,
 };
 use sai_theme::{FONT_MONO, FONT_SANS, Theme};
 use sai_ui::label;
@@ -46,7 +46,10 @@ struct Dialog {
 impl Dialog {
     /// The answer Escape gives: the cancel button, else the last one.
     fn cancel_ix(&self) -> usize {
-        self.actions.iter().position(|a| a.is_cancel()).unwrap_or(self.actions.len().saturating_sub(1))
+        self.actions
+            .iter()
+            .position(|a| a.is_cancel())
+            .unwrap_or(self.actions.len().saturating_sub(1))
     }
 }
 
@@ -77,8 +80,15 @@ impl Render for Dialog {
                 .items_center()
                 .cursor_pointer()
                 .when(primary, |d| d.bg(t.accent))
-                .when(!primary, |d| d.border_1().border_color(t.line).hover(|d| d.bg(t.highlight)))
-                .child(label(a.label().clone(), if primary { t.accent_ink } else { t.muted }))
+                .when(!primary, |d| {
+                    d.border_1()
+                        .border_color(t.line)
+                        .hover(|d| d.bg(t.highlight))
+                })
+                .child(label(
+                    a.label().clone(),
+                    if primary { t.accent_ink } else { t.muted },
+                ))
                 .on_click(cx.listener(move |_, _, _, cx| {
                     cx.emit(PromptResponse(ix));
                     cx.stop_propagation();
@@ -87,10 +97,12 @@ impl Render for Dialog {
         let dialog = div()
             .id("prompt")
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(move |_, e: &KeyDownEvent, _, cx| match e.keystroke.key.as_str() {
-                "enter" => cx.emit(PromptResponse(0)),
-                "escape" => cx.emit(PromptResponse(cancel)),
-                _ => {}
+            .on_key_down(cx.listener(move |_, e: &KeyDownEvent, _, cx| {
+                match e.keystroke.key.as_str() {
+                    "enter" => cx.emit(PromptResponse(0)),
+                    "escape" => cx.emit(PromptResponse(cancel)),
+                    _ => {}
+                }
             }))
             .occlude()
             .w(px(380.))
@@ -116,9 +128,16 @@ impl Render for Dialog {
                     .flex_col()
                     .gap(px(6.))
                     .font_family(FONT_SANS)
-                    .child(div().text_size(px(13.)).text_color(t.fg).child(self.message.clone()))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(t.fg)
+                            .child(self.message.clone()),
+                    )
                     .children(
-                        self.detail.clone().map(|d| div().text_size(px(12.)).text_color(t.muted).child(d)),
+                        self.detail
+                            .clone()
+                            .map(|d| div().text_size(px(12.)).text_color(t.muted).child(d)),
                     ),
             )
             .child(

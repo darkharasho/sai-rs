@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 
 use gpui::{
-    Context, EventEmitter, MouseButton, SharedString, UniformListScrollHandle, Window, div, prelude::*, px,
-    uniform_list,
+    Context, EventEmitter, MouseButton, SharedString, UniformListScrollHandle, Window, div,
+    prelude::*, px, uniform_list,
 };
 use sai_git::{DiffLine, Hunk, LineKind};
 use sai_theme::{FONT_MONO, Theme};
@@ -57,7 +57,12 @@ impl DiffView {
     }
 
     pub fn reload(&mut self) {
-        let rel = self.path.strip_prefix(&self.root).unwrap_or(&self.path).to_string_lossy().into_owned();
+        let rel = self
+            .path
+            .strip_prefix(&self.root)
+            .unwrap_or(&self.path)
+            .to_string_lossy()
+            .into_owned();
         match sai_git::diff_text(&self.root, &rel, self.staged, self.untracked) {
             Ok(text) => {
                 self.hunks = sai_git::parse_diff(&text);
@@ -69,20 +74,32 @@ impl DiffView {
     }
 
     pub fn title(&self) -> String {
-        let name = self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = self
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         format!("Δ {name}{}", if self.staged { " (staged)" } else { "" })
     }
 
     /// Stage hunk `i` (or unstage it in a staged diff).
     fn apply_hunk(&mut self, i: usize, cx: &mut Context<Self>) {
-        let Some(hunk) = self.patch.1.get(i) else { return };
+        let Some(hunk) = self.patch.1.get(i) else {
+            return;
+        };
         let patch = format!("{}{}", self.patch.0, hunk);
         let (root, reverse) = (self.root.clone(), self.staged);
         cx.spawn(async move |this, cx| {
-            let r = cx.background_executor().spawn(async move { sai_git::apply_to_index(&root, &patch, reverse) }).await;
+            let r = cx
+                .background_executor()
+                .spawn(async move { sai_git::apply_to_index(&root, &patch, reverse) })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 if let Err(e) = r {
-                    this.error = Some(format!("Couldn't {} the hunk: {e}", if reverse { "unstage" } else { "stage" }));
+                    this.error = Some(format!(
+                        "Couldn't {} the hunk: {e}",
+                        if reverse { "unstage" } else { "stage" }
+                    ));
                 } else {
                     this.reload();
                 }
@@ -140,7 +157,12 @@ fn half(t: &Theme, line: Option<&DiffLine>, old_side: bool) -> impl IntoElement 
         .when_some(bg, |d, bg| d.bg(bg))
         .when(line.is_none(), |d| d.bg(t.surface))
         .child(gutter(t, n))
-        .child(div().whitespace_nowrap().text_color(t.fg).child(line.map(|l| l.text.replace('\t', "    ")).unwrap_or_default()))
+        .child(
+            div().whitespace_nowrap().text_color(t.fg).child(
+                line.map(|l| l.text.replace('\t', "    "))
+                    .unwrap_or_default(),
+            ),
+        )
 }
 
 impl Render for DiffView {
@@ -150,12 +172,31 @@ impl Render for DiffView {
         let (size, row_h) = (ed.font_size, ed.line_height);
         let rows = self.rows();
         let count = rows.len();
-        let added: usize = self.hunks.iter().flat_map(|h| &h.lines).filter(|l| l.kind == LineKind::Added).count();
-        let removed: usize = self.hunks.iter().flat_map(|h| &h.lines).filter(|l| l.kind == LineKind::Removed).count();
-        let rel = self.path.strip_prefix(&self.root).unwrap_or(&self.path).to_string_lossy().into_owned();
+        let added: usize = self
+            .hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .filter(|l| l.kind == LineKind::Added)
+            .count();
+        let removed: usize = self
+            .hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .filter(|l| l.kind == LineKind::Removed)
+            .count();
+        let rel = self
+            .path
+            .strip_prefix(&self.root)
+            .unwrap_or(&self.path)
+            .to_string_lossy()
+            .into_owned();
         let view = cx.entity().downgrade();
         // Untracked files stage whole, from the git panel.
-        let hunk_action = (!self.untracked).then_some(if self.staged { "Unstage hunk" } else { "Stage hunk" });
+        let hunk_action = (!self.untracked).then_some(if self.staged {
+            "Unstage hunk"
+        } else {
+            "Stage hunk"
+        });
         div()
             .size_full()
             .flex()
@@ -193,7 +234,14 @@ impl Render for DiffView {
                                 this.split = !this.split;
                                 cx.notify();
                             }))
-                            .child(label(if self.split { "Unified" } else { "Side by side" }, t.muted)),
+                            .child(label(
+                                if self.split {
+                                    "Unified"
+                                } else {
+                                    "Side by side"
+                                },
+                                t.muted,
+                            )),
                     )
                     .child(
                         div()
@@ -209,70 +257,96 @@ impl Render for DiffView {
                             .child("↻"),
                     ),
             )
-            .children(self.error.clone().map(|e| div().p(px(12.)).text_color(t.red).child(e)))
-            .when(count == 0 && self.error.is_none(), |d| d.child(div().p(px(12.)).text_color(t.faint).child("No changes.")))
+            .children(
+                self.error
+                    .clone()
+                    .map(|e| div().p(px(12.)).text_color(t.red).child(e)),
+            )
+            .when(count == 0 && self.error.is_none(), |d| {
+                d.child(div().p(px(12.)).text_color(t.faint).child("No changes."))
+            })
             .child(
-                uniform_list("diff-rows", count, move |range: std::ops::Range<usize>, _, _| {
-                    range
-                        .map(|ix| match &rows[ix] {
-                            Row::Header(i, h) => {
-                                let i = *i;
-                                let view = view.clone();
-                                div()
+                uniform_list(
+                    "diff-rows",
+                    count,
+                    move |range: std::ops::Range<usize>, _, _| {
+                        range
+                            .map(|ix| match &rows[ix] {
+                                Row::Header(i, h) => {
+                                    let i = *i;
+                                    let view = view.clone();
+                                    div()
+                                        .h(px(row_h))
+                                        .w_full()
+                                        .px(px(12.))
+                                        .flex()
+                                        .items_center()
+                                        .bg(t.surface)
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_color(t.blue)
+                                                .child(h.clone()),
+                                        )
+                                        .children(hunk_action.map(|text| {
+                                            div()
+                                                .id(("hunk", i))
+                                                .px(px(8.))
+                                                .h(px(row_h - 4.))
+                                                .flex()
+                                                .items_center()
+                                                .border_1()
+                                                .border_color(t.line)
+                                                .cursor_pointer()
+                                                .hover(|d| d.bg(t.highlight))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = view
+                                                        .update(cx, |v, cx| v.apply_hunk(i, cx));
+                                                })
+                                                .child(label(text, t.muted))
+                                        }))
+                                        .into_any_element()
+                                }
+                                Row::Unified(l) => {
+                                    let sign = match l.kind {
+                                        LineKind::Added => "+",
+                                        LineKind::Removed => "-",
+                                        LineKind::Context => " ",
+                                    };
+                                    div()
+                                        .h(px(row_h))
+                                        .w_full()
+                                        .flex()
+                                        .when_some(line_bg(&t, l.kind), |d, bg| d.bg(bg))
+                                        .child(gutter(&t, l.old_no))
+                                        .child(gutter(&t, l.new_no))
+                                        .child(div().w(px(14.)).text_color(t.faint).child(sign))
+                                        .child(
+                                            div()
+                                                .whitespace_nowrap()
+                                                .text_color(t.fg)
+                                                .child(l.text.replace('\t', "    ")),
+                                        )
+                                        .into_any_element()
+                                }
+                                Row::Split(l, r) => div()
                                     .h(px(row_h))
                                     .w_full()
-                                    .px(px(12.))
                                     .flex()
-                                    .items_center()
-                                    .bg(t.surface)
-                                    .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_color(t.blue).child(h.clone()))
-                                    .children(hunk_action.map(|text| {
-                                        div()
-                                            .id(("hunk", i))
-                                            .px(px(8.))
-                                            .h(px(row_h - 4.))
-                                            .flex()
-                                            .items_center()
-                                            .border_1()
-                                            .border_color(t.line)
-                                            .cursor_pointer()
-                                            .hover(|d| d.bg(t.highlight))
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                            .on_click(move |_, _, cx| {
-                                                let _ = view.update(cx, |v, cx| v.apply_hunk(i, cx));
-                                            })
-                                            .child(label(text, t.muted))
-                                    }))
-                                    .into_any_element()
-                            }
-                            Row::Unified(l) => {
-                                let sign = match l.kind {
-                                    LineKind::Added => "+",
-                                    LineKind::Removed => "-",
-                                    LineKind::Context => " ",
-                                };
-                                div()
-                                    .h(px(row_h))
-                                    .w_full()
-                                    .flex()
-                                    .when_some(line_bg(&t, l.kind), |d, bg| d.bg(bg))
-                                    .child(gutter(&t, l.old_no))
-                                    .child(gutter(&t, l.new_no))
-                                    .child(div().w(px(14.)).text_color(t.faint).child(sign))
-                                    .child(div().whitespace_nowrap().text_color(t.fg).child(l.text.replace('\t', "    ")))
-                                    .into_any_element()
-                            }
-                            Row::Split(l, r) => div()
-                                .h(px(row_h))
-                                .w_full()
-                                .flex()
-                                .child(half(&t, l.as_ref(), true))
-                                .child(div().w(px(1.)).h_full().bg(t.line))
-                                .child(half(&t, r.as_ref(), false))
-                                .into_any_element(),
-                        })
-                        .collect()
-                })
+                                    .child(half(&t, l.as_ref(), true))
+                                    .child(div().w(px(1.)).h_full().bg(t.line))
+                                    .child(half(&t, r.as_ref(), false))
+                                    .into_any_element(),
+                            })
+                            .collect()
+                    },
+                )
                 .track_scroll(&self.scroll)
                 .flex_1(),
             )

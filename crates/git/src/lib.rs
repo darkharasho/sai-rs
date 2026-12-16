@@ -50,11 +50,11 @@ pub struct Status {
 }
 
 fn git(dir: &Path) -> Command {
-    let mut c = Command::new("git");
-    c.current_dir(dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::null());
+    let mut c = sai_host::command(
+        "git",
+        &[("GIT_TERMINAL_PROMPT", "0"), ("GIT_OPTIONAL_LOCKS", "0")],
+    );
+    c.current_dir(dir).stdin(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -72,14 +72,20 @@ fn checked(out: Output) -> io::Result<String> {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(io::Error::other(if err.is_empty() { format!("git exited with {}", out.status) } else { err }))
+        Err(io::Error::other(if err.is_empty() {
+            format!("git exited with {}", out.status)
+        } else {
+            err
+        }))
     }
 }
 
 /// The repository root containing `dir`, if any.
 pub fn repo_root(dir: &Path) -> Option<PathBuf> {
     let out = run(dir, &["rev-parse", "--show-toplevel"]).ok()?;
-    out.status.success().then(|| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
+    out.status
+        .success()
+        .then(|| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
 }
 
 fn change(c: char) -> Option<Change> {
@@ -115,26 +121,51 @@ pub fn parse_status(text: &str) -> Status {
             let mut f = rest.splitn(8, ' ');
             let xy: Vec<char> = f.next().unwrap_or("..").chars().collect();
             let path = f.nth(6).unwrap_or("").to_string();
-            s.files.push(FileStatus { path, staged: change(xy[0]), unstaged: change(xy[1]) });
+            s.files.push(FileStatus {
+                path,
+                staged: change(xy[0]),
+                unstaged: change(xy[1]),
+            });
         } else if let Some(rest) = e.strip_prefix("2 ") {
             // 2 XY sub mH mI mW hH hI Xscore path \0 origPath
             let mut f = rest.splitn(9, ' ');
             let xy: Vec<char> = f.next().unwrap_or("..").chars().collect();
             let path = f.nth(7).unwrap_or("").to_string();
             entries.next(); // original path
-            s.files.push(FileStatus { path, staged: change(xy[0]), unstaged: change(xy[1]) });
+            s.files.push(FileStatus {
+                path,
+                staged: change(xy[0]),
+                unstaged: change(xy[1]),
+            });
         } else if let Some(rest) = e.strip_prefix("u ") {
             let path = rest.splitn(10, ' ').nth(9).unwrap_or("").to_string();
-            s.files.push(FileStatus { path, staged: None, unstaged: Some(Change::Conflicted) });
+            s.files.push(FileStatus {
+                path,
+                staged: None,
+                unstaged: Some(Change::Conflicted),
+            });
         } else if let Some(path) = e.strip_prefix("? ") {
-            s.files.push(FileStatus { path: path.to_string(), staged: None, unstaged: Some(Change::Untracked) });
+            s.files.push(FileStatus {
+                path: path.to_string(),
+                staged: None,
+                unstaged: Some(Change::Untracked),
+            });
         }
     }
     s
 }
 
 pub fn status(root: &Path) -> io::Result<Status> {
-    let out = checked(run(root, &["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"])?)?;
+    let out = checked(run(
+        root,
+        &[
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "-z",
+            "--untracked-files=all",
+        ],
+    )?)?;
     Ok(parse_status(&out))
 }
 
@@ -209,7 +240,11 @@ pub fn apply_to_index(root: &Path, patch: &str, reverse: bool) -> io::Result<()>
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    child.stdin.take().expect("piped stdin").write_all(patch.as_bytes())?;
+    child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(patch.as_bytes())?;
     checked(child.wait_with_output()?).map(|_| ())
 }
 
@@ -230,7 +265,16 @@ pub fn blame_line(root: &Path, rel: &str, line: usize, contents: &str) -> io::Re
     use std::io::Write;
     let range = format!("{line},{line}");
     let mut child = git(root)
-        .args(["blame", "--porcelain", "--contents", "-", "-L", &range, "--", rel])
+        .args([
+            "blame",
+            "--porcelain",
+            "--contents",
+            "-",
+            "-L",
+            &range,
+            "--",
+            rel,
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -260,13 +304,30 @@ fn parse_blame(porcelain: &str) -> Option<Blame> {
             summary = v.to_string();
         }
     }
-    Some(Blame { author, time, summary, uncommitted })
+    Some(Blame {
+        author,
+        time,
+        summary,
+        uncommitted,
+    })
 }
 
 /// Local branch names, most recently committed first.
 pub fn branches(root: &Path) -> io::Result<Vec<String>> {
-    let out = checked(run(root, &["branch", "--format=%(refname:short)", "--sort=-committerdate"])?)?;
-    Ok(out.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+    let out = checked(run(
+        root,
+        &[
+            "branch",
+            "--format=%(refname:short)",
+            "--sort=-committerdate",
+        ],
+    )?)?;
+    Ok(out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect())
 }
 
 /// Switch to a local branch. Git refuses if local changes would be lost.
@@ -282,7 +343,10 @@ pub fn pull(root: &Path) -> io::Result<String> {
 /// Untracked files diff against /dev/null.
 pub fn diff_text(root: &Path, path: &str, staged: bool, untracked: bool) -> io::Result<String> {
     if untracked {
-        let out = run(root, &["diff", "--no-color", "--no-index", "--", "/dev/null", path])?;
+        let out = run(
+            root,
+            &["diff", "--no-color", "--no-index", "--", "/dev/null", path],
+        )?;
         // --no-index exits 1 when files differ; that's the normal case.
         return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
     }
@@ -296,7 +360,18 @@ pub fn diff_text(root: &Path, path: &str, staged: bool, untracked: bool) -> io::
 
 /// All staged changes, for commit-message generation.
 pub fn staged_diff(root: &Path) -> io::Result<String> {
-    checked(run(root, &["diff", "--cached", "--no-color", "--no-ext-diff", "--stat", "-p", "-U2"])?)
+    checked(run(
+        root,
+        &[
+            "diff",
+            "--cached",
+            "--no-color",
+            "--no-ext-diff",
+            "--stat",
+            "-p",
+            "-U2",
+        ],
+    )?)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -329,9 +404,20 @@ pub fn parse_diff(text: &str) -> Vec<Hunk> {
             let mut parts = rest.split(' ');
             let old = parts.next().unwrap_or("-0").trim_start_matches('-');
             let new = parts.next().unwrap_or("+0").trim_start_matches('+');
-            old_no = old.split(',').next().and_then(|n| n.parse().ok()).unwrap_or(0);
-            new_no = new.split(',').next().and_then(|n| n.parse().ok()).unwrap_or(0);
-            hunks.push(Hunk { header: line.to_string(), lines: Vec::new() });
+            old_no = old
+                .split(',')
+                .next()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+            new_no = new
+                .split(',')
+                .next()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+            hunks.push(Hunk {
+                header: line.to_string(),
+                lines: Vec::new(),
+            });
             continue;
         }
         let Some(h) = hunks.last_mut() else { continue };
@@ -358,7 +444,12 @@ pub fn parse_diff(text: &str) -> Vec<Hunk> {
                 (Some(old_no - 1), None)
             }
         };
-        h.lines.push(DiffLine { kind, old_no: o, new_no: n, text: body.to_string() });
+        h.lines.push(DiffLine {
+            kind,
+            old_no: o,
+            new_no: n,
+            text: body.to_string(),
+        });
     }
     hunks
 }
@@ -404,7 +495,9 @@ pub fn head_text(file: &Path) -> Option<String> {
     let rel = real.strip_prefix(&real_root).ok()?;
     let rel = rel.to_string_lossy().replace('\\', "/");
     let out = run(&root, &["show", &format!("HEAD:{rel}")]).ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// How a line differs from HEAD, for editor gutter marks.
@@ -420,17 +513,21 @@ pub enum LineMark {
 /// Deletions at the very end mark the last line.
 pub fn line_marks(old: &str, new: &str) -> Vec<(std::ops::Range<usize>, LineMark)> {
     use similar::{DiffOp, TextDiff};
-    let diff = TextDiff::configure().algorithm(similar::Algorithm::Patience).diff_lines(old, new);
+    let diff = TextDiff::configure()
+        .algorithm(similar::Algorithm::Patience)
+        .diff_lines(old, new);
     // Editor rows: a trailing newline leaves an empty last row.
     let new_lines = new.split('\n').count().max(1);
     let mut out = Vec::new();
     for op in diff.ops() {
         match *op {
             DiffOp::Equal { .. } => {}
-            DiffOp::Insert { new_index, new_len, .. } => out.push((new_index..new_index + new_len, LineMark::Added)),
-            DiffOp::Replace { new_index, new_len, .. } => {
-                out.push((new_index..new_index + new_len, LineMark::Modified))
-            }
+            DiffOp::Insert {
+                new_index, new_len, ..
+            } => out.push((new_index..new_index + new_len, LineMark::Added)),
+            DiffOp::Replace {
+                new_index, new_len, ..
+            } => out.push((new_index..new_index + new_len, LineMark::Modified)),
             DiffOp::Delete { new_index, .. } => {
                 let at = new_index.min(new_lines - 1);
                 out.push((at..at + 1, LineMark::DeletedAbove))
@@ -455,7 +552,14 @@ mod tests {
         assert_eq!(s.branch.as_deref(), Some("main"));
         assert_eq!((s.ahead, s.behind), (2, 1));
         assert_eq!(s.files.len(), 4);
-        assert_eq!(s.files[0], FileStatus { path: "src/a.rs".into(), staged: None, unstaged: Some(Change::Modified) });
+        assert_eq!(
+            s.files[0],
+            FileStatus {
+                path: "src/a.rs".into(),
+                staged: None,
+                unstaged: Some(Change::Modified)
+            }
+        );
         assert_eq!(s.files[1].staged, Some(Change::Added));
         assert_eq!(s.files[2].path, "b.rs");
         assert_eq!(s.files[3].unstaged, Some(Change::Untracked));
@@ -467,7 +571,15 @@ mod tests {
         let h = parse_diff(d);
         assert_eq!(h.len(), 1);
         assert_eq!(h[0].lines.len(), 4);
-        assert_eq!(h[0].lines[1], DiffLine { kind: LineKind::Removed, old_no: Some(2), new_no: None, text: "b".into() });
+        assert_eq!(
+            h[0].lines[1],
+            DiffLine {
+                kind: LineKind::Removed,
+                old_no: Some(2),
+                new_no: None,
+                text: "b".into()
+            }
+        );
         assert_eq!(h[0].lines[2].new_no, Some(2));
         let rows = side_by_side(&h[0]);
         assert_eq!(rows.len(), 3);
@@ -492,8 +604,17 @@ mod tests {
         std::fs::write(dir.join("f.txt"), "two\n").unwrap();
         let d = diff_text(&dir, "f.txt", false, false).unwrap();
         let h = parse_diff(&d);
-        assert_eq!(h[0].lines.iter().filter(|l| l.kind == LineKind::Added).count(), 1);
-        assert_eq!(repo_root(&dir).unwrap().canonicalize().unwrap(), dir.canonicalize().unwrap());
+        assert_eq!(
+            h[0].lines
+                .iter()
+                .filter(|l| l.kind == LineKind::Added)
+                .count(),
+            1
+        );
+        assert_eq!(
+            repo_root(&dir).unwrap().canonicalize().unwrap(),
+            dir.canonicalize().unwrap()
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -515,14 +636,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let git = |args: &[&str]| {
-            let ok = std::process::Command::new("git").current_dir(&dir).args(args).output().unwrap().status.success();
+            let ok = std::process::Command::new("git")
+                .current_dir(&dir)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success();
             assert!(ok, "git {args:?}");
         };
         git(&["init", "-q"]);
         let lines: Vec<String> = (1..=30).map(|i| format!("line {i}")).collect();
         std::fs::write(dir.join("f.txt"), lines.join("\n") + "\n").unwrap();
         git(&["add", "."]);
-        git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "init",
+        ]);
         let mut edited = lines.clone();
         edited[1] = "line 2 changed".into();
         edited[27] = "line 28 changed".into();

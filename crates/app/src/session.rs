@@ -29,9 +29,23 @@ pub struct Session {
 fn path_for(root: &Path) -> PathBuf {
     let mut h = DefaultHasher::new();
     root.hash(&mut h);
-    let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-    sai_settings::data_dir().join("sessions").join(format!("{safe}-{:016x}.json", h.finish()))
+    let name = root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let safe: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    sai_settings::data_dir()
+        .join("sessions")
+        .join(format!("{safe}-{:016x}.json", h.finish()))
 }
 
 pub fn load(root: &Path) -> Option<Session> {

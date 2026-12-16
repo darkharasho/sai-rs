@@ -72,7 +72,12 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &SignOutAntigravity, cx| sign_out(ProviderKind::Antigravity, cx));
     cx.on_action(|_: &PasteSignInCode, cx| paste_code(cx));
     cx.on_action(|_: &OpenSignInPage, cx| {
-        if let Some(url) = cx.global::<ProviderAuth>().pending.as_ref().and_then(|p| p.url.clone()) {
+        if let Some(url) = cx
+            .global::<ProviderAuth>()
+            .pending
+            .as_ref()
+            .and_then(|p| p.url.clone())
+        {
             cx.open_url(&url);
         }
     });
@@ -106,7 +111,10 @@ pub fn sign_in_action(kind: ProviderKind) -> Box<dyn gpui::Action> {
 /// Re-check one provider in the background.
 pub fn refresh(kind: ProviderKind, cx: &mut App) {
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let status = cx.background_executor().spawn(async move { auth::status(kind) }).await;
+        let status = cx
+            .background_executor()
+            .spawn(async move { auth::status(kind) })
+            .await;
         cx.update(|cx| {
             update(cx, |s| {
                 s.status.insert(kind, status);
@@ -126,14 +134,20 @@ fn sign_in(kind: ProviderKind, cx: &mut App) {
         Ok(l) => l,
         Err(e) => {
             update(cx, |s| {
-                s.message.insert(kind, format!("Can't start sign-in: {e}").into());
+                s.message
+                    .insert(kind, format!("Can't start sign-in: {e}").into());
             });
             return;
         }
     };
     update(cx, |s| {
-        s.message.insert(kind, "Finish signing in in your browser".into());
-        s.pending = Some(PendingLogin { kind, url: None, login });
+        s.message
+            .insert(kind, "Finish signing in in your browser".into());
+        s.pending = Some(PendingLogin {
+            kind,
+            url: None,
+            login,
+        });
     });
     cx.spawn(async move |cx: &mut AsyncApp| {
         while let Ok(ev) = rx.recv().await {
@@ -175,12 +189,16 @@ fn sign_in(kind: ProviderKind, cx: &mut App) {
 }
 
 fn paste_code(cx: &mut App) {
-    let code = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+    let code = cx
+        .read_from_clipboard()
+        .and_then(|c| c.text())
+        .unwrap_or_default();
     let code = code.trim().to_string();
     if code.is_empty() || code.contains(char::is_whitespace) {
         if let Some(kind) = cx.global::<ProviderAuth>().pending.as_ref().map(|p| p.kind) {
             update(cx, |s| {
-                s.message.insert(kind, "Copy the code from the browser first".into());
+                s.message
+                    .insert(kind, "Copy the code from the browser first".into());
             });
         }
         return;
@@ -204,7 +222,10 @@ fn paste_code(cx: &mut App) {
 
 fn sign_out(kind: ProviderKind, cx: &mut App) {
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let r = cx.background_executor().spawn(async move { auth::sign_out(kind) }).await;
+        let r = cx
+            .background_executor()
+            .spawn(async move { auth::sign_out(kind) })
+            .await;
         cx.update(|cx| {
             update(cx, |s| {
                 let msg: SharedString = match r {

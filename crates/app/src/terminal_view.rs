@@ -7,7 +7,9 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, Pixels, Rgba, ScrollEvent, SharedString, StyledText, Task,
     TextRun, UnderlineStyle, Window, actions, canvas, div, font, prelude::*, px, rgb,
 };
-use sai_terminal::{MouseEvent, Palette, Snapshot, TermEvent, TermMode, Terminal, mouse_report, wants_mouse};
+use sai_terminal::{
+    MouseEvent, Palette, Snapshot, TermEvent, TermMode, Terminal, mouse_report, wants_mouse,
+};
 use sai_theme::{FONT_MONO, Theme};
 
 use crate::app_settings::AppSettings;
@@ -70,12 +72,28 @@ pub struct TerminalView {
 
 fn palette(t: &Theme) -> Palette {
     let c = |r: Rgba| {
-        ((r.r * 255.).round() as u32) << 16 | ((r.g * 255.).round() as u32) << 8 | (r.b * 255.).round() as u32
+        ((r.r * 255.).round() as u32) << 16
+            | ((r.g * 255.).round() as u32) << 8
+            | (r.b * 255.).round() as u32
     };
     Palette {
         ansi: [
-            0x1b1e21, c(t.red), c(t.green), c(t.yellow), c(t.blue), c(t.violet), 0x5fb3b3, c(t.muted),
-            0x4a4e52, 0xf07a75, 0x8fd394, 0xf0cd85, 0x93c1f0, 0xc9b6ee, 0x86d0d0, c(t.fg),
+            0x1b1e21,
+            c(t.red),
+            c(t.green),
+            c(t.yellow),
+            c(t.blue),
+            c(t.violet),
+            0x5fb3b3,
+            c(t.muted),
+            0x4a4e52,
+            0xf07a75,
+            0x8fd394,
+            0xf0cd85,
+            0x93c1f0,
+            0xc9b6ee,
+            0x86d0d0,
+            c(t.fg),
         ],
         fg: c(t.fg),
         bg: c(t.bg),
@@ -120,10 +138,13 @@ impl TerminalView {
                             for ev in batch {
                                 match ev {
                                     TermEvent::Title(t) => {
-                                        this.title = if t.is_empty() { "Terminal".into() } else { t }
+                                        this.title =
+                                            if t.is_empty() { "Terminal".into() } else { t }
                                     }
                                     TermEvent::Exit => this.exited = true,
-                                    TermEvent::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+                                    TermEvent::Copy(text) => {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(text))
+                                    }
                                     TermEvent::Wakeup | TermEvent::Bell => {}
                                 }
                             }
@@ -141,11 +162,17 @@ impl TerminalView {
     }
 
     pub fn title(&self) -> String {
-        if self.exited { format!("{} (exited)", self.title) } else { self.title.clone() }
+        if self.exited {
+            format!("{} (exited)", self.title)
+        } else {
+            self.title.clone()
+        }
     }
 
     fn cell_at(&self, pos: gpui::Point<Pixels>) -> (usize, usize) {
-        let Some(b) = self.bounds.get() else { return (0, 0) };
+        let Some(b) = self.bounds.get() else {
+            return (0, 0);
+        };
         let x = f32::from(pos.x - b.left()).max(0.);
         let y = f32::from(pos.y - b.top()).max(0.);
         ((y / self.cell.1) as usize, (x / self.cell.0 + 0.5) as usize)
@@ -156,14 +183,23 @@ impl TerminalView {
         if !self.focus.is_focused(window) {
             return;
         }
-        let Some(term) = self.term.as_ref() else { return };
+        let Some(term) = self.term.as_ref() else {
+            return;
+        };
         let k = &ev.keystroke;
         let m = k.modifiers;
         if m.platform {
             return; // cmd shortcuts belong to the app (macOS).
         }
         let app_cursor = term.mode().contains(TermMode::APP_CURSOR);
-        if let Some(bytes) = sai_terminal::key_bytes(&k.key, m.control, m.alt, m.shift, app_cursor, k.key_char.as_deref()) {
+        if let Some(bytes) = sai_terminal::key_bytes(
+            &k.key,
+            m.control,
+            m.alt,
+            m.shift,
+            app_cursor,
+            k.key_char.as_deref(),
+        ) {
             term.clear_selection();
             term.scroll_to_bottom();
             term.write(bytes);
@@ -179,7 +215,10 @@ impl TerminalView {
     }
 
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
-        if let (Some(term), Some(text)) = (self.term.as_ref(), cx.read_from_clipboard().and_then(|i| i.text())) {
+        if let (Some(term), Some(text)) = (
+            self.term.as_ref(),
+            cx.read_from_clipboard().and_then(|i| i.text()),
+        ) {
             term.paste(&text);
         }
     }
@@ -192,7 +231,9 @@ impl TerminalView {
 
     /// The cell under `pos` (no rounding, unlike selection's `cell_at`).
     fn report_cell_at(&self, pos: gpui::Point<Pixels>) -> (usize, usize) {
-        let Some(b) = self.bounds.get() else { return (0, 0) };
+        let Some(b) = self.bounds.get() else {
+            return (0, 0);
+        };
         let x = f32::from(pos.x - b.left()).max(0.);
         let y = f32::from(pos.y - b.top()).max(0.);
         ((x / self.cell.0) as usize, (y / self.cell.1) as usize)
@@ -201,7 +242,9 @@ impl TerminalView {
     /// Send a mouse report if the app asked for them. Shift bypasses
     /// reporting so text can still be selected. Returns whether it was sent.
     fn report(&mut self, ev: MouseEvent, pos: gpui::Point<Pixels>, m: gpui::Modifiers) -> bool {
-        let Some(term) = self.term.as_ref() else { return false };
+        let Some(term) = self.term.as_ref() else {
+            return false;
+        };
         let mode = term.mode();
         if m.shift || !wants_mouse(mode) {
             return false;
@@ -214,7 +257,13 @@ impl TerminalView {
         true
     }
 
-    fn other_down(&mut self, button: u8, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn other_down(
+        &mut self,
+        button: u8,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         window.focus(&self.focus, cx);
         if self.report(MouseEvent::Press(button), ev.position, ev.modifiers) {
             self.report_held = Some(button);
@@ -256,7 +305,11 @@ impl TerminalView {
         let query = input.read(cx).text().to_string();
         let found = self.term.as_ref().is_some_and(|t| t.search(&query, older));
         self.find_status = (!found && !query.is_empty()).then(|| {
-            if older { "No older matches".into() } else { "No newer matches".into() }
+            if older {
+                "No older matches".into()
+            } else {
+                "No newer matches".into()
+            }
         });
         cx.notify();
     }
@@ -313,14 +366,28 @@ impl TerminalView {
                         .flex()
                         .items_center()
                         .border_1()
-                        .border_color(if self.find_status.is_some() { t.red } else { t.line_strong })
+                        .border_color(if self.find_status.is_some() {
+                            t.red
+                        } else {
+                            t.line_strong
+                        })
                         .bg(t.bg)
                         .text_color(t.fg)
                         .child(input.clone()),
                 )
-                .child(button("term-find-older", "↑").on_click(cx.listener(|this, _, _, cx| this.find_step(true, cx))))
-                .child(button("term-find-newer", "↓").on_click(cx.listener(|this, _, _, cx| this.find_step(false, cx))))
-                .children(self.find_status.clone().map(|s| div().text_color(t.red).child(s)))
+                .child(
+                    button("term-find-older", "↑")
+                        .on_click(cx.listener(|this, _, _, cx| this.find_step(true, cx))),
+                )
+                .child(
+                    button("term-find-newer", "↓")
+                        .on_click(cx.listener(|this, _, _, cx| this.find_step(false, cx))),
+                )
+                .children(
+                    self.find_status
+                        .clone()
+                        .map(|s| div().text_color(t.red).child(s)),
+                )
                 .child(div().flex_1())
                 .child(sai_ui::keycap(t, "esc"))
                 .into_any_element(),
@@ -357,7 +424,11 @@ impl TerminalView {
         if wants && !ev.modifiers.shift {
             // Only report when the pointer reaches a new cell.
             if Some(self.report_cell_at(ev.position)) != self.report_cell {
-                self.report(MouseEvent::Move(self.report_held), ev.position, ev.modifiers);
+                self.report(
+                    MouseEvent::Move(self.report_held),
+                    ev.position,
+                    ev.modifiers,
+                );
             }
             return;
         }
@@ -373,7 +444,9 @@ impl TerminalView {
     }
 
     fn scroll(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(term) = self.term.as_ref() else { return };
+        let Some(term) = self.term.as_ref() else {
+            return;
+        };
         let dy = f32::from(ev.delta.pixel_delta(window.line_height()).y);
         self.scroll_accum += dy / self.cell.1;
         let lines = self.scroll_accum.trunc() as i32;
@@ -383,7 +456,11 @@ impl TerminalView {
         self.scroll_accum -= lines as f32;
         let mode = term.mode();
         if wants_mouse(mode) && !ev.modifiers.shift {
-            let wheel = if lines > 0 { MouseEvent::WheelUp } else { MouseEvent::WheelDown };
+            let wheel = if lines > 0 {
+                MouseEvent::WheelUp
+            } else {
+                MouseEvent::WheelDown
+            };
             for _ in 0..lines.unsigned_abs() {
                 self.report(wheel, ev.position, ev.modifiers);
             }
@@ -448,14 +525,25 @@ impl TerminalView {
                 trimmed_runs.push(tr);
             }
             text.truncate(trimmed);
-            let sel: Vec<_> = snap.selection.iter().filter(|(row, _)| *row == r).map(|(_, c)| c.clone()).collect();
+            let sel: Vec<_> = snap
+                .selection
+                .iter()
+                .filter(|(row, _)| *row == r)
+                .map(|(_, c)| c.clone())
+                .collect();
             let cursor = snap.cursor.filter(|(row, _)| *row == r).map(|(_, c)| c);
             rows.push(
                 div()
                     .relative()
                     .h(px(ch))
                     .children(bgs.into_iter().map(|(c0, n, bg)| {
-                        div().absolute().top_0().h_full().left(px(c0 as f32 * cw)).w(px(n as f32 * cw)).bg(hsla(bg))
+                        div()
+                            .absolute()
+                            .top_0()
+                            .h_full()
+                            .left(px(c0 as f32 * cw))
+                            .w(px(n as f32 * cw))
+                            .bg(hsla(bg))
                     }))
                     .children(sel.into_iter().map(|c| {
                         div()
@@ -468,7 +556,14 @@ impl TerminalView {
                     }))
                     .children(cursor.map(|c| {
                         let d = div().absolute().top_0().h_full().left(px(c as f32 * cw));
-                        if snap.cursor_block { d.w(px(cw)).bg(Rgba { a: 0.75, ..t.accent }) } else { d.w(px(2.)).bg(t.accent) }
+                        if snap.cursor_block {
+                            d.w(px(cw)).bg(Rgba {
+                                a: 0.75,
+                                ..t.accent
+                            })
+                        } else {
+                            d.w(px(2.)).bg(t.accent)
+                        }
                     }))
                     .child(
                         div()
@@ -478,7 +573,9 @@ impl TerminalView {
                             .whitespace_nowrap()
                             .text_size(px(font_size))
                             .line_height(px(ch))
-                            .child(StyledText::new(SharedString::from(text)).with_runs(trimmed_runs)),
+                            .child(
+                                StyledText::new(SharedString::from(text)).with_runs(trimmed_runs),
+                            ),
                     ),
             );
         }
@@ -520,8 +617,14 @@ impl Render for TerminalView {
                 .into_any_element()
         });
         let body = match (&self.term, &self.error) {
-            (Some(term), _) => self.render_grid(&term.snapshot(&palette(&t)), &t, font_size).into_any_element(),
-            (None, Some(e)) => div().p(px(12.)).text_color(t.red).child(e.clone()).into_any_element(),
+            (Some(term), _) => self
+                .render_grid(&term.snapshot(&palette(&t)), &t, font_size)
+                .into_any_element(),
+            (None, Some(e)) => div()
+                .p(px(12.))
+                .text_color(t.red)
+                .child(e.clone())
+                .into_any_element(),
             _ => div().into_any_element(),
         };
         div()
@@ -534,8 +637,14 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::open_find))
             .on_action(cx.listener(Self::close_find))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
-            .on_mouse_down(MouseButton::Middle, cx.listener(|this, ev, w, cx| this.other_down(1, ev, w, cx)))
-            .on_mouse_down(MouseButton::Right, cx.listener(|this, ev, w, cx| this.other_down(2, ev, w, cx)))
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, ev, w, cx| this.other_down(1, ev, w, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, ev, w, cx| this.other_down(2, ev, w, cx)),
+            )
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::mouse_up))

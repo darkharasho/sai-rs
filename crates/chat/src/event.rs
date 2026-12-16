@@ -25,25 +25,46 @@ pub struct Usage {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ChatEvent {
     /// The provider's own session/thread id, used to resume later.
-    Session { id: String, #[serde(default)] model: Option<String> },
+    Session {
+        id: String,
+        #[serde(default)]
+        model: Option<String>,
+    },
     /// What the user sent (logged so a transcript can be rebuilt from the log).
-    User { text: String },
+    User {
+        text: String,
+    },
     /// Streamed assistant text. Appends to the current assistant block.
-    TextDelta { text: String },
+    TextDelta {
+        text: String,
+    },
     /// A complete assistant message. Replaces the streamed text of the
     /// current block if the provider sends both.
-    Text { text: String },
-    ThinkingDelta { text: String },
+    Text {
+        text: String,
+    },
+    ThinkingDelta {
+        text: String,
+    },
     /// Complete thinking text (the log stores this instead of deltas).
-    Thinking { text: String },
+    Thinking {
+        text: String,
+    },
     ToolStart {
         id: String,
         name: String,
         /// Raw tool input as JSON.
         input: serde_json::Value,
     },
-    ToolOutputDelta { id: String, text: String },
-    ToolEnd { id: String, output: String, is_error: bool },
+    ToolOutputDelta {
+        id: String,
+        text: String,
+    },
+    ToolEnd {
+        id: String,
+        output: String,
+        is_error: bool,
+    },
     /// The provider asks to run something. Answer with `Session::respond`.
     Approval {
         id: String,
@@ -54,7 +75,10 @@ pub enum ChatEvent {
         tool: String,
     },
     /// How the user answered an approval (logged; providers don't send this).
-    ApprovalAnswered { id: String, allow: bool },
+    ApprovalAnswered {
+        id: String,
+        allow: bool,
+    },
     TurnDone {
         #[serde(default)]
         usage: Option<Usage>,
@@ -62,10 +86,17 @@ pub enum ChatEvent {
         stop_reason: Option<String>,
     },
     /// Non-fatal notice from the provider (rate limits, retries…).
-    Notice { text: String },
-    Error { message: String },
+    Notice {
+        text: String,
+    },
+    Error {
+        message: String,
+    },
     /// The provider process ended.
-    Exited { code: Option<i32>, stderr_tail: String },
+    Exited {
+        code: Option<i32>,
+        stderr_tail: String,
+    },
 }
 
 impl ChatEvent {

@@ -38,8 +38,11 @@ impl EventEmitter<PaletteEvent> for CommandPalette {}
 
 /// Actions that only make sense inside a specific widget.
 fn hidden(name: &str) -> bool {
-    name.starts_with("input::") || name.starts_with("palette::") || name == "zed::NoAction"
-        || name.ends_with("::NoAction") || name.ends_with("::Unbind")
+    name.starts_with("input::")
+        || name.starts_with("palette::")
+        || name == "zed::NoAction"
+        || name.ends_with("::NoAction")
+        || name.ends_with("::Unbind")
         || name == "workspace::CommandPalette"
 }
 
@@ -57,14 +60,16 @@ impl CommandPalette {
             .into_iter()
             .filter(|a| !hidden(a.name()))
             .map(|action| {
-                let keys = window.highest_precedence_binding_for_action(action.as_ref()).map(|b| {
-                    b.keystrokes()
-                        .iter()
-                        .map(|k| k.display(os).to_string())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                        .into()
-                });
+                let keys = window
+                    .highest_precedence_binding_for_action(action.as_ref())
+                    .map(|b| {
+                        b.keystrokes()
+                            .iter()
+                            .map(|k| k.display(os).to_string())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .into()
+                    });
                 Command {
                     title: humanize(action.name()).into(),
                     id: action.name().into(),
@@ -130,7 +135,8 @@ impl CommandPalette {
     fn select_prev(&mut self, _: &SelectPrev, _: &mut Window, cx: &mut Context<Self>) {
         if !self.matches.is_empty() {
             self.selected = (self.selected + self.matches.len() - 1) % self.matches.len();
-            self.scroll.scroll_to_item(self.selected, ScrollStrategy::Nearest);
+            self.scroll
+                .scroll_to_item(self.selected, ScrollStrategy::Nearest);
             cx.notify();
         }
     }
@@ -138,7 +144,8 @@ impl CommandPalette {
     fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
         if !self.matches.is_empty() {
             self.selected = (self.selected + 1) % self.matches.len();
-            self.scroll.scroll_to_item(self.selected, ScrollStrategy::Nearest);
+            self.scroll
+                .scroll_to_item(self.selected, ScrollStrategy::Nearest);
             cx.notify();
         }
     }
@@ -172,7 +179,11 @@ fn highlighted(title: &str, positions: &[usize], t: &Theme, selected: bool) -> i
             return row;
         }
         let text = std::mem::take(run);
-        row.child(div().text_color(if hit { t.accent } else { base }).child(text))
+        row.child(
+            div()
+                .text_color(if hit { t.accent } else { base })
+                .child(text),
+        )
     };
     for (i, c) in title.chars().enumerate() {
         let hit = positions.contains(&i);
@@ -215,7 +226,13 @@ impl Render for CommandPalette {
                     .border_b_1()
                     .border_color(t.line)
                     .child(label(">", t.accent))
-                    .child(div().flex_1().line_height(px(20.)).text_color(t.fg).child(self.input.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .line_height(px(20.))
+                            .text_color(t.fg)
+                            .child(self.input.clone()),
+                    )
                     .child(label(format!("{count}"), t.faint)),
             )
             .child(

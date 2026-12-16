@@ -72,9 +72,16 @@ pub fn args(opts: &StartOptions) -> Vec<OsString> {
 }
 
 impl ClaudeSession {
-    pub fn start(program: &Path, opts: StartOptions, events: Sender<ChatEvent>) -> io::Result<Self> {
+    pub fn start(
+        program: &Path,
+        opts: StartOptions,
+        events: Sender<ChatEvent>,
+    ) -> io::Result<Self> {
         let pending = PendingInputs::default();
-        let parser = ClaudeParser { pending: pending.clone(), ..Default::default() };
+        let parser = ClaudeParser {
+            pending: pending.clone(),
+            ..Default::default()
+        };
         // Lets the TodoWrite-style task tools appear on newer CLIs (as sai does).
         let env = [("CLAUDE_CODE_ENABLE_TODO_TOOLS", "1")];
         let process = Process::spawn(program, &args(&opts), &opts.cwd, &env, parser, events)?;
@@ -105,7 +112,12 @@ impl Session for ClaudeSession {
     }
 
     fn respond(&mut self, approval_id: &str, allow: bool) -> io::Result<()> {
-        let input = self.pending.lock().unwrap().remove(approval_id).unwrap_or(Value::Null);
+        let input = self
+            .pending
+            .lock()
+            .unwrap()
+            .remove(approval_id)
+            .unwrap_or(Value::Null);
         let response = if allow {
             json!({ "behavior": "allow", "updatedInput": input })
         } else {
@@ -157,7 +169,10 @@ impl ClaudeParser {
         let context_window = d
             .get("modelUsage")
             .and_then(Value::as_object)
-            .and_then(|m| m.values().find_map(|v| v.get("contextWindow").and_then(Value::as_u64)));
+            .and_then(|m| {
+                m.values()
+                    .find_map(|v| v.get("contextWindow").and_then(Value::as_u64))
+            });
         let input = n("input_tokens");
         let cache_read = n("cache_read_input_tokens");
         let cache_write = n("cache_creation_input_tokens");
@@ -189,7 +204,10 @@ impl LineParser for ClaudeParser {
             && d.get("subtype").and_then(Value::as_str) == Some("init")
         {
             self.session_sent = true;
-            out.push(ChatEvent::Session { id: id.to_string(), model: self.model.clone() });
+            out.push(ChatEvent::Session {
+                id: id.to_string(),
+                model: self.model.clone(),
+            });
         }
         // Subagent traffic carries a parent tool id; the parent's tool card
         // stands for it.
@@ -202,12 +220,16 @@ impl LineParser for ClaudeParser {
                     match delta.get("type").and_then(Value::as_str) {
                         Some("text_delta") => {
                             if let Some(t) = delta.get("text").and_then(Value::as_str) {
-                                out.push(ChatEvent::TextDelta { text: t.to_string() });
+                                out.push(ChatEvent::TextDelta {
+                                    text: t.to_string(),
+                                });
                             }
                         }
                         Some("thinking_delta") => {
                             if let Some(t) = delta.get("thinking").and_then(Value::as_str) {
-                                out.push(ChatEvent::ThinkingDelta { text: t.to_string() });
+                                out.push(ChatEvent::ThinkingDelta {
+                                    text: t.to_string(),
+                                });
                             }
                         }
                         _ => {}
@@ -215,19 +237,25 @@ impl LineParser for ClaudeParser {
                 }
             }
             "assistant" if top_level => {
-                let Some(blocks) = d["message"]["content"].as_array() else { return };
+                let Some(blocks) = d["message"]["content"].as_array() else {
+                    return;
+                };
                 for b in blocks {
                     match b.get("type").and_then(Value::as_str) {
                         Some("text") => {
                             if let Some(t) = b.get("text").and_then(Value::as_str) {
-                                out.push(ChatEvent::Text { text: t.to_string() });
+                                out.push(ChatEvent::Text {
+                                    text: t.to_string(),
+                                });
                             }
                         }
                         Some("thinking") => {
                             if let Some(t) = b.get("thinking").and_then(Value::as_str)
                                 && !t.is_empty()
                             {
-                                out.push(ChatEvent::Thinking { text: t.to_string() });
+                                out.push(ChatEvent::Thinking {
+                                    text: t.to_string(),
+                                });
                             }
                         }
                         Some("tool_use") => out.push(ChatEvent::ToolStart {
@@ -240,7 +268,9 @@ impl LineParser for ClaudeParser {
                 }
             }
             "user" if top_level => {
-                let Some(blocks) = d["message"]["content"].as_array() else { return };
+                let Some(blocks) = d["message"]["content"].as_array() else {
+                    return;
+                };
                 for b in blocks {
                     if b.get("type").and_then(Value::as_str) == Some("tool_result") {
                         out.push(ChatEvent::ToolEnd {
@@ -259,13 +289,20 @@ impl LineParser for ClaudeParser {
                 let id = d["request_id"].as_str().unwrap_or_default().to_string();
                 let name = req["tool_name"].as_str().unwrap_or("tool");
                 let input = req.get("input").cloned().unwrap_or(Value::Null);
-                let display = req.get("display_name").and_then(Value::as_str).unwrap_or(name);
+                let display = req
+                    .get("display_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(name);
                 let mut detail = summarize_input(name, &input);
                 if let Some(desc) = req.get("description").and_then(Value::as_str)
                     && !desc.is_empty()
                     && desc != detail
                 {
-                    detail = if detail.is_empty() { desc.to_string() } else { format!("{detail}\n{desc}") };
+                    detail = if detail.is_empty() {
+                        desc.to_string()
+                    } else {
+                        format!("{detail}\n{desc}")
+                    };
                 }
                 self.pending.lock().unwrap().insert(id.clone(), input);
                 out.push(ChatEvent::Approval {
@@ -278,7 +315,9 @@ impl LineParser for ClaudeParser {
             "result" => {
                 let usage = self.usage(&d);
                 let is_error = d.get("is_error").and_then(Value::as_bool).unwrap_or(false)
-                    || d.get("subtype").and_then(Value::as_str).is_some_and(|s| s.starts_with("error"));
+                    || d.get("subtype")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.starts_with("error"));
                 if is_error {
                     let msg = d
                         .get("result")
@@ -291,11 +330,16 @@ impl LineParser for ClaudeParser {
                 }
                 out.push(ChatEvent::TurnDone {
                     usage: Some(usage),
-                    stop_reason: d.get("stop_reason").and_then(Value::as_str).map(str::to_string),
+                    stop_reason: d
+                        .get("stop_reason")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                 });
             }
             "system" if d.get("subtype").and_then(Value::as_str) == Some("compact_boundary") => {
-                out.push(ChatEvent::Notice { text: "Context compacted".into() });
+                out.push(ChatEvent::Notice {
+                    text: "Context compacted".into(),
+                });
             }
             _ => {}
         }
@@ -327,12 +371,28 @@ mod tests {
             r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"t1","type":"tool_result","content":"(Bash completed with no output)","is_error":false}]},"parent_tool_use_id":null}"#,
             r#"{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","session_id":"s1","total_cost_usd":0.0044,"usage":{"input_tokens":2,"cache_creation_input_tokens":20940,"cache_read_input_tokens":12920,"output_tokens":4},"modelUsage":{"claude-haiku-5-5":{"contextWindow":200000}}}"#,
         ]);
-        assert_eq!(ev[0], ChatEvent::Session { id: "s1".into(), model: Some("claude-haiku-5-5".into()) });
+        assert_eq!(
+            ev[0],
+            ChatEvent::Session {
+                id: "s1".into(),
+                model: Some("claude-haiku-5-5".into())
+            }
+        );
         assert_eq!(ev[1], ChatEvent::TextDelta { text: "hi".into() });
         assert!(matches!(&ev[2], ChatEvent::ToolStart { name, .. } if name == "Bash"));
-        assert!(matches!(&ev[3], ChatEvent::Approval { id, detail, .. } if id == "r1" && detail.starts_with("touch x")));
-        assert!(matches!(&ev[4], ChatEvent::ToolEnd { is_error: false, .. }));
-        let ChatEvent::TurnDone { usage: Some(u), .. } = &ev[5] else { panic!("{:?}", ev[5]) };
+        assert!(
+            matches!(&ev[3], ChatEvent::Approval { id, detail, .. } if id == "r1" && detail.starts_with("touch x"))
+        );
+        assert!(matches!(
+            &ev[4],
+            ChatEvent::ToolEnd {
+                is_error: false,
+                ..
+            }
+        ));
+        let ChatEvent::TurnDone { usage: Some(u), .. } = &ev[5] else {
+            panic!("{:?}", ev[5])
+        };
         assert_eq!(u.context_window, Some(200000));
         assert_eq!(u.cost_usd, Some(0.0044));
     }
@@ -355,8 +415,14 @@ mod tests {
             extra_args: vec![],
             extra_dirs: vec!["/other".into()],
         };
-        let a: Vec<String> = args(&opts).into_iter().map(|s| s.into_string().unwrap()).collect();
-        assert!(a.windows(2).any(|w| w == ["--permission-mode", "bypassPermissions"]));
+        let a: Vec<String> = args(&opts)
+            .into_iter()
+            .map(|s| s.into_string().unwrap())
+            .collect();
+        assert!(
+            a.windows(2)
+                .any(|w| w == ["--permission-mode", "bypassPermissions"])
+        );
         assert!(a.windows(2).any(|w| w == ["--resume", "abc"]));
         assert!(a.windows(2).any(|w| w == ["--add-dir", "/other"]));
     }

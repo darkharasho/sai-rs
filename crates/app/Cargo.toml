@@ -13,6 +13,7 @@ path = "src/main.rs"
 gpui.workspace = true
 gpui_platform.workspace = true
 sai-theme.workspace = true
+sai-host.workspace = true
 sai-webview.workspace = true
 sai-buffer.workspace = true
 sai-settings.workspace = true

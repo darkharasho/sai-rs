@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.darkharasho.SaiRs</id>
+  <name>sai-rs</name>
+  <summary>Chat-first code editor</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="io.github.darkharasho">
+    <name>darkharasho</name>
+  </developer>
+  <description>
+    <p>A native, GPU-drawn code editor built around an AI chat (Claude Code, Codex or Antigravity), with a file tree, project search, git panel and terminal.</p>
+    <p>The Flatpak runs your own tools from the host: the provider CLIs, git and your login shell.</p>
+  </description>
+  <url type="homepage">https://github.com/darkharasho/sai-rs</url>
+  <launchable type="desktop-id">io.github.darkharasho.SaiRs.desktop</launchable>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="@VERSION@" date="@DATE@"/>
+  </releases>
+</component>

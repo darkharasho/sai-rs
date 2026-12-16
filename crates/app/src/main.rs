@@ -12,8 +12,8 @@ mod palette;
 mod plugins_panel;
 mod prompt;
 mod provider_auth;
-mod session;
 mod search_panel;
+mod session;
 mod shell;
 mod terminal_view;
 mod titlebar;
@@ -49,7 +49,9 @@ fn rss_mib() -> f64 {
 
 /// No project was named and the working directory isn't one either.
 fn launched_from_desktop(cwd: &std::path::Path) -> bool {
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
     let canon = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     cwd.parent().is_none() || home.is_some_and(|h| canon(&h) == canon(cwd))
 }
@@ -80,17 +82,36 @@ fn main() {
         Some("web") => (Mode::Web, cwd.clone()),
         Some("open") if args.len() > 1 => {
             let path = args[1].clone();
-            (Mode::Open { path, bench: args.iter().any(|a| a == "--bench") }, cwd.clone())
+            (
+                Mode::Open {
+                    path,
+                    bench: args.iter().any(|a| a == "--bench"),
+                },
+                cwd.clone(),
+            )
         }
         Some(arg) if PathBuf::from(arg).is_dir() => (Mode::Project, PathBuf::from(arg)),
         Some(arg) if PathBuf::from(arg).is_file() => {
             let p = PathBuf::from(arg);
-            let root = p.parent().map(PathBuf::from).filter(|d| !d.as_os_str().is_empty()).unwrap_or(cwd.clone());
-            (Mode::Open { path: arg.to_string(), bench: false }, root)
+            let root = p
+                .parent()
+                .map(PathBuf::from)
+                .filter(|d| !d.as_os_str().is_empty())
+                .unwrap_or(cwd.clone());
+            (
+                Mode::Open {
+                    path: arg.to_string(),
+                    bench: false,
+                },
+                root,
+            )
         }
         // Launched from a desktop entry (cwd is home or /): reopen the last project.
         None if launched_from_desktop(&cwd) => {
-            let last = workspace::recent().into_iter().next().unwrap_or(cwd.clone());
+            let last = workspace::recent()
+                .into_iter()
+                .next()
+                .unwrap_or(cwd.clone());
             (Mode::Project, last)
         }
         _ => (Mode::Project, cwd.clone()),

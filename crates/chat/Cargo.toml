@@ -12,3 +12,4 @@ async-channel = "2"
 which = "8"
 uuid = { version = "1", features = ["v4"] }
 sai-settings.workspace = true
+sai-host.workspace = true

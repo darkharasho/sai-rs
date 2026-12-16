@@ -117,25 +117,40 @@ pub struct KeymapEntry {
 
 impl Default for Ui {
     fn default() -> Self {
-        Self { font_size: 13.5, mono_size: 12., custom_titlebar: true }
+        Self {
+            font_size: 13.5,
+            mono_size: 12.,
+            custom_titlebar: true,
+        }
     }
 }
 
 impl Default for Editor {
     fn default() -> Self {
-        Self { font_size: 12.5, line_height: 20., tab_size: 4 }
+        Self {
+            font_size: 12.5,
+            line_height: 20.,
+            tab_size: 4,
+        }
     }
 }
 
 impl Default for Layout {
     fn default() -> Self {
-        Self { sidebar_visible: true, sidebar_width: 220., chat_share: 0.5, right_visible: true }
+        Self {
+            sidebar_visible: true,
+            sidebar_width: 220.,
+            chat_share: 0.5,
+            right_visible: true,
+        }
     }
 }
 
 impl Default for Webview {
     fn default() -> Self {
-        Self { backend: WebviewBackend::Auto }
+        Self {
+            backend: WebviewBackend::Auto,
+        }
     }
 }
 
@@ -175,12 +190,16 @@ impl Settings {
 
 /// `<config dir>/sai-rs`, e.g. `~/.config/sai-rs` on Linux.
 pub fn config_dir() -> PathBuf {
-    dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join(APP_DIR)
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(APP_DIR)
 }
 
 /// `<data dir>/sai-rs`, for chat logs and other state that isn't settings.
 pub fn data_dir() -> PathBuf {
-    dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join(APP_DIR)
+    dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(APP_DIR)
 }
 
 pub fn settings_path() -> PathBuf {
@@ -243,7 +262,12 @@ impl SettingsFile {
     }
 
     pub fn load(path: PathBuf) -> Self {
-        let mut this = Self { path, settings: Settings::default(), error: None, modified: None };
+        let mut this = Self {
+            path,
+            settings: Settings::default(),
+            error: None,
+            modified: None,
+        };
         this.reload();
         this
     }
