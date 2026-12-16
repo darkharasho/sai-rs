@@ -33,7 +33,7 @@ pub struct GitPanel {
     root: Option<PathBuf>,
     /// Repos of the workspace's folders, when there are several.
     repos: Vec<PathBuf>,
-    /// Repos of the workspace folders alone (`repos` also holds the chat's).
+    /// Repos of the workspace's extra folders (the root slot follows the chat).
     folder_repos: Vec<PathBuf>,
     status: Status,
     message: Entity<TextInput>,
@@ -53,13 +53,14 @@ fn change_color(t: &Theme, c: &Change) -> gpui::Rgba {
     }
 }
 
-/// The workspace folders' repos plus the chat's repo, if it isn't one already.
-fn with_repo(folder_repos: &[PathBuf], chat: Option<&PathBuf>) -> Vec<PathBuf> {
-    let mut v = folder_repos.to_vec();
-    if let Some(r) = chat
-        && !v.contains(r)
-    {
-        v.push(r.clone());
+/// The repos to offer: the active root's first, then the extra workspace
+/// folders' (deduped).
+fn with_repo(extras: &[PathBuf], active: Option<&PathBuf>) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = active.cloned().into_iter().collect();
+    for r in extras {
+        if !v.contains(r) {
+            v.push(r.clone());
+        }
     }
     v
 }
@@ -126,22 +127,26 @@ impl GitPanel {
 
     /// The workspace's folders changed: offer each one's repo.
     pub fn set_folders(&mut self, folders: &[PathBuf], cx: &mut Context<Self>) {
-        let mut repos: Vec<PathBuf> = Vec::new();
-        for f in folders {
+        // `folders[0]` is the workspace root slot: the active root, which
+        // `set_cwd` tracks. Only the extra folders are fixed.
+        let mut extras: Vec<PathBuf> = Vec::new();
+        for f in folders.iter().skip(1) {
             if let Some(r) = sai_git::repo_root(f)
-                && !repos.contains(&r)
+                && !extras.contains(&r)
             {
-                repos.push(r);
+                extras.push(r);
             }
         }
+        let active = sai_git::repo_root(&self.cwd);
+        let repos = with_repo(&extras, active.as_ref());
         if self.root.as_ref().is_none_or(|r| !repos.contains(r)) {
             let first = repos.first().cloned();
             if first != self.root {
                 self.select_repo(first, cx);
             }
         }
-        self.folder_repos = repos.clone();
-        self.repos = with_repo(&repos, sai_git::repo_root(&self.cwd).as_ref());
+        self.folder_repos = extras;
+        self.repos = repos;
         cx.notify();
     }
 
@@ -671,11 +676,19 @@ mod repo_tests {
     use super::*;
 
     #[test]
-    fn chat_repo_is_added_once_and_not_kept() {
-        let a = PathBuf::from("/a");
-        let wt = PathBuf::from("/wt");
-        assert_eq!(with_repo(&[a.clone()], Some(&wt)), vec![a.clone(), wt]);
-        assert_eq!(with_repo(&[a.clone()], Some(&a)), vec![a.clone()]);
-        assert_eq!(with_repo(&[a.clone()], None), vec![a]);
+    fn active_repo_replaces_the_root_slot() {
+        let (main, wt, extra) = (
+            PathBuf::from("/main"),
+            PathBuf::from("/wt"),
+            PathBuf::from("/extra"),
+        );
+        // Single folder: one repo, worktree or main.
+        assert_eq!(with_repo(&[], Some(&wt)), vec![wt.clone()]);
+        assert_eq!(with_repo(&[], Some(&main)), vec![main.clone()]);
+        // Extra folder kept throughout, deduped.
+        let ex = [extra.clone()];
+        assert_eq!(with_repo(&ex, Some(&wt)), vec![wt, extra.clone()]);
+        assert_eq!(with_repo(&ex, Some(&main)), vec![main, extra.clone()]);
+        assert_eq!(with_repo(&ex, Some(&extra)), vec![extra]);
     }
 }
