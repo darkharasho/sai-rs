@@ -244,7 +244,7 @@ fn github_step(t: &Theme, cx: &App) -> Div {
             )
             .child(
                 button(t, "gh-open".into(), "Open page", false)
-                    .on_click(move |_, _, cx| cx.open_url(&uri)),
+                    .on_click(move |_, _, cx| sai_webview::open_url(&uri, cx)),
             );
     } else if login.is_none() {
         r = r.child(action_button(

@@ -4,7 +4,7 @@
 
 use std::{
     collections::HashMap,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{LazyLock, Mutex},
@@ -22,30 +22,90 @@ pub fn flatpak() -> bool {
 /// A command for a host program. Give `env` here rather than with
 /// `Command::env`: a sandboxed command has to forward it explicitly.
 /// `current_dir` works as usual (flatpak-spawn passes its own cwd on).
+///
+/// The program doesn't inherit what this process changed in its own
+/// environment (see [`set_child_env`]).
 pub fn command(program: impl AsRef<OsStr>, env: &[(&str, &str)]) -> Command {
-    let (program, args) = wrap(program.as_ref(), env);
-    let mut cmd = Command::new(program);
-    cmd.args(args);
-    if !flatpak() {
-        cmd.envs(env.iter().copied());
+    if flatpak() {
+        let (program, args) = wrap(program.as_ref(), env);
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        return cmd;
     }
+    let mut cmd = Command::new(program);
+    restore_env(&mut cmd, child_env());
+    cmd.envs(env.iter().copied());
     cmd
 }
 
 /// The program and leading args that run `program` on the host, for APIs
 /// that take those separately (the terminal's pty). Outside a sandbox this
-/// is `program` itself with no args; `env` is then the caller's to set.
+/// is `program` itself with no args, or `env` restoring what this process
+/// changed in its own environment (see [`set_child_env`]); `env` is then
+/// the caller's to set.
 pub fn wrap(
     program: &OsStr,
     env: &[(&str, &str)],
 ) -> (std::ffi::OsString, Vec<std::ffi::OsString>) {
     if !flatpak() {
-        return (program.to_owned(), Vec::new());
+        let mut args = env_prefix(child_env());
+        if args.is_empty() {
+            return (program.to_owned(), Vec::new());
+        }
+        args.push(program.to_owned());
+        return ("env".into(), args);
     }
     let mut args: Vec<std::ffi::OsString> = vec!["--host".into(), "--watch-bus".into()];
     args.extend(env.iter().map(|(k, v)| format!("--env={k}={v}").into()));
     args.push(program.to_owned());
     ("flatpak-spawn".into(), args)
+}
+
+/// A variable this process changed for itself, with its value before
+/// (None: it was unset).
+pub type EnvChange = (String, Option<OsString>);
+
+/// The [`EnvChange`]s made at startup (set once by [`set_child_env`]).
+static CHILD_ENV: std::sync::OnceLock<Vec<EnvChange>> = std::sync::OnceLock::new();
+
+/// Record the variables this process changed for itself at startup (e.g.
+/// `GDK_SCALE` for its own GTK) with their original values, so programs it
+/// starts get the originals back instead of inheriting the changes. Call
+/// once, early in `main`.
+pub fn set_child_env(changes: Vec<EnvChange>) {
+    let _ = CHILD_ENV.set(changes);
+}
+
+/// The changes recorded by [`set_child_env`].
+pub fn child_env() -> &'static [EnvChange] {
+    CHILD_ENV.get().map_or(&[], Vec::as_slice)
+}
+
+/// Give `cmd` the original values of the variables in `changes`.
+pub fn restore_env(cmd: &mut Command, changes: &[EnvChange]) {
+    for (name, original) in changes {
+        match original {
+            Some(v) => cmd.env(name, v),
+            None => cmd.env_remove(name),
+        };
+    }
+}
+
+/// `env` arguments that restore `changes` before running a program:
+/// `-u NAME` for unset ones, `NAME=value` for the rest.
+fn env_prefix(changes: &[EnvChange]) -> Vec<OsString> {
+    let mut args = Vec::new();
+    for (name, original) in changes {
+        match original {
+            Some(v) => {
+                let mut kv = OsString::from(format!("{name}="));
+                kv.push(v);
+                args.push(kv);
+            }
+            None => args.extend([OsString::from("-u"), OsString::from(name)]),
+        }
+    }
+    args
 }
 
 /// Stop a child started with [`command`]. SIGKILL can't be forwarded by
@@ -126,6 +186,35 @@ pub fn bridge_command(exe: &Path) -> (String, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn changes() -> Vec<EnvChange> {
+        vec![
+            ("GDK_SCALE".into(), None),
+            ("GDK_BACKEND".into(), Some("wayland".into())),
+        ]
+    }
+
+    #[test]
+    fn restore_env_on_command() {
+        let mut cmd = Command::new("true");
+        cmd.env("GDK_SCALE", "2");
+        restore_env(&mut cmd, &changes());
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(envs.contains(&(OsStr::new("GDK_SCALE"), None)), "{envs:?}");
+        assert!(
+            envs.contains(&(OsStr::new("GDK_BACKEND"), Some(OsStr::new("wayland")))),
+            "{envs:?}"
+        );
+    }
+
+    #[test]
+    fn env_prefix_args() {
+        assert!(env_prefix(&[]).is_empty());
+        assert_eq!(
+            env_prefix(&changes()),
+            ["-u", "GDK_SCALE", "GDK_BACKEND=wayland"].map(OsString::from)
+        );
+    }
 
     #[test]
     fn plain_outside_flatpak() {

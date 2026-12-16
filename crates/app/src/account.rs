@@ -88,7 +88,7 @@ fn sign_in(cx: &mut App) {
         };
         cx.update(|cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(code.user_code.clone()));
-            cx.open_url(&code.verification_uri);
+            sai_webview::open_url(&code.verification_uri, cx);
             cx.update_global::<GithubState, _>(|g, _| g.pending = Some(code.clone()));
             set_status(
                 cx,

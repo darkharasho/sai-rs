@@ -352,7 +352,7 @@ impl ChatView {
                     src: target.to_string(),
                 });
             } else {
-                cx.open_url(target);
+                sai_webview::open_url(target, cx);
             }
             return;
         };
@@ -369,7 +369,7 @@ impl ChatView {
         } else if path.is_file() {
             cx.emit(ChatViewEvent::OpenFile { path, line });
         } else if local.starts_with("www.") {
-            cx.open_url(&format!("https://{local}"));
+            sai_webview::open_url(&format!("https://{local}"), cx);
         }
     }
 
@@ -1770,7 +1770,7 @@ impl ChatView {
         let url = run.url.clone();
         let open_link = card::action(t, "open ↗")
             .id(("watch-open", ix))
-            .on_click(move |_, _, cx| cx.open_url(&url));
+            .on_click(move |_, _, cx| sai_webview::open_url(&url, cx));
         let title = div().flex().gap(px(6.)).child(run.workflow.clone()).child(
             div().text_color(t.muted).child(format!(
                 "· {}",

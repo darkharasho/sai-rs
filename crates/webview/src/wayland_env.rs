@@ -3,6 +3,49 @@
 //! GTK has to know the output scale before it starts (`GDK_SCALE`), and the
 //! DMA-BUF renderer is turned off so WebKit paints into shared memory.
 
+/// Variables changed by [`set_own`] / [`remove_own`], with their values
+/// before the first change.
+static CHANGED: std::sync::Mutex<Vec<(String, Option<std::ffi::OsString>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// What this process changed in its own environment at startup, with the
+/// original values: programs it starts should get those back (see
+/// `sai_host::set_child_env`).
+pub fn env_changes() -> Vec<(String, Option<std::ffi::OsString>)> {
+    CHANGED.lock().map(|c| c.clone()).unwrap_or_default()
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn record(name: &str) {
+    if let Ok(mut c) = CHANGED.lock()
+        && !c.iter().any(|(n, _)| n == name)
+    {
+        c.push((name.to_string(), std::env::var_os(name)));
+    }
+}
+
+/// Set `name` for this process only (recorded for [`env_changes`]).
+///
+/// # Safety
+/// Only while the process is single-threaded (the top of `main`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) unsafe fn set_own(name: &str, value: &str) {
+    record(name);
+    // SAFETY: the caller guarantees no other thread exists.
+    unsafe { std::env::set_var(name, value) };
+}
+
+/// Unset `name` for this process only (recorded for [`env_changes`]).
+///
+/// # Safety
+/// Only while the process is single-threaded (the top of `main`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) unsafe fn remove_own(name: &str) {
+    record(name);
+    // SAFETY: the caller guarantees no other thread exists.
+    unsafe { std::env::remove_var(name) };
+}
+
 /// The integer scale GTK should use for the given output scales: the highest
 /// valid one (1..=4, clamped), or 2 when there is none to go by.
 #[allow(dead_code)]
@@ -78,8 +121,9 @@ fn probe_output_scales() -> Option<Vec<i32>> {
 }
 
 /// Set `GDK_SCALE` and `WEBKIT_DISABLE_DMABUF_RENDERER` for offscreen WebKitGTK
-/// on Wayland. No-op off Linux and when there is no Wayland session (including
-/// after the process was switched to X11).
+/// on Wayland, for this process only (see [`env_changes`]). No-op off Linux
+/// and when there is no Wayland session (including after the process was
+/// switched to X11).
 ///
 /// Must run at the very start of `main`, before any threads exist.
 pub fn prepare_wayland() {
@@ -93,10 +137,10 @@ pub fn prepare_wayland() {
         // SAFETY: called first thing in main, single-threaded.
         unsafe {
             if let Some(scale) = scale {
-                std::env::set_var("GDK_SCALE", scale.to_string());
+                set_own("GDK_SCALE", &scale.to_string());
             }
             if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
-                std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+                set_own("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
             }
         }
     }

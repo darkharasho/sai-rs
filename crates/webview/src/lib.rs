@@ -18,7 +18,7 @@
 mod offscreen;
 mod wayland_env;
 pub use offscreen::keys::{CONTEXT, app_kept_shortcuts, page_shortcut_blocks};
-pub use wayland_env::prepare_wayland;
+pub use wayland_env::{env_changes, prepare_wayland};
 
 #[cfg(target_os = "linux")]
 use std::time::Duration;
@@ -138,15 +138,40 @@ fn ensure_platform(_cx: &mut App) -> Result<(), String> {
     Ok(())
 }
 
+/// Open `url` with the user's browser (or whatever app handles it), like
+/// `cx.open_url`, except that on Linux a program it starts doesn't inherit
+/// what sai-rs changed in its own environment for WebKit (a browser it
+/// cold-starts would otherwise render at sai-rs's `GDK_SCALE`). That path
+/// runs `xdg-open` itself, so it has no Wayland activation token; it's only
+/// taken when sai-rs did change something.
+pub fn open_url(url: &str, cx: &mut App) {
+    #[cfg(target_os = "linux")]
+    if !sai_host::flatpak() && !sai_host::child_env().is_empty() {
+        use std::process::{Command, Stdio};
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        sai_host::restore_env(&mut cmd, sai_host::child_env());
+        if let Ok(mut child) = cmd.spawn() {
+            // Reap it without blocking the UI.
+            std::thread::spawn(move || child.wait());
+            return;
+        }
+    }
+    cx.open_url(url);
+}
+
 /// Open pane content in the system browser. HTML is written to a temp file.
 fn open_externally(content: &WebContent, cx: &mut App) {
     match content {
-        WebContent::Url(u) => cx.open_url(u),
+        WebContent::Url(u) => open_url(u, cx),
         WebContent::Html(h) => {
             let path =
                 std::env::temp_dir().join(format!("sai-rs-pane-{}.html", std::process::id()));
             match std::fs::write(&path, h) {
-                Ok(()) => cx.open_url(&file_url(&path)),
+                Ok(()) => open_url(&file_url(&path), cx),
                 Err(e) => eprintln!("sai-webview: write {}: {e}", path.display()),
             }
         }
@@ -176,15 +201,16 @@ pub fn prefer_x11_for_webviews() -> bool {
         let on_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
         let has_x = std::env::var_os("DISPLAY").is_some();
         if on_wayland && has_x {
-            // SAFETY: called first thing in main, single-threaded.
+            // SAFETY: called first thing in main, single-threaded. Recorded
+            // so programs sai-rs starts stay on Wayland (`env_changes`).
             unsafe {
-                std::env::remove_var("WAYLAND_DISPLAY");
-                std::env::set_var("GDK_BACKEND", "x11");
+                wayland_env::remove_own("WAYLAND_DISPLAY");
+                wayland_env::set_own("GDK_BACKEND", "x11");
                 // WebKitGTK's DMA-BUF renderer can't allocate GBM buffers for a
                 // child of a foreign XWayland window (blank page, "Failed to
                 // create GBM buffer"). Fall back to its shared-memory path.
                 if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
-                    std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+                    wayland_env::set_own("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
                 }
             }
             return true;

@@ -400,7 +400,7 @@ impl TerminalView {
         if ev.modifiers.secondary(cx) {
             let (col, row) = self.report_cell_at(ev.position);
             if let Some(url) = self.term.as_ref().and_then(|t| t.link_at(row, col)) {
-                cx.open_url(&url);
+                sai_webview::open_url(&url, cx);
                 return;
             }
         }

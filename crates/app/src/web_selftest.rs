@@ -363,6 +363,33 @@ pub fn run(shell: Entity<Shell>, window: AnyWindowHandle, cx: &mut App) {
         };
         r.check("frame", res);
 
+        // child_env_restored: sai-rs set GDK_SCALE and
+        // WEBKIT_DISABLE_DMABUF_RENDERER for its own WebKit (the runner sets
+        // neither); programs it starts, through `command` (agents) or `wrap`
+        // (the terminal's shell), must not see them.
+        let probe = r#"printf %s "${GDK_SCALE-unset}:${WEBKIT_DISABLE_DMABUF_RENDERER-unset}""#;
+        let via_command = sai_host::command("sh", &[])
+            .args(["-c", probe])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        let (program, args) = sai_host::wrap(std::ffi::OsStr::new("sh"), &[]);
+        let via_wrap = std::process::Command::new(program)
+            .args(args)
+            .args(["-c", probe])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        let own = std::env::var_os("GDK_SCALE").is_some()
+            && std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_some();
+        r.check(
+            "child_env_restored",
+            match (&via_command, &via_wrap) {
+                (Ok(a), Ok(b)) if own && a == "unset:unset" && b == "unset:unset" => Ok(()),
+                _ => Err(format!(
+                    "own vars set {own}, command child {via_command:?}, wrapped child {via_wrap:?}"
+                )),
+            },
+        );
+
         // click: a single then a double click on the button.
         if let Some(p) = r.at(cx, BUTTON) {
             r.click(cx, p, 1);

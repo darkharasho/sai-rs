@@ -177,6 +177,8 @@ fn restart(cx: &mut App) {
                 .map(|h| h.active_shell().read(cx).root.clone())
         });
     let mut cmd = std::process::Command::new(&program);
+    // The new version picks its own GTK scale and backend.
+    sai_host::restore_env(&mut cmd, sai_host::child_env());
     if let Some(root) = root {
         cmd.arg(root);
     }

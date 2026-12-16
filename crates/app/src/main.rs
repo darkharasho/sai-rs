@@ -84,6 +84,9 @@ fn main() {
     if !forced_x11 {
         sai_webview::prepare_wayland();
     }
+    // Programs sai-rs starts (shells, agents, the browser) get the
+    // environment it was started with, not what it set for its own WebKit.
+    sai_host::set_child_env(sai_webview::env_changes());
     titlebar::set_custom(settings.settings.ui.custom_titlebar);
 
     let args: Vec<String> = std::env::args().skip(1).collect();

@@ -78,7 +78,7 @@ pub fn init(cx: &mut App) {
             .as_ref()
             .and_then(|p| p.url.clone())
         {
-            cx.open_url(&url);
+            sai_webview::open_url(&url, cx);
         }
     });
     cx.on_action(|_: &CancelSignIn, cx| {
@@ -162,7 +162,7 @@ fn sign_in(kind: ProviderKind, cx: &mut App) {
                     LoginEvent::Url(url) => {
                         // agy runs with --no-browser, so the page is ours to open.
                         if kind == ProviderKind::Antigravity {
-                            cx.open_url(&url);
+                            sai_webview::open_url(&url, cx);
                         }
                         update(cx, |s| {
                             if let Some(p) = s.pending.as_mut() {

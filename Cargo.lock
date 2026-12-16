@@ -5295,6 +5295,7 @@ dependencies = [
  "gtk-sys",
  "image",
  "raw-window-handle",
+ "sai-host",
  "sai-theme",
  "sai-ui",
  "wayland-client",
