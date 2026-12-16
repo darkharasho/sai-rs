@@ -757,6 +757,13 @@ pub fn normalize_url(input: &str) -> Option<String> {
     Some(format!("https://duckduckgo.com/?q={q}"))
 }
 
+/// True when the window sits on a higher scale than GTK was started with, so
+/// the offscreen page renders soft until sai-rs restarts.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn needs_restart_for_scale(window_scale: f32, gtk_scale: i32) -> bool {
+    window_scale > gtk_scale as f32 + 0.01
+}
+
 fn file_url(path: &std::path::Path) -> String {
     let p = path.to_string_lossy().replace('\\', "/");
     format!("file:///{}", p.trim_start_matches('/'))
@@ -840,6 +847,10 @@ impl Render for WebPane {
         let content = self.content.clone();
         #[cfg(target_os = "linux")]
         let offscreen = matches!(self.state, State::Offscreen { .. });
+        #[cfg(target_os = "linux")]
+        let scale_hint = offscreen && needs_restart_for_scale(window.scale_factor(), gtk_scale());
+        #[cfg(not(target_os = "linux"))]
+        let scale_hint = false;
         let page = div()
             .flex_1()
             .min_h(px(0.))
@@ -855,6 +866,16 @@ impl Render for WebPane {
                 )
                 .size_full(),
             )
+            .children(scale_hint.then(|| {
+                div()
+                    .absolute()
+                    .right(px(8.))
+                    .bottom(px(6.))
+                    .font_family(FONT_MONO)
+                    .text_size(px(10.))
+                    .text_color(t.muted)
+                    .child("RESTART FOR SHARP RENDERING")
+            }))
             .children(fallback.map(|msg| {
                 div()
                     .absolute()
@@ -1106,7 +1127,15 @@ impl EntityInputHandler for WebPane {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_url;
+    use super::{needs_restart_for_scale, normalize_url};
+
+    #[test]
+    fn scale_hint() {
+        assert!(!needs_restart_for_scale(1.0, 1));
+        assert!(!needs_restart_for_scale(1.5, 2));
+        assert!(needs_restart_for_scale(2.0, 1));
+        assert!(needs_restart_for_scale(1.25, 1));
+    }
 
     #[test]
     fn addresses() {

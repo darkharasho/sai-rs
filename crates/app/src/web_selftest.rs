@@ -214,6 +214,14 @@ fn field<'a>(title: &'a str, key: &str) -> Option<&'a str> {
         .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
 }
 
+/// Resident set size of this process in MB, from /proc/self/statm.
+fn rss_mb() -> f64 {
+    std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|s| s.split_whitespace().nth(1)?.parse::<f64>().ok())
+        .map_or(0., |pages| pages * 4096. / 1_048_576.)
+}
+
 async fn wait(cx: &mut AsyncApp, ms: u64) {
     cx.background_executor()
         .timer(Duration::from_millis(ms))
@@ -640,6 +648,28 @@ pub fn run(shell: Entity<Shell>, window: AnyWindowHandle, cx: &mut App) {
                 Ok(())
             } else {
                 Err(format!("bounds {b:?} frame {f:?}"))
+            },
+        );
+
+        // leak: the animated page stays visible for 30 s; resident memory
+        // must not keep growing (frame buffers or GTK objects leaking).
+        wait(cx, 5_000).await;
+        let early = rss_mb();
+        wait(cx, 25_000).await;
+        let late = rss_mb();
+        println!(
+            "selftest: leak rss {early:.1} MB at 5 s, {late:.1} MB at 30 s, growth {:.1} MB",
+            late - early
+        );
+        r.check(
+            "leak",
+            if late - early <= 20. {
+                Ok(())
+            } else {
+                Err(format!(
+                    "rss grew {:.1} MB ({early:.1} -> {late:.1})",
+                    late - early
+                ))
             },
         );
 
