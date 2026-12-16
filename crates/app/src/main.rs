@@ -22,7 +22,8 @@ mod shell;
 mod terminal_view;
 mod titlebar;
 mod updater;
-#[cfg(debug_assertions)]
+// Drives offscreen (native Wayland) panes; uses Linux-only webview APIs.
+#[cfg(all(debug_assertions, target_os = "linux"))]
 mod web_selftest;
 mod workspace;
 
@@ -181,8 +182,8 @@ fn main() {
                     shell.backend = backend;
                     match mode {
                         Mode::Web => {
-                            // Debug builds: `SAI_RS_WEB_SELFTEST=1` drives a test page instead.
-                            #[cfg(debug_assertions)]
+                            // Linux debug builds: `SAI_RS_WEB_SELFTEST=1` drives a test page instead.
+                            #[cfg(all(debug_assertions, target_os = "linux"))]
                             if std::env::var_os("SAI_RS_WEB_SELFTEST").is_some_and(|v| v == "1") {
                                 shell.open_web(WebContent::Html(web_selftest::PAGE.into()), "Selftest", window, cx);
                                 web_selftest::run(cx.entity(), window.window_handle(), cx);

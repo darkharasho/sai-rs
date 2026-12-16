@@ -923,7 +923,7 @@ impl Shell {
     }
 
     /// The active tab's web pane, if the active tab is a web tab.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, target_os = "linux"))]
     pub fn active_web(&self) -> Option<Entity<WebPane>> {
         match self.tabs.get(self.active) {
             Some(Tab::Web { view, .. }) => Some(view.clone()),
@@ -931,12 +931,12 @@ impl Shell {
         }
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, target_os = "linux"))]
     pub fn tab_count(&self) -> usize {
         self.tabs.len()
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, target_os = "linux"))]
     pub fn sidebar_shown(&self) -> bool {
         self.sidebar_visible
     }
