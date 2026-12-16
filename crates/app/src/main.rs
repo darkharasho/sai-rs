@@ -16,6 +16,7 @@ mod prompt;
 mod provider_auth;
 mod search_panel;
 mod session;
+mod settings_pane;
 mod shell;
 mod terminal_view;
 mod titlebar;
