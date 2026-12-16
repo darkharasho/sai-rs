@@ -4,6 +4,7 @@
 pub mod card;
 pub mod fuzzy;
 pub mod markdown;
+pub mod selection;
 pub mod text_input;
 
 pub use text_input::{InputEvent, TextInput};

@@ -8,7 +8,8 @@ use std::{
 
 use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, Focusable, FollowMode, FontWeight,
-    ListAlignment, ListState, MouseButton, SharedString, Subscription, Task, Window, div, list,
+    ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, SharedString, Subscription, Task, Window, anchored, canvas, deferred, div, list,
     prelude::*, px,
 };
 use sai_chat::{
@@ -23,7 +24,8 @@ use sai_theme::{FONT_MONO, FONT_SANS, Theme};
 use sai_ui::{
     InputEvent, TextInput,
     card::{self, Tone},
-    keycap, label, markdown, panel_header,
+    keycap, label, markdown, panel_header, selection,
+    text_input::{Copy, SelectAll},
 };
 
 use crate::{actions::FocusChat, app_settings::AppSettings};
@@ -173,6 +175,10 @@ pub struct ChatView {
     completed: HashSet<String>,
     /// (chat id, its summarized title if it has one), for the header.
     title: Option<(String, Option<String>)>,
+    /// Mouse-selected transcript text.
+    sel: selection::Shared,
+    /// Right-click menu: where, and the transcript item under it.
+    menu: Option<(Point<Pixels>, Option<usize>)>,
     _subs: Vec<Subscription>,
     /// Live CI cards, by the `watch_github_run` tool call's id.
     watches: HashMap<String, Watch>,
@@ -324,6 +330,10 @@ pub enum ChatViewEvent {
         lang: String,
         code: String,
     },
+    /// Type a command into a terminal and run it.
+    RunInTerminal {
+        command: String,
+    },
     /// A chat got its summarized title (the chat list should redraw).
     TitleChanged,
 }
@@ -444,6 +454,8 @@ impl ChatView {
             parked: HashMap::new(),
             completed: HashSet::new(),
             title: None,
+            sel: selection::Registry::shared(),
+            menu: None,
             _subs: subs,
         }
     }
@@ -487,6 +499,7 @@ impl ChatView {
         self.comments.clear();
         self.draft = None;
         self.list.reset(0);
+        self.sel.borrow_mut().reset();
         self.provider = default_provider(cx);
         self.provider_pinned = false;
         cx.notify();
@@ -516,6 +529,7 @@ impl ChatView {
                 self.completed.remove(&self.chat_id);
                 self.cwd = header.project;
                 self.list.reset(transcript.items.len());
+                self.sel.borrow_mut().reset();
                 self.transcript = transcript;
                 self.log = ChatLog::append_to(path).ok();
                 self.log_path = Some(path.to_path_buf());
@@ -639,6 +653,7 @@ impl ChatView {
         self.provider = p.provider;
         self.cwd = p.cwd;
         self.list.reset(p.transcript.items.len());
+        self.sel.borrow_mut().reset();
         self.transcript = p.transcript;
         self.session = Some(p.session);
         self.log = p.log;
@@ -937,6 +952,191 @@ impl ChatView {
             });
         })
         .detach();
+    }
+
+    fn sel_mouse_down(&mut self, ev: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        let mut reg = self.sel.borrow_mut();
+        match reg.hit(ev.position) {
+            Some(at) if ev.click_count == 2 => reg.select_word(at),
+            Some(at) if ev.click_count >= 3 => reg.select_paragraph(at),
+            Some(at) => reg.start(at),
+            None => reg.clear(),
+        }
+        drop(reg);
+        cx.notify();
+    }
+
+    fn open_menu(&mut self, ev: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let item = self.sel.borrow().hit(ev.position).map(|(k, _)| k.0);
+        self.menu = Some((ev.position, item));
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn copy_selection(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.sel.borrow().selected_text() {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        }
+        self.menu = None;
+        cx.notify();
+    }
+
+    fn select_all_text(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.sel.borrow_mut().select_all(None);
+        self.menu = None;
+        cx.notify();
+    }
+
+    /// The raw text of a user or assistant message.
+    fn message_text(&self, ix: usize) -> Option<String> {
+        match self.transcript.items.get(ix)? {
+            Item::User(s) | Item::Assistant(s) => Some(s.clone()),
+            _ => None,
+        }
+    }
+
+    /// While a selection drag is on, follow the mouse anywhere in the
+    /// window, not only over the transcript.
+    fn drag_tracker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let reg = self.sel.clone();
+        let me = cx.entity().downgrade();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                if !reg.borrow().dragging {
+                    return;
+                }
+                let (r, m) = (reg.clone(), me.clone());
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase != gpui::DispatchPhase::Bubble {
+                        return;
+                    }
+                    let mut reg = r.borrow_mut();
+                    if !reg.dragging {
+                        return;
+                    }
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        reg.dragging = false;
+                        return;
+                    }
+                    if let Some(at) = reg.hit(ev.position) {
+                        reg.extend(at);
+                    }
+                    drop(reg);
+                    let _ = m.update(cx, |_, cx| cx.notify());
+                });
+                let r = reg.clone();
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, _| {
+                    if phase == gpui::DispatchPhase::Bubble {
+                        r.borrow_mut().dragging = false;
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
+    /// The right-click menu over the transcript.
+    fn context_menu(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (pos, item) = self.menu?;
+        let selected = self.sel.borrow().selected_text();
+        let message = item.and_then(|ix| self.message_text(ix).map(|m| (ix, m)));
+        let primary = if cfg!(target_os = "macos") {
+            "⌘"
+        } else {
+            "Ctrl+"
+        };
+        let row = |id: &'static str, text: &'static str, keys: Option<String>, on: bool| {
+            div()
+                .id(id)
+                .h(px(24.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(24.))
+                .text_color(if on { t.fg } else { t.faint })
+                .when(on, |d| d.cursor_pointer().hover(|d| d.bg(t.highlight)))
+                .child(text)
+                .children(keys.map(|k| {
+                    div()
+                        .font_family(FONT_MONO)
+                        .text_size(px(10.5))
+                        .text_color(t.faint)
+                        .child(k)
+                }))
+        };
+        let sep = || div().my(px(3.)).h(px(1.)).bg(t.line);
+        let has_sel = selected.is_some();
+        let menu = div()
+            .occlude()
+            .min_w(px(200.))
+            .py(px(4.))
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.line_strong)
+            .font_family(FONT_SANS)
+            .text_size(px(12.))
+            .flex()
+            .flex_col()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.menu = None;
+                cx.notify();
+            }))
+            .child(
+                row("cm-copy", "Copy", Some(format!("{primary}C")), has_sel).when(has_sel, |d| {
+                    d.on_click(
+                        cx.listener(|this, _, window, cx| this.copy_selection(&Copy, window, cx)),
+                    )
+                }),
+            )
+            .child(row("cm-run", "Run in terminal", None, has_sel).when_some(
+                selected,
+                |d, text| {
+                    d.on_click(cx.listener(move |this, _, _, cx| {
+                        this.menu = None;
+                        cx.emit(ChatViewEvent::RunInTerminal {
+                            command: text.trim_end().to_string(),
+                        });
+                        cx.notify();
+                    }))
+                },
+            ))
+            .child(sep())
+            .when_some(message, |d, (ix, text)| {
+                d.child(
+                    row("cm-copy-msg", "Copy message", None, true).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+                            this.menu = None;
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(
+                    row("cm-sel-msg", "Select message", None, true).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.sel.borrow_mut().select_all(Some(ix));
+                            this.menu = None;
+                            cx.notify();
+                        },
+                    )),
+                )
+            })
+            .child(
+                row("cm-all", "Select all", Some(format!("{primary}A")), true).on_click(
+                    cx.listener(|this, _, window, cx| this.select_all_text(&SelectAll, window, cx)),
+                ),
+            );
+        Some(
+            deferred(anchored().position(pos).snap_to_window().child(menu))
+                .with_priority(1)
+                .into_any_element(),
+        )
     }
 
     fn stop_turn(&mut self, _: &StopTurn, window: &mut Window, cx: &mut Context<Self>) {
@@ -1313,7 +1513,7 @@ impl ChatView {
             .filter(|i| *i != usize::MAX)
     }
 
-    fn user_body(&self, text: &str, t: &Theme, font_size: f32) -> AnyElement {
+    fn user_body(&self, ix: usize, text: &str, t: &Theme, font_size: f32) -> AnyElement {
         let (sent, rest) = sai_chat::comments::split(text);
         div()
             .pl(px(10.))
@@ -1364,7 +1564,25 @@ impl ChatView {
                         .child(c.text)
                 }))
             })
-            .when(!rest.trim().is_empty(), |d| d.child(rest.to_string()))
+            .when(!rest.trim().is_empty(), |d| {
+                let text: SharedString = rest.to_string().into();
+                let key = (ix, 0, 0);
+                let range = self.sel.borrow().range_for(key, text.len());
+                let styled = gpui::StyledText::new(text.clone()).with_highlights(range.map(|r| {
+                    (
+                        r,
+                        gpui::HighlightStyle {
+                            background_color: Some(markdown::selection_color(t)),
+                            ..Default::default()
+                        },
+                    )
+                }));
+                let layout = styled.layout().clone();
+                self.sel
+                    .borrow_mut()
+                    .register(key, text, Some(layout), "\n\n");
+                d.child(selection::track(&self.sel, key, styled))
+            })
             .into_any_element()
     }
 
@@ -1384,11 +1602,21 @@ impl ChatView {
                 let _ = me.update(cx, |this, cx| this.open_link(target, cx));
             })
         };
-        let on_preview: markdown::PreviewHandler = std::rc::Rc::new(move |lang, code, _, cx| {
+        let on_preview: markdown::PreviewHandler = {
+            let me = me.clone();
+            std::rc::Rc::new(move |lang, code, _, cx| {
+                let _ = me.update(cx, |_, cx| {
+                    cx.emit(ChatViewEvent::Preview {
+                        lang: lang.to_string(),
+                        code: code.to_string(),
+                    })
+                });
+            })
+        };
+        let on_run: markdown::RunHandler = std::rc::Rc::new(move |command, _, cx| {
             let _ = me.update(cx, |_, cx| {
-                cx.emit(ChatViewEvent::Preview {
-                    lang: lang.to_string(),
-                    code: code.to_string(),
+                cx.emit(ChatViewEvent::RunInTerminal {
+                    command: command.to_string(),
                 })
             });
         });
@@ -1396,6 +1624,8 @@ impl ChatView {
             on_link: Some(on_link),
             on_preview: Some(on_preview),
             base_dir: Some(self.cwd.clone()),
+            on_run: Some(on_run),
+            select: None,
         };
         let mut col = div().w_full().flex().flex_col();
         for (bi, b) in blocks.iter().enumerate() {
@@ -1421,7 +1651,14 @@ impl ChatView {
                         format!("m{ix}-{bi}"),
                         font_size,
                         t,
-                        hooks.clone(),
+                        markdown::Hooks {
+                            select: Some(markdown::Select {
+                                reg: self.sel.clone(),
+                                item: ix,
+                                block: bi,
+                            }),
+                            ..hooks.clone()
+                        },
                     ))
                     .child(
                         div()
@@ -2356,7 +2593,7 @@ impl ChatView {
         };
         let expanded = self.expanded.contains(&ix);
         let body = match item {
-            Item::User(text) => self.user_body(text, &t, font_size),
+            Item::User(text) => self.user_body(ix, text, &t, font_size),
             Item::Assistant(text) => {
                 let text = text.clone();
                 self.assistant_body(ix, &text, &t, font_size, cx)
@@ -2884,6 +3121,7 @@ impl Render for ChatView {
         let t = *cx.global::<Theme>();
         let keys = crate::actions::keys_for(window, &FocusChat, cx);
         let empty = self.transcript.items.is_empty();
+        self.sel.borrow_mut().begin_frame();
         if self
             .title
             .as_ref()
@@ -2904,6 +3142,8 @@ impl Render for ChatView {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::stop_turn))
             .on_action(cx.listener(Self::cycle_provider))
+            .on_action(cx.listener(Self::copy_selection))
+            .on_action(cx.listener(Self::select_all_text))
             .size_full()
             .flex()
             .flex_col()
@@ -2941,16 +3181,29 @@ impl Render for ChatView {
                     )
                     .into_any_element()
             } else {
-                list(
-                    self.list.clone(),
-                    cx.processor(|this, ix: usize, window, cx| this.render_item(ix, window, cx)),
-                )
-                .flex_1()
-                .pb(px(16.))
-                .into_any_element()
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::sel_mouse_down))
+                    .on_mouse_down(MouseButton::Right, cx.listener(Self::open_menu))
+                    .child(
+                        list(
+                            self.list.clone(),
+                            cx.processor(|this, ix: usize, window, cx| {
+                                this.render_item(ix, window, cx)
+                            }),
+                        )
+                        .flex_1()
+                        .pb(px(16.)),
+                    )
+                    .into_any_element()
             })
             .children(self.live_line(&t))
             .child(self.footer(&t, window, cx))
+            .child(self.drag_tracker(cx))
+            .children(self.context_menu(&t, cx))
             .on_mouse_down(MouseButton::Left, |_, _, _| {})
     }
 }

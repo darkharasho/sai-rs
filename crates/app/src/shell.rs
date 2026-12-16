@@ -301,6 +301,9 @@ impl Shell {
                     };
                     this.open_web(WebContent::Html(html), "Preview", window, cx);
                 }
+                ChatViewEvent::RunInTerminal { command } => {
+                    this.run_in_terminal(command, window, cx)
+                }
                 ChatViewEvent::TitleChanged => cx.notify(),
             },
         ));
@@ -974,6 +977,22 @@ impl Shell {
         self.tabs.push(Tab::Terminal(view));
         let ix = self.tabs.len() - 1;
         self.activate(ix, window, cx);
+    }
+
+    /// Type `command` into the newest live terminal (opening one if there
+    /// is none) and press enter.
+    fn run_in_terminal(&mut self, command: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let live = self.tabs.iter().rposition(|t| match t {
+            Tab::Terminal(v) => !v.read(cx).exited(),
+            _ => false,
+        });
+        match live {
+            Some(ix) => self.activate(ix, window, cx),
+            None => self.new_terminal(&NewTerminal, window, cx),
+        }
+        if let Some(Tab::Terminal(v)) = self.tabs.get(self.active) {
+            v.update(cx, |v, _| v.run(command));
+        }
     }
 
     fn show_terminal(&mut self, _: &ShowTerminal, window: &mut Window, cx: &mut Context<Self>) {

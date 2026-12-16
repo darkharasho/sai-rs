@@ -8,6 +8,8 @@
 #   scripts/headless.sh type "some text"      type text
 #   scripts/headless.sh click X Y             click at window coordinates
 #   scripts/headless.sh move X Y              hover at window coordinates
+#   scripts/headless.sh drag X1 Y1 X2 Y2      press, move, release (selection)
+#   scripts/headless.sh rclick X Y            right-click at window coordinates
 #   scripts/headless.sh shot out.png          screenshot the window
 #   scripts/headless.sh title | stop
 set -euo pipefail
@@ -38,10 +40,14 @@ case "${1:-}" in
   # GPUI tracks the pointer from when it enters the window and hit-tests on
   # the next frame: come in from outside the window, then pause.
   click) xdotool windowfocus "$(win)"; xdotool mousemove 1550 980; sleep 0.1; xdotool mousemove "$2" "$3"; sleep 0.2; xdotool mousedown 1; sleep 0.05; xdotool mouseup 1 ;;
+  drag) xdotool windowfocus "$(win)"; xdotool mousemove 1550 980; sleep 0.1; xdotool mousemove "$2" "$3"; sleep 0.2; xdotool mousedown 1; sleep 0.1
+    for i in 1 2 3 4 5; do xdotool mousemove $(( $2 + ($4 - $2) * i / 5 )) $(( $3 + ($5 - $3) * i / 5 )); sleep 0.05; done
+    sleep 0.1; xdotool mouseup 1 ;;
+  rclick) xdotool windowfocus "$(win)"; xdotool mousemove 1550 980; sleep 0.1; xdotool mousemove "$2" "$3"; sleep 0.2; xdotool click 3 ;;
   # Hover without clicking (enters from outside the window, like click).
   move) xdotool mousemove 1550 980; sleep 0.1; xdotool mousemove "$2" "$3"; sleep 0.2 ;;
   shot) sleep 0.3; import -window "$(win)" "${2:-/tmp/sai-shot.png}"; import -window "$(win)" "${2:-/tmp/sai-shot.png}" ;;
   title) xdotool getwindowname "$(win)" ;;
   stop) mine; pkill -f "Xvfb $D" || true ;;
-  *) sed -n '2,14p' "$0"; exit 2 ;;
+  *) sed -n '2,16p' "$0"; exit 2 ;;
 esac
