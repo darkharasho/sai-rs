@@ -210,7 +210,8 @@ impl ChatView {
             list,
             expanded: HashSet::new(),
             turn_started: None,
-            window_id: window.window_handle().window_id().as_u64(),
+            // Routes this chat's tool calls back to its workspace.
+            window_id: cx.entity_id().as_u64(),
             queued: Vec::new(),
             comments: Vec::new(),
             canvas_updates: Vec::new(),
@@ -279,6 +280,19 @@ impl ChatView {
     }
 
     /// A turn is running.
+    /// An approval is waiting on the user.
+    pub fn needs_approval(&self) -> bool {
+        self.transcript.items.iter().rev().take(50).any(|i| {
+            matches!(
+                i,
+                Item::Approval {
+                    state: ApprovalState::Pending,
+                    ..
+                }
+            )
+        })
+    }
+
     pub fn busy(&self) -> bool {
         self.transcript.busy
     }

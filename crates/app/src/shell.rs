@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     AnyView, App, BorrowAppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
-    MouseButton, MouseMoveEvent, PromptLevel, SharedString, Subscription, Window, div, prelude::*,
-    px, relative, uniform_list,
+    MouseButton, MouseMoveEvent, PromptLevel, SharedString, Subscription, WeakEntity, Window, div,
+    prelude::*, px, relative, uniform_list,
 };
 use sai_theme::{FONT_MONO, Theme};
 use sai_ui::{crosshair, keycap, label, panel_header};
@@ -21,6 +21,7 @@ use crate::{
     editor_view::Editor,
     file_tree::{self, FileTree},
     git_panel::{GitEvent, GitPanel},
+    host::{Host, WsState},
     palette::{Command, CommandPalette, PaletteEvent},
     search_panel::{SearchEvent, SearchPanel},
     terminal_view::TerminalView,
@@ -204,11 +205,20 @@ pub struct Shell {
     /// Last session written to disk, to skip unchanged saves.
     saved_session: Option<crate::session::Session>,
     _session_task: Option<gpui::Task<()>>,
+    /// The window's set of open workspaces this one belongs to.
+    host: WeakEntity<Host>,
+    /// This is the workspace the window shows (others run in the background).
+    shown: bool,
     _subs: Vec<Subscription>,
 }
 
 impl Shell {
-    pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        root: PathBuf,
+        host: WeakEntity<Host>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let chat = cx.new(|cx| ChatView::new(root.clone(), window, cx));
         let git = cx.new(|cx| GitPanel::new(root.clone(), window, cx));
         let search = cx.new(|cx| SearchPanel::new(root.clone(), window, cx));
@@ -273,6 +283,8 @@ impl Shell {
             prev_focus: None,
             saved_session: None,
             _session_task: None,
+            host,
+            shown: true,
             _subs: subs,
         };
         this.load_layout(cx);
@@ -414,7 +426,7 @@ impl Shell {
                         this.switch_project(dir, window, cx);
                     } else {
                         crate::workspace::prompt_open_folder(
-                            window.window_handle().downcast::<Shell>(),
+                            window.window_handle().downcast::<Host>(),
                             cx,
                         );
                     }
@@ -572,28 +584,31 @@ impl Shell {
 
     fn open_recent(&mut self, _: &OpenRecent, window: &mut Window, cx: &mut Context<Self>) {
         use crate::workspace::display_path;
-        let open: Vec<PathBuf> = crate::workspace::open_projects(window.window_handle(), cx)
+        let open = self.others(cx);
+        let mut dirs: Vec<PathBuf> = open.iter().map(|(p, _)| p.clone()).collect();
+        let recent: Vec<PathBuf> = crate::workspace::recent()
             .into_iter()
-            .map(|(_, p)| p)
+            .filter(|d| *d != self.root && !dirs.contains(d))
             .collect();
-        let mut dirs: Vec<PathBuf> = open.iter().filter(|d| **d != self.root).cloned().collect();
-        dirs.extend(
-            crate::workspace::recent()
-                .into_iter()
-                .filter(|d| *d != self.root && !open.contains(d)),
-        );
-        let name = |d: &Path| {
-            d.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        };
+        dirs.extend(recent);
         let mut items: Vec<Command> = dirs
             .iter()
-            .map(|d| Command {
-                action: Box::new(OpenRecent),
-                title: name(d).into(),
-                id: display_path(d).into(),
-                keys: open.contains(d).then(|| "open".into()),
+            .map(|d| {
+                let state = open.iter().find(|(p, _)| p == d).map(|(_, s)| *s);
+                Command {
+                    action: Box::new(OpenRecent),
+                    title: crate::host::name(d).into(),
+                    id: display_path(d).into(),
+                    keys: state.map(|s| {
+                        match s {
+                            WsState::Approval => "● approval",
+                            WsState::Busy => "● working",
+                            WsState::Done => "✓ done",
+                            WsState::Idle => "open",
+                        }
+                        .into()
+                    }),
+                }
             })
             .collect();
         items.push(Command {
@@ -604,7 +619,7 @@ impl Shell {
         });
         self.open_picker(
             items,
-            "Switch project…",
+            "Switch workspace…",
             PickerKind::Projects(dirs),
             window,
             cx,
@@ -680,83 +695,94 @@ impl Shell {
         .detach();
     }
 
-    /// Move to `dir`: focus its window if it's open, else switch this
-    /// window over, asking first if that would drop unsaved files or a
-    /// running chat.
+    // ---- workspaces --------------------------------------------------------
+
+    pub fn chat_view(&self) -> &Entity<ChatView> {
+        &self.chat
+    }
+
+    pub fn is_dirty(&self, cx: &App) -> bool {
+        self.tabs.iter().any(|t| t.dirty(cx))
+    }
+
+    /// Show or background this workspace. Native web panes are separate
+    /// windows, so a backgrounded workspace must hide them.
+    pub fn set_shown(&mut self, shown: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.shown = shown;
+        self.sync_webviews(cx);
+        if shown {
+            let target = self
+                .tabs
+                .get(self.active)
+                .filter(|_| self.right_visible)
+                .map(|_| None)
+                .unwrap_or(Some(self.chat.read(cx).composer_focus(cx)));
+            match target {
+                Some(f) => window.focus(&f, cx),
+                None => {
+                    if let Some(t) = self.tabs.get(self.active) {
+                        t.focus(window, cx);
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Run `f` on the window's workspaces once this update is done (the
+    /// host may need to update this shell too).
+    fn with_host(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Host, &mut Window, &mut Context<Host>) + 'static,
+    ) {
+        let host = self.host.clone();
+        window.defer(cx, move |window, cx| {
+            let _ = host.update(cx, |h, cx| f(h, window, cx));
+        });
+    }
+
+    /// Show `dir`'s workspace, opening one if needed. Nothing here closes.
     pub(crate) fn switch_project(
         &mut self,
         dir: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
-        if dir == self.root {
-            return;
-        }
-        if let Some((w, _)) = crate::workspace::open_projects(window.window_handle(), cx)
-            .into_iter()
-            .find(|(_, p)| *p == dir)
-        {
-            let _ = w.update(cx, |_, window, _| window.activate_window());
-            return;
-        }
-        let dirty = self.tabs.iter().any(|t| t.dirty(cx));
-        let busy = self.chat.read(cx).busy();
-        if dirty || busy {
-            let name = dir
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| dir.display().to_string());
-            let detail = match (dirty, busy) {
-                (true, true) => "Unsaved changes will be lost and the running chat stopped.",
-                (true, false) => "Unsaved changes will be lost.",
-                _ => "The running chat will be stopped. Its history is kept.",
-            };
-            let answer = window.prompt(
-                PromptLevel::Warning,
-                &format!("Switch this window to {name}?"),
-                Some(detail),
-                &["Switch", "New Window", "Cancel"],
-                cx,
-            );
-            cx.spawn_in(window, async move |this, cx| match answer.await {
-                Ok(0) => {
-                    let _ = this
-                        .update_in(cx, |this, window, cx| this.replace_project(dir, window, cx));
-                }
-                Ok(1) => {
-                    let _ =
-                        cx.update(|_, cx| crate::workspace::open(dir, |_, _, _| {}, cx).detach());
-                }
-                _ => {}
-            })
-            .detach();
-            return;
-        }
-        self.replace_project(dir, window, cx);
+        self.with_host(window, cx, move |h, window, cx| h.open(dir, window, cx));
     }
 
-    /// Swap this window's project for `dir` in place.
-    fn replace_project(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        for tab in &self.tabs {
-            if let Tab::Web { view, .. } = tab {
-                view.update(cx, |v, _| v.set_visible(false));
+    fn next_workspace(&mut self, _: &NextWorkspace, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_host(window, cx, |h, window, cx| h.cycle(1, window, cx));
+    }
+
+    fn prev_workspace(&mut self, _: &PrevWorkspace, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_host(window, cx, |h, window, cx| h.cycle(-1, window, cx));
+    }
+
+    fn close_workspace(&mut self, _: &CloseWorkspace, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        self.with_host(window, cx, move |h, window, cx| {
+            if let Some(ix) = h.position(&root, cx) {
+                h.close(ix, window, cx);
             }
-        }
-        crate::workspace::remember(&dir);
-        let title = dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "sai-rs".into());
-        window.set_window_title(&format!("{title} — sai-rs"));
-        let backend = self.backend.clone();
-        window.defer(cx, move |window, cx| {
-            window.replace_root(cx, |window, cx| {
-                let mut shell = Shell::new(dir, window, cx);
-                shell.backend = backend;
-                shell
-            });
         });
+    }
+
+    /// Other open workspaces' states, for the title bar. (Never reads this
+    /// shell, which is mid-update while it renders.)
+    fn others(&self, cx: &Context<Self>) -> Vec<(PathBuf, WsState)> {
+        let me = cx.entity_id();
+        let Some(host) = self.host.upgrade() else {
+            return Vec::new();
+        };
+        let host = host.read(cx);
+        host.shells()
+            .iter()
+            .filter(|s| s.entity_id() != me)
+            .map(|s| (s.read(cx).root.clone(), host.state(s, cx)))
+            .collect()
     }
 
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1043,7 +1069,7 @@ impl Shell {
         let overlay = self.palette.is_some();
         for (i, tab) in self.tabs.iter().enumerate() {
             if let Tab::Web { view, .. } = tab {
-                let show = i == self.active && !overlay && self.right_visible;
+                let show = self.shown && i == self.active && !overlay && self.right_visible;
                 view.update(cx, |v, _| v.set_visible(show));
             }
         }
@@ -1271,13 +1297,14 @@ impl Shell {
 
     // ---- regions -------------------------------------------------------
 
-    fn title_bar(&self, t: &Theme, window: &Window, cx: &App) -> impl IntoElement {
+    fn title_bar(&self, t: &Theme, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let palette_keys = crate::actions::keys_for(window, &CommandPalette_, cx);
         let project = self
             .root
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "~".into());
+        let others = self.others(cx);
         let inset = titlebar::leading_inset();
         let bar = div()
             .id("titlebar")
@@ -1333,6 +1360,33 @@ impl Shell {
                             .child(project)
                             .child(div().text_color(t.faint).text_size(px(9.)).child("▾")),
                     )
+                    // One square per other open workspace, coloured by state.
+                    .when(!others.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .id("workspace-dots")
+                                .h(px(20.))
+                                .px(px(4.))
+                                .flex()
+                                .items_center()
+                                .gap(px(3.))
+                                .cursor_pointer()
+                                .hover(|d| d.bg(t.highlight))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(OpenRecent), cx)
+                                })
+                                .children(others.iter().take(8).map(|(_, state)| {
+                                    let (fill, border) = match state {
+                                        WsState::Approval => (t.red, t.red),
+                                        WsState::Busy => (t.accent, t.accent),
+                                        WsState::Done => (t.green, t.green),
+                                        WsState::Idle => (t.surface, t.faint),
+                                    };
+                                    div().size(px(7.)).bg(fill).border_1().border_color(border)
+                                })),
+                        )
+                    })
                     .when(!self.tree.folders.is_empty(), |d| {
                         d.child(
                             div()
@@ -2003,6 +2057,9 @@ impl Render for Shell {
             .key_context("Workspace")
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::command_palette))
+            .on_action(cx.listener(Self::next_workspace))
+            .on_action(cx.listener(Self::prev_workspace))
+            .on_action(cx.listener(Self::close_workspace))
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::toggle_right_pane))
             .on_action(cx.listener(|this, _: &ShowChats, _, cx| this.show(SidebarView::Chats, cx)))

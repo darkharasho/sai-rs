@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Drive sai-rs on a hidden X display, so testing never takes over the real
+# desktop's focus or keyboard. Runs inside the fedora44-build distrobox
+# (needs Xvfb, xdotool and ImageMagick; renders with lavapipe).
+#
+#   scripts/headless.sh start [sai-rs args]   launch (restarts if running)
+#   scripts/headless.sh key ctrl+shift+o      send keys
+#   scripts/headless.sh type "some text"      type text
+#   scripts/headless.sh click X Y             click at window coordinates
+#   scripts/headless.sh shot out.png          screenshot the window
+#   scripts/headless.sh title | stop
+set -euo pipefail
+D=${SAI_HEADLESS_DISPLAY:-:77}
+export DISPLAY=$D
+unset WAYLAND_DISPLAY
+BIN="$(cd "$(dirname "$0")/.." && pwd)/target/debug/sai-rs"
+win() { xdotool search --name 'sai-rs' | tail -1; }
+case "${1:-}" in
+  start)
+    shift
+    pgrep -f "Xvfb $D" >/dev/null || { setsid Xvfb "$D" -screen 0 1360x820x24 >/dev/null 2>&1 & sleep 1; }
+    pkill -x sai-rs 2>/dev/null || true; sleep 0.5
+    env -u APPIMAGE -u APPDIR -u ARGV0 SAI_RS_SKIP_SIGNIN=1 SAI_RS_X11=1 \
+      VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
+      XDG_CONFIG_HOME=${SAI_HEADLESS_CONFIG:-/tmp/sai-cfg2} XDG_DATA_HOME=${SAI_HEADLESS_DATA:-/tmp/sai-data2} \
+      setsid "$BIN" "$@" >/tmp/sai-headless.log 2>&1 &
+    for _ in $(seq 40); do [ -n "$(win)" ] && break; sleep 0.25; done
+    w=$(win); [ -n "$w" ] || { echo "no window; see /tmp/sai-headless.log"; exit 1; }
+    xdotool windowsize "$w" 1360 820 windowmove "$w" 0 0 windowfocus "$w" 2>/dev/null || true
+    echo "started $(xdotool getwindowname "$w")" ;;
+  # No window manager here: focus the window, then send real (XTEST) input.
+  key) shift; xdotool windowfocus "$(win)"; xdotool key --delay 30 "$@" ;;
+  type) shift; xdotool windowfocus "$(win)"; xdotool type --delay 20 "$*" ;;
+  click) xdotool windowfocus "$(win)"; xdotool mousemove "$2" "$3" click 1 ;;
+  shot) sleep 0.3; import -window "$(win)" "${2:-/tmp/sai-shot.png}"; import -window "$(win)" "${2:-/tmp/sai-shot.png}" ;;
+  title) xdotool getwindowname "$(win)" ;;
+  stop) pkill -x sai-rs || true; pkill -f "Xvfb $D" || true ;;
+  *) sed -n '2,13p' "$0"; exit 2 ;;
+esac

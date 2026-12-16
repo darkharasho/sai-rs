@@ -30,10 +30,16 @@ actions!(
         ReloadSettings,
         /// Find and open a file in the project.
         QuickOpen,
-        /// Open a folder as a project in a new window.
+        /// Open a folder as a workspace in this window.
         OpenFolder,
-        /// Switch project: open windows, recent projects, or a folder.
+        /// Switch workspace: open ones, recent projects, or a folder.
         OpenRecent,
+        /// Next open workspace in this window.
+        NextWorkspace,
+        /// Previous open workspace in this window.
+        PrevWorkspace,
+        /// Close this workspace (the window, if it's the last one).
+        CloseWorkspace,
         /// Add another folder to this window's workspace.
         AddFolderToWorkspace,
         /// Remove an added folder from this window's workspace.
@@ -105,6 +111,8 @@ fn defaults() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)> {
         ("secondary-o", Box::new(OpenFolder), w),
         ("secondary-shift-o", Box::new(OpenRecent), w),
         ("secondary-shift-n", Box::new(NewWindow), w),
+        ("secondary-alt-]", Box::new(NextWorkspace), w),
+        ("secondary-alt-[", Box::new(PrevWorkspace), w),
         ("secondary-w", Box::new(CloseTab), w),
         ("ctrl-tab", Box::new(NextTab), w),
         ("ctrl-shift-tab", Box::new(PrevTab), w),

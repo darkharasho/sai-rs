@@ -7,6 +7,7 @@ mod diff_view;
 mod editor_view;
 mod file_tree;
 mod git_panel;
+mod host;
 mod onboarding;
 mod palette;
 mod plugins_panel;
@@ -78,6 +79,8 @@ fn main() {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cwd = std::env::current_dir().unwrap_or_default();
+    // Launched bare from a desktop entry: reopen last time's workspaces.
+    let mut restore = false;
     let (mode, root) = match args.first().map(String::as_str) {
         Some("web") => (Mode::Web, cwd.clone()),
         Some("open") if args.len() > 1 => {
@@ -108,6 +111,7 @@ fn main() {
         }
         // Launched from a desktop entry (cwd is home or /): reopen the last project.
         None if launched_from_desktop(&cwd) => {
+            restore = true;
             let last = workspace::recent()
                 .into_iter()
                 .next()
@@ -134,7 +138,7 @@ fn main() {
             onboarding::init(cx);
             cx.on_action(|_: &actions::Quit, cx| cx.quit());
             cx.on_action(|_: &actions::OpenFolder, cx| {
-                let into = cx.active_window().and_then(|w| w.downcast::<shell::Shell>());
+                let into = cx.active_window().and_then(|w| w.downcast::<host::Host>());
                 workspace::prompt_open_folder(into, cx)
             });
             cx.on_action(|_: &actions::NewWindow, cx| {
@@ -148,8 +152,10 @@ fn main() {
                 cx.spawn(async move |cx| {
                     while let Ok(call) = calls.recv().await {
                         let result = cx.update(|cx| match workspace::target(call.window, cx) {
-                            Some(w) => w
-                                .update(cx, |shell, window, cx| shell.handle_tool(&call, window, cx))
+                            Some((w, shell)) => w
+                                .update(cx, |_, window, cx| {
+                                    shell.update(cx, |shell, cx| shell.handle_tool(&call, window, cx))
+                                })
                                 .unwrap_or_else(|_| sai_bridge::ToolResult::err("window closed")),
                             None => sai_bridge::ToolResult::err("no sai-rs window is open"),
                         });
@@ -160,7 +166,7 @@ fn main() {
             }
 
             let backend: gpui::SharedString = if forced_x11 { "x11" } else { "native" }.into();
-            workspace::open(
+            let opening = workspace::open(
                 root,
                 move |shell, window, cx| {
                     shell.backend = backend;
@@ -190,7 +196,14 @@ fn main() {
                     }
                 },
                 cx,
-            )
+            );
+            cx.spawn(async move |cx| {
+                let host = opening.await?;
+                if restore {
+                    host.update(cx, |host, window, cx| host.restore_saved(window, cx))?;
+                }
+                gpui::Result::<()>::Ok(())
+            })
             .detach();
             cx.activate(true);
         });

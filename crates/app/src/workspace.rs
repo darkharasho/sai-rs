@@ -1,17 +1,18 @@
-//! Project windows: one workspace (Shell) per window, a registry for routing
-//! agent tool calls, and the recent-projects list.
+//! Project windows: each holds open workspaces (a [`Host`] of Shells), a
+//! registry for routing agent tool calls, and the recent-projects list.
 
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    App, AppContext, Bounds, Context, Global, PathPromptOptions, Task, TitlebarOptions, Window,
-    WindowBounds, WindowDecorations, WindowHandle, WindowOptions, point, px, size,
+    App, AppContext, Bounds, Context, Entity, Global, PathPromptOptions, Task, TitlebarOptions,
+    Window, WindowBounds, WindowDecorations, WindowHandle, WindowOptions, point, px, size,
 };
 
+use crate::host::Host;
 use crate::shell::Shell;
 
 #[derive(Default)]
-pub struct Windows(pub Vec<WindowHandle<Shell>>);
+pub struct Windows(pub Vec<WindowHandle<Host>>);
 impl Global for Windows {}
 
 const MAX_RECENT: usize = 20;
@@ -40,12 +41,12 @@ pub fn remember(root: &Path) {
     }
 }
 
-/// Open `root` in a new window. `init` runs once the shell exists.
+/// Open `root` in a new window. `init` runs once its shell exists.
 pub fn open(
     root: PathBuf,
     init: impl FnOnce(&mut Shell, &mut Window, &mut Context<Shell>) + 'static,
     cx: &mut App,
-) -> Task<gpui::Result<WindowHandle<Shell>>> {
+) -> Task<gpui::Result<WindowHandle<Host>>> {
     let root = std::fs::canonicalize(&root).unwrap_or(root);
     remember(&root);
     let custom = crate::titlebar::custom();
@@ -80,9 +81,11 @@ pub fn open(
         },
         move |window, cx| {
             cx.new(|cx| {
-                let mut shell = Shell::new(root, window, cx);
-                init(&mut shell, window, cx);
-                shell
+                let host = Host::new(root, window, cx);
+                host.active_shell()
+                    .clone()
+                    .update(cx, |shell, cx| init(shell, window, cx));
+                host
             })
         },
     );
@@ -93,16 +96,15 @@ pub fn open(
     })
 }
 
-/// Open windows other than `except`, with their project roots.
-pub fn open_projects(
-    except: gpui::AnyWindowHandle,
-    cx: &mut App,
-) -> Vec<(WindowHandle<Shell>, PathBuf)> {
+/// The window and workspace index where `dir` is open, if anywhere.
+pub fn find_open(dir: &Path, cx: &mut App) -> Option<(WindowHandle<Host>, usize)> {
     let all = cx.default_global::<Windows>().0.clone();
-    all.into_iter()
-        .filter(|w| w.window_id() != except.window_id())
-        .filter_map(|w| w.read(cx).ok().map(|s| (w, s.root.clone())))
-        .collect()
+    all.into_iter().find_map(|w| {
+        w.read(cx)
+            .ok()
+            .and_then(|h| h.position(dir, cx))
+            .map(|ix| (w, ix))
+    })
 }
 
 /// `~/…` for paths under home.
@@ -119,28 +121,39 @@ pub fn display_path(p: &Path) -> String {
     p.display().to_string()
 }
 
-/// Pick the window a tool call belongs to: the one whose chat made it,
-/// else the active one, else the newest.
-pub fn target(window_id: Option<u64>, cx: &mut App) -> Option<WindowHandle<Shell>> {
+/// Pick the workspace a tool call belongs to: the one whose chat made it
+/// (`route` is that chat's id), else the active window's, else the newest.
+pub fn target(route: Option<u64>, cx: &mut App) -> Option<(WindowHandle<Host>, Entity<Shell>)> {
     let all = cx.default_global::<Windows>().0.clone();
     let list: Vec<_> = all
         .into_iter()
         .filter(|w| w.is_active(cx).is_some())
         .collect();
     cx.default_global::<Windows>().0 = list.clone();
-    if let Some(id) = window_id
-        && let Some(w) = list.iter().find(|w| w.window_id().as_u64() == id)
-    {
-        return Some(*w);
+    if let Some(id) = route {
+        for w in &list {
+            let found = w.read(cx).ok().and_then(|h| {
+                h.shells()
+                    .iter()
+                    .find(|s| s.read(cx).chat_view().entity_id().as_u64() == id)
+                    .cloned()
+            });
+            if let Some(shell) = found {
+                return Some((*w, shell));
+            }
+        }
     }
-    if let Some(active) = cx.active_window().and_then(|w| w.downcast::<Shell>()) {
-        return Some(active);
-    }
-    list.last().copied()
+    let w = cx
+        .active_window()
+        .and_then(|w| w.downcast::<Host>())
+        .or_else(|| list.last().copied())?;
+    let shell = w.read(cx).ok()?.active_shell().clone();
+    Some((w, shell))
 }
 
-/// Pick a folder and switch `into` to it (a new window if there's none).
-pub fn prompt_open_folder(into: Option<WindowHandle<Shell>>, cx: &mut App) {
+/// Pick a folder and open it as a workspace in `into` (a new window if
+/// there's none).
+pub fn prompt_open_folder(into: Option<WindowHandle<Host>>, cx: &mut App) {
     let picked = cx.prompt_for_paths(PathPromptOptions {
         files: false,
         directories: true,
@@ -153,10 +166,8 @@ pub fn prompt_open_folder(into: Option<WindowHandle<Shell>>, cx: &mut App) {
         {
             cx.update(|cx| {
                 let switched = into.is_some_and(|w| {
-                    w.update(cx, |shell, window, cx| {
-                        shell.switch_project(dir.clone(), window, cx)
-                    })
-                    .is_ok()
+                    w.update(cx, |host, window, cx| host.open(dir.clone(), window, cx))
+                        .is_ok()
                 });
                 if !switched {
                     open(dir, |_, _, _| {}, cx).detach();
