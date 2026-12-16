@@ -21,7 +21,7 @@ use crate::{
     actions::*,
     app_settings::AppSettings,
     canvas_view::{self, CanvasView},
-    chat_view::{ChatStatus, ChatView, ChatViewEvent},
+    chat_view::{ChatStatus, ChatView, ChatViewEvent, WorktreeAction},
     diff_view::DiffView,
     editor_view::Editor,
     file_tree::{self, FileTree},
@@ -100,6 +100,8 @@ enum PickerKind {
     /// Added workspace folders, to remove one.
     Folders(Vec<PathBuf>),
     Branches(PathBuf, Vec<String>),
+    /// A chat's changed files: (worktree, merge base, paths in it).
+    WorktreeFiles(PathBuf, String, Vec<String>),
 }
 
 const RAIL_W: f32 = 48.;
@@ -314,6 +316,9 @@ impl Shell {
                     let root = chat.read(cx).active_root().to_path_buf();
                     this.set_active_root(root, cx);
                 }
+                ChatViewEvent::Worktree(action) => {
+                    this.worktree_action(chat.clone(), *action, window, cx)
+                }
             },
         ));
         subs.push(cx.observe(&git, |_, _, cx| cx.notify()));
@@ -508,6 +513,12 @@ impl Shell {
                 (Some(PickerKind::Folders(dirs)), Some(ix)) => {
                     if let Some(dir) = dirs.get(ix).cloned() {
                         this.remove_folder(&dir, cx);
+                    }
+                }
+                (Some(PickerKind::WorktreeFiles(dir, base, files)), Some(ix)) => {
+                    if let Some(file) = files.get(ix) {
+                        let path = dir.join(file);
+                        this.open_diff_against(dir, path, base, window, cx);
                     }
                 }
                 _ => {}
@@ -972,6 +983,7 @@ impl Shell {
         for (ix, tab) in self.tabs.iter().enumerate() {
             if let Tab::Diff(d) = tab
                 && d.read(cx).path == path
+                && d.read(cx).base().is_none()
                 && d.read(cx).title().ends_with("(staged)") == staged
             {
                 d.update(cx, |d, cx| {
@@ -991,6 +1003,115 @@ impl Shell {
         self.tabs.push(Tab::Diff(view));
         let ix = self.tabs.len() - 1;
         self.activate(ix, window, cx);
+    }
+
+    /// A chat worktree's file against the commit the chat branched from.
+    fn open_diff_against(
+        &mut self,
+        root: PathBuf,
+        path: PathBuf,
+        base: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for (ix, tab) in self.tabs.iter().enumerate() {
+            if let Tab::Diff(d) = tab
+                && d.read(cx).path == path
+                && d.read(cx).base().is_some()
+            {
+                d.update(cx, |d, cx| {
+                    d.set_base(base);
+                    cx.notify();
+                });
+                self.activate(ix, window, cx);
+                return;
+            }
+        }
+        let view = cx.new(|_| DiffView::against(root, path, base));
+        self.tabs.push(Tab::Diff(view));
+        let ix = self.tabs.len() - 1;
+        self.activate(ix, window, cx);
+    }
+
+    /// An editor tab inside `dir` has unsaved edits.
+    fn dirty_under(&self, dir: &Path, cx: &App) -> bool {
+        self.tabs.iter().any(|t| {
+            matches!(t, Tab::Editor(e)
+                if e.read(cx).is_dirty() && e.read(cx).path().is_some_and(|p| p.starts_with(dir)))
+        })
+    }
+
+    /// DIFF / MERGE / DISCARD from the chat's worktree card.
+    fn worktree_action(
+        &mut self,
+        chat: Entity<ChatView>,
+        action: WorktreeAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let c = chat.read(cx);
+        let Some(dir) = c.worktree_dir().map(Path::to_path_buf) else {
+            return;
+        };
+        let label = c.branch_label();
+        let branch = c.worktree_branch().unwrap_or_default().to_string();
+        let chat_id = c.chat_id().to_string();
+        if action == WorktreeAction::Diff {
+            let Some(work) = c.work().cloned() else {
+                return;
+            };
+            let items = work
+                .files
+                .iter()
+                .map(|f| Command {
+                    action: Box::new(QuickOpen),
+                    title: f.clone().into(),
+                    id: "".into(),
+                    keys: None,
+                })
+                .collect();
+            self.open_picker(
+                items,
+                "Show changes in…",
+                PickerKind::WorktreeFiles(dir, work.base, work.files),
+                window,
+                cx,
+            );
+            return;
+        }
+        let unsaved = format!("Save or revert your edits in {label} first.");
+        if self.dirty_under(&dir, cx) {
+            chat.update(cx, |c, cx| c.notice(unsaved, cx));
+            return;
+        }
+        if action == WorktreeAction::Merge {
+            chat.update(cx, |c, cx| c.merge(cx));
+            return;
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Discard this chat's changes?",
+            Some(&format!(
+                "Deletes branch {branch} and its worktree. This can't be undone."
+            )),
+            &["Discard", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(0) = answer.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                // The user may have switched chats or edited while asked.
+                if chat.read(cx).chat_id() != chat_id {
+                    return;
+                }
+                if this.dirty_under(&dir, cx) {
+                    chat.update(cx, |c, cx| c.notice(unsaved, cx));
+                    return;
+                }
+                chat.update(cx, |c, cx| c.discard(cx));
+            });
+        })
+        .detach();
     }
 
     fn new_terminal(&mut self, _: &NewTerminal, window: &mut Window, cx: &mut Context<Self>) {

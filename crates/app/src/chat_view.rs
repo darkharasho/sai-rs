@@ -18,6 +18,7 @@ use sai_chat::{
     log::{self, ChatLog, Header},
     providers,
 };
+use sai_git::{MergeOutcome, WorkSummary};
 use sai_github::runs::{self, Run, State as RunState};
 use sai_theme::{FONT_MONO, FONT_SANS, Theme};
 use sai_ui::{
@@ -253,6 +254,10 @@ pub struct ChatView {
     _subs: Vec<Subscription>,
     /// Live CI cards, by the `watch_github_run` tool call's id.
     watches: HashMap<String, Watch>,
+    /// What the shown chat's worktree has done since it branched.
+    work: Option<WorkSummary>,
+    /// Chats whose worktree is being merged or discarded right now.
+    closing: HashSet<String>,
 }
 
 /// A live CI card's state; polling stops when the task drops.
@@ -405,6 +410,30 @@ pub enum ChatViewEvent {
     TitleChanged,
     /// The folder the chat works in changed (its worktree or the project).
     RootChanged,
+    /// A button on the worktree card was clicked.
+    Worktree(WorktreeAction),
+}
+
+/// What the worktree card's buttons ask for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorktreeAction {
+    Diff,
+    Merge,
+    Discard,
+}
+
+/// Remove a chat's worktree (dependency links unlinked first, so the main
+/// checkout's copies survive) and its branch.
+fn remove_chat_worktree(repo: &Path, dir: &Path, branch: &str) -> std::io::Result<()> {
+    chat_worktree::remove_worktree(repo, dir)?;
+    sai_git::branch_delete(repo, branch)
+}
+
+/// The card's summary: `SAI/3F2A  4 files  +120 −18`.
+fn card_line(label: &str, w: &WorkSummary) -> String {
+    let n = w.files.len();
+    let files = if n == 1 { "file" } else { "files" };
+    format!("{label}  {n} {files}  +{} \u{2212}{}", w.added, w.removed)
 }
 
 const IMAGE_EXTS: &[&str] = &[
@@ -526,6 +555,8 @@ impl ChatView {
             completed: HashSet::new(),
             title: None,
             _subs: subs,
+            work: None,
+            closing: HashSet::new(),
         }
     }
 
@@ -576,7 +607,6 @@ impl ChatView {
     }
 
     /// The chat's worktree branch, if the worktree is on disk.
-    #[allow(dead_code)] // Reserved for panels that show the branch name.
     pub fn worktree_branch(&self) -> Option<&str> {
         self.transcript
             .worktree
@@ -596,6 +626,186 @@ impl ChatView {
             self.stop_session();
         }
         cx.emit(ChatViewEvent::RootChanged);
+        self.refresh_work(cx);
+    }
+
+    /// What the chat's worktree has done since it branched, if anything.
+    pub fn work(&self) -> Option<&WorkSummary> {
+        self.work.as_ref().filter(|w| !w.is_empty())
+    }
+
+    /// Short label of the chat's branch, e.g. `SAI/3F2A`.
+    pub fn branch_label(&self) -> String {
+        chat_worktree::branch_label(&self.chat_id)
+    }
+
+    /// Recount the worktree's changes off the UI thread.
+    fn refresh_work(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self.worktree_dir().map(Path::to_path_buf) else {
+            if self.work.take().is_some() {
+                cx.notify();
+            }
+            return;
+        };
+        let (chat_id, project) = (self.chat_id.clone(), self.project.clone());
+        cx.spawn(async move |this, cx| {
+            let wt = dir.clone();
+            let work = cx
+                .background_executor()
+                .spawn(async move {
+                    let repo = sai_git::repo_root(&project)?;
+                    let head = sai_git::head(&repo).ok()?;
+                    sai_git::work_since(&wt, &head).ok()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                // The user may have moved to another chat meanwhile.
+                if this.chat_id == chat_id && this.worktree_dir() == Some(dir.as_path()) {
+                    this.work = work;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Show a line in the chat (and its log).
+    pub fn notice(&mut self, text: String, cx: &mut Context<Self>) {
+        self.push_local(ChatEvent::Notice { text }, cx);
+    }
+
+    /// The chat's title: its summarized one, else its first message.
+    fn chat_title(&self) -> Option<String> {
+        sai_chat::title::read(&log::chats_dir(), &self.chat_id)
+            .or_else(|| self.transcript.title())
+            .filter(|t| !t.trim().is_empty())
+    }
+
+    /// The worktree card's MERGE/DISCARD can run now.
+    fn can_close_worktree(&self) -> bool {
+        !self.transcript.busy
+            && !self.held.preparing(&self.chat_id)
+            && !self.closing.contains(&self.chat_id)
+    }
+
+    /// Commit leftover edits, merge the chat's branch into the main
+    /// checkout's branch, then remove the worktree and branch.
+    pub fn merge(&mut self, cx: &mut Context<Self>) {
+        let (Some(dir), Some(branch)) = (
+            self.worktree_dir().map(Path::to_path_buf),
+            self.worktree_branch().map(str::to_string),
+        ) else {
+            return;
+        };
+        if !self.can_close_worktree() {
+            return;
+        }
+        let label = self.branch_label();
+        let title = self
+            .chat_title()
+            .unwrap_or_else(|| format!("sai-rs chat {label}"));
+        let project = self.project.clone();
+        self.close_worktree(cx, move || {
+            let Some(repo) = sai_git::repo_root(&project) else {
+                return vec![format!("Couldn't merge {label}: not a git repository")];
+            };
+            let main = sai_git::status(&repo)
+                .ok()
+                .and_then(|s| s.branch)
+                .unwrap_or_else(|| "the current branch".into());
+            // Never merge a branch the agent switched away from.
+            if sai_git::current_branch(&dir).as_deref() != Some(branch.as_str()) {
+                return vec![format!(
+                    "Couldn't merge {label}: its worktree isn't on {branch}"
+                )];
+            }
+            if let Err(e) = sai_git::commit_all(&dir, &title) {
+                return vec![format!("Couldn't merge {label}: {e}")];
+            }
+            match sai_git::merge_into(&repo, &branch, &format!("Merge chat: {title}")) {
+                Ok(MergeOutcome::Merged) => {
+                    let mut out = vec![format!("Merged {label} into {main}.")];
+                    if let Err(e) = remove_chat_worktree(&repo, &dir, &branch) {
+                        out.push(format!("Couldn't remove {label}'s worktree: {e}"));
+                    }
+                    out
+                }
+                Ok(MergeOutcome::Conflict(_)) => vec![format!(
+                    "{label} conflicts with {main}; nothing changed. Ask the agent to rebase \
+                     onto {main}, then merge again."
+                )],
+                Ok(MergeOutcome::Refused(e)) => vec![format!("Couldn't merge {label}: {e}")],
+                Err(e) => vec![format!("Couldn't merge {label}: {e}")],
+            }
+        });
+    }
+
+    /// Delete the chat's worktree and branch, work and all.
+    pub fn discard(&mut self, cx: &mut Context<Self>) {
+        let (Some(dir), Some(branch)) = (
+            self.worktree_dir().map(Path::to_path_buf),
+            self.worktree_branch().map(str::to_string),
+        ) else {
+            return;
+        };
+        if !self.can_close_worktree() {
+            return;
+        }
+        let label = self.branch_label();
+        let project = self.project.clone();
+        self.close_worktree(cx, move || {
+            let r = sai_git::repo_root(&project)
+                .ok_or_else(|| std::io::Error::other("not a git repository"))
+                .and_then(|repo| remove_chat_worktree(&repo, &dir, &branch));
+            match r {
+                Ok(()) => vec![format!("Discarded {label}.")],
+                Err(e) => vec![format!("Couldn't discard {label}: {e}")],
+            }
+        });
+    }
+
+    /// Stop the agent, run `job` (merge or discard) off the UI thread, then
+    /// show its notices and move the chat back to the project folder.
+    fn close_worktree(
+        &mut self,
+        cx: &mut Context<Self>,
+        job: impl FnOnce() -> Vec<String> + Send + 'static,
+    ) {
+        // No agent may keep running in a folder about to be deleted.
+        self.stop_session();
+        let chat_id = self.chat_id.clone();
+        let log_path = self.log_path.clone();
+        self.closing.insert(chat_id.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let notices = cx.background_executor().spawn(async move { job() }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.closing.remove(&chat_id);
+                if this.chat_id != chat_id {
+                    // Shown again when the chat is reopened (it then runs
+                    // in the project folder if the worktree is gone).
+                    if let Some(mut log) = log_path.and_then(|p| ChatLog::append_to(&p).ok()) {
+                        for text in notices {
+                            let _ = log.record(&ChatEvent::Notice { text });
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
+                for text in notices {
+                    this.notice(text, cx);
+                }
+                if this.worktree_dir().is_none() {
+                    this.stop_session();
+                    let project = this.project.clone();
+                    this.set_cwd(project, cx);
+                }
+                this.work = None;
+                this.refresh_work(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Where a loaded chat runs: its worktree if that's still on disk.
@@ -628,6 +838,7 @@ impl ChatView {
         self.list.reset(0);
         self.provider = default_provider(cx);
         self.provider_pinned = false;
+        self.work = None;
         self.set_cwd(self.project.clone(), cx);
         cx.notify();
     }
@@ -667,6 +878,8 @@ impl ChatView {
                 self.draft = None;
                 self.list.scroll_to_end();
                 cx.emit(ChatViewEvent::RootChanged);
+                self.work = None;
+                self.refresh_work(cx);
                 self.send_ready(cx);
             }
             Err(e) => self.push_local(
@@ -804,6 +1017,8 @@ impl ChatView {
             self.start_ticker(cx);
         }
         cx.emit(ChatViewEvent::RootChanged);
+        self.work = None;
+        self.refresh_work(cx);
         self.send_ready(cx);
         cx.notify();
     }
@@ -1002,6 +1217,9 @@ impl ChatView {
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
+        if self.closing.contains(&self.chat_id) {
+            return; // The text stays in the composer until it's done.
+        }
         let text = self.composer.read(cx).text().trim().to_string();
         if text.is_empty() && !self.has_pending_comments() {
             return;
@@ -1431,6 +1649,12 @@ impl ChatView {
                 });
             }
         }
+        if events
+            .iter()
+            .any(|e| matches!(e, ChatEvent::TurnDone { .. }))
+        {
+            self.refresh_work(cx);
+        }
         let send_next = !self.transcript.busy && !self.queued.is_empty();
         // sai-rs's own tools only draw tabs and write canvases: allow them.
         for ev in &events {
@@ -1593,7 +1817,7 @@ impl ChatView {
 
     /// Send pending comments now, without a message.
     fn send_comments(&mut self, cx: &mut Context<Self>) {
-        if !self.has_pending_comments() {
+        if !self.has_pending_comments() || self.closing.contains(&self.chat_id) {
             return;
         }
         if self.transcript.busy {
@@ -1877,6 +2101,60 @@ impl ChatView {
     }
 
     /// "2 comments pending · Send now" above the composer.
+    /// `SAI/3F2A  4 files  +120 −18   [DIFF] [MERGE] [DISCARD]` above the
+    /// composer while the chat's worktree holds work.
+    fn worktree_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.worktree_dir()?;
+        let work = self.work()?;
+        let enabled = self.can_close_worktree();
+        let button = |id: &'static str, text: &'static str, action, on: bool| {
+            div()
+                .id(id)
+                .h(px(20.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .border_1()
+                .border_color(t.line)
+                .when(on, |d| {
+                    d.cursor_pointer().hover(|d| d.bg(t.highlight)).on_click(
+                        cx.listener(move |_, _, _, cx| cx.emit(ChatViewEvent::Worktree(action))),
+                    )
+                })
+                .child(label(text, if on { t.muted } else { t.faint }))
+        };
+        Some(
+            div()
+                .px(px(12.))
+                .h(px(28.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .border_b_1()
+                .border_color(t.line)
+                .font_family(FONT_MONO)
+                .text_size(px(11.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_color(t.muted)
+                        .child(card_line(&self.branch_label(), work)),
+                )
+                .child(button("wt-diff", "Diff", WorktreeAction::Diff, true))
+                .child(button("wt-merge", "Merge", WorktreeAction::Merge, enabled))
+                .child(button(
+                    "wt-discard",
+                    "Discard",
+                    WorktreeAction::Discard,
+                    enabled,
+                ))
+                .into_any_element(),
+        )
+    }
+
     fn comments_bar(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let n = self.comments.iter().filter(|c| c.sent_in.is_none()).count();
         let u = self.canvas_updates.len();
@@ -2314,6 +2592,14 @@ impl ChatView {
                 "·".into(),
                 t.faint,
                 "Preparing worktree…".into(),
+                String::new(),
+            ));
+        }
+        if self.closing.contains(&self.chat_id) {
+            return Some(row(
+                "·".into(),
+                t.faint,
+                format!("Closing {}…", self.branch_label()),
                 String::new(),
             ));
         }
@@ -2992,6 +3278,7 @@ impl ChatView {
 
     fn footer(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let comments_bar = self.comments_bar(t, cx);
+        let worktree_card = self.worktree_card(t, cx);
         let s = AppSettings::get(cx);
         let ui = &s.ui;
         let approvals = approval_mode(&s.chat.approvals);
@@ -3059,6 +3346,7 @@ impl ChatView {
                             .child("✕"),
                     )
             }))
+            .children(worktree_card)
             .child(
                 div()
                     .px(px(12.))
@@ -3463,6 +3751,24 @@ mod tests {
         let r = h.take_ready("a").unwrap();
         assert_eq!(r.texts, ["one"]);
         assert!(r.failed);
+    }
+
+    #[test]
+    fn card_line_format() {
+        let w = WorkSummary {
+            base: "b".into(),
+            files: vec!["a".into(); 4],
+            added: 120,
+            removed: 18,
+        };
+        assert_eq!(card_line("SAI/3F2A", &w), "SAI/3F2A  4 files  +120 −18");
+        let one = WorkSummary {
+            files: vec!["a".into()],
+            added: 1,
+            removed: 0,
+            ..w
+        };
+        assert_eq!(card_line("SAI/3F2A", &one), "SAI/3F2A  1 file  +1 −0");
     }
 
     #[test]
