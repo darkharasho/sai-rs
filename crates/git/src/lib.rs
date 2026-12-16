@@ -66,6 +66,12 @@ pub(crate) fn git(dir: &Path) -> Command {
     c
 }
 
+/// A `git` command in `dir`, set up like every other git call here (host
+/// wrapper in a sandbox, no console window on Windows, no prompts).
+pub fn command(dir: &Path) -> Command {
+    git(dir)
+}
+
 pub(crate) fn run(dir: &Path, args: &[&str]) -> io::Result<Output> {
     git(dir).args(args).output()
 }
