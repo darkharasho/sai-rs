@@ -76,13 +76,22 @@ impl Tab {
         }
     }
 
-    fn focus(&self, window: &mut Window, cx: &mut App) {
+    /// Focus the tab's content. False when it takes no focus.
+    fn focus(&self, window: &mut Window, cx: &mut App) -> bool {
         let h = match self {
             Tab::Editor(e) => e.read(cx).focus_handle(cx),
             Tab::Terminal(t) => t.read(cx).focus_handle(cx),
-            _ => return,
+            // Offscreen (native Wayland) pages take keys through GPUI focus.
+            Tab::Web { view, .. } => return view.update(cx, |v, cx| v.focus_page(window, cx)),
+            _ => return false,
         };
         window.focus(&h, cx);
+        true
+    }
+
+    /// Whether this is a web tab whose page has keyboard focus.
+    fn page_focused(&self, window: &Window, cx: &App) -> bool {
+        matches!(self, Tab::Web { view, .. } if view.read(cx).page_focused(window))
     }
 }
 
@@ -918,6 +927,11 @@ impl Shell {
         self.tabs.len()
     }
 
+    #[cfg(debug_assertions)]
+    pub fn sidebar_shown(&self) -> bool {
+        self.sidebar_visible
+    }
+
     fn open_canvas(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         for (ix, tab) in self.tabs.iter().enumerate() {
             if let Tab::Canvas(c) = tab
@@ -1159,12 +1173,34 @@ impl Shell {
     }
 
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let page_had_focus = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.page_focused(window, cx));
+        self.switch_to(ix, page_had_focus, window, cx);
+    }
+
+    /// Show tab `ix` and focus it. If it takes no focus and a web page that's
+    /// now hidden or gone had it (`page_had_focus`), focus the workspace, so
+    /// app keys keep working: a hidden page's focus is outside every key
+    /// context.
+    fn switch_to(
+        &mut self,
+        ix: usize,
+        page_had_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.active = ix.min(self.tabs.len().saturating_sub(1));
         self.right_visible = true; // Opening anything brings the pane back.
         self.settings_open = false;
         self.sync_webviews(cx);
-        if let Some(t) = self.tabs.get(self.active) {
-            t.focus(window, cx);
+        let took = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.focus(window, cx));
+        if !took && page_had_focus {
+            window.focus(&self.focus, cx);
         }
         cx.notify();
     }
@@ -1202,6 +1238,10 @@ impl Shell {
     }
 
     fn remove_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let page_had_focus = self
+            .tabs
+            .get(ix)
+            .is_some_and(|t| t.page_focused(window, cx));
         if ix < self.tabs.len() {
             if let Tab::Web { view, .. } = &self.tabs[ix] {
                 view.update(cx, |v, _| v.set_visible(false));
@@ -1215,7 +1255,8 @@ impl Shell {
             window.focus(&self.focus, cx);
         } else {
             let a = self.active;
-            self.activate(a, window, cx);
+            // A closed page's focus goes with it.
+            self.switch_to(a, page_had_focus, window, cx);
         }
         cx.notify();
     }

@@ -7,25 +7,31 @@
 //!
 //! Native Wayland can't parent a WebKitGTK view to a foreign Wayland surface,
 //! so there the page renders into a `gtk::OffscreenWindow` instead: frames
-//! are copied into GPUI images and painted like any element, and GPUI mouse
-//! input is forwarded as synthesized GDK events (see `offscreen`). Running
-//! the app on X11 (see [`prefer_x11_for_webviews`]) still uses the child path.
+//! are copied into GPUI images and painted like any element, and GPUI mouse,
+//! keyboard and focus are forwarded as synthesized GDK events (see
+//! `offscreen`). A focused offscreen page has the [`CONTEXT`] key context;
+//! the app keeps the keys `app_keeps` names and binds `NoAction` there for
+//! [`page_shortcut_blocks`]. Running the app on X11 (see
+//! [`prefer_x11_for_webviews`]) still uses the child path, where the native
+//! view takes keys itself.
 
-#[cfg(target_os = "linux")]
 mod offscreen;
 mod wayland_env;
+pub use offscreen::keys::{CONTEXT, page_shortcut_blocks};
 pub use wayland_env::prepare_wayland;
 
 #[cfg(target_os = "linux")]
 use std::time::Duration;
 
 use gpui::{
-    App, Bounds, Context, Entity, IntoElement, MouseButton, ParentElement, Pixels, Render,
-    SharedString, Styled, Task, Window, canvas, div, prelude::*, px,
+    App, Bounds, Context, Entity, EntityInputHandler, FocusHandle, IntoElement, MouseButton,
+    ParentElement, Pixels, Render, SharedString, Styled, Task, UTF16Selection, Window, canvas, div,
+    prelude::*, px,
 };
 #[cfg(target_os = "linux")]
 use gpui::{
-    Corners, CursorStyle, DispatchPhase, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollEvent,
+    Corners, CursorStyle, DispatchPhase, ElementInputHandler, KeyDownEvent, KeyUpEvent,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollEvent,
 };
 #[cfg(target_os = "linux")]
 use offscreen::OffscreenView;
@@ -165,6 +171,9 @@ pub struct WebPane {
     _subs: Vec<gpui::Subscription>,
     /// The page area in window coordinates, as of the last paint.
     bounds: Option<Bounds<Pixels>>,
+    /// Keyboard focus for the page (offscreen pages take keys through GPUI;
+    /// made on first render, with the address bar).
+    focus: Option<FocusHandle>,
     /// Copies offscreen frames (Offscreen only).
     #[cfg(target_os = "linux")]
     _pump: Option<Task<()>>,
@@ -186,6 +195,7 @@ impl WebPane {
             _nav: None,
             _subs: Vec::new(),
             bounds: None,
+            focus: None,
             #[cfg(target_os = "linux")]
             _pump: None,
             #[cfg(target_os = "linux")]
@@ -222,6 +232,11 @@ impl WebPane {
             }),
             _ => None,
         }
+    }
+
+    /// Whether the page has keyboard focus.
+    pub fn page_focused(&self, window: &Window) -> bool {
+        self.focus.as_ref().is_some_and(|f| f.is_focused(window))
     }
 
     /// The cursor the offscreen page asks for (offscreen only).
@@ -297,11 +312,23 @@ impl WebPane {
                         let text = input.read(cx).text().to_string();
                         this.navigate(&text, cx);
                         // Hand focus back so keys reach the page.
-                        window.blur(cx);
+                        if !this.focus_page(window, cx) {
+                            window.blur(cx);
+                        }
                     }
                 },
             ));
             self.address = Some(input);
+        }
+        if self.focus.is_none() {
+            let focus = cx.focus_handle();
+            #[cfg(target_os = "linux")]
+            self._subs.push(cx.on_blur(&focus, window, |pane, _, _| {
+                if let State::Offscreen { view } = &mut pane.state {
+                    view.focus(false);
+                }
+            }));
+            self.focus = Some(focus);
         }
         if self._nav.is_none() {
             let rx = self.nav_rx.clone();
@@ -323,6 +350,19 @@ impl WebPane {
                 }
             }));
         }
+    }
+
+    /// Give an offscreen page keyboard focus. False when there's no
+    /// offscreen page (native views take focus themselves).
+    pub fn focus_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        #[cfg(target_os = "linux")]
+        if let (State::Offscreen { view }, Some(focus)) = (&mut self.state, &self.focus) {
+            window.focus(focus, cx);
+            view.focus(true);
+            return true;
+        }
+        let _ = (window, cx);
+        false
     }
 
     /// Native webviews draw above the app, so hide them when their tab isn't
@@ -478,6 +518,7 @@ impl WebPane {
                     let State::Offscreen { view } = &mut pane.state else {
                         return;
                     };
+                    view.tick(); // Keys held after a click.
                     let old = view.frame();
                     if view.pump() {
                         // Free the replaced frame's atlas texture (GPUI defers
@@ -518,6 +559,10 @@ impl WebPane {
             return;
         };
         window.set_cursor_style(cursor, hitbox);
+        // Committed IME/compose text for the focused page.
+        if let Some(focus) = this.read(cx).focus.clone() {
+            window.handle_input(&focus, ElementInputHandler::new(bounds, this.clone()), cx);
+        }
         if let Some(frame) = frame {
             let _ = window.paint_image(bounds, bounds, Corners::default(), frame, 0, false);
         }
@@ -727,8 +772,36 @@ impl Render for WebPane {
                     )
             }));
         #[cfg(target_os = "linux")]
+        let page = match (offscreen, self.focus.clone()) {
+            (true, Some(focus)) => page
+                .key_context(CONTEXT)
+                .track_focus(&focus)
+                .on_key_down(cx.listener(|pane, e: &KeyDownEvent, _, cx| {
+                    // App shortcuts it keeps run as actions (GPUI dispatches
+                    // bindings before key listeners); `NoAction` bindings in
+                    // CONTEXT keep page shortcuts from matching Workspace ones.
+                    if offscreen::keys::app_keeps(&e.keystroke) {
+                        return;
+                    }
+                    if let State::Offscreen { view } = &mut pane.state {
+                        view.key_down(e);
+                        // Also stops GPUI's platform text input, so a typed
+                        // char doesn't come back through replace_text_in_range.
+                        cx.stop_propagation();
+                    }
+                }))
+                .on_key_up(cx.listener(|pane, e: &KeyUpEvent, _, _| {
+                    if let State::Offscreen { view } = &mut pane.state {
+                        view.key_up(e);
+                    }
+                })),
+            _ => page,
+        };
+        #[cfg(target_os = "linux")]
         let page = page.when(offscreen, |page| {
-            page.on_any_mouse_down(cx.listener(|pane, e: &MouseDownEvent, _, _| {
+            page.on_any_mouse_down(cx.listener(|pane, e: &MouseDownEvent, window, cx| {
+                // Focus first, so the page is focused when the click lands.
+                pane.focus_page(window, cx);
                 if let State::Offscreen { view } = &mut pane.state {
                     view.mouse_down(e);
                 }
@@ -740,6 +813,83 @@ impl Render for WebPane {
             }))
         });
         div().size_full().flex().flex_col().child(bar).child(page)
+    }
+}
+
+/// GPUI text input for an offscreen page: only committed text is used (IME
+/// and compose results that didn't arrive as a key press); the page has no
+/// text model GPUI can query, and preedit isn't shown.
+impl EntityInputHandler for WebPane {
+    fn text_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        _: &mut Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        None
+    }
+
+    fn marked_text_range(
+        &self,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        None
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {}
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        #[cfg(target_os = "linux")]
+        if let State::Offscreen { view } = &mut self.state {
+            view.commit_text(text);
+        }
+        let _ = text;
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        _: &str,
+        _: Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(element_bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: gpui::Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
     }
 }
 

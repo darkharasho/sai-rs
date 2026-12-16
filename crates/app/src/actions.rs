@@ -172,6 +172,11 @@ fn defaults() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)> {
                 Some(crate::terminal_view::CONTEXT),
             ));
         }
+        // A focused web page (native Wayland) gets these too; the shortcuts
+        // the app keeps are listed in `sai_webview`'s `app_keeps`.
+        for &keys in sai_webview::page_shortcut_blocks() {
+            v.push((keys, Box::new(NoAction), Some(sai_webview::CONTEXT)));
+        }
     }
     v
 }

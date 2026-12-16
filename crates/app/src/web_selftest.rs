@@ -11,18 +11,22 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyWindowHandle, App, AppContext, AsyncApp, Bounds, CursorStyle, Entity, Focusable, Modifiers,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point,
-    ScrollDelta, ScrollEvent, point, px, size,
+    AnyWindowHandle, App, AppContext, AsyncApp, Bounds, CursorStyle, Entity, Focusable,
+    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, point, px, size,
 };
-use sai_webview::WebPane;
+use sai_webview::{WebContent, WebPane};
 
-use crate::{actions::CloseTab, shell::Shell};
+use crate::{
+    actions::{CloseTab, PrevTab},
+    shell::Shell,
+};
 
 /// The test page (the Wayland spike's mock page, laid out to fit a ~500 px
 /// wide pane, plus a select). Positions are CSS pixels from the top-left.
 /// Title: `n` clicks, `h` hovered once, `l` mouseleave seen, `m` `#hov`
-/// matches `:hover`, `y` scroll offset, `sel` the select's value.
+/// matches `:hover`, `v` the input's value, `y` scroll offset, `sel` the
+/// select's value, `k` the last ctrl key pressed (`ctrl+b`).
 pub const PAGE: &str = r##"<!doctype html><html><head><style>
 body{font:16px sans-serif;margin:20px;background:#fff}
 #btn{position:absolute;left:40px;top:60px;width:160px;height:50px;background:#c8943e;border:0;font-size:18px}
@@ -40,14 +44,16 @@ body{font:16px sans-serif;margin:20px;background:#fff}
 <input id=inp oninput="upd()" placeholder="type here">
 <select id=sel onchange="upd()"><option>one</option><option>two</option><option>three</option></select>
 <div id=anim></div><a id=lnk href="#x" style="position:absolute;left:450px;top:75px">a link</a>
-<script>let n=0,h=0,l=0;function upd(){btn.textContent='clicks: '+n;
-document.title=`n=${n};h=${h};l=${l};m=${hov.matches(':hover')?1:0};v=${inp.value};y=${scrollY};sel=${sel.value}`}
+<script>let n=0,h=0,l=0,k='';function upd(){btn.textContent='clicks: '+n;
+document.title=`n=${n};h=${h};l=${l};m=${hov.matches(':hover')?1:0};v=${inp.value};y=${scrollY};sel=${sel.value};k=${k}`}
+addEventListener('keydown',e=>{if(e.ctrlKey){k='ctrl+'+e.key;upd()}},true);
 addEventListener('scroll',upd);upd();</script></body></html>"##;
 
 // Page offsets (CSS px) of the targets above.
 const BUTTON: (f32, f32) = (120., 85.);
 const HOVER: (f32, f32) = (330., 85.);
 const LINK: (f32, f32) = (465., 84.);
+const INPUT: (f32, f32) = (190., 178.);
 
 struct Run {
     shell: Entity<Shell>,
@@ -130,6 +136,47 @@ impl Run {
                 click_count,
             }),
         );
+    }
+}
+
+impl Run {
+    /// Press and release `keys` (GPUI keystroke syntax, e.g. "ctrl-b").
+    fn key(&self, cx: &mut AsyncApp, keys: &'static str) {
+        let Ok(mut keystroke) = Keystroke::parse(keys) else {
+            return;
+        };
+        // What the platform reports for printable keys.
+        if !keystroke.modifiers.modified() {
+            keystroke.key_char = match keystroke.key.as_str() {
+                "space" => Some(" ".into()),
+                k if k.chars().count() == 1 => Some(k.into()),
+                _ => None,
+            };
+        }
+        self.send(
+            cx,
+            PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            }),
+        );
+        self.send(cx, PlatformInput::KeyUp(KeyUpEvent { keystroke }));
+    }
+
+    fn dispatch(&self, cx: &mut AsyncApp, action: &dyn gpui::Action) {
+        let focus = cx.update(|cx| self.shell.read(cx).focus_handle(cx));
+        let _ = cx.update_window(self.window, |_, w, cx| {
+            focus.dispatch_action(action, w, cx);
+        });
+    }
+
+    fn page_focused(&self, cx: &mut AsyncApp) -> bool {
+        let Some(pane) = self.pane(cx) else {
+            return false;
+        };
+        cx.update_window(self.window, |_, w, cx| pane.read(cx).page_focused(w))
+            .unwrap_or(false)
     }
 }
 
@@ -273,6 +320,97 @@ pub fn run(shell: Entity<Shell>, window: AnyWindowHandle, cx: &mut App) {
             },
         );
 
+        // typed: click the input and type straight away (no wait after the
+        // click), so the first keys arrive while the click is in flight and
+        // the key gate has to hold them.
+        if let Some(p) = r.at(cx, INPUT) {
+            r.click(cx, p, 1);
+        }
+        for k in ["h", "e", "l", "l", "o", "space", "w", "x", "backspace", "a", "y"] {
+            r.key(cx, k);
+        }
+        let ok = wait_for(cx, 2000, |cx| field(&r.title(cx), "v") == Some("hello way")).await;
+        let t = r.title(cx);
+        r.check(
+            "typed",
+            if ok {
+                Ok(())
+            } else {
+                Err(format!("title {t:?}"))
+            },
+        );
+
+        // app_keys_vs_page_keys: with the page focused, ctrl-b (ToggleSidebar
+        // elsewhere) goes to the page, and ctrl-tab still switches tabs.
+        let res = async {
+            let page = r.pane(cx).ok_or("no web tab")?;
+            let _ = cx.update_window(r.window, |_, w, cx| {
+                r.shell.update(cx, |s, cx| {
+                    s.open_web(WebContent::Html("<p>second</p>".into()), "Second", w, cx)
+                })
+            });
+            r.dispatch(cx, &PrevTab);
+            wait(cx, 300).await;
+            if r.pane(cx).as_ref() != Some(&page) {
+                return Err("couldn't get back to the selftest tab".to_string());
+            }
+            if let Some(p) = r.at(cx, INPUT) {
+                r.click(cx, p, 1);
+            }
+            wait(cx, 200).await;
+            if !r.page_focused(cx) {
+                return Err("page not focused after a click".into());
+            }
+            let sidebar = cx.update(|cx| r.shell.read(cx).sidebar_shown());
+            r.key(cx, "ctrl-b");
+            let got = wait_for(cx, 1500, |cx| field(&r.title(cx), "k") == Some("ctrl+b")).await;
+            let t = r.title(cx);
+            if !got {
+                return Err(format!("ctrl-b didn't reach the page (title {t:?})"));
+            }
+            if cx.update(|cx| r.shell.read(cx).sidebar_shown()) != sidebar {
+                return Err("ctrl-b toggled the sidebar".into());
+            }
+            r.key(cx, "ctrl-tab");
+            wait(cx, 200).await;
+            if r.pane(cx).as_ref() == Some(&page) {
+                return Err("ctrl-tab didn't switch tabs".into());
+            }
+            r.key(cx, "ctrl-shift-tab");
+            wait(cx, 300).await;
+            if r.pane(cx).as_ref() != Some(&page) {
+                return Err("ctrl-shift-tab didn't switch back".into());
+            }
+            Ok(())
+        }
+        .await;
+        r.check("app_keys_vs_page_keys", res);
+
+        // focus_isolation: ctrl-l from the page focuses the chat composer;
+        // what's typed next must not reach the page.
+        if let Some(p) = r.at(cx, INPUT) {
+            r.click(cx, p, 1);
+        }
+        wait(cx, 300).await;
+        let focused_before = r.page_focused(cx);
+        let before = r.title(cx);
+        r.key(cx, "ctrl-l");
+        r.key(cx, "z");
+        r.key(cx, "z");
+        wait(cx, 500).await;
+        let after = r.title(cx);
+        let focused_after = r.page_focused(cx);
+        r.check(
+            "focus_isolation",
+            if focused_before && !focused_after && after == before {
+                Ok(())
+            } else {
+                Err(format!(
+                    "page focused {focused_before} -> {focused_after}, title {before:?} -> {after:?}"
+                ))
+            },
+        );
+
         // A screenshot of the page while it's up, when the runner asks for
         // one (scripts/headless-wayland.sh points this at weston-screenshooter).
         if let Some(cmd) = std::env::var_os("SAI_RS_SELFTEST_SHOT") {
@@ -342,10 +480,7 @@ pub fn run(shell: Entity<Shell>, window: AnyWindowHandle, cx: &mut App) {
         // close_while_animating: close the web tab while its animation runs.
         let tabs = cx.update(|cx| r.shell.read(cx).tab_count());
         let weak = r.pane(cx).map(|p| p.downgrade());
-        let focus = cx.update(|cx| r.shell.read(cx).focus_handle(cx));
-        let _ = cx.update_window(r.window, |_, w, cx| {
-            focus.dispatch_action(&CloseTab, w, cx);
-        });
+        r.dispatch(cx, &CloseTab);
         wait(cx, 500).await;
         let alive = cx.update_window(r.window, |_, w, _| w.refresh()).is_ok();
         wait(cx, 100).await;

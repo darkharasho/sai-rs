@@ -1,19 +1,22 @@
 //! A WebKitGTK page rendered into a `gtk::OffscreenWindow`, drawn by GPUI as
-//! an image, with GPUI mouse input forwarded as synthesized GDK events.
+//! an image, with GPUI mouse, keyboard and focus forwarded as synthesized GDK
+//! events.
 //!
 //! Used on native Wayland, where a WebKitGTK view can't be parented to the
 //! GPUI window's surface. Everything here runs on GPUI's main thread, which
 //! also pumps GTK (see `ensure_platform`).
+use super::keys::{HOLD, KeyGate};
 use super::{frame, gdk_events, input};
 use crate::WebContent;
 use gpui::{
-    Bounds, CursorStyle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    RenderImage, ScrollEvent,
+    Bounds, CursorStyle, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, RenderImage, ScrollEvent,
 };
 use gtk::prelude::*;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 use webkit2gtk::{HitTestResultExt, LoadEvent, WebView, WebViewExt};
 
 /// The integer scale GTK renders at: `GDK_SCALE` (set at startup on
@@ -44,6 +47,14 @@ pub struct OffscreenView {
     inside: bool,
     /// Buttons pressed on the page and not yet released.
     pressed: Vec<MouseButton>,
+    /// The page has GPUI focus (a GDK focus-in was sent).
+    focused: bool,
+    /// Holds keys typed right after a click.
+    gate: KeyGate,
+    /// Keys whose press was sent and whose release wasn't: (key, keyval).
+    down: Vec<(String, u32)>,
+    /// Keys released while their press was still held by the gate.
+    released_early: Vec<String>,
 }
 
 impl OffscreenView {
@@ -114,6 +125,10 @@ impl OffscreenView {
             visible: true,
             inside: false,
             pressed: Vec::new(),
+            focused: false,
+            gate: KeyGate::new(HOLD),
+            down: Vec::new(),
+            released_early: Vec::new(),
         })
     }
 
@@ -159,6 +174,9 @@ impl OffscreenView {
         }
         if !v && self.inside {
             self.leave(None);
+        }
+        if !v {
+            self.release_keys();
         }
         self.visible = v;
         if v {
@@ -312,6 +330,109 @@ impl OffscreenView {
         let (dx, dy) = input::scroll_steps(&e.delta);
         let state = input::gdk_state(&e.modifiers, &self.pressed);
         gdk_events::send_scroll(&win, x, y, dx, dy, state);
+    }
+}
+
+impl OffscreenView {
+    /// GPUI focus moved to (true) or away from the page. Focusing also holds
+    /// keys briefly, since it comes with a click (see [`KeyGate`]).
+    pub fn focus(&mut self, focused: bool) {
+        if focused {
+            self.gate.click(Instant::now());
+        } else {
+            // Keys typed before focus left were meant for the page.
+            for k in self.gate.flush() {
+                self.forward(k);
+            }
+            self.release_keys();
+        }
+        if self.focused == focused {
+            return;
+        }
+        self.focused = focused;
+        if focused {
+            self.webview.grab_focus();
+        }
+        if let Some(top) = self.win.window() {
+            gdk_events::send_focus(&top, focused);
+        }
+    }
+
+    pub fn key_down(&mut self, e: &KeyDownEvent) {
+        for k in self.gate.key(e.keystroke.clone(), Instant::now()) {
+            self.forward(k);
+        }
+    }
+
+    /// Releases go out only for keys whose press was sent; a key released
+    /// while the gate still holds its press is released right after it.
+    pub fn key_up(&mut self, e: &KeyUpEvent) {
+        let k = &e.keystroke;
+        if let Some(i) = self.down.iter().position(|(key, _)| *key == k.key) {
+            let (_, keyval) = self.down.remove(i);
+            if let Some(win) = self.gdk_window() {
+                let state = input::gdk_state(&k.modifiers, &self.pressed);
+                gdk_events::send_key(&win, keyval, state, false);
+            }
+        } else if self.gate.holds(&k.key) && !self.released_early.contains(&k.key) {
+            self.released_early.push(k.key.clone());
+        }
+    }
+
+    /// Called every pump tick: sends keys the gate has stopped holding.
+    pub fn tick(&mut self) {
+        for k in self.gate.tick(Instant::now()) {
+            self.forward(k);
+        }
+    }
+
+    /// Committed text that didn't come as key presses (IME, compose): each
+    /// char is sent as a press/release pair.
+    pub fn commit_text(&mut self, text: &str) {
+        let Some(win) = self.gdk_window() else {
+            return;
+        };
+        for c in text.chars().filter(|c| !c.is_control()) {
+            // SAFETY: pure function of its integer argument.
+            let keyval = unsafe { gdk_sys::gdk_unicode_to_keyval(c as u32) };
+            gdk_events::send_key(&win, keyval, 0, true);
+            gdk_events::send_key(&win, keyval, 0, false);
+        }
+    }
+
+    /// Send a key press to the page.
+    fn forward(&mut self, k: Keystroke) {
+        let Some(win) = self.gdk_window() else {
+            return;
+        };
+        let Some(keyval) = input::keyval_for(&k) else {
+            // Multi-char text with no keyval of its own (a compose result).
+            if let Some(text) = k.key_char.as_deref() {
+                self.commit_text(text);
+            }
+            return;
+        };
+        let state = input::gdk_state(&k.modifiers, &self.pressed);
+        gdk_events::send_key(&win, keyval, state, true);
+        if let Some(i) = self.released_early.iter().position(|key| *key == k.key) {
+            self.released_early.remove(i);
+            gdk_events::send_key(&win, keyval, state, false);
+        } else if !self.down.iter().any(|(key, _)| *key == k.key) {
+            // Auto-repeat sends more presses; one release ends them.
+            self.down.push((k.key, keyval));
+        }
+    }
+
+    /// Release every key still down (focus or visibility is going away), so
+    /// the page isn't left with a stuck key.
+    fn release_keys(&mut self) {
+        self.released_early.clear();
+        let down = std::mem::take(&mut self.down);
+        if let Some(win) = self.gdk_window() {
+            for (_, keyval) in down {
+                gdk_events::send_key(&win, keyval, 0, false);
+            }
+        }
     }
 }
 

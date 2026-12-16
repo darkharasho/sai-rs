@@ -123,7 +123,6 @@ pub fn send_scroll(win: &gdk::Window, x: f64, y: f64, dx: f64, dy: f64, state: u
     }
 }
 
-#[allow(dead_code)] // keyboard forwarding is not wired yet
 pub fn send_focus(toplevel: &gdk::Window, focus_in: bool) {
     // SAFETY: as in send_button, for GdkEventFocus.
     unsafe {
@@ -136,7 +135,6 @@ pub fn send_focus(toplevel: &gdk::Window, focus_in: bool) {
     }
 }
 
-#[allow(dead_code)] // keyboard forwarding is not wired yet
 pub fn send_key(win: &gdk::Window, keyval: u32, state: u32, press: bool) {
     let code = gdk::Keymap::for_display(&win.display())
         .and_then(|km| km.entries_for_keyval(keyval.into()).first().map(|k| k.keycode()))

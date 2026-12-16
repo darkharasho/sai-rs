@@ -85,7 +85,6 @@ pub fn scroll_steps(d: &ScrollDelta) -> (f64, f64) {
     }
 }
 
-#[allow(dead_code)] // keyboard forwarding is not wired yet
 fn single_char(s: &str) -> Option<char> {
     let mut c = s.chars();
     match (c.next(), c.next()) {
@@ -95,17 +94,25 @@ fn single_char(s: &str) -> Option<char> {
 }
 
 /// GDK keyval for a GPUI keystroke, or None for keys with no mapping.
-#[allow(dead_code)] // keyboard forwarding is not wired yet
+///
+/// A control character in `key_char` ("\r" for enter, "\u{2}" for ctrl-b…)
+/// is ignored, so the key name decides.
 pub fn keyval_for(ks: &Keystroke) -> Option<u32> {
-    let ch = ks.key_char.as_deref().and_then(single_char).or_else(|| {
-        single_char(&ks.key).map(|c| {
-            if ks.modifiers.shift && c.is_ascii_alphabetic() {
-                c.to_ascii_uppercase()
-            } else {
-                c
-            }
-        })
-    });
+    let printable = |c: &char| !c.is_control();
+    let ch = ks
+        .key_char
+        .as_deref()
+        .and_then(single_char)
+        .filter(printable)
+        .or_else(|| {
+            single_char(&ks.key).map(|c| {
+                if ks.modifiers.shift && c.is_ascii_alphabetic() {
+                    c.to_ascii_uppercase()
+                } else {
+                    c
+                }
+            })
+        });
     if let Some(ch) = ch {
         // SAFETY: pure function of its integer argument.
         return Some(unsafe { gdk_sys::gdk_unicode_to_keyval(ch as u32) });
@@ -170,5 +177,24 @@ mod tests {
         assert_eq!(k("space"), Some(0x020)); assert_eq!(k("ctrl-b"), Some(0x062));
         assert_eq!(k("left"), Some(0xff51)); assert_eq!(k("f5"), Some(0xffc2));
         assert_eq!(k("escape"), Some(0xff1b)); assert_eq!(k("tab"), Some(0xff09));
+    }
+    #[test]
+    fn control_key_chars_use_the_name_table() {
+        fn k(key: &str, ch: &str, control: bool) -> Option<u32> {
+            keyval_for(&Keystroke {
+                modifiers: Modifiers {
+                    control,
+                    ..Default::default()
+                },
+                key: key.into(),
+                key_char: Some(ch.into()),
+            })
+        }
+        assert_eq!(k("enter", "\r", false), Some(0xff0d));
+        assert_eq!(k("tab", "\t", false), Some(0xff09));
+        assert_eq!(k("backspace", "\u{8}", false), Some(0xff08));
+        assert_eq!(k("escape", "\u{1b}", false), Some(0xff1b));
+        assert_eq!(k("delete", "\u{7f}", false), Some(0xffff));
+        assert_eq!(k("b", "\u{2}", true), Some(0x062));
     }
 }
