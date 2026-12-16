@@ -256,7 +256,14 @@ impl Render for CommandPalette {
                                     .when(on, |d| {
                                         d.bg(t.highlight).border_l_2().border_color(t.accent)
                                     })
-                                    .hover(|d| d.bg(t.raised))
+                                    // The pointer moves the one highlight (keyboard input
+                                    // suppresses hover until the mouse moves again).
+                                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                        if *hovered && this.selected != ix {
+                                            this.selected = ix;
+                                            cx.notify();
+                                        }
+                                    }))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, window, cx| {
