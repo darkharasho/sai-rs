@@ -413,7 +413,10 @@ impl Shell {
                     if let Some(dir) = dirs.get(ix).cloned() {
                         this.switch_project(dir, window, cx);
                     } else {
-                        crate::workspace::prompt_open_folder(cx);
+                        crate::workspace::prompt_open_folder(
+                            window.window_handle().downcast::<Shell>(),
+                            cx,
+                        );
                     }
                 }
                 (Some(PickerKind::Branches(root, names)), Some(ix)) => {
@@ -678,8 +681,14 @@ impl Shell {
     }
 
     /// Move to `dir`: focus its window if it's open, else switch this
-    /// window over, unless that would drop unsaved files or a running chat.
-    fn switch_project(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    /// window over, asking first if that would drop unsaved files or a
+    /// running chat.
+    pub(crate) fn switch_project(
+        &mut self,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
         if dir == self.root {
             return;
@@ -694,13 +703,41 @@ impl Shell {
         let dirty = self.tabs.iter().any(|t| t.dirty(cx));
         let busy = self.chat.read(cx).busy();
         if dirty || busy {
-            crate::workspace::open(dir, |_, _, _| {}, cx).detach();
-            self.set_notice(
-                "Opened in a new window: this one has unsaved files or a running chat",
+            let name = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| dir.display().to_string());
+            let detail = match (dirty, busy) {
+                (true, true) => "Unsaved changes will be lost and the running chat stopped.",
+                (true, false) => "Unsaved changes will be lost.",
+                _ => "The running chat will be stopped. Its history is kept.",
+            };
+            let answer = window.prompt(
+                PromptLevel::Warning,
+                &format!("Switch this window to {name}?"),
+                Some(detail),
+                &["Switch", "New Window", "Cancel"],
                 cx,
             );
+            cx.spawn_in(window, async move |this, cx| match answer.await {
+                Ok(0) => {
+                    let _ = this
+                        .update_in(cx, |this, window, cx| this.replace_project(dir, window, cx));
+                }
+                Ok(1) => {
+                    let _ =
+                        cx.update(|_, cx| crate::workspace::open(dir, |_, _, _| {}, cx).detach());
+                }
+                _ => {}
+            })
+            .detach();
             return;
         }
+        self.replace_project(dir, window, cx);
+    }
+
+    /// Swap this window's project for `dir` in place.
+    fn replace_project(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         for tab in &self.tabs {
             if let Tab::Web { view, .. } = tab {
                 view.update(cx, |v, _| v.set_visible(false));

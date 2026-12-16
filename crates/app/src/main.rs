@@ -133,7 +133,10 @@ fn main() {
             provider_auth::init(cx);
             onboarding::init(cx);
             cx.on_action(|_: &actions::Quit, cx| cx.quit());
-            cx.on_action(|_: &actions::OpenFolder, cx| workspace::prompt_open_folder(cx));
+            cx.on_action(|_: &actions::OpenFolder, cx| {
+                let into = cx.active_window().and_then(|w| w.downcast::<shell::Shell>());
+                workspace::prompt_open_folder(into, cx)
+            });
             cx.on_action(|_: &actions::NewWindow, cx| {
                 let root = std::env::current_dir().unwrap_or_default();
                 workspace::open(root, |_, _, _| {}, cx).detach();

@@ -139,7 +139,8 @@ pub fn target(window_id: Option<u64>, cx: &mut App) -> Option<WindowHandle<Shell
     list.last().copied()
 }
 
-pub fn prompt_open_folder(cx: &mut App) {
+/// Pick a folder and switch `into` to it (a new window if there's none).
+pub fn prompt_open_folder(into: Option<WindowHandle<Shell>>, cx: &mut App) {
     let picked = cx.prompt_for_paths(PathPromptOptions {
         files: false,
         directories: true,
@@ -150,7 +151,17 @@ pub fn prompt_open_folder(cx: &mut App) {
         if let Ok(Ok(Some(paths))) = picked.await
             && let Some(dir) = paths.into_iter().next()
         {
-            cx.update(|cx| open(dir, |_, _, _| {}, cx).detach());
+            cx.update(|cx| {
+                let switched = into.is_some_and(|w| {
+                    w.update(cx, |shell, window, cx| {
+                        shell.switch_project(dir.clone(), window, cx)
+                    })
+                    .is_ok()
+                });
+                if !switched {
+                    open(dir, |_, _, _| {}, cx).detach();
+                }
+            });
         }
     })
     .detach();
