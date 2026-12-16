@@ -67,7 +67,13 @@ pub struct TerminalView {
     /// Scrollback find bar, and what it last reported.
     find: Option<(gpui::Entity<sai_ui::TextInput>, gpui::Subscription)>,
     find_status: Option<SharedString>,
+    /// Commands to run once the shell has started (see [`Self::run`]).
+    pending: Vec<String>,
+    /// The shell has printed its prompt: startup output went quiet.
+    ready: bool,
+    last_output: Option<std::time::Instant>,
     _events: Option<Task<()>>,
+    _ready: Option<Task<()>>,
 }
 
 fn palette(t: &Theme) -> Palette {
@@ -121,7 +127,11 @@ impl TerminalView {
             report_cell: None,
             find: None,
             find_status: None,
+            pending: Vec::new(),
+            ready: false,
+            last_output: None,
             _events: None,
+            _ready: None,
         };
         match Terminal::spawn(cwd, None, 80, 24, &env) {
             Ok(term) => {
@@ -135,6 +145,7 @@ impl TerminalView {
                             batch.push(more);
                         }
                         let alive = this.update(cx, |this, cx| {
+                            this.last_output = Some(std::time::Instant::now());
                             for ev in batch {
                                 match ev {
                                     TermEvent::Title(t) => {
@@ -158,7 +169,55 @@ impl TerminalView {
             }
             Err(e) => this.error = Some(format!("Couldn't start a shell: {e}")),
         }
+        // Input typed before the shell's line editor starts is thrown away,
+        // so commands wait until startup output has been quiet a moment.
+        this._ready = Some(cx.spawn(async move |this, cx| {
+            let started = std::time::Instant::now();
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+                let done = this.update(cx, |this, _| {
+                    let quiet = this
+                        .last_output
+                        .is_some_and(|t| t.elapsed() > std::time::Duration::from_millis(300));
+                    if quiet || started.elapsed() > std::time::Duration::from_secs(5) {
+                        this.ready = true;
+                        for cmd in std::mem::take(&mut this.pending) {
+                            this.send_command(&cmd);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if done.unwrap_or(true) {
+                    break;
+                }
+            }
+        }));
         this
+    }
+
+    pub fn exited(&self) -> bool {
+        self.exited || self.term.is_none()
+    }
+
+    /// Type `command` at the prompt and press enter (once the shell is up).
+    pub fn run(&mut self, command: &str) {
+        if self.ready {
+            self.send_command(command);
+        } else {
+            self.pending.push(command.to_string());
+        }
+    }
+
+    fn send_command(&self, command: &str) {
+        if let Some(term) = self.term.as_ref() {
+            term.clear_selection();
+            term.paste(command);
+            term.write(b"\r".to_vec());
+        }
     }
 
     pub fn title(&self) -> String {
