@@ -5287,8 +5287,12 @@ name = "sai-webview"
 version = "0.1.9"
 dependencies = [
  "async-channel",
+ "gdk",
+ "gdk-sys",
+ "glib",
  "gpui",
  "gtk",
+ "gtk-sys",
  "raw-window-handle",
  "sai-theme",
  "sai-ui",

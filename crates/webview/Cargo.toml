@@ -16,3 +16,7 @@ raw-window-handle = "0.6"
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.19"
 wayland-client = "0.31"
+gdk = "0.19"
+gdk-sys = "0.19"
+gtk-sys = "0.19"
+glib = "0.22"

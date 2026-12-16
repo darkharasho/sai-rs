@@ -9,6 +9,8 @@
 //! (see [`prefer_x11_for_webviews`]).
 
 mod wayland_env;
+#[cfg(target_os = "linux")]
+mod offscreen;
 pub use wayland_env::prepare_wayland;
 
 #[cfg(target_os = "linux")]
