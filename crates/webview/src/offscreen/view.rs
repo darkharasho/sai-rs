@@ -5,7 +5,7 @@
 //! Used on native Wayland, where a WebKitGTK view can't be parented to the
 //! GPUI window's surface. Everything here runs on GPUI's main thread, which
 //! also pumps GTK (see `ensure_platform`).
-use super::keys::{HOLD, KeyGate};
+use super::keys::{HOLD, KeyGate, KeyPairs};
 use super::{frame, gdk_events, input};
 use crate::WebContent;
 use gpui::{
@@ -51,10 +51,8 @@ pub struct OffscreenView {
     focused: bool,
     /// Holds keys typed right after a click.
     gate: KeyGate,
-    /// Keys whose press was sent and whose release wasn't: (key, keyval).
-    down: Vec<(String, u32)>,
-    /// Keys released while their press was still held by the gate.
-    released_early: Vec<String>,
+    /// Pairs releases with the presses sent.
+    pairs: KeyPairs,
 }
 
 impl OffscreenView {
@@ -127,8 +125,7 @@ impl OffscreenView {
             pressed: Vec::new(),
             focused: false,
             gate: KeyGate::new(HOLD),
-            down: Vec::new(),
-            released_early: Vec::new(),
+            pairs: KeyPairs::default(),
         })
     }
 
@@ -368,14 +365,11 @@ impl OffscreenView {
     /// while the gate still holds its press is released right after it.
     pub fn key_up(&mut self, e: &KeyUpEvent) {
         let k = &e.keystroke;
-        if let Some(i) = self.down.iter().position(|(key, _)| *key == k.key) {
-            let (_, keyval) = self.down.remove(i);
-            if let Some(win) = self.gdk_window() {
-                let state = input::gdk_state(&k.modifiers, &self.pressed);
-                gdk_events::send_key(&win, keyval, state, false);
-            }
-        } else if self.gate.holds(&k.key) && !self.released_early.contains(&k.key) {
-            self.released_early.push(k.key.clone());
+        if let Some(keyval) = self.pairs.released(&k.key, self.gate.held(&k.key))
+            && let Some(win) = self.gdk_window()
+        {
+            let state = input::gdk_state(&k.modifiers, &self.pressed);
+            gdk_events::send_key(&win, keyval, state, false);
         }
     }
 
@@ -414,22 +408,17 @@ impl OffscreenView {
         };
         let state = input::gdk_state(&k.modifiers, &self.pressed);
         gdk_events::send_key(&win, keyval, state, true);
-        if let Some(i) = self.released_early.iter().position(|key| *key == k.key) {
-            self.released_early.remove(i);
+        if self.pairs.pressed(&k.key, keyval) {
             gdk_events::send_key(&win, keyval, state, false);
-        } else if !self.down.iter().any(|(key, _)| *key == k.key) {
-            // Auto-repeat sends more presses; one release ends them.
-            self.down.push((k.key, keyval));
         }
     }
 
     /// Release every key still down (focus or visibility is going away), so
     /// the page isn't left with a stuck key.
     fn release_keys(&mut self) {
-        self.released_early.clear();
-        let down = std::mem::take(&mut self.down);
+        let down = self.pairs.take_down();
         if let Some(win) = self.gdk_window() {
-            for (_, keyval) in down {
+            for keyval in down {
                 gdk_events::send_key(&win, keyval, 0, false);
             }
         }

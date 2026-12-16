@@ -26,7 +26,8 @@ use crate::{
 /// wide pane, plus a select). Positions are CSS pixels from the top-left.
 /// Title: `n` clicks, `h` hovered once, `l` mouseleave seen, `m` `#hov`
 /// matches `:hover`, `v` the input's value, `y` scroll offset, `sel` the
-/// select's value, `k` the last ctrl key pressed (`ctrl+b`).
+/// select's value, `k` the last ctrl key pressed (`ctrl+b`), `d` how many
+/// keys the page sees held (keydown without keyup).
 pub const PAGE: &str = r##"<!doctype html><html><head><style>
 body{font:16px sans-serif;margin:20px;background:#fff}
 #btn{position:absolute;left:40px;top:60px;width:160px;height:50px;background:#c8943e;border:0;font-size:18px}
@@ -44,9 +45,10 @@ body{font:16px sans-serif;margin:20px;background:#fff}
 <input id=inp oninput="upd()" placeholder="type here">
 <select id=sel onchange="upd()"><option>one</option><option>two</option><option>three</option></select>
 <div id=anim></div><a id=lnk href="#x" style="position:absolute;left:450px;top:75px">a link</a>
-<script>let n=0,h=0,l=0,k='';function upd(){btn.textContent='clicks: '+n;
-document.title=`n=${n};h=${h};l=${l};m=${hov.matches(':hover')?1:0};v=${inp.value};y=${scrollY};sel=${sel.value};k=${k}`}
-addEventListener('keydown',e=>{if(e.ctrlKey){k='ctrl+'+e.key;upd()}},true);
+<script>let n=0,h=0,l=0,k='';const held=new Set();function upd(){btn.textContent='clicks: '+n;
+document.title=`n=${n};h=${h};l=${l};m=${hov.matches(':hover')?1:0};v=${inp.value};y=${scrollY};sel=${sel.value};k=${k};d=${held.size}`}
+addEventListener('keydown',e=>{held.add(e.key.toLowerCase());if(e.ctrlKey)k='ctrl+'+e.key;upd()},true);
+addEventListener('keyup',e=>{held.delete(e.key.toLowerCase());upd()},true);
 addEventListener('scroll',upd);upd();</script></body></html>"##;
 
 // Page offsets (CSS px) of the targets above.
@@ -322,14 +324,19 @@ pub fn run(shell: Entity<Shell>, window: AnyWindowHandle, cx: &mut App) {
 
         // typed: click the input and type straight away (no wait after the
         // click), so the first keys arrive while the click is in flight and
-        // the key gate has to hold them.
+        // the key gate has to hold them. Every key must also be released in
+        // the page ("ll" is pressed and released twice while held).
         if let Some(p) = r.at(cx, INPUT) {
             r.click(cx, p, 1);
         }
         for k in ["h", "e", "l", "l", "o", "space", "w", "x", "backspace", "a", "y"] {
             r.key(cx, k);
         }
-        let ok = wait_for(cx, 2000, |cx| field(&r.title(cx), "v") == Some("hello way")).await;
+        let ok = wait_for(cx, 2000, |cx| {
+            let t = r.title(cx);
+            field(&t, "v") == Some("hello way") && field(&t, "d") == Some("0")
+        })
+        .await;
         let t = r.title(cx);
         r.check(
             "typed",

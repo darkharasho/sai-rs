@@ -96,9 +96,172 @@ impl KeyGate {
         self.queue.drain(..).collect()
     }
 
-    /// Whether a press of `key` is still being held.
-    pub fn holds(&self, key: &str) -> bool {
-        self.queue.iter().any(|k| k.key == key)
+    /// How many presses of `key` are being held.
+    pub fn held(&self, key: &str) -> usize {
+        self.queue.iter().filter(|k| k.key == key).count()
+    }
+}
+
+/// Pairs key releases with the presses sent to the page, so the page never
+/// keeps a key down: a release that arrives while the gate still holds
+/// presses of that key goes out after the press it belongs to.
+#[derive(Default)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub struct KeyPairs {
+    /// Keys whose press was sent and whose release wasn't: (key, keyval).
+    down: Vec<(String, u32)>,
+    /// Releases that arrived while the gate held presses of their key: the
+    /// key and how many of those held presses are still to be sent. The
+    /// release goes out right after the last of them.
+    early: Vec<(String, usize)>,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl KeyPairs {
+    /// A press of `key` was sent. True when its release must follow at once.
+    pub fn pressed(&mut self, key: &str, keyval: u32) -> bool {
+        let mut release = false;
+        self.early.retain_mut(|(k, left)| {
+            if k != key {
+                return true;
+            }
+            *left -= 1;
+            // Counts differ per entry, so at most one reaches zero.
+            release |= *left == 0;
+            *left > 0
+        });
+        if release {
+            self.down.retain(|(k, _)| k != key);
+        } else if !self.down.iter().any(|(k, _)| k == key) {
+            // Auto-repeat sends more presses; one release ends them.
+            self.down.push((key.to_string(), keyval));
+        }
+        release
+    }
+
+    /// A release of `key`, with `held` presses of it still in the gate.
+    /// Returns the keyval to release now, if any.
+    pub fn released(&mut self, key: &str, held: usize) -> Option<u32> {
+        if held > 0 {
+            // Held presses of this key (a repeat, or a key typed again) are
+            // still to come; release after the last of them. A press already
+            // sent is continued by those presses rather than released now.
+            self.down.retain(|(k, _)| k != key);
+            self.early.push((key.to_string(), held));
+            return None;
+        }
+        let i = self.down.iter().position(|(k, _)| k == key)?;
+        Some(self.down.remove(i).1)
+    }
+
+    /// Every key still down (to release them all); forgets early releases.
+    pub fn take_down(&mut self) -> Vec<u32> {
+        self.early.clear();
+        std::mem::take(&mut self.down)
+            .into_iter()
+            .map(|(_, v)| v)
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod pair_tests {
+    use super::*;
+    use gpui::Keystroke;
+    use std::time::{Duration, Instant};
+
+    enum Ev {
+        Down(&'static str),
+        Up(&'static str),
+        Tick(u64),
+    }
+
+    /// Run key events through a gate and `KeyPairs` the way `OffscreenView`
+    /// does (after a click at t0); returns what reaches the page, in order,
+    /// as ("+l" press / "-l" release), plus the keys still down at the end.
+    fn run(evs: &[Ev]) -> (Vec<String>, usize) {
+        let t0 = Instant::now();
+        let mut gate = KeyGate::new(Duration::from_millis(100));
+        let mut pairs = KeyPairs::default();
+        let mut sent = Vec::new();
+        let forward = |k: Keystroke, pairs: &mut KeyPairs, sent: &mut Vec<String>| {
+            sent.push(format!("+{}", k.key));
+            if pairs.pressed(&k.key, 1) {
+                sent.push(format!("-{}", k.key));
+            }
+        };
+        gate.click(t0);
+        let mut now = t0;
+        for e in evs {
+            match e {
+                Ev::Down(k) => {
+                    for k in gate.key(Keystroke::parse(k).unwrap(), now) {
+                        forward(k, &mut pairs, &mut sent);
+                    }
+                }
+                Ev::Up(k) => {
+                    if pairs.released(k, gate.held(k)).is_some() {
+                        sent.push(format!("-{k}"));
+                    }
+                }
+                Ev::Tick(ms) => {
+                    now = t0 + Duration::from_millis(*ms);
+                    for k in gate.tick(now) {
+                        forward(k, &mut pairs, &mut sent);
+                    }
+                }
+            }
+        }
+        (sent, pairs.take_down().len())
+    }
+
+    #[test]
+    fn idle_press_release() {
+        let (sent, down) = run(&[Ev::Tick(200), Ev::Down("a"), Ev::Up("a")]);
+        assert_eq!(sent, ["+a", "-a"]);
+        assert_eq!(down, 0);
+    }
+
+    #[test]
+    fn doubled_letter_during_hold_is_released_twice() {
+        let (sent, down) = run(&[
+            Ev::Down("l"),
+            Ev::Up("l"),
+            Ev::Down("l"),
+            Ev::Up("l"),
+            Ev::Tick(101),
+        ]);
+        assert_eq!(sent, ["+l", "-l", "+l", "-l"]);
+        assert_eq!(down, 0);
+    }
+
+    #[test]
+    fn key_held_across_click_is_released_after_its_repeats() {
+        // "l" is down (sent) before the click; it repeats twice while the
+        // gate holds keys, then is released, all inside the hold.
+        let t0 = Instant::now();
+        let mut gate = KeyGate::new(Duration::from_millis(100));
+        let mut pairs = KeyPairs::default();
+        let mut sent = Vec::new();
+        for k in gate.key(Keystroke::parse("l").unwrap(), t0) {
+            sent.push(format!("+{}", k.key));
+            assert!(!pairs.pressed(&k.key, 1));
+        }
+        gate.click(t0);
+        for _ in 0..2 {
+            assert!(gate.key(Keystroke::parse("l").unwrap(), t0).is_empty());
+        }
+        if pairs.released("l", gate.held("l")).is_some() {
+            sent.push("-l".into());
+        }
+        for k in gate.tick(t0 + Duration::from_millis(101)) {
+            sent.push(format!("+{}", k.key));
+            if pairs.pressed(&k.key, 1) {
+                sent.push(format!("-{}", k.key));
+            }
+        }
+        assert_eq!(sent, ["+l", "+l", "+l", "-l"]);
+        assert_eq!(pairs.take_down().len(), 0);
     }
 }
 
