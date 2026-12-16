@@ -134,7 +134,8 @@ fn default_provider(cx: &App) -> ProviderKind {
 }
 
 /// Width of the speaker column left of each message.
-const GUTTER: f32 = 64.;
+// Fits the longest speaker label, ANTIGRAVITY, on one line.
+const GUTTER: f32 = 84.;
 
 fn is_activity(item: &Item) -> bool {
     matches!(item, Item::Tool { .. } | Item::Thinking(_))
@@ -1177,6 +1178,7 @@ impl ChatView {
                     .flex_none()
                     .w(px(GUTTER))
                     .pt(px(2.))
+                    .whitespace_nowrap()
                     .children(speaker.map(|(name, color)| label(name, color))),
             )
             .child(div().flex_1().min_w(px(0.)).child(body))
