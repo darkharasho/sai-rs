@@ -48,6 +48,32 @@ pub struct QuestionOption {
     pub description: String,
 }
 
+/// Work the agent left running in the background (a shell, a subagent…).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BackgroundTask {
+    pub id: String,
+    /// Provider's task type, e.g. `local_bash`, `local_agent`.
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub description: String,
+    /// The tool call that started it, when known.
+    #[serde(default)]
+    pub tool_id: Option<String>,
+}
+
+impl BackgroundTask {
+    /// Short label for the kind of work.
+    pub fn kind_label(&self) -> String {
+        match self.kind.as_str() {
+            "local_bash" => "shell".into(),
+            k if k.contains("agent") => "agent".into(),
+            "" => "task".into(),
+            k => k.trim_start_matches("local_").replace('_', " "),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ChatEvent {
@@ -119,6 +145,13 @@ pub enum ChatEvent {
         answers: Vec<String>,
         #[serde(default)]
         reply: Option<String>,
+    },
+    /// The provider began a turn. Usually right after a user message, but
+    /// Claude also starts one by itself when a background task finishes.
+    TurnStarted,
+    /// Everything still running in the background; replaces the last list.
+    BackgroundTasks {
+        tasks: Vec<BackgroundTask>,
     },
     TurnDone {
         #[serde(default)]

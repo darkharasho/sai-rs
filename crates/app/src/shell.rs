@@ -314,7 +314,7 @@ impl Shell {
                 ChatViewEvent::RunInTerminal { command } => {
                     this.run_in_terminal(command, window, cx)
                 }
-                ChatViewEvent::TitleChanged => cx.notify(),
+                ChatViewEvent::TitleChanged | ChatViewEvent::StatusChanged => cx.notify(),
                 ChatViewEvent::RootChanged => {
                     let root = chat.read(cx).active_root().to_path_buf();
                     this.set_active_root(root, cx);
@@ -2160,7 +2160,7 @@ impl Shell {
             chats.sort_by_cached_key(|c| {
                 let busy = matches!(
                     chat.chat_status(&c.header.chat_id),
-                    Some(ChatStatus::Running | ChatStatus::NeedsYou)
+                    Some(ChatStatus::Running | ChatStatus::Background | ChatStatus::NeedsYou)
                 );
                 std::cmp::Reverse(list_time(&mut order, &c.header.chat_id, c.modified, busy))
             });
@@ -2233,6 +2233,7 @@ impl Shell {
                                 let (text, color) = match s {
                                     ChatStatus::NeedsYou => ("● NEEDS YOU", t.red),
                                     ChatStatus::Running => ("● RUNNING", t.accent),
+                                    ChatStatus::Background => ("● BACKGROUND", t.muted),
                                     ChatStatus::Complete => ("● COMPLETE", t.green),
                                 };
                                 div().text_color(color).child(text)

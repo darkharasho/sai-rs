@@ -59,6 +59,8 @@ struct Draft {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChatStatus {
     Running,
+    /// Between turns, with work still going in the background.
+    Background,
     /// Waiting on an approval or an answer.
     NeedsYou,
     /// Finished a turn out of view; cleared when the chat is opened.
@@ -66,7 +68,8 @@ pub enum ChatStatus {
 }
 
 /// A chat moved out of view while its agent was still working. It keeps
-/// running (and logging) until the turn ends, then is dropped; the log on
+/// running (and logging) until the turn and any background work end, then
+/// is dropped; the log on
 /// disk has everything, and reopening resumes the provider session.
 struct Parked {
     provider: ProviderKind,
@@ -85,12 +88,15 @@ struct Parked {
     picks: HashMap<String, Vec<Vec<usize>>>,
     provider_pinned: bool,
     events: Option<Task<()>>,
+    /// Background work just ended between turns; Claude reports on it in a
+    /// turn of its own, so the agent must live until that turn is done.
+    report_due: bool,
 }
 
 impl Parked {
     /// Still has something to do or show (worth keeping the agent alive).
     fn live(&self) -> bool {
-        self.transcript.busy || !self.queued.is_empty()
+        self.transcript.working() || self.report_due || !self.queued.is_empty()
     }
 
     /// Apply events while out of view: log them, auto-allow sai-rs tools,
@@ -108,11 +114,27 @@ impl Parked {
                 }
                 continue;
             }
-            if let ChatEvent::Exited { .. } = ev {
-                self.queued.clear();
-                self.events = None;
+            match ev {
+                ChatEvent::Exited { .. } => {
+                    self.queued.clear();
+                    self.events = None;
+                    self.report_due = false;
+                }
+                ChatEvent::BackgroundTasks { tasks }
+                    if tasks.is_empty()
+                        && !self.transcript.background.is_empty()
+                        && !self.transcript.busy =>
+                {
+                    self.report_due = true;
+                }
+                ChatEvent::TurnDone { .. } => self.report_due = false,
+                _ => {}
             }
             self.record(ev);
+        }
+        if self.transcript.busy && self.turn_started.is_none() {
+            // A turn the agent started by itself.
+            self.turn_started = Some(Instant::now());
         }
         if !self.transcript.busy {
             self.turn_started = None;
@@ -251,6 +273,8 @@ pub struct ChatView {
     parked: HashMap<String, Parked>,
     /// Chats whose turn ended while out of view, not opened since.
     completed: HashSet<String>,
+    /// Every chat's status as last announced to the chat list.
+    statuses: Vec<(String, ChatStatus)>,
     /// (chat id, its summarized title if it has one), for the header.
     title: Option<(String, Option<String>)>,
     /// Mouse-selected transcript text.
@@ -418,6 +442,9 @@ pub enum ChatViewEvent {
     },
     /// A chat got its summarized title (the chat list should redraw).
     TitleChanged,
+    /// A chat started or stopped running, needing you, or working in the
+    /// background (the chat list should redraw).
+    StatusChanged,
     /// The folder the chat works in changed (its worktree or the project).
     RootChanged,
     /// A button on the worktree card was clicked.
@@ -576,6 +603,7 @@ impl ChatView {
             watches: HashMap::new(),
             parked: HashMap::new(),
             completed: HashSet::new(),
+            statuses: Vec::new(),
             title: None,
             sel: selection::Registry::shared(),
             menu: None,
@@ -966,9 +994,10 @@ impl ChatView {
         })
     }
 
-    /// This chat, or one switched away from, is running a turn.
+    /// This chat, or one switched away from, is running a turn or has
+    /// background work going.
     pub fn busy(&self) -> bool {
-        self.transcript.busy || self.parked.values().any(|p| p.transcript.busy)
+        self.transcript.working() || self.parked.values().any(|p| p.transcript.working())
     }
 
     /// What the chat with this id is doing, if it's open or running out
@@ -976,13 +1005,21 @@ impl ChatView {
     pub fn chat_status(&self, chat_id: &str) -> Option<ChatStatus> {
         let transcript = if chat_id == self.chat_id {
             &self.transcript
+        } else if let Some(p) = self.parked.get(chat_id) {
+            &p.transcript
         } else {
-            &self.parked.get(chat_id)?.transcript
+            // Finished out of view: its agent is gone, only the mark is left.
+            return self
+                .completed
+                .contains(chat_id)
+                .then_some(ChatStatus::Complete);
         };
         if Self::waiting_on_user(transcript) {
             Some(ChatStatus::NeedsYou)
         } else if transcript.busy {
             Some(ChatStatus::Running)
+        } else if !transcript.background.is_empty() {
+            Some(ChatStatus::Background)
         } else if self.completed.contains(chat_id) {
             Some(ChatStatus::Complete)
         } else {
@@ -997,7 +1034,7 @@ impl ChatView {
             return;
         }
         self.extra_dirs = dirs;
-        if !self.transcript.busy && self.session.is_some() {
+        if !self.transcript.working() && self.session.is_some() {
             self.stop_session();
         }
     }
@@ -1005,7 +1042,7 @@ impl ChatView {
     /// Switching to another chat: keep a working agent running in the
     /// background instead of killing it mid-turn.
     fn park_or_stop(&mut self) {
-        let running = self.transcript.busy || !self.queued.is_empty();
+        let running = self.transcript.working() || !self.queued.is_empty();
         let Some(session) = self.session.take().filter(|_| running) else {
             self.stop_session();
             return;
@@ -1027,6 +1064,7 @@ impl ChatView {
             picks: std::mem::take(&mut self.picks),
             provider_pinned: self.provider_pinned,
             events: self._events.take(),
+            report_due: false,
         };
         self.parked.insert(self.chat_id.clone(), parked);
         self.stop_session();
@@ -1070,6 +1108,7 @@ impl ChatView {
     fn route_events(&mut self, chat_id: &str, events: Vec<ChatEvent>, cx: &mut Context<Self>) {
         if chat_id == self.chat_id && self.session.is_some() {
             self.on_events(events, cx);
+            self.announce_statuses(cx);
             return;
         }
         let Some(p) = self.parked.get_mut(chat_id) else {
@@ -1081,6 +1120,7 @@ impl ChatView {
             self.parked.remove(chat_id);
             self.completed.insert(chat_id.to_string());
         }
+        self.announce_statuses(cx);
         cx.notify();
     }
 
@@ -1165,7 +1205,7 @@ impl ChatView {
         };
         if session.set_approvals(mode) {
             self.session_mode = mode;
-        } else if !self.transcript.busy {
+        } else if !self.transcript.working() {
             self.stop_session();
         }
     }
@@ -1817,6 +1857,23 @@ impl ChatView {
     /// Apply an event that originates here (user message, local errors).
     fn push_local(&mut self, ev: ChatEvent, cx: &mut Context<Self>) {
         self.on_events(vec![ev], cx);
+        self.announce_statuses(cx);
+    }
+
+    /// Tell the chat list when any chat's status changed. Checked per event
+    /// batch rather than per frame: the list reads the chats folder.
+    fn announce_statuses(&mut self, cx: &mut Context<Self>) {
+        let mut now: Vec<(String, ChatStatus)> = std::iter::once(&self.chat_id)
+            .chain(self.parked.keys())
+            .chain(self.completed.iter())
+            .filter_map(|id| Some((id.clone(), self.chat_status(id)?)))
+            .collect();
+        now.sort_by(|a, b| a.0.cmp(&b.0));
+        now.dedup();
+        if now != self.statuses {
+            self.statuses = now;
+            cx.emit(ChatViewEvent::StatusChanged);
+        }
     }
 
     fn on_events(&mut self, events: Vec<ChatEvent>, cx: &mut Context<Self>) {
@@ -1853,7 +1910,8 @@ impl ChatView {
                     .items
                     .iter()
                     .rposition(|i| matches!(i, Item::Question { id: t, .. } if t == id)),
-                ChatEvent::TurnDone { .. } => Some(0),
+                // Tool cards show whether their task still runs.
+                ChatEvent::TurnDone { .. } | ChatEvent::BackgroundTasks { .. } => Some(0),
                 _ => None,
             };
             if let Some(t) = target {
@@ -1864,6 +1922,12 @@ impl ChatView {
                 self._events = None;
             }
             self.transcript.apply(ev);
+        }
+        if self.transcript.busy && self.turn_started.is_none() {
+            // A turn the agent started by itself (a background task ended).
+            self.turn_started = Some(Instant::now());
+            self.last_turn = None;
+            self.start_ticker(cx);
         }
         if !self.transcript.busy
             && let Some(started) = self.turn_started.take()
@@ -3012,6 +3076,12 @@ impl ChatView {
                 )
             })
             .count();
+        let background = run
+            .iter()
+            .filter(|i| {
+                matches!(i, Item::Tool { id, .. } if self.transcript.background_task(id).is_some())
+            })
+            .count();
         let line = div()
             .id(("activity", head))
             .min_h(px(22.))
@@ -3036,6 +3106,13 @@ impl ChatView {
             })
             .when(failed > 0, |d| {
                 d.child(div().text_color(t.red).child(format!("· {failed} failed")))
+            })
+            .when(background > 0, |d| {
+                d.child(
+                    div()
+                        .text_color(t.accent)
+                        .child(format!("· {background} in background")),
+                )
             });
         let mut col = div().flex().flex_col().gap(px(6.)).child(line);
         if open {
@@ -3264,13 +3341,15 @@ impl ChatView {
                     .into_any_element()
             }
             Item::Tool {
+                id,
                 name,
                 input,
                 output,
                 status,
-                ..
             } => {
+                let in_background = self.transcript.background_task(id).is_some();
                 let color = match status {
+                    _ if in_background => t.accent,
                     ToolStatus::Running => t.accent,
                     ToolStatus::Done => t.green,
                     ToolStatus::Failed => t.red,
@@ -3320,7 +3399,10 @@ impl ChatView {
                                             .child(format!("({summary})")),
                                     ),
                             )
-                            .when(!show_output && lines.len() > 1, |d| {
+                            .when(in_background, |d| {
+                                d.child(div().flex_none().text_color(t.accent).child("background"))
+                            })
+                            .when(!in_background && !show_output && lines.len() > 1, |d| {
                                 d.child(
                                     div()
                                         .flex_none()
@@ -3576,6 +3658,38 @@ impl ChatView {
             .flex_col()
             .children(self.auth_bar(t, cx))
             .children(comments_bar)
+            .children(self.transcript.background.iter().map(|task| {
+                div()
+                    .px(px(12.))
+                    .h(px(24.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .border_b_1()
+                    .border_color(t.line)
+                    .font_family(FONT_MONO)
+                    .text_size(px(11.))
+                    .child(label("Background", t.accent))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_color(t.muted)
+                            .child(if task.description.is_empty() {
+                                task.id.clone()
+                            } else {
+                                task.description.clone()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(t.faint)
+                            .child(task.kind_label()),
+                    )
+            }))
             .children(self.queued.iter().enumerate().map(|(i, q)| {
                 div()
                     .px(px(12.))
@@ -3947,6 +4061,7 @@ mod tests {
             picks: HashMap::new(),
             provider_pinned: false,
             events: Some(Task::ready(())),
+            report_due: false,
         }
     }
 
@@ -3965,6 +4080,36 @@ mod tests {
         p.on_events(vec![ChatEvent::TextDelta { text: "hi".into() }]);
         assert!(p.live());
         p.on_events(vec![done()]);
+        assert!(!p.live());
+    }
+
+    /// Background work keeps a parked agent alive past its turn, and
+    /// until Claude's own report on it is done.
+    #[test]
+    fn background_chat_waits_for_background_work_and_its_report() {
+        let fake = Fake::default();
+        let mut p = parked(&fake);
+        let task = sai_chat::BackgroundTask {
+            id: "b1".into(),
+            kind: "local_bash".into(),
+            description: "sleep".into(),
+            tool_id: None,
+        };
+        p.on_events(vec![
+            ChatEvent::BackgroundTasks { tasks: vec![task] },
+            done(),
+        ]);
+        assert!(p.live(), "the background shell still runs");
+        p.on_events(vec![ChatEvent::BackgroundTasks { tasks: vec![] }]);
+        assert!(p.live(), "Claude reports on it next");
+        p.on_events(vec![ChatEvent::TurnStarted]);
+        assert!(p.turn_started.is_some());
+        p.on_events(vec![
+            ChatEvent::Text {
+                text: "done".into(),
+            },
+            done(),
+        ]);
         assert!(!p.live());
     }
 

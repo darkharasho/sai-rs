@@ -1,6 +1,6 @@
 //! The chat as the UI shows it, built by folding [`ChatEvent`]s.
 
-use crate::event::{ChatEvent, Question, Usage, WorktreeRef};
+use crate::event::{BackgroundTask, ChatEvent, Question, Usage, WorktreeRef};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToolStatus {
@@ -53,6 +53,8 @@ pub struct Transcript {
     pub model: Option<String>,
     /// True between a user message and the provider's TurnDone.
     pub busy: bool,
+    /// Work the agent left running between turns.
+    pub background: Vec<BackgroundTask>,
     pub last_usage: Option<Usage>,
     pub total_cost_usd: f64,
     pub exited: bool,
@@ -195,6 +197,12 @@ impl Transcript {
                     }
                 }
             }
+            ChatEvent::TurnStarted => {
+                if !self.exited {
+                    self.busy = true;
+                }
+            }
+            ChatEvent::BackgroundTasks { tasks } => self.background = tasks.clone(),
             ChatEvent::TurnDone { usage, .. } => {
                 self.busy = false;
                 self.block_closed = true;
@@ -228,6 +236,7 @@ impl Transcript {
             ChatEvent::Exited { code, stderr_tail } => {
                 self.busy = false;
                 self.exited = true;
+                self.background.clear();
                 let clean = matches!(code, Some(0) | None) && stderr_tail.trim().is_empty();
                 if !clean {
                     let mut msg = format!(
@@ -242,6 +251,18 @@ impl Transcript {
                 }
             }
         }
+    }
+
+    /// Running a turn, or has work going in the background.
+    pub fn working(&self) -> bool {
+        self.busy || !self.background.is_empty()
+    }
+
+    /// The background task a tool call started, while it runs.
+    pub fn background_task(&self, tool_id: &str) -> Option<&BackgroundTask> {
+        self.background
+            .iter()
+            .find(|t| t.tool_id.as_deref() == Some(tool_id))
     }
 
     /// The last item, unless the previous turn ended since it was written.
@@ -324,6 +345,37 @@ mod tests {
         assert_eq!(input["command"], "ls");
         assert_eq!(output, "a\nb");
         assert_eq!(*status, ToolStatus::Done);
+    }
+
+    #[test]
+    fn background_tasks_outlive_the_turn() {
+        let mut t = Transcript::default();
+        t.apply(&ChatEvent::User { text: "go".into() });
+        t.apply(&ChatEvent::BackgroundTasks {
+            tasks: vec![BackgroundTask {
+                id: "b1".into(),
+                kind: "local_bash".into(),
+                description: "sleep".into(),
+                tool_id: Some("t1".into()),
+            }],
+        });
+        t.apply(&ChatEvent::TurnDone {
+            usage: None,
+            stop_reason: None,
+        });
+        assert!(!t.busy);
+        assert!(t.working());
+        assert!(t.background_task("t1").is_some());
+        // Claude reports back on its own when the task ends.
+        t.apply(&ChatEvent::BackgroundTasks { tasks: vec![] });
+        t.apply(&ChatEvent::TurnStarted);
+        assert!(t.busy);
+        t.apply(&ChatEvent::Exited {
+            code: Some(0),
+            stderr_tail: String::new(),
+        });
+        t.apply(&ChatEvent::TurnStarted);
+        assert!(!t.working());
     }
 
     #[test]
