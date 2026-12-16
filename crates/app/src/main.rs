@@ -9,6 +9,7 @@ mod file_tree;
 mod git_panel;
 mod host;
 mod http;
+mod image_view;
 mod onboarding;
 mod palette;
 mod plugins_panel;

@@ -22,6 +22,7 @@ use crate::{
     file_tree::{self, FileTree},
     git_panel::{GitEvent, GitPanel},
     host::{Host, WsState},
+    image_view::ImageView,
     palette::{Command, CommandPalette, PaletteEvent},
     search_panel::{SearchEvent, SearchPanel},
     terminal_view::TerminalView,
@@ -37,6 +38,7 @@ pub enum Tab {
     Canvas(Entity<CanvasView>),
     Terminal(Entity<TerminalView>),
     Diff(Entity<DiffView>),
+    Image(Entity<ImageView>),
 }
 
 impl Tab {
@@ -47,6 +49,7 @@ impl Tab {
             Tab::Canvas(c) => c.read(cx).title().into(),
             Tab::Terminal(t) => t.read(cx).title().into(),
             Tab::Diff(d) => d.read(cx).title().into(),
+            Tab::Image(i) => i.read(cx).title().to_string().into(),
         }
     }
 
@@ -61,6 +64,7 @@ impl Tab {
             Tab::Canvas(c) => c.clone().into(),
             Tab::Terminal(t) => t.clone().into(),
             Tab::Diff(d) => d.clone().into(),
+            Tab::Image(i) => i.clone().into(),
         }
     }
 
@@ -68,7 +72,7 @@ impl Tab {
         match self {
             Tab::Editor(e) => e.read(cx).path().map(Path::to_path_buf),
             Tab::Canvas(c) => Some(c.read(cx).path().to_path_buf()),
-            Tab::Web { .. } | Tab::Terminal(_) | Tab::Diff(_) => None,
+            Tab::Web { .. } | Tab::Terminal(_) | Tab::Diff(_) | Tab::Image(_) => None,
         }
     }
 
@@ -271,16 +275,18 @@ impl Shell {
                         e.update(cx, |e, cx| e.goto_line(line, cx));
                     }
                 }
-                ChatViewEvent::OpenImage { src } => {
-                    let title = src.rsplit(['/', '\\']).next().unwrap_or(src).to_string();
-                    match image_page(src) {
-                        Ok(html) => this.open_web(WebContent::Html(html), &title, window, cx),
-                        Err(e) => {
-                            this.backend = format!("can't open {src}: {e}").into();
-                            cx.notify();
-                        }
+                ChatViewEvent::OpenImage { src } => match ImageView::new(src, Some(&this.root)) {
+                    Some(view) => {
+                        let view = cx.new(|_| view);
+                        this.tabs.push(Tab::Image(view));
+                        let ix = this.tabs.len() - 1;
+                        this.activate(ix, window, cx);
                     }
-                }
+                    None => {
+                        this.backend = format!("can't open {src}").into();
+                        cx.notify();
+                    }
+                },
                 ChatViewEvent::Preview { lang, code } => {
                     let html = match lang.to_ascii_lowercase().as_str() {
                         "mermaid" => mermaid_page(code),
@@ -2404,40 +2410,6 @@ impl Render for Shell {
 }
 
 /// A self-contained page that renders Mermaid in the app's colours.
-/// A page showing one image, centred and scaled down to fit. Local files
-/// are inlined, since the page has no file access.
-fn image_page(src: &str) -> std::io::Result<String> {
-    use base64::Engine as _;
-    let url = if src.starts_with("https://") || src.starts_with("http://") {
-        src.replace('"', "%22")
-    } else {
-        let bytes = std::fs::read(src)?;
-        let ext = Path::new(src)
-            .extension()
-            .map(|e| e.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        let mime = match ext.as_str() {
-            "jpg" | "jpeg" => "image/jpeg",
-            "gif" => "image/gif",
-            "webp" => "image/webp",
-            "svg" => "image/svg+xml",
-            "bmp" => "image/bmp",
-            "ico" => "image/x-icon",
-            "avif" => "image/avif",
-            _ => "image/png",
-        };
-        format!(
-            "data:{mime};base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(bytes)
-        )
-    };
-    Ok(format!(
-        r#"<!doctype html><html><head><meta charset="utf-8"></head>
-<body style="margin:0;background:#0b0d10;display:grid;place-items:center;min-height:100vh">
-<img src="{url}" style="max-width:100%;max-height:100vh;object-fit:contain"></body></html>"#
-    ))
-}
-
 fn mermaid_page(code: &str) -> String {
     let escaped = code
         .replace('&', "&amp;")
