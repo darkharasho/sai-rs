@@ -57,7 +57,7 @@ Drawn from artcraft, delta.dev and zed.dev:
   - [x] Approvals (Claude control protocol, Codex server requests), queue, usage/context meters
   - [x] Session history and crash-safe log, resume after restart
   - [x] Multi-line composer (Shift+Enter; done in phase 3)
-  - [ ] Antigravity live test (needs `agy` signed in on this machine)
+  - [x] Antigravity live test (agy 1.5 signed in; a turn streams and finishes)
 - [x] **3. Editor:** buffer, undo, tree-sitter, tabs, file explorer
   - [x] Rope buffer with grouped undo/redo, atomic save, reload on external change
   - [x] Tree-sitter: 15 languages, incremental reparse, viewport-only highlight queries
