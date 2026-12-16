@@ -108,6 +108,18 @@ pub fn tools() -> Value {
             "inputSchema": s(json!({}), &[])
         },
         {
+            "name": "watch_github_run",
+            "description": "Show a live card in the sai-rs chat that follows a GitHub Actions run until it finishes. Call it right after you git push, push a tag, run `gh workflow run`, or create a release, instead of pasting a run URL or polling the run yourself. Give owner and repo plus either run_id, or the branch (and optionally the workflow file) to follow its newest run; or just the run's URL.",
+            "inputSchema": s(json!({
+                "owner": { "type": "string" },
+                "repo": { "type": "string" },
+                "branch": { "type": "string", "description": "Follow the newest run on this branch (or tag)" },
+                "workflow": { "type": "string", "description": "Workflow file name, e.g. release.yml" },
+                "run_id": { "type": "integer" },
+                "url": { "type": "string", "description": "https://github.com/<owner>/<repo>/actions/runs/<id>" }
+            }), &[])
+        },
+        {
             "name": "notify",
             "description": "Show a short notice in the sai-rs status bar.",
             "inputSchema": s(json!({ "message": { "type": "string" } }), &["message"])
@@ -186,7 +198,7 @@ fn respond(
             "protocolVersion": msg.pointer("/params/protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL_VERSION),
             "capabilities": { "tools": {} },
             "serverInfo": { "name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION") },
-            "instructions": "sai-rs editor tools: show HTML, Mermaid diagrams and web pages in editor tabs, and keep live Markdown canvases (plans, checklists) the user can tick.",
+            "instructions": "sai-rs editor tools: show HTML, Mermaid diagrams and web pages in editor tabs, and keep live Markdown canvases (plans, checklists) the user can tick, and follow GitHub Actions runs in live chat cards.",
         }),
         "ping" => json!({}),
         "tools/list" => json!({ "tools": tools() }),

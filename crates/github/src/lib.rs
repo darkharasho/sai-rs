@@ -15,6 +15,7 @@ use std::{
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use serde::{Deserialize, Serialize};
 
+pub mod runs;
 pub mod update;
 
 /// darkharasho's OAuth app (the same one sai uses).

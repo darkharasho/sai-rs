@@ -1098,6 +1098,22 @@ impl Shell {
                     names.join("\n")
                 })
             }
+            "watch_github_run" => {
+                // The chat draws this call as a live card (see chat_view's
+                // run watcher); just check there's enough to find the run.
+                let by_url = arg("url")
+                    .as_deref()
+                    .and_then(sai_github::runs::parse_run_url)
+                    .is_some();
+                if !by_url && (arg("owner").is_none() || arg("repo").is_none()) {
+                    return ToolResult::err(
+                        "give `owner` and `repo` (with `run_id` or `branch`), or a run `url`",
+                    );
+                }
+                ToolResult::ok(
+                    "A live card for the run is showing in the chat and updates by itself until the run finishes. Don't poll the run yourself.",
+                )
+            }
             "notify" => {
                 let msg = arg("message").unwrap_or_default();
                 self.set_notice(msg, cx);

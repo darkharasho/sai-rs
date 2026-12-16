@@ -1,6 +1,7 @@
 //! Building blocks shared across sai-rs views: labels, keycaps, panel
 //! headers, the text field and fuzzy matching.
 
+pub mod card;
 pub mod fuzzy;
 pub mod markdown;
 pub mod text_input;
