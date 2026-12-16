@@ -246,7 +246,7 @@ pub struct Editor {
 }
 
 /// Expand tabs: display string plus char col → display col (len chars+1).
-fn expand_tabs(line: &str, tab: usize) -> (String, Vec<usize>) {
+pub(crate) fn expand_tabs(line: &str, tab: usize) -> (String, Vec<usize>) {
     let mut out = String::with_capacity(line.len());
     let mut map = Vec::with_capacity(line.len() + 1);
     let mut col = 0;
@@ -1159,7 +1159,7 @@ impl Editor {
 
     // ---- rendering ---------------------------------------------------
 
-    fn color(t: &Theme, h: Highlight) -> Hsla {
+    pub(crate) fn color(t: &Theme, h: Highlight) -> Hsla {
         match h {
             Highlight::Keyword => t.violet,
             Highlight::String => t.green,

@@ -7,6 +7,8 @@ mod chat_view;
 mod diff_view;
 mod editor_view;
 mod file_tree;
+mod follow;
+mod follow_view;
 mod git_panel;
 mod host;
 mod http;

@@ -54,6 +54,8 @@ actions!(
         PrevTab,
         /// Focus the active editor tab.
         FocusEditor,
+        /// Show (or hide) a live view of the files the agent reads and edits.
+        FollowAgent,
         /// Show the embedded web pane demo.
         OpenWebDemo,
         /// Open the config folder in the file manager.

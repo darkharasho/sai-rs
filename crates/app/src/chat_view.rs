@@ -423,6 +423,8 @@ fn fmt_tokens(n: u64) -> String {
 
 /// Asks the workspace to show a file.
 pub enum ChatViewEvent {
+    /// The shown chat's agent started or finished a tool call.
+    Tool(crate::follow_view::ToolActivity),
     OpenFile {
         path: PathBuf,
         line: Option<u64>,
@@ -1892,6 +1894,23 @@ impl ChatView {
             }
             if let Some(log) = self.log.as_mut() {
                 let _ = log.record(ev);
+            }
+            match ev {
+                ChatEvent::ToolStart { id, name, input } => cx.emit(ChatViewEvent::Tool(
+                    crate::follow_view::ToolActivity::Start {
+                        id: id.clone(),
+                        name: name.clone(),
+                        input: input.clone(),
+                        cwd: self.cwd.clone(),
+                    },
+                )),
+                ChatEvent::ToolEnd { id, is_error, .. } => {
+                    cx.emit(ChatViewEvent::Tool(crate::follow_view::ToolActivity::End {
+                        id: id.clone(),
+                        is_error: *is_error,
+                    }))
+                }
+                _ => {}
             }
             // In-place updates to earlier items (tool results, approvals).
             let target = match ev {

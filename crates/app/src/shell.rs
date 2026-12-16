@@ -25,6 +25,7 @@ use crate::{
     diff_view::DiffView,
     editor_view::Editor,
     file_tree::{self, FileTree},
+    follow_view::FollowView,
     git_panel::{GitEvent, GitPanel},
     host::{Host, WsState},
     image_view::ImageView,
@@ -44,6 +45,7 @@ pub enum Tab {
     Terminal(Entity<TerminalView>),
     Diff(Entity<DiffView>),
     Image(Entity<ImageView>),
+    Follow(Entity<FollowView>),
 }
 
 impl Tab {
@@ -61,6 +63,7 @@ impl Tab {
             Tab::Terminal(t) => t.read(cx).title().into(),
             Tab::Diff(d) => d.read(cx).title().into(),
             Tab::Image(i) => i.read(cx).title().to_string().into(),
+            Tab::Follow(_) => "Follow".into(),
         }
     }
 
@@ -76,6 +79,7 @@ impl Tab {
             Tab::Terminal(t) => t.clone().into(),
             Tab::Diff(d) => d.clone().into(),
             Tab::Image(i) => i.clone().into(),
+            Tab::Follow(f) => f.clone().into(),
         }
     }
 
@@ -83,7 +87,9 @@ impl Tab {
         match self {
             Tab::Editor(e) => e.read(cx).path().map(Path::to_path_buf),
             Tab::Canvas(c) => Some(c.read(cx).path().to_path_buf()),
-            Tab::Web { .. } | Tab::Terminal(_) | Tab::Diff(_) | Tab::Image(_) => None,
+            Tab::Web { .. } | Tab::Terminal(_) | Tab::Diff(_) | Tab::Image(_) | Tab::Follow(_) => {
+                None
+            }
         }
     }
 
@@ -296,6 +302,11 @@ impl Shell {
             &chat,
             window,
             |this, chat, ev: &ChatViewEvent, window, cx| match ev {
+                ChatViewEvent::Tool(activity) => {
+                    if let Some(f) = this.follow_tab() {
+                        f.update(cx, |f, cx| f.on_tool(activity, cx));
+                    }
+                }
                 ChatViewEvent::OpenFile { path, line } => {
                     this.open_file(path, window, cx);
                     if let (Some(line), Some(Tab::Editor(e))) = (*line, this.tabs.get(this.active))
@@ -595,6 +606,9 @@ impl Shell {
             return;
         }
         self.active_root = root.clone();
+        if let Some(f) = self.follow_tab() {
+            f.update(cx, |f, _| f.set_root(root.clone()));
+        }
         self.tree.set_root(root.clone());
         self.git.update(cx, |g, cx| g.set_cwd(root, cx));
         let all = self.tree.all_folders();
@@ -1012,6 +1026,30 @@ impl Shell {
     #[cfg(all(debug_assertions, target_os = "linux"))]
     pub fn sidebar_shown(&self) -> bool {
         self.sidebar_visible
+    }
+
+    fn follow_tab(&self) -> Option<Entity<FollowView>> {
+        self.tabs.iter().find_map(|t| match t {
+            Tab::Follow(f) => Some(f.clone()),
+            _ => None,
+        })
+    }
+
+    /// Open the follow tab, or close it if it's the tab in front.
+    fn follow_agent(&mut self, _: &FollowAgent, window: &mut Window, cx: &mut Context<Self>) {
+        match self.tabs.iter().position(|t| matches!(t, Tab::Follow(_))) {
+            Some(ix) if ix == self.active && self.right_visible => {
+                self.close_tab_at(ix, window, cx)
+            }
+            Some(ix) => self.activate(ix, window, cx),
+            None => {
+                let root = self.active_root.clone();
+                let view = cx.new(|_| FollowView::new(root));
+                self.tabs.push(Tab::Follow(view));
+                let ix = self.tabs.len() - 1;
+                self.activate(ix, window, cx);
+            }
+        }
     }
 
     fn open_canvas(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -2661,6 +2699,7 @@ impl Render for Shell {
             .on_action(cx.listener(Self::close_workspace))
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::toggle_right_pane))
+            .on_action(cx.listener(Self::follow_agent))
             .on_action(cx.listener(|this, _: &ShowChats, _, cx| this.show(SidebarView::Chats, cx)))
             .on_action(cx.listener(|this, _: &ShowFiles, _, cx| this.show(SidebarView::Files, cx)))
             .on_action(cx.listener(|this, _: &ShowGit, _, cx| this.show(SidebarView::Git, cx)))
