@@ -279,4 +279,54 @@ mod tests {
         assert_eq!(t.items, vec![Item::User("ok".into())]);
         fs::remove_dir_all(dir).unwrap();
     }
+
+    fn test_header(id: &str) -> Header {
+        Header {
+            chat_id: id.into(),
+            provider: "claude".into(),
+            project: "/p".into(),
+            created: 1,
+        }
+    }
+
+    #[test]
+    fn worktree_event_survives_reload() {
+        let dir = std::env::temp_dir().join(format!("sai-chatlog-wt-{}", std::process::id()));
+        {
+            let mut log = ChatLog::create(&dir, &test_header("w1")).unwrap();
+            log.record(&ChatEvent::User { text: "hi".into() }).unwrap();
+            log.record(&ChatEvent::Worktree {
+                path: "/w/1".into(),
+                branch: "sai/1".into(),
+            })
+            .unwrap();
+            log.record(&ChatEvent::Worktree {
+                path: "/w/2".into(),
+                branch: "sai/1".into(),
+            })
+            .unwrap();
+        }
+        let (_, t) = load(&dir.join("w1.jsonl")).unwrap();
+        assert_eq!(
+            t.worktree,
+            Some(crate::WorktreeRef {
+                path: "/w/2".into(),
+                branch: "sai/1".into()
+            })
+        );
+        assert_eq!(t.items.len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn old_logs_have_no_worktree() {
+        let dir = std::env::temp_dir().join(format!("sai-chatlog-nowt-{}", std::process::id()));
+        {
+            let mut log = ChatLog::create(&dir, &test_header("w2")).unwrap();
+            log.record(&ChatEvent::User { text: "hi".into() }).unwrap();
+        }
+        let (_, t) = load(&dir.join("w2.jsonl")).unwrap();
+        assert_eq!(t.worktree, None);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

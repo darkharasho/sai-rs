@@ -2,6 +2,14 @@
 //! output into these; the transcript and the log only ever see these.
 
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// The git worktree a chat works in.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorktreeRef {
+    pub path: PathBuf,
+    pub branch: String,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
@@ -124,6 +132,11 @@ pub enum ChatEvent {
     },
     Error {
         message: String,
+    },
+    /// The chat's worktree (logged; the latest one wins).
+    Worktree {
+        path: PathBuf,
+        branch: String,
     },
     /// The provider process ended.
     Exited {

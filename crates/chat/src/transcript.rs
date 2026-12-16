@@ -1,6 +1,6 @@
 //! The chat as the UI shows it, built by folding [`ChatEvent`]s.
 
-use crate::event::{ChatEvent, Question, Usage};
+use crate::event::{ChatEvent, Question, Usage, WorktreeRef};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToolStatus {
@@ -56,6 +56,8 @@ pub struct Transcript {
     pub last_usage: Option<Usage>,
     pub total_cost_usd: f64,
     pub exited: bool,
+    /// The chat's git worktree, from the latest `Worktree` event.
+    pub worktree: Option<WorktreeRef>,
     /// Set at turn end so the next text starts a new block instead of
     /// extending the previous turn's.
     block_closed: bool,
@@ -216,6 +218,12 @@ impl Transcript {
             ChatEvent::Notice { text } => self.items.push(Item::Notice(text.clone())),
             ChatEvent::Error { message } => {
                 self.items.push(Item::Error(message.clone()));
+            }
+            ChatEvent::Worktree { path, branch } => {
+                self.worktree = Some(WorktreeRef {
+                    path: path.clone(),
+                    branch: branch.clone(),
+                });
             }
             ChatEvent::Exited { code, stderr_tail } => {
                 self.busy = false;
