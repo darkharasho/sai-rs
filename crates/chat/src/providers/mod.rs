@@ -95,6 +95,23 @@ pub trait Session: Send {
     fn interrupt(&mut self);
     /// Answer an [`ChatEvent::Approval`].
     fn respond(&mut self, approval_id: &str, allow: bool) -> io::Result<()>;
+    /// Switch approval mode mid-session. Returns false when the provider
+    /// can't, and the session has to restart to pick it up.
+    fn set_approvals(&mut self, mode: ApprovalMode) -> bool {
+        let _ = mode;
+        false
+    }
+    /// Answer a [`ChatEvent::Question`]: one answer per question, or a typed
+    /// `reply` instead. Empty answers and no reply skips the question.
+    fn answer_questions(
+        &mut self,
+        id: &str,
+        answers: &[String],
+        reply: Option<&str>,
+    ) -> io::Result<()> {
+        let _ = (answers, reply);
+        self.respond(id, false)
+    }
 }
 
 pub fn start(

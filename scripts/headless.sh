@@ -15,11 +15,14 @@ export DISPLAY=$D
 unset WAYLAND_DISPLAY
 BIN="$(cd "$(dirname "$0")/.." && pwd)/target/debug/sai-rs"
 win() { xdotool search --name 'sai-rs' | tail -1; }
+# Only ever stop the dev build this script runs, never an installed sai-rs
+# (matching by process name once killed the user's real session).
+mine() { pkill -f "^$BIN( |\$)" 2>/dev/null || true; }
 case "${1:-}" in
   start)
     shift
     pgrep -f "Xvfb $D" >/dev/null || { setsid Xvfb "$D" -screen 0 1600x1000x24 >/dev/null 2>&1 & sleep 1; }
-    pkill -x sai-rs 2>/dev/null || true; sleep 0.5
+    mine; sleep 0.5
     env -u APPIMAGE -u APPDIR -u ARGV0 SAI_RS_SKIP_SIGNIN=1 SAI_RS_X11=1 \
       VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
       XDG_CONFIG_HOME=${SAI_HEADLESS_CONFIG:-/tmp/sai-cfg2} XDG_DATA_HOME=${SAI_HEADLESS_DATA:-/tmp/sai-data2} \
@@ -36,6 +39,6 @@ case "${1:-}" in
   click) xdotool windowfocus "$(win)"; xdotool mousemove 1550 980; sleep 0.1; xdotool mousemove "$2" "$3"; sleep 0.2; xdotool mousedown 1; sleep 0.05; xdotool mouseup 1 ;;
   shot) sleep 0.3; import -window "$(win)" "${2:-/tmp/sai-shot.png}"; import -window "$(win)" "${2:-/tmp/sai-shot.png}" ;;
   title) xdotool getwindowname "$(win)" ;;
-  stop) pkill -x sai-rs || true; pkill -f "Xvfb $D" || true ;;
+  stop) mine; pkill -f "Xvfb $D" || true ;;
   *) sed -n '2,13p' "$0"; exit 2 ;;
 esac

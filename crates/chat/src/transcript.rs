@@ -1,6 +1,6 @@
 //! The chat as the UI shows it, built by folding [`ChatEvent`]s.
 
-use crate::event::{ChatEvent, Usage};
+use crate::event::{ChatEvent, Question, Usage};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToolStatus {
@@ -33,6 +33,14 @@ pub enum Item {
         title: String,
         detail: String,
         state: ApprovalState,
+    },
+    Question {
+        id: String,
+        questions: Vec<Question>,
+        /// `None` while waiting; then one answer per question (empty when
+        /// skipped).
+        answers: Option<Vec<String>>,
+        reply: Option<String>,
     },
     Notice(String),
     Error(String),
@@ -159,14 +167,45 @@ impl Transcript {
                     }
                 }
             }
+            ChatEvent::Question { id, questions } => self.items.push(Item::Question {
+                id: id.clone(),
+                questions: questions.clone(),
+                answers: None,
+                reply: None,
+            }),
+            ChatEvent::QuestionAnswered {
+                id,
+                answers: a,
+                reply: r,
+            } => {
+                for item in self.items.iter_mut().rev() {
+                    if let Item::Question {
+                        id: i,
+                        answers,
+                        reply,
+                        ..
+                    } = item
+                        && i == id
+                    {
+                        *answers = Some(a.clone());
+                        *reply = r.clone();
+                        break;
+                    }
+                }
+            }
             ChatEvent::TurnDone { usage, .. } => {
                 self.busy = false;
                 self.block_closed = true;
                 for item in &mut self.items {
-                    if let Item::Tool { status, .. } = item
-                        && *status == ToolStatus::Running
-                    {
-                        *status = ToolStatus::Done;
+                    match item {
+                        Item::Tool { status, .. } if *status == ToolStatus::Running => {
+                            *status = ToolStatus::Done;
+                        }
+                        // The turn ended without an answer (stopped).
+                        Item::Question { answers, .. } if answers.is_none() => {
+                            *answers = Some(Vec::new());
+                        }
+                        _ => {}
                     }
                 }
                 if let Some(u) = usage {

@@ -21,6 +21,25 @@ pub struct Usage {
     pub context_window: Option<u64>,
 }
 
+/// One question of an AskUserQuestion call.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Question {
+    pub question: String,
+    #[serde(default)]
+    pub header: String,
+    #[serde(default)]
+    pub options: Vec<QuestionOption>,
+    #[serde(default, rename = "multiSelect")]
+    pub multi_select: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuestionOption {
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ChatEvent {
@@ -78,6 +97,20 @@ pub enum ChatEvent {
     ApprovalAnswered {
         id: String,
         allow: bool,
+    },
+    /// The agent asks the user to pick from options (Claude's
+    /// AskUserQuestion). Answer with `Session::answer_questions`.
+    Question {
+        id: String,
+        questions: Vec<Question>,
+    },
+    /// How the user answered a [`ChatEvent::Question`]: one answer per
+    /// question (empty when skipped), or a typed reply instead.
+    QuestionAnswered {
+        id: String,
+        answers: Vec<String>,
+        #[serde(default)]
+        reply: Option<String>,
     },
     TurnDone {
         #[serde(default)]

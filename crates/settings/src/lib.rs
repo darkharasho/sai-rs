@@ -300,6 +300,18 @@ impl SettingsFile {
         Self::mtime(&self.path) != self.modified
     }
 
+    /// Set `[section] key = value` in the file, keeping its comments and
+    /// layout, then reload.
+    pub fn set_string(&mut self, section: &str, key: &str, value: &str) -> io::Result<()> {
+        self.ensure_exists()?;
+        let text = fs::read_to_string(&self.path)?;
+        let text = set_string_in(&text, section, key, value)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        write_atomic(&self.path, text.as_bytes())?;
+        self.reload();
+        Ok(())
+    }
+
     /// Create the file from [`TEMPLATE`] if it doesn't exist yet.
     pub fn ensure_exists(&self) -> io::Result<()> {
         if self.path.exists() {
@@ -310,6 +322,27 @@ impl SettingsFile {
         }
         write_atomic(&self.path, TEMPLATE.as_bytes())
     }
+}
+
+fn set_string_in(text: &str, section: &str, key: &str, value: &str) -> Result<String, String> {
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
+    let table = doc
+        .entry(section)
+        .or_insert_with(toml_edit::table)
+        .as_table_like_mut()
+        .ok_or_else(|| format!("[{section}] isn't a table"))?;
+    match table.get_mut(key).and_then(|i| i.as_value_mut()) {
+        // Keep the comment after the value.
+        Some(v) => {
+            let decor = v.decor().clone();
+            *v = toml_edit::Value::from(value);
+            *v.decor_mut() = decor;
+        }
+        None => {
+            table.insert(key, toml_edit::value(value));
+        }
+    }
+    Ok(doc.to_string())
 }
 
 /// Write via a temp file in the same directory and rename, so a crash never
@@ -329,6 +362,21 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         f.sync_all()?;
     }
     fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod set_tests {
+    #[test]
+    fn set_keeps_comments() {
+        let t = "# top\n[chat]\napprovals = \"ask\"     # ask | bypass\nx = 1\n";
+        let out = super::set_string_in(t, "chat", "approvals", "bypass").unwrap();
+        assert_eq!(
+            out,
+            "# top\n[chat]\napprovals = \"bypass\"     # ask | bypass\nx = 1\n"
+        );
+        let out = super::set_string_in("", "chat", "approvals", "bypass").unwrap();
+        assert!(out.contains("[chat]") && out.contains("approvals = \"bypass\""));
+    }
 }
 
 #[cfg(test)]

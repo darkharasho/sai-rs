@@ -1,7 +1,7 @@
 //! The chat pane: transcript, composer, provider picker, usage meter.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -12,8 +12,8 @@ use gpui::{
     prelude::*, px,
 };
 use sai_chat::{
-    ApprovalMode, ApprovalState, ChatEvent, Item, ProviderKind, Session, StartOptions, ToolStatus,
-    Transcript,
+    ApprovalMode, ApprovalState, ChatEvent, Item, ProviderKind, Question, Session, StartOptions,
+    ToolStatus, Transcript,
     auth::AuthStatus,
     log::{self, ChatLog, Header},
     providers,
@@ -60,6 +60,10 @@ pub struct ChatView {
     /// Open activity runs, by their first item (apart from `expanded`,
     /// which is that same item's own output).
     open_runs: HashSet<usize>,
+    /// Options picked on pending questions: question id → per question.
+    picks: HashMap<String, Vec<Vec<usize>>>,
+    /// Approval mode the running session uses.
+    session_mode: ApprovalMode,
     turn_started: Option<Instant>,
     /// This window's id, so agent tool calls open tabs here.
     window_id: u64,
@@ -216,6 +220,8 @@ impl ChatView {
             list,
             expanded: HashSet::new(),
             open_runs: HashSet::new(),
+            picks: HashMap::new(),
+            session_mode: ApprovalMode::Ask,
             turn_started: None,
             // Routes this chat's tool calls back to its workspace.
             window_id: cx.entity_id().as_u64(),
@@ -298,8 +304,18 @@ impl ChatView {
                 Item::Approval {
                     state: ApprovalState::Pending,
                     ..
-                }
+                } | Item::Question { answers: None, .. }
             )
+        })
+    }
+
+    /// The question waiting on an answer, if any.
+    fn pending_question(&self) -> Option<String> {
+        self.transcript.items.iter().rev().find_map(|i| match i {
+            Item::Question {
+                id, answers: None, ..
+            } => Some(id.clone()),
+            _ => None,
         })
     }
 
@@ -328,6 +344,66 @@ impl ChatView {
         self.last_turn = None;
     }
 
+    /// Footer chip: Ask → Auto edits → Bypass, saved to settings.toml.
+    fn cycle_approvals(&mut self, cx: &mut Context<Self>) {
+        let next = match approval_mode(&AppSettings::get(cx).chat.approvals) {
+            ApprovalMode::Ask => "auto-edits",
+            ApprovalMode::AutoEdits => "bypass",
+            ApprovalMode::Bypass => "ask",
+        };
+        let res =
+            cx.update_global::<AppSettings, _>(|s, _| s.file.set_string("chat", "approvals", next));
+        if let Err(e) = res {
+            self.push_local(
+                ChatEvent::Error {
+                    message: format!("Couldn't save the approval mode: {e}"),
+                },
+                cx,
+            );
+            return;
+        }
+        crate::app_settings::reapply(cx);
+        self.apply_approvals(cx);
+        cx.refresh_windows();
+    }
+
+    /// Bring the running session in line with the approval setting: live
+    /// where the provider allows it, else by restarting (resumed) when idle.
+    fn apply_approvals(&mut self, cx: &mut Context<Self>) {
+        let mode = approval_mode(&AppSettings::get(cx).chat.approvals);
+        if mode == ApprovalMode::Bypass {
+            // Don't leave cards waiting for what bypass would allow.
+            let pending: Vec<String> = self
+                .transcript
+                .items
+                .iter()
+                .filter_map(|i| match i {
+                    Item::Approval {
+                        id,
+                        state: ApprovalState::Pending,
+                        ..
+                    } => Some(id.clone()),
+                    _ => None,
+                })
+                .collect();
+            for id in pending {
+                self.answer(id, true, cx);
+            }
+        }
+        if mode == self.session_mode {
+            return;
+        }
+        let Some(session) = self.session.as_mut() else {
+            self.session_mode = mode;
+            return;
+        };
+        if session.set_approvals(mode) {
+            self.session_mode = mode;
+        } else if !self.transcript.busy {
+            self.stop_session();
+        }
+    }
+
     fn cycle_provider(&mut self, _: &CycleProvider, _: &mut Window, cx: &mut Context<Self>) {
         if !self.transcript.items.is_empty() {
             return; // A chat stays with its provider.
@@ -345,6 +421,7 @@ impl ChatView {
             return true;
         }
         let settings = &AppSettings::get(cx).chat;
+        self.session_mode = approval_mode(&settings.approvals);
         let (model, extra) = match self.provider {
             ProviderKind::Claude => (&settings.claude_model, &settings.claude_args),
             ProviderKind::Codex => (&settings.codex_model, &settings.codex_args),
@@ -356,7 +433,7 @@ impl ChatView {
             cwd: self.cwd.clone(),
             resume: self.transcript.session_id.clone(),
             model: (!model.is_empty()).then(|| model.clone()),
-            approvals: approval_mode(&settings.approvals),
+            approvals: self.session_mode,
             extra_args,
             extra_dirs: self.extra_dirs.clone(),
         };
@@ -416,6 +493,13 @@ impl ChatView {
             return;
         }
         self.composer.update(cx, |c, cx| c.set_text("", cx));
+        // A typed reply answers the question the agent is waiting on.
+        if let Some(id) = self.pending_question()
+            && !text.is_empty()
+        {
+            self.answer_question(id, Vec::new(), Some(text), cx);
+            return;
+        }
         if self.transcript.busy {
             self.queued.push(text);
             cx.notify();
@@ -425,6 +509,7 @@ impl ChatView {
     }
 
     fn send_text(&mut self, text: String, cx: &mut Context<Self>) {
+        self.apply_approvals(cx);
         if !self.ensure_session(cx) {
             return;
         }
@@ -498,6 +583,94 @@ impl ChatView {
         self.push_local(ChatEvent::ApprovalAnswered { id, allow }, cx);
     }
 
+    /// Send answers (one per question, empty = skipped) or a typed reply.
+    fn answer_question(
+        &mut self,
+        id: String,
+        answers: Vec<String>,
+        reply: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.picks.remove(&id);
+        if let Some(s) = self.session.as_mut()
+            && let Err(e) = s.answer_questions(&id, &answers, reply.as_deref())
+        {
+            self.push_local(
+                ChatEvent::Error {
+                    message: format!("Couldn't answer: {e}"),
+                },
+                cx,
+            );
+            return;
+        }
+        self.push_local(ChatEvent::QuestionAnswered { id, answers, reply }, cx);
+    }
+
+    /// Click on an option. A lone single-choice question sends at once.
+    fn pick(&mut self, id: &str, q: usize, opt: usize, cx: &mut Context<Self>) {
+        let Some(Item::Question { questions, .. }) = self
+            .transcript
+            .items
+            .iter()
+            .rev()
+            .find(|i| matches!(i, Item::Question { id: i, .. } if i == id))
+        else {
+            return;
+        };
+        let questions = questions.clone();
+        let picks = self
+            .picks
+            .entry(id.to_string())
+            .or_insert_with(|| vec![Vec::new(); questions.len()]);
+        let Some(chosen) = picks.get_mut(q) else {
+            return;
+        };
+        if questions[q].multi_select {
+            if let Some(p) = chosen.iter().position(|&o| o == opt) {
+                chosen.remove(p);
+            } else {
+                chosen.push(opt);
+                chosen.sort_unstable();
+            }
+        } else {
+            *chosen = vec![opt];
+        }
+        if questions.len() == 1 && !questions[0].multi_select {
+            self.submit_picks(id.to_string(), cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn submit_picks(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(Item::Question { questions, .. }) = self
+            .transcript
+            .items
+            .iter()
+            .rev()
+            .find(|i| matches!(i, Item::Question { id: i, .. } if *i == id))
+        else {
+            return;
+        };
+        let picks = self.picks.get(&id).cloned().unwrap_or_default();
+        let answers = questions
+            .iter()
+            .enumerate()
+            .map(|(qi, q)| {
+                picks
+                    .get(qi)
+                    .map(|c| {
+                        c.iter()
+                            .filter_map(|&o| q.options.get(o).map(|o| o.label.clone()))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default()
+            })
+            .collect();
+        self.answer_question(id, answers, None, cx);
+    }
+
     /// Apply an event that originates here (user message, local errors).
     fn push_local(&mut self, ev: ChatEvent, cx: &mut Context<Self>) {
         self.on_events(vec![ev], cx);
@@ -532,6 +705,11 @@ impl ChatView {
                     .items
                     .iter()
                     .rposition(|i| matches!(i, Item::Approval { id: t, .. } if t == id)),
+                ChatEvent::QuestionAnswered { id, .. } => self
+                    .transcript
+                    .items
+                    .iter()
+                    .rposition(|i| matches!(i, Item::Question { id: t, .. } if t == id)),
                 ChatEvent::TurnDone { .. } => Some(0),
                 _ => None,
             };
@@ -548,6 +726,15 @@ impl ChatView {
             && let Some(started) = self.turn_started.take()
         {
             self.last_turn = Some(started.elapsed());
+            // A mode change made mid-turn that needs a restart lands now.
+            if self.session.is_some()
+                && self.session_mode != approval_mode(&AppSettings::get(cx).chat.approvals)
+            {
+                let this = cx.entity().downgrade();
+                cx.defer(move |cx| {
+                    let _ = this.update(cx, |this, cx| this.apply_approvals(cx));
+                });
+            }
         }
         let send_next = !self.transcript.busy && !self.queued.is_empty();
         // sai-rs's own tools only draw tabs and write canvases: allow them.
@@ -1057,7 +1244,21 @@ impl ChatView {
                 .gap(px(8.))
                 .font_family(FONT_MONO)
                 .text_size(px(11.5))
-                .child(div().w(px(12.)).text_color(glyph_color).child(glyph))
+                // The frames differ in width and some come from a fallback
+                // font; a fixed box centred both ways keeps them from
+                // drifting to its top-left corner.
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(14.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .line_height(px(14.))
+                        .text_size(px(13.))
+                        .text_color(glyph_color)
+                        .child(glyph),
+                )
                 .child(div().text_color(t.fg).child(text))
                 .child(
                     div()
@@ -1105,6 +1306,7 @@ impl ChatView {
                 state: ApprovalState::Pending,
                 ..
             }) => "Waiting for your approval…".to_string(),
+            Some(Item::Question { answers: None, .. }) => "Waiting for your answer…".to_string(),
             _ => {
                 const IDLE: [&str; 6] = [
                     "Pondering",
@@ -1238,6 +1440,174 @@ impl ChatView {
             }
         }
         col.into_any_element()
+    }
+
+    /// An agent's multiple-choice question: options to click, or a reply
+    /// typed in the composer.
+    #[allow(clippy::too_many_arguments)]
+    fn question_card(
+        &self,
+        ix: usize,
+        id: &str,
+        questions: &[Question],
+        answers: Option<&[String]>,
+        reply: Option<&str>,
+        t: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pending = answers.is_none();
+        let picks = self.picks.get(id);
+        let mut card = div()
+            .border_1()
+            .border_color(if pending { t.accent } else { t.line })
+            .bg(t.surface)
+            .p(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(10.));
+        for (qi, q) in questions.iter().enumerate() {
+            let mut block = div().flex().flex_col().gap(px(4.)).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .when(!q.header.is_empty(), |d| {
+                        d.child(label(
+                            q.header.clone(),
+                            if pending { t.accent } else { t.muted },
+                        ))
+                    })
+                    .child(
+                        div()
+                            .text_color(if pending { t.fg } else { t.muted })
+                            .child(q.question.clone()),
+                    ),
+            );
+            if pending {
+                let chosen = picks.and_then(|p| p.get(qi));
+                for (oi, o) in q.options.iter().enumerate() {
+                    let on = chosen.is_some_and(|c| c.contains(&oi));
+                    let mark = match (q.multi_select, on) {
+                        (true, true) => "■",
+                        (true, false) => "□",
+                        (false, true) => "●",
+                        (false, false) => "○",
+                    };
+                    let qid = id.to_string();
+                    block = block.child(
+                        div()
+                            .id(SharedString::from(format!("q-{ix}-{qi}-{oi}")))
+                            .flex()
+                            .items_start()
+                            .gap(px(8.))
+                            .px(px(6.))
+                            .py(px(3.))
+                            .cursor_pointer()
+                            .when(on, |d| d.bg(t.highlight))
+                            .hover(|d| d.bg(t.highlight))
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.pick(&qid, qi, oi, cx)),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(12.))
+                                    .font_family(FONT_MONO)
+                                    .text_color(if on { t.accent } else { t.faint })
+                                    .child(mark),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(if on { t.fg } else { t.muted })
+                                    .child(o.label.clone()),
+                            )
+                            .when(!o.description.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .text_color(t.faint)
+                                        .child(o.description.clone()),
+                                )
+                            }),
+                    );
+                }
+            } else if let Some(a) = answers.and_then(|a| a.get(qi)).filter(|a| !a.is_empty()) {
+                block = block.child(
+                    div()
+                        .font_family(FONT_MONO)
+                        .text_size(px(11.5))
+                        .text_color(t.fg)
+                        .child(format!("→ {a}")),
+                );
+            }
+            card = card.child(block);
+        }
+        if pending {
+            let lone = questions.len() == 1 && !questions[0].multi_select;
+            let ready = questions
+                .iter()
+                .enumerate()
+                .all(|(qi, _)| picks.and_then(|p| p.get(qi)).is_some_and(|c| !c.is_empty()));
+            let (sid, kid) = (id.to_string(), id.to_string());
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .when(!lone, |d| {
+                        d.child(
+                            div()
+                                .id(("q-submit", ix))
+                                .px(px(10.))
+                                .h(px(22.))
+                                .flex()
+                                .items_center()
+                                .when(ready, |d| {
+                                    d.bg(t.accent).cursor_pointer().on_click(cx.listener(
+                                        move |this, _, _, cx| this.submit_picks(sid.clone(), cx),
+                                    ))
+                                })
+                                .when(!ready, |d| d.border_1().border_color(t.line))
+                                .child(label("Submit", if ready { t.accent_ink } else { t.faint })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(("q-skip", ix))
+                            .px(px(10.))
+                            .h(px(22.))
+                            .flex()
+                            .items_center()
+                            .border_1()
+                            .border_color(t.line_strong)
+                            .cursor_pointer()
+                            .hover(|d| d.bg(t.highlight))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.answer_question(kid.clone(), Vec::new(), None, cx)
+                            }))
+                            .child(label("Skip", t.muted)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(t.faint)
+                            .child("or type a reply below"),
+                    ),
+            );
+        } else if let Some(r) = reply {
+            card = card.child(
+                div()
+                    .font_family(FONT_MONO)
+                    .text_size(px(11.5))
+                    .text_color(t.fg)
+                    .child(format!("→ {r}")),
+            );
+        } else if answers.is_some_and(|a| a.iter().all(String::is_empty)) {
+            card = card.child(label("Skipped", t.faint));
+        }
+        card.into_any_element()
     }
 
     fn item_body(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -1445,6 +1815,20 @@ impl ChatView {
                     })
                     .into_any_element()
             }
+            Item::Question {
+                id,
+                questions,
+                answers,
+                reply,
+            } => self.question_card(
+                ix,
+                id,
+                questions,
+                answers.as_deref(),
+                reply.as_deref(),
+                &t,
+                cx,
+            ),
             Item::Notice(text) => div()
                 .font_family(FONT_MONO)
                 .text_size(px(11.))
@@ -1667,12 +2051,16 @@ impl ChatView {
                     )
                     .child(
                         div()
+                            .id("approvals")
                             .h_full()
                             .px(px(10.))
                             .flex()
                             .items_center()
                             .border_r_1()
                             .border_color(t.line)
+                            .cursor_pointer()
+                            .hover(|d| d.bg(t.highlight))
+                            .on_click(cx.listener(|this, _, _, cx| this.cycle_approvals(cx)))
                             .child(label(
                                 match approvals {
                                     ApprovalMode::Ask => "Ask",

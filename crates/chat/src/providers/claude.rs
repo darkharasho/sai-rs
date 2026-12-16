@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use super::{ApprovalMode, Session, StartOptions, summarize_input};
 use crate::{
-    event::{ChatEvent, Usage},
+    event::{ChatEvent, Question, Usage},
     process::{LineParser, Process, Writer},
 };
 
@@ -47,14 +47,9 @@ pub fn args(opts: &StartOptions) -> Vec<OsString> {
     .into_iter()
     .map(Into::into)
     .collect();
-    a.push(
-        match opts.approvals {
-            ApprovalMode::Ask => "default",
-            ApprovalMode::AutoEdits => "acceptEdits",
-            ApprovalMode::Bypass => "bypassPermissions",
-        }
-        .into(),
-    );
+    a.push(permission_mode(opts.approvals).into());
+    // Lets the footer switch a running session into bypass later.
+    a.push("--allow-dangerously-skip-permissions".into());
     if let Some(m) = &opts.model {
         a.push("--model".into());
         a.push(m.into());
@@ -69,6 +64,14 @@ pub fn args(opts: &StartOptions) -> Vec<OsString> {
     }
     a.extend(opts.extra_args.iter().map(Into::into));
     a
+}
+
+fn permission_mode(mode: ApprovalMode) -> &'static str {
+    match mode {
+        ApprovalMode::Ask => "default",
+        ApprovalMode::AutoEdits => "acceptEdits",
+        ApprovalMode::Bypass => "bypassPermissions",
+    }
 }
 
 impl ClaudeSession {
@@ -123,11 +126,68 @@ impl Session for ClaudeSession {
         } else {
             json!({ "behavior": "deny", "message": "The user denied this action." })
         };
+        self.reply(approval_id, response)
+    }
+
+    fn set_approvals(&mut self, mode: ApprovalMode) -> bool {
+        Self::control_request(
+            &self.process.writer,
+            json!({ "subtype": "set_permission_mode", "mode": permission_mode(mode) }),
+        )
+        .is_ok()
+    }
+
+    fn answer_questions(
+        &mut self,
+        id: &str,
+        answers: &[String],
+        reply: Option<&str>,
+    ) -> io::Result<()> {
+        let input = self
+            .pending
+            .lock()
+            .unwrap()
+            .remove(id)
+            .unwrap_or(Value::Null);
+        let skipped = reply.is_none() && answers.iter().all(String::is_empty);
+        let response = if skipped {
+            json!({ "behavior": "deny", "message": "The user skipped the question." })
+        } else {
+            json!({ "behavior": "allow", "updatedInput": question_input(input, answers, reply) })
+        };
+        self.reply(id, response)
+    }
+}
+
+impl ClaudeSession {
+    fn reply(&self, request_id: &str, response: Value) -> io::Result<()> {
         self.process.writer.write_json(&json!({
             "type": "control_response",
-            "response": { "subtype": "success", "request_id": approval_id, "response": response },
+            "response": { "subtype": "success", "request_id": request_id, "response": response },
         }))
     }
+}
+
+/// AskUserQuestion's input with the user's answers added: `answers` maps
+/// each question's text to the chosen label(s); `response` is a typed reply.
+fn question_input(mut input: Value, answers: &[String], reply: Option<&str>) -> Value {
+    let mut map = serde_json::Map::new();
+    if let Some(qs) = input["questions"].as_array() {
+        for (q, a) in qs.iter().zip(answers) {
+            if let Some(text) = q["question"].as_str()
+                && !a.is_empty()
+            {
+                map.insert(text.to_string(), Value::String(a.clone()));
+            }
+        }
+    }
+    if let Some(obj) = input.as_object_mut() {
+        obj.insert("answers".into(), Value::Object(map));
+        if let Some(r) = reply {
+            obj.insert("response".into(), Value::String(r.to_string()));
+        }
+    }
+    input
 }
 
 #[derive(Default)]
@@ -304,6 +364,17 @@ impl LineParser for ClaudeParser {
                         format!("{detail}\n{desc}")
                     };
                 }
+                if name == "AskUserQuestion"
+                    && let Some(questions) = input
+                        .get("questions")
+                        .cloned()
+                        .and_then(|q| serde_json::from_value::<Vec<Question>>(q).ok())
+                        .filter(|q| !q.is_empty())
+                {
+                    self.pending.lock().unwrap().insert(id.clone(), input);
+                    out.push(ChatEvent::Question { id, questions });
+                    return;
+                }
                 self.pending.lock().unwrap().insert(id.clone(), input);
                 out.push(ChatEvent::Approval {
                     id,
@@ -358,6 +429,26 @@ mod tests {
             p.line(l, &mut out, &w);
         }
         out
+    }
+
+    #[test]
+    fn ask_user_question_becomes_a_question() {
+        let ev = parse(&[
+            r#"{"type":"control_request","request_id":"q1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Show counts?","header":"Counts","options":[{"label":"Store page","description":"Only there"},{"label":"Everywhere","description":""}],"multiSelect":false}]}}}"#,
+        ]);
+        let ChatEvent::Question { id, questions } = &ev[0] else {
+            panic!("{ev:?}")
+        };
+        assert_eq!(id, "q1");
+        assert_eq!(questions[0].options[1].label, "Everywhere");
+        assert!(!questions[0].multi_select);
+
+        let input = serde_json::json!({"questions":[{"question":"A?"},{"question":"B?"}]});
+        let out = question_input(input, &["x".into(), String::new()], None);
+        assert_eq!(out["answers"], serde_json::json!({"A?": "x"}));
+        assert!(out["questions"].is_array());
+        let out = question_input(serde_json::json!({"questions":[]}), &[], Some("neither"));
+        assert_eq!(out["response"], "neither");
     }
 
     /// Shapes captured from claude 2.1.325.
