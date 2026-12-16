@@ -303,9 +303,15 @@ impl SettingsFile {
     /// Set `[section] key = value` in the file, keeping its comments and
     /// layout, then reload.
     pub fn set_string(&mut self, section: &str, key: &str, value: &str) -> io::Result<()> {
+        self.set(section, key, SettingValue::Str(value.into()))
+    }
+
+    /// Set one typed value in the file, keeping its comments, layout and
+    /// unknown keys, then reload. A file that doesn't parse is left alone.
+    pub fn set(&mut self, section: &str, key: &str, value: SettingValue) -> io::Result<()> {
         self.ensure_exists()?;
         let text = fs::read_to_string(&self.path)?;
-        let text = set_string_in(&text, section, key, value)
+        let text = set_in(&text, section, key, &value)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         write_atomic(&self.path, text.as_bytes())?;
         self.reload();
@@ -324,7 +330,30 @@ impl SettingsFile {
     }
 }
 
-fn set_string_in(text: &str, section: &str, key: &str, value: &str) -> Result<String, String> {
+/// A value written by [`SettingsFile::set`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum SettingValue {
+    Str(String),
+    Bool(bool),
+    Float(f64),
+    Int(i64),
+    List(Vec<String>),
+}
+
+impl SettingValue {
+    fn to_toml(&self) -> toml_edit::Value {
+        match self {
+            Self::Str(s) => s.as_str().into(),
+            Self::Bool(b) => (*b).into(),
+            Self::Float(f) => (*f).into(),
+            Self::Int(i) => (*i).into(),
+            Self::List(l) => l.iter().map(String::as_str).collect::<toml_edit::Array>().into(),
+        }
+    }
+}
+
+/// Set `[section] key = value` in `text`, keeping comments and layout.
+pub fn set_in(text: &str, section: &str, key: &str, value: &SettingValue) -> Result<String, String> {
     let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
     let table = doc
         .entry(section)
@@ -335,11 +364,11 @@ fn set_string_in(text: &str, section: &str, key: &str, value: &str) -> Result<St
         // Keep the comment after the value.
         Some(v) => {
             let decor = v.decor().clone();
-            *v = toml_edit::Value::from(value);
+            *v = value.to_toml();
             *v.decor_mut() = decor;
         }
         None => {
-            table.insert(key, toml_edit::value(value));
+            table.insert(key, toml_edit::Item::Value(value.to_toml()));
         }
     }
     Ok(doc.to_string())
@@ -369,12 +398,12 @@ mod set_tests {
     #[test]
     fn set_keeps_comments() {
         let t = "# top\n[chat]\napprovals = \"ask\"     # ask | bypass\nx = 1\n";
-        let out = super::set_string_in(t, "chat", "approvals", "bypass").unwrap();
+        let out = super::set_in(t, "chat", "approvals", &super::SettingValue::Str("bypass".into())).unwrap();
         assert_eq!(
             out,
             "# top\n[chat]\napprovals = \"bypass\"     # ask | bypass\nx = 1\n"
         );
-        let out = super::set_string_in("", "chat", "approvals", "bypass").unwrap();
+        let out = super::set_in("", "chat", "approvals", &super::SettingValue::Str("bypass".into())).unwrap();
         assert!(out.contains("[chat]") && out.contains("approvals = \"bypass\""));
     }
 }
@@ -413,6 +442,51 @@ mod tests {
         assert_eq!(s.webview.backend, WebviewBackend::X11);
         assert_eq!(s.keymap[0].action, "a::B");
         assert_eq!(s.keymap[0].context, None);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sai-settings-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn set_bool_float_list_keep_comments_and_keymap() {
+        let text = "[ui]\nfont_size = 13.5 # prose\n\n[[keymap]]\nkeys = \"ctrl-k\"\naction = \"x\"\n\n[extra]\nfoo = 1\n";
+        let t = set_in(text, "ui", "font_size", &SettingValue::Float(15.0)).unwrap();
+        let t = set_in(&t, "ui", "custom_titlebar", &SettingValue::Bool(false)).unwrap();
+        let t = set_in(&t, "chat", "claude_args", &SettingValue::List(vec!["--a".into(), "b".into()])).unwrap();
+        let t = set_in(&t, "editor", "tab_size", &SettingValue::Int(2)).unwrap();
+        assert!(t.contains("# prose"));
+        assert!(t.contains("[extra]") && t.contains("foo = 1"));
+        let s = Settings::parse(&t).unwrap();
+        assert_eq!(s.ui.font_size, 15.0);
+        assert!(!s.ui.custom_titlebar);
+        assert_eq!(s.chat.claude_args, vec!["--a", "b"]);
+        assert_eq!(s.editor.tab_size, 2);
+        assert_eq!(s.keymap.len(), 1);
+    }
+
+    #[test]
+    fn set_creates_file_from_template() {
+        let dir = scratch("create");
+        let mut f = SettingsFile::load(dir.join("settings.toml"));
+        f.set("editor", "tab_size", SettingValue::Int(2)).unwrap();
+        assert_eq!(f.settings.editor.tab_size, 2);
+        assert!(fs::read_to_string(&f.path).unwrap().starts_with("# sai-rs settings."));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn set_on_unparseable_file_errors_and_leaves_file() {
+        let dir = scratch("broken");
+        let path = dir.join("settings.toml");
+        fs::write(&path, "[ui\nbroken").unwrap();
+        let mut f = SettingsFile::load(path.clone());
+        assert!(f.set("ui", "font_size", SettingValue::Float(14.0)).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[ui\nbroken");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
