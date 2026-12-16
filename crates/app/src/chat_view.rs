@@ -133,6 +133,40 @@ impl Parked {
     }
 }
 
+/// Messages held per chat while its worktree is being created. A chat
+/// listed here has a prepare in flight; there is never more than one.
+#[derive(Default)]
+struct Held(HashMap<String, Vec<String>>);
+
+impl Held {
+    fn preparing(&self, chat_id: &str) -> bool {
+        self.0.contains_key(chat_id)
+    }
+
+    /// Hold `text` for `chat_id`. True when no prepare is in flight for it
+    /// yet (the caller starts one). An empty text (send comments) after
+    /// another adds nothing: the comments ride along with the first send.
+    fn hold(&mut self, chat_id: &str, text: String) -> bool {
+        match self.0.get_mut(chat_id) {
+            Some(held) => {
+                if !text.is_empty() || held.is_empty() {
+                    held.push(text);
+                }
+                false
+            }
+            None => {
+                self.0.insert(chat_id.to_string(), vec![text]);
+                true
+            }
+        }
+    }
+
+    /// The prepare for `chat_id` finished: its held messages, in order.
+    fn finish(&mut self, chat_id: &str) -> Vec<String> {
+        self.0.remove(chat_id).unwrap_or_default()
+    }
+}
+
 pub struct ChatView {
     focus: FocusHandle,
     provider: ProviderKind,
@@ -145,9 +179,9 @@ pub struct ChatView {
     project: PathBuf,
     /// Where the agent runs: the chat's worktree, or `project`.
     cwd: PathBuf,
-    /// Messages held while the chat's worktree is being created; the first
+    /// Messages held while a chat's worktree is being created; the first
     /// is sent once it's ready, the rest queue behind it.
-    preparing: Option<Vec<String>>,
+    held: Held,
     /// The workspace's other folders, passed to the agent as extra dirs.
     extra_dirs: Vec<PathBuf>,
     composer: Entity<TextInput>,
@@ -436,7 +470,7 @@ impl ChatView {
             chat_id: uuid::Uuid::new_v4().to_string(),
             project: cwd.clone(),
             cwd,
-            preparing: None,
+            held: Held::default(),
             extra_dirs: Vec::new(),
             composer,
             list,
@@ -685,9 +719,6 @@ impl ChatView {
     /// Switching to another chat: keep a working agent running in the
     /// background instead of killing it mid-turn.
     fn park_or_stop(&mut self) {
-        // Messages still waiting on a worktree are dropped with the view;
-        // see `prepare_worktree`.
-        self.preparing = None;
         let running = self.transcript.busy || !self.queued.is_empty();
         let Some(session) = self.session.take().filter(|_| running) else {
             self.stop_session();
@@ -951,11 +982,6 @@ impl ChatView {
             self.answer_question(id, Vec::new(), Some(text), cx);
             return;
         }
-        if let Some(held) = self.preparing.as_mut() {
-            held.push(text);
-            cx.notify();
-            return;
-        }
         if self.transcript.busy {
             self.queued.push(text);
             cx.notify();
@@ -965,6 +991,13 @@ impl ChatView {
     }
 
     fn send_text(&mut self, text: String, cx: &mut Context<Self>) {
+        // Every path (typed, queued, send comments) waits on a worktree
+        // that is still being made.
+        if self.held.preparing(&self.chat_id) {
+            self.held.hold(&self.chat_id, text);
+            cx.notify();
+            return;
+        }
         let enabled = AppSettings::get(cx).chat.worktrees;
         match chat_worktree::plan(
             enabled,
@@ -984,10 +1017,12 @@ impl ChatView {
     /// Create the chat's worktree off the UI thread, holding `text` (and
     /// anything typed meanwhile) until it's ready.
     fn prepare_worktree(&mut self, text: String, at: Option<PathBuf>, cx: &mut Context<Self>) {
-        self.preparing = Some(vec![text]);
+        cx.notify();
+        if !self.held.hold(&self.chat_id, text) {
+            return; // One prepare per chat; this one waits on it.
+        }
         let chat_id = self.chat_id.clone();
         let project = self.project.clone();
-        cx.notify();
         cx.spawn(async move |this, cx| {
             let (id, root) = (chat_id.clone(), project.clone());
             let result = cx
@@ -1005,11 +1040,12 @@ impl ChatView {
         result: std::io::Result<chat_worktree::Prepared>,
         cx: &mut Context<Self>,
     ) {
+        let held = self.held.finish(chat_id);
         if self.chat_id != chat_id {
-            // The user moved to another chat before the agent ever saw the
-            // held messages: they were dropped on switching (park_or_stop).
-            // Still record the worktree in that chat's log, if it has one,
-            // so reopening it runs there.
+            // The user is on another chat: the agent never saw the held
+            // messages, so drop them. Coming back to this chat before now
+            // counts as not switched away (same id). Still record the
+            // worktree in its log, if it has one, so reopening it runs there.
             if let Ok(p) = result {
                 let path = log::chats_dir().join(format!("{chat_id}.jsonl"));
                 if path.exists()
@@ -1042,7 +1078,13 @@ impl ChatView {
                 cx,
             ),
         }
-        let mut held = self.preparing.take().unwrap_or_default().into_iter();
+        let mut held = held;
+        if !self.has_pending_comments() {
+            // A held "send comments" whose comments are gone (reopening the
+            // chat clears them) would send nothing and stall the queue.
+            held.retain(|t| !t.is_empty());
+        }
+        let mut held = held.into_iter();
         if let Some(first) = held.next() {
             // Straight to the agent: planning again would retry a failed
             // worktree for a chat that has no messages yet.
@@ -2181,7 +2223,7 @@ impl ChatView {
                 )
                 .into_any_element()
         };
-        if self.preparing.is_some() {
+        if self.held.preparing(&self.chat_id) {
             return Some(row(
                 "·".into(),
                 t.faint,
@@ -3279,6 +3321,33 @@ mod tests {
         assert!(p.live(), "the queued message started a new turn");
         p.on_events(vec![done()]);
         assert!(!p.live());
+    }
+
+    #[test]
+    fn held_messages_start_one_prepare_and_keep_order() {
+        let mut h = Held::default();
+        assert!(!h.preparing("a"));
+        assert!(h.hold("a", "one".into()), "first message starts the prepare");
+        assert!(h.preparing("a"));
+        // Away and back (or a second send path): no second prepare.
+        assert!(!h.hold("a", "two".into()));
+        assert!(h.hold("b", "other".into()), "other chats are independent");
+        assert!(!h.hold("a", "three".into()));
+        assert_eq!(h.finish("a"), ["one", "two", "three"]);
+        assert!(!h.preparing("a"));
+        assert!(h.preparing("b"));
+        assert!(h.finish("a").is_empty());
+    }
+
+    #[test]
+    fn held_send_comments_never_replaces_messages() {
+        let mut h = Held::default();
+        h.hold("a", "msg".into());
+        assert!(!h.hold("a", String::new()));
+        assert_eq!(h.finish("a"), ["msg"], "comments ride along with msg");
+        h.hold("a", String::new());
+        h.hold("a", "later".into());
+        assert_eq!(h.finish("a"), ["", "later"]);
     }
 
     #[test]
