@@ -221,8 +221,63 @@ pub fn step(value: f64, kind: &Kind, dir: i32) -> f64 {
     (v * 1e4).round() / 1e4
 }
 
+/// Split a line into args, shell-style: whitespace separates, `"…"` and
+/// `'…'` group, and a backslash escapes the next character (not in `'…'`).
 pub fn parse_args(text: &str) -> Vec<String> {
-    text.split_whitespace().map(str::to_owned).collect()
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut started = false;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => {
+                if started {
+                    out.push(std::mem::take(&mut cur));
+                    started = false;
+                }
+            }
+            '\'' => {
+                started = true;
+                cur.extend(chars.by_ref().take_while(|&c| c != '\''));
+            }
+            '"' => {
+                started = true;
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => break,
+                        '\\' => cur.extend(chars.next()),
+                        c => cur.push(c),
+                    }
+                }
+            }
+            '\\' => {
+                started = true;
+                cur.extend(chars.next());
+            }
+            c => {
+                started = true;
+                cur.push(c);
+            }
+        }
+    }
+    if started {
+        out.push(cur);
+    }
+    out
+}
+
+/// The inverse of [`parse_args`]: args with spaces or quotes are quoted.
+pub fn join_args(args: &[String]) -> String {
+    args.iter()
+        .map(|a| {
+            if !a.is_empty() && !a.chars().any(|c| c.is_whitespace() || "\"'\\".contains(c)) {
+                a.clone()
+            } else {
+                format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\""))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]
@@ -270,6 +325,14 @@ mod tests {
             int: false,
         };
         assert_eq!(step(0.5, &c, 1), 0.55);
+    }
+
+    #[test]
+    fn args_with_spaces_round_trip() {
+        let args = vec!["--append-system-prompt".to_string(), "be terse".into(), "Bash(git log:*)".into(), "it's".into()];
+        assert_eq!(parse_args(&join_args(&args)), args);
+        assert_eq!(parse_args(r#"--a "b c" 'd e'"#), vec!["--a", "b c", "d e"]);
+        assert_eq!(join_args(&["--x".into(), "y".into()]), "--x y");
     }
 
     #[test]

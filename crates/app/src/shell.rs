@@ -203,9 +203,6 @@ pub struct Shell {
     settings: Entity<crate::settings_pane::SettingsPane>,
     /// The settings pane covers everything right of the rail.
     settings_open: bool,
-    /// Layout settings last applied, so other settings changes don't reset
-    /// the live layout.
-    applied_layout: sai_settings::Layout,
     palette: Option<(Entity<CommandPalette>, Subscription, PickerKind)>,
     prev_focus: Option<FocusHandle>,
     /// Last session written to disk, to skip unchanged saves.
@@ -298,12 +295,10 @@ impl Shell {
             },
         ));
         subs.push(cx.observe(&git, |_, _, cx| cx.notify()));
-        subs.push(cx.observe_global_in::<AppSettings>(window, |this, _, cx| {
-            if AppSettings::get(cx).layout != this.applied_layout {
-                this.load_layout(cx);
-            }
-            cx.notify();
-        }));
+        // Layout settings are only defaults for a project without a saved
+        // layout (applied below); re-applying them here would overwrite every
+        // open project's layout, and the session save would make that stick.
+        subs.push(cx.observe_global_in::<AppSettings>(window, |_, _, cx| cx.notify()));
         let mut this = Self {
             focus: cx.focus_handle(),
             tabs: Vec::new(),
@@ -324,7 +319,6 @@ impl Shell {
             plugins,
             settings,
             settings_open: false,
-            applied_layout: Default::default(),
             palette: None,
             prev_focus: None,
             saved_session: None,
@@ -432,7 +426,6 @@ impl Shell {
 
     fn load_layout(&mut self, cx: &App) {
         let l = &AppSettings::get(cx).layout;
-        self.applied_layout = l.clone();
         self.sidebar_visible = l.sidebar_visible;
         self.sidebar_width = l.sidebar_width;
         self.chat_share = l.chat_share;
@@ -757,7 +750,10 @@ impl Shell {
     pub fn set_shown(&mut self, shown: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.shown = shown;
         self.sync_webviews(cx);
-        if shown {
+        if shown && self.settings_open {
+            let h = self.settings.read(cx).focus_handle(cx);
+            window.focus(&h, cx);
+        } else if shown {
             let target = self
                 .tabs
                 .get(self.active)
@@ -1208,6 +1204,12 @@ impl Shell {
     }
 
     fn focus_pane(&mut self, _: &FocusEditor, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open && !self.tabs.is_empty() {
+            self.settings_open = false;
+            self.right_visible = true;
+            self.sync_webviews(cx);
+            cx.notify();
+        }
         if let Some(t) = self.tabs.get(self.active) {
             t.focus(window, cx);
         }
@@ -1221,7 +1223,7 @@ impl Shell {
     ) {
         self.right_visible = !self.right_visible;
         self.sync_webviews(cx);
-        if !self.right_visible {
+        if !self.right_visible && !self.settings_open {
             // Keep focus out of the hidden pane.
             let handle = self.chat.read(cx).composer_focus(cx);
             window.focus(&handle, cx);

@@ -12,7 +12,7 @@ use sai_theme::{FONT_MONO, Theme};
 use sai_ui::{InputEvent, TextInput, label};
 
 use crate::{actions::OpenSettingsFile, app_settings::AppSettings};
-use fields::{Field, Kind, SECTIONS, current, parse_args, step};
+use fields::{Field, Kind, SECTIONS, current, join_args, parse_args, step};
 
 actions!(
     settings_pane,
@@ -39,7 +39,7 @@ pub struct SettingsPane {
 fn display(v: &SettingValue) -> String {
     match v {
         SettingValue::Str(s) => s.clone(),
-        SettingValue::List(l) => l.join(" "),
+        SettingValue::List(l) => join_args(l),
         SettingValue::Float(f) => f.to_string(),
         SettingValue::Int(i) => i.to_string(),
         SettingValue::Bool(b) => b.to_string(),
@@ -112,6 +112,9 @@ impl SettingsPane {
         let (f, input) = &self.inputs[ix];
         let f: &'static Field = f;
         let text = input.read(cx).text().to_string();
+        if text == display(&current(f, AppSettings::get(cx))) {
+            return; // Focused but not edited.
+        }
         let v = match f.kind {
             Kind::Args => SettingValue::List(parse_args(&text)),
             _ => SettingValue::Str(text.trim().to_string()),
