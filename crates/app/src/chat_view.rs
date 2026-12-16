@@ -57,6 +57,9 @@ pub struct ChatView {
     composer: Entity<TextInput>,
     list: ListState,
     expanded: HashSet<usize>,
+    /// Open activity runs, by their first item (apart from `expanded`,
+    /// which is that same item's own output).
+    open_runs: HashSet<usize>,
     turn_started: Option<Instant>,
     /// This window's id, so agent tool calls open tabs here.
     window_id: u64,
@@ -73,6 +76,8 @@ pub struct ChatView {
     draft: Option<Draft>,
     _events: Option<Task<()>>,
     _ticker: Option<Task<()>>,
+    /// How long the last finished turn took ("✻ Worked for 12s").
+    last_turn: Option<Duration>,
     _subs: Vec<Subscription>,
 }
 
@@ -209,6 +214,7 @@ impl ChatView {
             composer,
             list,
             expanded: HashSet::new(),
+            open_runs: HashSet::new(),
             turn_started: None,
             // Routes this chat's tool calls back to its workspace.
             window_id: cx.entity_id().as_u64(),
@@ -219,6 +225,7 @@ impl ChatView {
             draft: None,
             _events: None,
             _ticker: None,
+            last_turn: None,
             _subs: subs,
         }
     }
@@ -244,6 +251,7 @@ impl ChatView {
         self.log_path = None;
         self.chat_id = uuid::Uuid::new_v4().to_string();
         self.expanded.clear();
+        self.open_runs.clear();
         self.comments.clear();
         self.draft = None;
         self.list.reset(0);
@@ -265,6 +273,7 @@ impl ChatView {
                 self.log = ChatLog::append_to(path).ok();
                 self.log_path = Some(path.to_path_buf());
                 self.expanded.clear();
+                self.open_runs.clear();
                 self.comments.clear();
                 self.draft = None;
                 self.list.scroll_to_end();
@@ -315,6 +324,7 @@ impl ChatView {
         self._events = None;
         self._ticker = None;
         self.turn_started = None;
+        self.last_turn = None;
     }
 
     fn cycle_provider(&mut self, _: &CycleProvider, _: &mut Window, cx: &mut Context<Self>) {
@@ -437,6 +447,7 @@ impl ChatView {
             return;
         }
         self.turn_started = Some(Instant::now());
+        self.last_turn = None;
         self._ticker = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -532,8 +543,10 @@ impl ChatView {
             }
             self.transcript.apply(ev);
         }
-        if !self.transcript.busy {
-            self.turn_started = None;
+        if !self.transcript.busy
+            && let Some(started) = self.turn_started.take()
+        {
+            self.last_turn = Some(started.elapsed());
         }
         let send_next = !self.transcript.busy && !self.queued.is_empty();
         // sai-rs's own tools only draw tabs and write canvases: allow them.
@@ -1008,6 +1021,14 @@ impl ChatView {
 
     // ---- rendering -----------------------------------------------------
 
+    fn toggle_run(&mut self, head: usize, cx: &mut Context<Self>) {
+        if !self.open_runs.remove(&head) {
+            self.open_runs.insert(head);
+        }
+        self.list.splice(head..head + 1, 1);
+        cx.notify();
+    }
+
     fn toggle(&mut self, ix: usize, cx: &mut Context<Self>) {
         if !self.expanded.remove(&ix) {
             self.expanded.insert(ix);
@@ -1020,6 +1041,100 @@ impl ChatView {
         };
         self.list.splice(head..head + 1, 1);
         cx.notify();
+    }
+
+    /// The delta-style status line above the composer: what the agent is
+    /// doing right now, or how long the last turn took.
+    fn live_line(&self, t: &Theme) -> Option<AnyElement> {
+        let row = |glyph: SharedString, glyph_color, text: String, rest: String| {
+            div()
+                .flex_none()
+                .px(px(22.))
+                .h(px(26.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .font_family(FONT_MONO)
+                .text_size(px(11.5))
+                .child(div().w(px(12.)).text_color(glyph_color).child(glyph))
+                .child(div().text_color(t.fg).child(text))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_color(t.faint)
+                        .child(rest),
+                )
+                .into_any_element()
+        };
+        let Some(started) = self.turn_started.filter(|_| self.transcript.busy) else {
+            return self.last_turn.map(|d| {
+                row(
+                    "✻".into(),
+                    t.faint,
+                    String::new(),
+                    format!("Worked for {}", fmt_duration(d)),
+                )
+            });
+        };
+        let elapsed = started.elapsed();
+        // This turn: everything since the last thing you sent.
+        let items = &self.transcript.items;
+        let turn_start = items
+            .iter()
+            .rposition(|i| matches!(i, Item::User(_)))
+            .map_or(0, |i| i + 1);
+        let turn = &items[turn_start..];
+        let tools = turn
+            .iter()
+            .filter(|i| matches!(i, Item::Tool { .. }))
+            .count();
+        let verb = match turn.last() {
+            Some(Item::Tool {
+                name,
+                input,
+                status: ToolStatus::Running,
+                ..
+            }) => tool_verb(name, &providers::summarize_input(name, input)),
+            Some(Item::Thinking(_)) => "Thinking…".to_string(),
+            Some(Item::Assistant(_)) => "Writing…".to_string(),
+            Some(Item::Approval {
+                state: ApprovalState::Pending,
+                ..
+            }) => "Waiting for your approval…".to_string(),
+            _ => {
+                const IDLE: [&str; 6] = [
+                    "Pondering",
+                    "Tinkering",
+                    "Percolating",
+                    "Noodling",
+                    "Brewing",
+                    "Mulling",
+                ];
+                let pick = (self.chat_id.bytes().map(usize::from).sum::<usize>() + turn_start)
+                    % IDLE.len();
+                format!("{}…", IDLE[pick])
+            }
+        };
+        const FRAMES: [&str; 6] = ["·", "✢", "✳", "✶", "✻", "✽"];
+        let n = FRAMES.len() * 2 - 2;
+        let step = (elapsed.as_millis() / 120) as usize % n;
+        let frame = FRAMES[if step < FRAMES.len() { step } else { n - step }];
+        let mut rest = format!("({}", fmt_duration(elapsed));
+        if tools > 0 {
+            rest.push_str(&format!(
+                " · {}",
+                if tools == 1 {
+                    "1 tool".into()
+                } else {
+                    format!("{tools} tools")
+                }
+            ));
+        }
+        rest.push_str(" · esc to stop)");
+        Some(row(frame.into(), t.accent, verb, rest))
     }
 
     fn render_item(&mut self, ix: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1073,21 +1188,9 @@ impl ChatView {
     fn activity(&mut self, head: usize, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let items = &self.transcript.items;
         let end = run_end(items, head);
-        let open = self.expanded.contains(&head);
+        let open = self.open_runs.contains(&head);
         let run = &items[head..end];
-        let summary = sai_chat::comments::activity_summary(run);
-        let running = run.iter().rev().find_map(|i| match i {
-            Item::Tool {
-                name,
-                input,
-                status: ToolStatus::Running,
-                ..
-            } => Some(format!(
-                "{name} {}",
-                providers::summarize_input(name, input)
-            )),
-            _ => None,
-        });
+        let summary = capitalize(&sai_chat::comments::activity_summary(run));
         let failed = run
             .iter()
             .filter(|i| {
@@ -1100,10 +1203,6 @@ impl ChatView {
                 )
             })
             .count();
-        let thinking_now = running.is_none()
-            && self.transcript.busy
-            && end == items.len()
-            && matches!(run.last(), Some(Item::Thinking(_)));
         let line = div()
             .id(("activity", head))
             .min_h(px(22.))
@@ -1115,7 +1214,7 @@ impl ChatView {
             .text_size(px(11.))
             .text_color(t.muted)
             .hover(|d| d.text_color(t.fg))
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle(head, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_run(head, cx)))
             .child(
                 div()
                     .text_color(t.faint)
@@ -1128,20 +1227,6 @@ impl ChatView {
             })
             .when(failed > 0, |d| {
                 d.child(div().text_color(t.red).child(format!("· {failed} failed")))
-            })
-            .when_some(running, |d, r| {
-                d.child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_color(t.accent)
-                        .child(format!("● {r}")),
-                )
-            })
-            .when(thinking_now, |d| {
-                d.child(div().text_color(t.accent).child("● thinking"))
             });
         let mut col = div().flex().flex_col().gap(px(6.)).child(line);
         if open {
@@ -1168,41 +1253,37 @@ impl ChatView {
             }
             Item::Thinking(text) if text.trim().is_empty() => return div().into_any_element(),
             Item::Thinking(text) => {
+                let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
                 let shown: String = if expanded {
-                    text.clone()
+                    text.trim().to_string()
                 } else {
-                    text.lines()
-                        .filter(|l| !l.trim().is_empty())
-                        .take(2)
-                        .collect::<Vec<_>>()
-                        .join("\n")
+                    lines.iter().take(2).copied().collect::<Vec<_>>().join("\n")
                 };
+                let more = (!expanded && lines.len() > 2).then(|| lines.len() - 2);
                 div()
                     .id(("think", ix))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx)))
-                    .pl(px(10.))
-                    .border_l_2()
-                    .border_color(t.line)
+                    .font_family(FONT_MONO)
+                    .text_size(px(11.5))
                     .child(
-                        label(
-                            if expanded {
-                                "Thinking ▾"
-                            } else {
-                                "Thinking ▸"
-                            },
-                            t.faint,
-                        )
-                        .mb(px(4.)),
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .text_color(t.faint)
+                            .child("✻")
+                            .child(div().text_color(t.muted).child("Thought")),
                     )
-                    .child(
+                    .child(connector(
+                        &t,
                         div()
                             .font_family(FONT_SANS)
                             .text_size(px(font_size * 0.92))
                             .text_color(t.muted)
                             .italic()
                             .child(shown),
-                    )
+                        more,
+                    ))
                     .into_any_element()
             }
             Item::Tool {
@@ -1212,46 +1293,37 @@ impl ChatView {
                 status,
                 ..
             } => {
-                let (glyph, color) = match status {
-                    ToolStatus::Running => ("●", t.accent),
-                    ToolStatus::Done => ("✓", t.green),
-                    ToolStatus::Failed => ("✕", t.red),
+                let color = match status {
+                    ToolStatus::Running => t.accent,
+                    ToolStatus::Done => t.green,
+                    ToolStatus::Failed => t.red,
                 };
                 let summary = providers::summarize_input(name, input);
-                let lines: Vec<&str> = output.lines().collect();
+                let lines: Vec<&str> = output.trim_end().lines().collect();
                 let show_output = !output.trim().is_empty()
                     && (expanded
                         || *status == ToolStatus::Running
                         || *status == ToolStatus::Failed);
                 let tail: String = if expanded {
-                    output.clone()
+                    output.trim_end().to_string()
                 } else {
                     lines[lines.len().saturating_sub(6)..].join("\n")
                 };
+                let more = (!expanded && lines.len() > 6).then(|| lines.len() - 6);
                 div()
-                    .border_1()
-                    .border_color(t.line)
-                    .bg(t.surface)
                     .font_family(FONT_MONO)
                     .text_size(px(11.5))
                     .child(
                         div()
                             .id(("tool", ix))
-                            .h(px(26.))
-                            .px(px(10.))
+                            .min_h(px(20.))
                             .flex()
                             .items_center()
                             .gap(px(8.))
                             .cursor_pointer()
                             .hover(|d| d.bg(t.highlight))
                             .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx)))
-                            .child(div().text_color(color).child(glyph))
-                            .child(
-                                div()
-                                    .text_color(t.fg)
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(name.clone()),
-                            )
+                            .child(div().flex_none().text_color(color).child("●"))
                             .child(
                                 div()
                                     .flex_1()
@@ -1259,31 +1331,39 @@ impl ChatView {
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_color(t.muted)
-                                    .child(summary),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .child(
+                                                div()
+                                                    .text_color(t.fg)
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .child(name.clone()),
+                                            )
+                                            .child(format!("({summary})")),
+                                    ),
                             )
-                            .when(lines.len() > 6 && !expanded, |d| {
+                            .when(!show_output && lines.len() > 1, |d| {
                                 d.child(
                                     div()
+                                        .flex_none()
                                         .text_color(t.faint)
                                         .child(format!("{} lines", lines.len())),
                                 )
                             }),
                     )
                     .when(show_output, |d| {
-                        d.child(
+                        d.child(connector(
+                            &t,
                             div()
-                                .px(px(10.))
-                                .py(px(6.))
-                                .border_t_1()
-                                .border_color(t.line)
-                                .bg(t.bg)
                                 .text_color(if *status == ToolStatus::Failed {
                                     t.red
                                 } else {
                                     t.muted
                                 })
                                 .child(tail),
-                        )
+                            more,
+                        ))
                     })
                     .into_any_element()
             }
@@ -1487,7 +1567,6 @@ impl ChatView {
                 .unwrap_or(u.input_tokens + u.cache_read_tokens + u.cache_write_tokens);
             u.context_window.map(|w| (used, w))
         });
-        let elapsed = self.turn_started.map(|s| s.elapsed().as_secs_f32());
         let auth_color = match cx
             .try_global::<crate::provider_auth::ProviderAuth>()
             .and_then(|a| a.status(self.provider))
@@ -1633,19 +1712,6 @@ impl ChatView {
                         )
                     })
                     .child(div().flex_1())
-                    .children(elapsed.map(|e| {
-                        div()
-                            .px(px(10.))
-                            .flex()
-                            .gap(px(6.))
-                            .text_color(t.muted)
-                            .child(div().text_color(t.accent).child(format!(
-                                "[{:02}:{:04.1}]",
-                                (e / 60.) as u32,
-                                e % 60.
-                            )))
-                            .child("WORKING")
-                    }))
                     .child(if busy {
                         div()
                             .id("stop")
@@ -1745,7 +1811,70 @@ impl Render for ChatView {
                 .pb(px(16.))
                 .into_any_element()
             })
+            .children(self.live_line(&t))
             .child(self.footer(&t, window, cx))
             .on_mouse_down(MouseButton::Left, |_, _, _| {})
     }
+}
+
+/// "Thought 3 times, read 2 files" from "thought 3 times, read 2 files".
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
+}
+
+/// 12s, 1m 2s.
+fn fmt_duration(d: Duration) -> String {
+    let s = d.as_secs();
+    if s < 60 {
+        format!("{s}s")
+    } else {
+        format!("{}m {}s", s / 60, s % 60)
+    }
+}
+
+/// What a running tool is doing, as a status-line verb.
+fn tool_verb(name: &str, summary: &str) -> String {
+    let short: String = summary.chars().take(60).collect();
+    let verb = match name {
+        "Read" | "read_file" | "view" => "Reading",
+        "Edit" | "MultiEdit" | "Write" | "edit_file" | "write_file" | "apply_patch" => "Editing",
+        "Bash" | "shell" | "exec_command" | "run_command" => "Running",
+        "Grep" | "Glob" | "search" | "grep" | "find" => "Searching",
+        "WebFetch" | "WebSearch" | "web_search" | "fetch" => "Browsing",
+        "Task" | "Agent" => "Delegating",
+        _ => return format!("{name}…"),
+    };
+    if short.is_empty() {
+        format!("{verb}…")
+    } else {
+        format!("{verb} {short}…")
+    }
+}
+
+/// Output hanging off its item by delta's ⎿ connector, with a "+N lines"
+/// note when it's cut short.
+fn connector(t: &Theme, body: gpui::Div, more: Option<usize>) -> gpui::Div {
+    div()
+        .flex()
+        .gap(px(8.))
+        .pl(px(4.))
+        .child(div().flex_none().text_color(t.faint).child("⎿"))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .child(body)
+                .when_some(more, |d, n| {
+                    d.child(
+                        div()
+                            .text_color(t.faint)
+                            .child(format!("… +{n} lines (click to expand)")),
+                    )
+                }),
+        )
 }

@@ -18,7 +18,7 @@ win() { xdotool search --name 'sai-rs' | tail -1; }
 case "${1:-}" in
   start)
     shift
-    pgrep -f "Xvfb $D" >/dev/null || { setsid Xvfb "$D" -screen 0 1360x820x24 >/dev/null 2>&1 & sleep 1; }
+    pgrep -f "Xvfb $D" >/dev/null || { setsid Xvfb "$D" -screen 0 1600x1000x24 >/dev/null 2>&1 & sleep 1; }
     pkill -x sai-rs 2>/dev/null || true; sleep 0.5
     env -u APPIMAGE -u APPDIR -u ARGV0 SAI_RS_SKIP_SIGNIN=1 SAI_RS_X11=1 \
       VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
@@ -31,7 +31,9 @@ case "${1:-}" in
   # No window manager here: focus the window, then send real (XTEST) input.
   key) shift; xdotool windowfocus "$(win)"; xdotool key --delay 30 "$@" ;;
   type) shift; xdotool windowfocus "$(win)"; xdotool type --delay 20 "$*" ;;
-  click) xdotool windowfocus "$(win)"; xdotool mousemove "$2" "$3" click 1 ;;
+  # GPUI tracks the pointer from when it enters the window and hit-tests on
+  # the next frame: come in from outside the window, then pause.
+  click) xdotool windowfocus "$(win)"; xdotool mousemove 1550 980; sleep 0.1; xdotool mousemove "$2" "$3"; sleep 0.2; xdotool mousedown 1; sleep 0.05; xdotool mouseup 1 ;;
   shot) sleep 0.3; import -window "$(win)" "${2:-/tmp/sai-shot.png}"; import -window "$(win)" "${2:-/tmp/sai-shot.png}" ;;
   title) xdotool getwindowname "$(win)" ;;
   stop) pkill -x sai-rs || true; pkill -f "Xvfb $D" || true ;;
