@@ -183,6 +183,14 @@ pub fn list(dir: &Path) -> Vec<ChatSummary> {
             let modified = e.metadata().and_then(|m| m.modified()).ok()?;
             let mut lines = BufReader::new(File::open(&path).ok()?).lines();
             let header: Header = serde_json::from_str(&lines.next()?.ok()?).ok()?;
+            if let Some(title) = crate::title::read(dir, &header.chat_id) {
+                return Some(ChatSummary {
+                    path,
+                    header,
+                    title,
+                    modified,
+                });
+            }
             let title = lines
                 .take(200)
                 .map_while(Result::ok)

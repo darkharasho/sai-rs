@@ -57,6 +57,28 @@ pub struct Editor {
     pub font_size: f32,
     pub line_height: f32,
     pub tab_size: u8,
+    /// Font family; empty uses the bundled mono font.
+    pub font_family: String,
+    /// Wrap long lines in files that haven't toggled it themselves.
+    pub soft_wrap: bool,
+    pub line_numbers: bool,
+    pub highlight_current_line: bool,
+    /// Blame for the cursor line, in files that haven't toggled it.
+    pub inline_blame: bool,
+    /// Column of a vertical guide line; 0 = none.
+    pub ruler: u16,
+    /// "none" | "trailing" | "all".
+    pub show_whitespace: String,
+    /// Keep the line's indent on Enter (and indent after `{ ( [ :`).
+    pub auto_indent: bool,
+    /// Indent with spaces (tab_size of them) instead of a tab.
+    pub insert_spaces: bool,
+    /// Follow a file's own indentation: tab-indented files indent with tabs.
+    pub detect_indentation: bool,
+    pub trim_trailing_whitespace: bool,
+    pub insert_final_newline: bool,
+    /// Save files a second after the last edit.
+    pub auto_save: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -98,6 +120,9 @@ pub struct Chat {
     pub codex_model: String,
     pub antigravity_model: String,
     /// Extra args passed to the provider CLI.
+    /// Name new chats with a short summary (one Claude Haiku call) instead
+    /// of their first line.
+    pub auto_title: bool,
     pub claude_args: Vec<String>,
     pub codex_args: Vec<String>,
     pub antigravity_args: Vec<String>,
@@ -131,6 +156,19 @@ impl Default for Editor {
             font_size: 12.5,
             line_height: 20.,
             tab_size: 4,
+            font_family: String::new(),
+            soft_wrap: false,
+            line_numbers: true,
+            highlight_current_line: true,
+            inline_blame: true,
+            ruler: 0,
+            show_whitespace: "none".into(),
+            auto_indent: true,
+            insert_spaces: true,
+            detect_indentation: true,
+            trim_trailing_whitespace: false,
+            insert_final_newline: false,
+            auto_save: false,
         }
     }
 }
@@ -162,6 +200,7 @@ impl Default for Chat {
             claude_model: String::new(),
             codex_model: String::new(),
             antigravity_model: String::new(),
+            auto_title: true,
             claude_args: Vec::new(),
             codex_args: Vec::new(),
             antigravity_args: Vec::new(),
@@ -183,6 +222,11 @@ impl Settings {
         self.editor.font_size = self.editor.font_size.clamp(8., 48.);
         self.editor.line_height = self.editor.line_height.clamp(self.editor.font_size, 96.);
         self.editor.tab_size = self.editor.tab_size.clamp(1, 16);
+        self.editor.ruler = self.editor.ruler.min(400);
+        self.editor.font_family = self.editor.font_family.trim().to_string();
+        if !["none", "trailing", "all"].contains(&self.editor.show_whitespace.as_str()) {
+            self.editor.show_whitespace = "none".into();
+        }
         self.layout.sidebar_width = self.layout.sidebar_width.clamp(120., 800.);
         self.layout.chat_share = self.layout.chat_share.clamp(0.2, 0.8);
     }
@@ -219,6 +263,19 @@ custom_titlebar = true  # false = the system title bar (restart to apply)
 font_size = 12.5
 line_height = 20
 tab_size = 4
+font_family = ""          # empty = bundled Lilex
+soft_wrap = false         # per file: alt-z
+line_numbers = true
+highlight_current_line = true
+inline_blame = true
+ruler = 0                 # column of a guide line, 0 = none
+show_whitespace = "none"  # none | trailing | all
+auto_indent = true
+insert_spaces = true      # false = indent with tabs
+detect_indentation = true # tab-indented files keep tabs
+trim_trailing_whitespace = false  # on save
+insert_final_newline = false      # on save
+auto_save = false         # save a second after the last edit
 
 [layout]
 sidebar_visible = true
@@ -237,6 +294,7 @@ approvals = "ask"     # ask | auto-edits | bypass
 claude_model = ""     # empty = the CLI's default
 codex_model = ""
 antigravity_model = ""
+auto_title = true     # name chats with a short summary (one Claude Haiku call)
 
 [update]
 check = true          # look for new releases on start and every 6 hours

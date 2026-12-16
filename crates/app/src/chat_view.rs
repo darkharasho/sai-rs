@@ -171,6 +171,8 @@ pub struct ChatView {
     parked: HashMap<String, Parked>,
     /// Chats whose turn ended while out of view, not opened since.
     completed: HashSet<String>,
+    /// (chat id, its summarized title if it has one), for the header.
+    title: Option<(String, Option<String>)>,
     _subs: Vec<Subscription>,
     /// Live CI cards, by the `watch_github_run` tool call's id.
     watches: HashMap<String, Watch>,
@@ -322,6 +324,8 @@ pub enum ChatViewEvent {
         lang: String,
         code: String,
     },
+    /// A chat got its summarized title (the chat list should redraw).
+    TitleChanged,
 }
 
 const IMAGE_EXTS: &[&str] = &[
@@ -439,6 +443,7 @@ impl ChatView {
             watches: HashMap::new(),
             parked: HashMap::new(),
             completed: HashSet::new(),
+            title: None,
             _subs: subs,
         }
     }
@@ -875,6 +880,14 @@ impl ChatView {
         if text.trim().is_empty() {
             return;
         }
+        let first = !self
+            .transcript
+            .items
+            .iter()
+            .any(|i| matches!(i, Item::User(_)));
+        if first && AppSettings::get(cx).chat.auto_title {
+            self.generate_title(&text, cx);
+        }
         self.push_local(ChatEvent::User { text: text.clone() }, cx);
         if let Some(s) = self.session.as_mut()
             && let Err(e) = s.send(&text)
@@ -892,6 +905,38 @@ impl ChatView {
         self.turn_started = Some(Instant::now());
         self.last_turn = None;
         self.start_ticker(cx);
+    }
+
+    /// Name the chat from its first message, in the background. The title
+    /// lands beside the log even if the user has moved to another chat.
+    fn generate_title(&mut self, first_message: &str, cx: &mut Context<Self>) {
+        let chat_id = self.chat_id.clone();
+        let dir = log::chats_dir();
+        if sai_chat::title::read(&dir, &chat_id).is_some() {
+            return;
+        }
+        let (message, cwd) = (first_message.to_string(), self.cwd.clone());
+        cx.spawn(async move |this, cx| {
+            let title = cx
+                .background_executor()
+                .spawn(async move {
+                    let title = sai_chat::title::generate(&message, &cwd)?;
+                    sai_chat::title::write(&dir, &chat_id, &title).ok()?;
+                    Some((chat_id, title))
+                })
+                .await;
+            let Some((chat_id, title)) = title else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.chat_id == chat_id {
+                    this.title = Some((chat_id, Some(title)));
+                }
+                cx.emit(ChatViewEvent::TitleChanged);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn stop_turn(&mut self, _: &StopTurn, window: &mut Window, cx: &mut Context<Self>) {
@@ -2839,9 +2884,19 @@ impl Render for ChatView {
         let t = *cx.global::<Theme>();
         let keys = crate::actions::keys_for(window, &FocusChat, cx);
         let empty = self.transcript.items.is_empty();
+        if self
+            .title
+            .as_ref()
+            .is_none_or(|(id, _)| *id != self.chat_id)
+        {
+            let saved = sai_chat::title::read(&log::chats_dir(), &self.chat_id);
+            self.title = Some((self.chat_id.clone(), saved));
+        }
         let title: SharedString = self
-            .transcript
-            .title()
+            .title
+            .as_ref()
+            .and_then(|(_, t)| t.clone())
+            .or_else(|| self.transcript.title())
             .unwrap_or_else(|| "Chat".into())
             .into();
         div()

@@ -9,6 +9,7 @@ pub mod log;
 pub mod plugins;
 pub mod process;
 pub mod providers;
+pub mod title;
 pub mod transcript;
 
 pub use event::{ChatEvent, Question, QuestionOption, Usage};

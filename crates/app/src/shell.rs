@@ -301,6 +301,7 @@ impl Shell {
                     };
                     this.open_web(WebContent::Html(html), "Preview", window, cx);
                 }
+                ChatViewEvent::TitleChanged => cx.notify(),
             },
         ));
         subs.push(cx.observe(&git, |_, _, cx| cx.notify()));
