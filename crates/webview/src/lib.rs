@@ -286,6 +286,15 @@ impl WebPane {
         }
     }
 
+    /// How many frames the offscreen page has copied (offscreen only).
+    pub fn page_frames_copied(&self) -> Option<u64> {
+        match &self.state {
+            #[cfg(target_os = "linux")]
+            State::Offscreen { view } => Some(view.frames_copied()),
+            _ => None,
+        }
+    }
+
     /// The last offscreen frame's size in device pixels (offscreen only).
     pub fn page_frame_size(&self) -> Option<(u32, u32)> {
         match &self.state {

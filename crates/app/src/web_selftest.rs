@@ -27,7 +27,9 @@ use crate::{
 /// Title: `n` clicks, `h` hovered once, `l` mouseleave seen, `m` `#hov`
 /// matches `:hover`, `v` the input's value, `y` scroll offset, `sel` the
 /// select's value, `k` the last ctrl key pressed (`ctrl+b`), `d` how many
-/// keys the page sees held (keydown without keyup).
+/// keys the page sees held (keydown without keyup). `#anim` spins forever
+/// and is fixed in place, so the page keeps painting after it's scrolled
+/// (the leak check needs frames).
 pub const PAGE: &str = r##"<!doctype html><html><head><style>
 body{font:16px sans-serif;margin:20px;background:#fff}
 #btn{position:absolute;left:40px;top:60px;width:160px;height:50px;background:#c8943e;border:0;font-size:18px}
@@ -36,7 +38,7 @@ body{font:16px sans-serif;margin:20px;background:#fff}
 #inp{position:absolute;left:40px;top:160px;width:300px;height:36px;font-size:18px}
 #sel{position:absolute;left:40px;top:220px;width:160px;height:30px;font-size:16px}
 #tall{position:absolute;top:0;left:0;height:3000px;width:1px}
-#anim{position:absolute;left:260px;top:220px;width:50px;height:50px;background:#36c;animation:spin 1s linear infinite}
+#anim{position:fixed;left:260px;top:220px;width:50px;height:50px;background:#36c;animation:spin 1s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 </style></head><body>
 <div id=tall></div>
@@ -59,6 +61,11 @@ const LINK: (f32, f32) = (465., 84.);
 const INPUT: (f32, f32) = (190., 178.);
 const SELECT: (f32, f32) = (120., 235.);
 const BLANK: (f32, f32) = (470., 179.);
+
+/// The leak check's limits over its 25 s window: the animation must have
+/// produced at least this many frames, and RSS may grow at most this much.
+const LEAK_MIN_FRAMES: u64 = 500;
+const LEAK_MAX_GROWTH_MB: f64 = 5.;
 
 struct Run {
     shell: Entity<Shell>,
@@ -246,12 +253,24 @@ fn field<'a>(title: &'a str, key: &str) -> Option<&'a str> {
         .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
 }
 
-/// Resident set size of this process in MB, from /proc/self/statm.
-fn rss_mb() -> f64 {
-    std::fs::read_to_string("/proc/self/statm")
-        .ok()
-        .and_then(|s| s.split_whitespace().nth(1)?.parse::<f64>().ok())
-        .map_or(0., |pages| pages * 4096. / 1_048_576.)
+/// Resident set size of this process in MB: `VmRSS` from /proc/self/status,
+/// which the kernel reports in kB (so no page size is needed). None when it
+/// can't be read.
+fn rss_mb() -> Option<f64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    vm_rss_mb(&status)
+}
+
+fn vm_rss_mb(status: &str) -> Option<f64> {
+    let kb = status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))?
+        .trim()
+        .strip_suffix("kB")?
+        .trim()
+        .parse::<f64>()
+        .ok()?;
+    (kb > 0.).then(|| kb / 1024.)
 }
 
 async fn wait(cx: &mut AsyncApp, ms: u64) {
@@ -656,27 +675,30 @@ pub fn run(shell: Entity<Shell>, window: AnyWindowHandle, cx: &mut App) {
         let res = r.frame_fits(cx, scale);
         r.check("resize_tiny", res);
 
-        // leak: the animated page stays visible for 30 s; resident memory
-        // must not keep growing (frame buffers or GTK objects leaking).
+        // leak: the animated page stays visible for 30 s; frames must keep
+        // coming (else nothing was tested) and resident memory must stay
+        // flat (frame buffers or GTK objects leaking).
         wait(cx, 5_000).await;
-        let early = rss_mb();
+        let early = (rss_mb(), r.read(cx, |p| p.page_frames_copied()));
         wait(cx, 25_000).await;
-        let late = rss_mb();
-        println!(
-            "selftest: leak rss {early:.1} MB at 5 s, {late:.1} MB at 30 s, growth {:.1} MB",
-            late - early
-        );
-        r.check(
-            "leak",
-            if late - early <= 20. {
-                Ok(())
-            } else {
-                Err(format!(
-                    "rss grew {:.1} MB ({early:.1} -> {late:.1})",
-                    late - early
-                ))
-            },
-        );
+        let late = (rss_mb(), r.read(cx, |p| p.page_frames_copied()));
+        let res = match (early, late) {
+            ((Some(m0), Some(f0)), (Some(m1), Some(f1))) => {
+                let (growth, frames) = (m1 - m0, f1.saturating_sub(f0));
+                println!(
+                    "selftest: leak rss {m0:.1} MB at 5 s, {m1:.1} MB at 30 s, growth {growth:.1} MB, {frames} frames copied"
+                );
+                if frames < LEAK_MIN_FRAMES {
+                    Err(format!("only {frames} frames copied in 25 s"))
+                } else if growth > LEAK_MAX_GROWTH_MB {
+                    Err(format!("rss grew {growth:.1} MB ({m0:.1} -> {m1:.1})"))
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Err(format!("can't read rss or frames: {early:?} -> {late:?}")),
+        };
+        r.check("leak", res);
 
         // close_while_animating: close the web tab while its animation runs.
         let tabs = cx.update(|cx| r.shell.read(cx).tab_count());
@@ -702,4 +724,17 @@ pub fn run(shell: Entity<Shell>, window: AnyWindowHandle, cx: &mut App) {
         std::process::exit(if r.passed == r.total { 0 } else { 1 });
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::vm_rss_mb;
+
+    #[test]
+    fn reads_vm_rss() {
+        let status = "Name:\tsai-rs\nVmPeak:\t  9000 kB\nVmRSS:\t  420864 kB\nThreads:\t9\n";
+        assert_eq!(vm_rss_mb(status), Some(411.0));
+        assert_eq!(vm_rss_mb("VmRSS:\t0 kB\n"), None);
+        assert_eq!(vm_rss_mb("Name:\tx\n"), None);
+    }
 }

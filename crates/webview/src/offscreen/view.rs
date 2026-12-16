@@ -84,6 +84,8 @@ pub struct OffscreenView {
     /// From `mouse-target-changed`.
     cursor: Rc<Cell<CursorStyle>>,
     frame: Option<Arc<RenderImage>>,
+    /// Frames copied so far.
+    frames: u64,
     /// Where the page is drawn, in window coordinates: the pane's page area
     /// snapped to device pixels. Input is mapped relative to it.
     bounds: Option<Bounds<Pixels>>,
@@ -174,6 +176,7 @@ impl OffscreenView {
             dirty,
             cursor,
             frame: None,
+            frames: 0,
             bounds: None,
             size: (0, 0),
             scale: gtk_scale(),
@@ -198,6 +201,7 @@ impl OffscreenView {
             Some(f) => {
                 self.dirty.set(false);
                 self.frame = Some(f);
+                self.frames += 1;
                 true
             }
             None => false,
@@ -206,6 +210,11 @@ impl OffscreenView {
 
     pub fn frame(&self) -> Option<Arc<RenderImage>> {
         self.frame.clone()
+    }
+
+    /// How many frames have been copied from the page.
+    pub fn frames_copied(&self) -> u64 {
+        self.frames
     }
 
     /// Where frames are drawn, in window coordinates (see `frame::page_rect`).
