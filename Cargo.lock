@@ -5287,16 +5287,19 @@ name = "sai-webview"
 version = "0.1.9"
 dependencies = [
  "async-channel",
+ "cairo-rs",
  "gdk",
  "gdk-sys",
  "glib",
  "gpui",
  "gtk",
  "gtk-sys",
+ "image",
  "raw-window-handle",
  "sai-theme",
  "sai-ui",
  "wayland-client",
+ "webkit2gtk",
  "wry",
 ]
 

@@ -1,0 +1,369 @@
+//! Debug-only selftest for web panes (`SAI_RS_WEB_SELFTEST=1 sai-rs web`).
+//!
+//! Drives real GPUI input through `Window::dispatch_event` at offsets inside
+//! the active web tab's page and reads the results back from the page's
+//! `document.title`, where `PAGE` writes its state. Each check prints
+//! `selftest: <name> ok` or `selftest: <name> FAIL <detail>`; the run ends
+//! with `selftest: done <passed>/<total>` and exits 1 if anything failed.
+//! Run it headless with `scripts/headless-wayland.sh`. If
+//! `SAI_RS_SELFTEST_SHOT` is set, it runs that shell command once mid-run,
+//! while the page is showing (the script takes a screenshot with it).
+use std::time::{Duration, Instant};
+
+use gpui::{
+    AnyWindowHandle, App, AppContext, AsyncApp, Bounds, CursorStyle, Entity, Focusable, Modifiers,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point,
+    ScrollDelta, ScrollEvent, point, px, size,
+};
+use sai_webview::WebPane;
+
+use crate::{actions::CloseTab, shell::Shell};
+
+/// The test page (the Wayland spike's mock page, laid out to fit a ~500 px
+/// wide pane, plus a select). Positions are CSS pixels from the top-left.
+/// Title: `n` clicks, `h` hovered once, `l` mouseleave seen, `m` `#hov`
+/// matches `:hover`, `y` scroll offset, `sel` the select's value.
+pub const PAGE: &str = r##"<!doctype html><html><head><style>
+body{font:16px sans-serif;margin:20px;background:#fff}
+#btn{position:absolute;left:40px;top:60px;width:160px;height:50px;background:#c8943e;border:0;font-size:18px}
+#hov{position:absolute;left:260px;top:60px;width:160px;height:50px;background:#ddd}
+#hov:hover{background:#2a7}
+#inp{position:absolute;left:40px;top:160px;width:300px;height:36px;font-size:18px}
+#sel{position:absolute;left:40px;top:220px;width:160px;height:30px;font-size:16px}
+#tall{position:absolute;top:0;left:0;height:3000px;width:1px}
+#anim{position:absolute;left:260px;top:220px;width:50px;height:50px;background:#36c;animation:spin 1s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+</style></head><body>
+<div id=tall></div>
+<button id=btn onclick="n++;upd()">clicks: 0</button>
+<div id=hov onmouseenter="h=1;upd()" onmouseleave="l=1;upd()">hover me</div>
+<input id=inp oninput="upd()" placeholder="type here">
+<select id=sel onchange="upd()"><option>one</option><option>two</option><option>three</option></select>
+<div id=anim></div><a id=lnk href="#x" style="position:absolute;left:450px;top:75px">a link</a>
+<script>let n=0,h=0,l=0;function upd(){btn.textContent='clicks: '+n;
+document.title=`n=${n};h=${h};l=${l};m=${hov.matches(':hover')?1:0};v=${inp.value};y=${scrollY};sel=${sel.value}`}
+addEventListener('scroll',upd);upd();</script></body></html>"##;
+
+// Page offsets (CSS px) of the targets above.
+const BUTTON: (f32, f32) = (120., 85.);
+const HOVER: (f32, f32) = (330., 85.);
+const LINK: (f32, f32) = (465., 84.);
+
+struct Run {
+    shell: Entity<Shell>,
+    window: AnyWindowHandle,
+    passed: usize,
+    total: usize,
+}
+
+impl Run {
+    fn check(&mut self, name: &str, result: Result<(), String>) {
+        self.total += 1;
+        match result {
+            Ok(()) => {
+                self.passed += 1;
+                println!("selftest: {name} ok");
+            }
+            Err(detail) => println!("selftest: {name} FAIL {detail}"),
+        }
+    }
+
+    fn pane(&self, cx: &mut AsyncApp) -> Option<Entity<WebPane>> {
+        cx.update(|cx| self.shell.read(cx).active_web())
+    }
+
+    fn read<T>(&self, cx: &mut AsyncApp, f: impl FnOnce(&WebPane) -> Option<T>) -> Option<T> {
+        let pane = self.pane(cx)?;
+        cx.update(|cx| f(pane.read(cx)))
+    }
+
+    fn bounds(&self, cx: &mut AsyncApp) -> Option<Bounds<Pixels>> {
+        self.read(cx, |p| p.page_bounds())
+    }
+
+    fn title(&self, cx: &mut AsyncApp) -> String {
+        self.read(cx, |p| p.page_title()).unwrap_or_default()
+    }
+
+    fn send(&self, cx: &mut AsyncApp, e: PlatformInput) {
+        let _ = cx.update_window(self.window, |_, w, cx| {
+            w.dispatch_event(e, cx);
+        });
+    }
+
+    /// Window coordinates of a page offset.
+    fn at(&self, cx: &mut AsyncApp, (x, y): (f32, f32)) -> Option<Point<Pixels>> {
+        let b = self.bounds(cx)?;
+        Some(point(b.origin.x + px(x), b.origin.y + px(y)))
+    }
+
+    fn move_to(&self, cx: &mut AsyncApp, p: Point<Pixels>) {
+        self.send(
+            cx,
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: p,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            }),
+        );
+    }
+
+    fn click(&self, cx: &mut AsyncApp, p: Point<Pixels>, click_count: usize) {
+        let modifiers = Modifiers::default();
+        self.move_to(cx, p);
+        self.send(
+            cx,
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: p,
+                modifiers,
+                click_count,
+                first_mouse: false,
+            }),
+        );
+        self.send(
+            cx,
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position: p,
+                modifiers,
+                click_count,
+            }),
+        );
+    }
+}
+
+/// A `key=value` field of the page title.
+fn field<'a>(title: &'a str, key: &str) -> Option<&'a str> {
+    title
+        .split(';')
+        .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
+}
+
+async fn wait(cx: &mut AsyncApp, ms: u64) {
+    cx.background_executor()
+        .timer(Duration::from_millis(ms))
+        .await;
+}
+
+/// Wait up to `timeout_ms` for `f` to hold.
+async fn wait_for(
+    cx: &mut AsyncApp,
+    timeout_ms: u64,
+    mut f: impl FnMut(&mut AsyncApp) -> bool,
+) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(timeout_ms) {
+        if f(cx) {
+            return true;
+        }
+        wait(cx, 50).await;
+    }
+    f(cx)
+}
+
+pub fn run(shell: Entity<Shell>, window: AnyWindowHandle, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let mut r = Run {
+            shell,
+            window,
+            passed: 0,
+            total: 0,
+        };
+        let scale = sai_webview::gtk_scale();
+
+        // The first frame of the loaded page.
+        let ready = wait_for(cx, 20_000, |cx| {
+            r.read(cx, |p| p.page_frame_size()).is_some() && r.title(cx).starts_with("n=")
+        })
+        .await;
+        wait(cx, 300).await;
+        let bounds = r.bounds(cx);
+        println!("selftest: page bounds {bounds:?}, gtk scale {scale}");
+
+        // frame
+        let res = match (ready, bounds, r.read(cx, |p| p.page_frame_size())) {
+            (false, ..) => Err(format!(
+                "no loaded frame after 20 s (title {:?})",
+                r.title(cx)
+            )),
+            (true, Some(b), Some((w, h))) => {
+                let want = (
+                    (f32::from(b.size.width).round() as i32 * scale) as u32,
+                    (f32::from(b.size.height).round() as i32 * scale) as u32,
+                );
+                if (w, h) == want {
+                    Ok(())
+                } else {
+                    Err(format!("frame {w}x{h}, want {}x{}", want.0, want.1))
+                }
+            }
+            _ => Err("no bounds or frame".into()),
+        };
+        r.check("frame", res);
+
+        // click: a single then a double click on the button.
+        if let Some(p) = r.at(cx, BUTTON) {
+            r.click(cx, p, 1);
+            r.click(cx, p, 2);
+        }
+        let ok = wait_for(cx, 1500, |cx| field(&r.title(cx), "n") == Some("2")).await;
+        let t = r.title(cx);
+        r.check(
+            "click",
+            if ok {
+                Ok(())
+            } else {
+                Err(format!("title {t:?}"))
+            },
+        );
+
+        // hover
+        if let Some(p) = r.at(cx, HOVER) {
+            r.move_to(cx, p);
+        }
+        let ok = wait_for(cx, 1500, |cx| field(&r.title(cx), "h") == Some("1")).await;
+        let t = r.title(cx);
+        r.check(
+            "hover",
+            if ok {
+                Ok(())
+            } else {
+                Err(format!("title {t:?}"))
+            },
+        );
+
+        // hover_clears_on_leave: move above the page (into the address bar).
+        if let Some(b) = r.bounds(cx) {
+            r.move_to(cx, point(b.origin.x + px(HOVER.0), b.origin.y - px(10.)));
+        }
+        let ok = wait_for(cx, 1500, |cx| {
+            if let Some(p) = r.pane(cx) {
+                cx.update(|cx| p.read(cx).page_eval("upd()"));
+            }
+            let t = r.title(cx);
+            field(&t, "l") == Some("1") && field(&t, "m") == Some("0")
+        })
+        .await;
+        let t = r.title(cx);
+        r.check(
+            "hover_clears_on_leave",
+            if ok {
+                Ok(())
+            } else {
+                Err(format!("title {t:?}"))
+            },
+        );
+
+        // cursor_link
+        if let Some(p) = r.at(cx, LINK) {
+            r.move_to(cx, p);
+        }
+        let ok = wait_for(cx, 1500, |cx| {
+            r.read(cx, |p| p.page_cursor()) == Some(CursorStyle::PointingHand)
+        })
+        .await;
+        let c = r.read(cx, |p| p.page_cursor());
+        r.check(
+            "cursor_link",
+            if ok {
+                Ok(())
+            } else {
+                Err(format!("cursor {c:?}"))
+            },
+        );
+
+        // A screenshot of the page while it's up, when the runner asks for
+        // one (scripts/headless-wayland.sh points this at weston-screenshooter).
+        if let Some(cmd) = std::env::var_os("SAI_RS_SELFTEST_SHOT") {
+            wait(cx, 300).await;
+            let _ = std::process::Command::new("sh").arg("-c").arg(cmd).status();
+        }
+
+        // scroll: five lines down in the middle of the page.
+        if let Some(b) = r.bounds(cx) {
+            let p = b.center();
+            r.move_to(cx, p);
+            r.send(
+                cx,
+                PlatformInput::Scroll(ScrollEvent {
+                    position: p,
+                    delta: ScrollDelta::Lines(point(0., -5.)),
+                    ..Default::default()
+                }),
+            );
+        }
+        let ok = wait_for(cx, 1500, |cx| {
+            field(&r.title(cx), "y")
+                .and_then(|y| y.parse::<f64>().ok())
+                .is_some_and(|y| y > 0.)
+        })
+        .await;
+        let t = r.title(cx);
+        r.check(
+            "scroll",
+            if ok {
+                Ok(())
+            } else {
+                Err(format!("title {t:?}"))
+            },
+        );
+
+        // resize_tiny: shrink the window to 200x120, then restore it.
+        let before = cx.update_window(r.window, |_, w, _| w.viewport_size()).ok();
+        let _ = cx.update_window(r.window, |_, w, _| w.resize(size(px(200.), px(120.))));
+        wait(cx, 600).await;
+        println!("selftest: tiny page bounds {:?}", r.bounds(cx));
+        if let Some(sz) = before {
+            let _ = cx.update_window(r.window, |_, w, _| w.resize(sz));
+        }
+        wait(cx, 600).await;
+        let ok = wait_for(cx, 2000, |cx| {
+            let (b, f) = (r.bounds(cx), r.read(cx, |p| p.page_frame_size()));
+            match (b, f) {
+                (Some(b), Some((w, h))) => {
+                    w == (f32::from(b.size.width).round() as i32 * scale) as u32
+                        && h == (f32::from(b.size.height).round() as i32 * scale) as u32
+                }
+                _ => false,
+            }
+        })
+        .await;
+        let (b, f) = (r.bounds(cx), r.read(cx, |p| p.page_frame_size()));
+        r.check(
+            "resize_tiny",
+            if ok {
+                Ok(())
+            } else {
+                Err(format!("bounds {b:?} frame {f:?}"))
+            },
+        );
+
+        // close_while_animating: close the web tab while its animation runs.
+        let tabs = cx.update(|cx| r.shell.read(cx).tab_count());
+        let weak = r.pane(cx).map(|p| p.downgrade());
+        let focus = cx.update(|cx| r.shell.read(cx).focus_handle(cx));
+        let _ = cx.update_window(r.window, |_, w, cx| {
+            focus.dispatch_action(&CloseTab, w, cx);
+        });
+        wait(cx, 500).await;
+        let alive = cx.update_window(r.window, |_, w, _| w.refresh()).is_ok();
+        wait(cx, 100).await;
+        let after = cx.update(|cx| r.shell.read(cx).tab_count());
+        let dropped = weak.is_some_and(|w| w.upgrade().is_none());
+        r.check(
+            "close_while_animating",
+            if alive && after + 1 == tabs && dropped {
+                Ok(())
+            } else {
+                Err(format!(
+                    "window alive {alive}, tabs {tabs} -> {after}, pane dropped {dropped}"
+                ))
+            },
+        );
+
+        println!("selftest: done {}/{}", r.passed, r.total);
+        std::process::exit(if r.passed == r.total { 0 } else { 1 });
+    })
+    .detach();
+}

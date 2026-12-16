@@ -904,6 +904,20 @@ impl Shell {
         self.activate(ix, window, cx);
     }
 
+    /// The active tab's web pane, if the active tab is a web tab.
+    #[cfg(debug_assertions)]
+    pub fn active_web(&self) -> Option<Entity<WebPane>> {
+        match self.tabs.get(self.active) {
+            Some(Tab::Web { view, .. }) => Some(view.clone()),
+            _ => None,
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
     fn open_canvas(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         for (ix, tab) in self.tabs.iter().enumerate() {
             if let Tab::Canvas(c) = tab

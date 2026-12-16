@@ -1,16 +1,19 @@
-//! Web content panes: an OS webview (wry) placed over a GPUI element.
+//! Web content panes: an OS webview placed over, or drawn into, a GPUI element.
 //!
-//! The webview is a native child of the GPUI window (WebView2 child HWND on
-//! Windows, NSView subview on macOS, X11 child window on Linux). Each frame the
-//! pane's element bounds are pushed to the webview, so it follows layout.
+//! On Windows, macOS and Linux/X11 the webview (wry) is a native child of the
+//! GPUI window (WebView2 child HWND, NSView subview, X11 child window). Each
+//! frame the pane's element bounds are pushed to the webview, so it follows
+//! layout.
 //!
-//! Linux/Wayland can't parent a WebKitGTK view to a foreign Wayland surface, so
-//! there the pane falls back to "open in browser" unless the app runs on X11
-//! (see [`prefer_x11_for_webviews`]).
+//! Native Wayland can't parent a WebKitGTK view to a foreign Wayland surface,
+//! so there the page renders into a `gtk::OffscreenWindow` instead: frames
+//! are copied into GPUI images and painted like any element, and GPUI mouse
+//! input is forwarded as synthesized GDK events (see `offscreen`). Running
+//! the app on X11 (see [`prefer_x11_for_webviews`]) still uses the child path.
 
-mod wayland_env;
 #[cfg(target_os = "linux")]
 mod offscreen;
+mod wayland_env;
 pub use wayland_env::prepare_wayland;
 
 #[cfg(target_os = "linux")]
@@ -20,6 +23,14 @@ use gpui::{
     App, Bounds, Context, Entity, IntoElement, MouseButton, ParentElement, Pixels, Render,
     SharedString, Styled, Task, Window, canvas, div, prelude::*, px,
 };
+#[cfg(target_os = "linux")]
+use gpui::{
+    Corners, CursorStyle, DispatchPhase, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollEvent,
+};
+#[cfg(target_os = "linux")]
+use offscreen::OffscreenView;
+#[cfg(target_os = "linux")]
+pub use offscreen::gtk_scale;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use sai_theme::{FONT_MONO, Theme};
 use sai_ui::{InputEvent, TextInput};
@@ -87,11 +98,12 @@ fn open_externally(content: &WebContent, cx: &mut App) {
     }
 }
 
-/// Whether web panes can embed in this session (false on native Wayland).
+/// Whether web panes can embed in this session: on Linux, an X11 or native
+/// Wayland display (Wayland renders the page offscreen).
 pub fn can_embed() -> bool {
     #[cfg(target_os = "linux")]
     {
-        std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("DISPLAY").is_some()
+        std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some()
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -132,6 +144,11 @@ enum State {
         webview: Box<WebView>,
         last: Option<Bounds<Pixels>>,
     },
+    /// Native Wayland: the page renders offscreen and is drawn as an image.
+    #[cfg(target_os = "linux")]
+    Offscreen {
+        view: Box<OffscreenView>,
+    },
     Unsupported(SharedString),
 }
 
@@ -146,6 +163,14 @@ pub struct WebPane {
     nav_rx: async_channel::Receiver<String>,
     _nav: Option<Task<()>>,
     _subs: Vec<gpui::Subscription>,
+    /// The page area in window coordinates, as of the last paint.
+    bounds: Option<Bounds<Pixels>>,
+    /// Copies offscreen frames (Offscreen only).
+    #[cfg(target_os = "linux")]
+    _pump: Option<Task<()>>,
+    /// The cursor the last render asked for (Offscreen only).
+    #[cfg(target_os = "linux")]
+    drawn_cursor: CursorStyle,
 }
 
 impl WebPane {
@@ -160,6 +185,51 @@ impl WebPane {
             nav_rx,
             _nav: None,
             _subs: Vec::new(),
+            bounds: None,
+            #[cfg(target_os = "linux")]
+            _pump: None,
+            #[cfg(target_os = "linux")]
+            drawn_cursor: CursorStyle::Arrow,
+        }
+    }
+
+    /// The page area in window coordinates, once it has been laid out.
+    pub fn page_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.bounds
+    }
+
+    /// The page's title (offscreen pages only; None elsewhere).
+    pub fn page_title(&self) -> Option<String> {
+        match &self.state {
+            #[cfg(target_os = "linux")]
+            State::Offscreen { view } => view.title(),
+            _ => None,
+        }
+    }
+
+    /// Run `js` in the page, ignoring the result.
+    pub fn page_eval(&self, js: &str) {
+        self.script(js);
+    }
+
+    /// The last offscreen frame's size in device pixels (offscreen only).
+    pub fn page_frame_size(&self) -> Option<(u32, u32)> {
+        match &self.state {
+            #[cfg(target_os = "linux")]
+            State::Offscreen { view } => view.frame().map(|f| {
+                let s = f.size(0);
+                (s.width.0 as u32, s.height.0 as u32)
+            }),
+            _ => None,
+        }
+    }
+
+    /// The cursor the offscreen page asks for (offscreen only).
+    pub fn page_cursor(&self) -> Option<gpui::CursorStyle> {
+        match &self.state {
+            #[cfg(target_os = "linux")]
+            State::Offscreen { view } => Some(view.cursor()),
+            _ => None,
         }
     }
 
@@ -177,21 +247,36 @@ impl WebPane {
             return;
         };
         self.content = WebContent::Url(url.clone());
-        if let State::Live { webview, .. } = &self.state {
-            let _ = webview.load_url(&url);
+        match &self.state {
+            State::Live { webview, .. } => {
+                let _ = webview.load_url(&url);
+            }
+            #[cfg(target_os = "linux")]
+            State::Offscreen { view } => view.load_url(&url),
+            _ => {}
         }
         cx.notify();
     }
 
     fn script(&self, js: &str) {
-        if let State::Live { webview, .. } = &self.state {
-            let _ = webview.evaluate_script(js);
+        match &self.state {
+            State::Live { webview, .. } => {
+                let _ = webview.evaluate_script(js);
+            }
+            #[cfg(target_os = "linux")]
+            State::Offscreen { view } => view.eval(js),
+            _ => {}
         }
     }
 
     fn reload(&self) {
-        if let State::Live { webview, .. } = &self.state {
-            let _ = webview.reload();
+        match &self.state {
+            State::Live { webview, .. } => {
+                let _ = webview.reload();
+            }
+            #[cfg(target_os = "linux")]
+            State::Offscreen { view } => view.reload(),
+            _ => {}
         }
     }
 
@@ -247,29 +332,52 @@ impl WebPane {
             return;
         }
         self.visible = visible;
-        if let State::Live { webview, last } = &mut self.state {
-            let _ = webview.set_visible(visible);
-            if visible {
-                *last = None; // Re-apply bounds on the next paint.
+        match &mut self.state {
+            State::Live { webview, last } => {
+                let _ = webview.set_visible(visible);
+                if visible {
+                    *last = None; // Re-apply bounds on the next paint.
+                }
             }
+            #[cfg(target_os = "linux")]
+            State::Offscreen { view } => view.set_visible(visible),
+            _ => {}
         }
     }
 
     pub fn is_live(&self) -> bool {
-        matches!(self.state, State::Live { .. })
+        match self.state {
+            State::Live { .. } => true,
+            #[cfg(target_os = "linux")]
+            State::Offscreen { .. } => true,
+            _ => false,
+        }
     }
 
     /// Called from paint with the element's bounds in window coordinates.
-    fn sync(&mut self, bounds: Bounds<Pixels>, window: &Window, cx: &mut App) {
+    fn sync(&mut self, bounds: Bounds<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        self.bounds = Some(bounds);
         match &mut self.state {
             State::Pending => {
                 self.state = Self::create(&self.content, bounds, self.nav_tx.clone(), window, cx);
-                match &self.state {
+                match &mut self.state {
                     State::Live { .. } => eprintln!("sai-webview: live at {bounds:?}"),
+                    #[cfg(target_os = "linux")]
+                    State::Offscreen { view } => {
+                        eprintln!(
+                            "sai-webview: offscreen at {bounds:?} (scale {})",
+                            gtk_scale()
+                        );
+                        view.set_bounds(bounds);
+                        view.set_visible(self.visible);
+                        self.start_pump(cx);
+                    }
                     State::Unsupported(m) => eprintln!("sai-webview: unsupported: {m}"),
                     State::Pending => {}
                 }
             }
+            #[cfg(target_os = "linux")]
+            State::Offscreen { view } => view.set_bounds(bounds),
             State::Live { webview, last } => {
                 if *last != Some(bounds) {
                     if let Err(e) = webview.set_bounds(rect(bounds)) {
@@ -290,13 +398,7 @@ impl WebPane {
         cx: &mut App,
     ) -> State {
         let raw = match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
-            Ok(RawWindowHandle::Wayland(_)) => {
-                return State::Unsupported(
-                    "Native Wayland can't embed web panes, so this one opens in your browser. \
-                     To embed instead, set webview.backend = \"x11\" in settings (or run with SAI_RS_X11=1)."
-                        .into(),
-                );
-            }
+            Ok(RawWindowHandle::Wayland(_)) => return Self::create_offscreen(content, nav, cx),
             Err(e) => return State::Unsupported(format!("no window handle: {e}").into()),
             Ok(raw) => raw,
         };
@@ -321,6 +423,124 @@ impl WebPane {
             },
             Err(e) => State::Unsupported(format!("webview failed: {e}").into()),
         }
+    }
+
+    /// Native Wayland: render the page offscreen. Any failure falls back to
+    /// "open in browser" with the reason.
+    fn create_offscreen(
+        content: &WebContent,
+        nav: async_channel::Sender<String>,
+        cx: &mut App,
+    ) -> State {
+        let unsupported = |e: String| {
+            State::Unsupported(
+                format!(
+                    "This web pane couldn't render on native Wayland, so it opens in your browser. \
+                     To embed instead, set webview.backend = \"x11\" in settings (or run with SAI_RS_X11=1). \
+                     ({e})"
+                )
+                .into(),
+            )
+        };
+        #[cfg(target_os = "linux")]
+        {
+            if let Err(e) = ensure_platform(cx) {
+                return unsupported(e);
+            }
+            match OffscreenView::new(content, nav) {
+                Ok(view) => State::Offscreen {
+                    view: Box::new(view),
+                },
+                Err(e) => unsupported(e),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (content, nav, cx);
+            unsupported("no offscreen renderer on this platform".into())
+        }
+    }
+
+    /// Copy offscreen frames every 8 ms (GTK itself is pumped by
+    /// `ensure_platform`) and repaint when there's a new one or the page
+    /// wants a different cursor. Ends when the pane is gone.
+    #[cfg(target_os = "linux")]
+    fn start_pump(&mut self, cx: &mut Context<Self>) {
+        if self._pump.is_some() {
+            return;
+        }
+        self._pump = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(8))
+                    .await;
+                let alive = this.update(cx, |pane, cx| {
+                    let State::Offscreen { view } = &mut pane.state else {
+                        return;
+                    };
+                    let old = view.frame();
+                    if view.pump() {
+                        // Free the replaced frame's atlas texture (GPUI defers
+                        // this while it's still on screen).
+                        if let Some(old) = old {
+                            cx.drop_image(old, None);
+                        }
+                        cx.notify();
+                    } else if pane.visible && view.cursor() != pane.drawn_cursor {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Paint the offscreen page and route window-wide pointer events to it.
+    /// Moves and releases are taken window-wide (not just over the page) so
+    /// the page sees the pointer leave and drags that end outside it.
+    #[cfg(target_os = "linux")]
+    fn paint_offscreen(
+        this: &Entity<Self>,
+        bounds: Bounds<Pixels>,
+        hitbox: &gpui::Hitbox,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some((frame, cursor)) = this.update(cx, |pane, _| match &pane.state {
+            State::Offscreen { view } => {
+                pane.drawn_cursor = view.cursor();
+                Some((view.frame(), pane.drawn_cursor))
+            }
+            _ => None,
+        }) else {
+            return;
+        };
+        window.set_cursor_style(cursor, hitbox);
+        if let Some(frame) = frame {
+            let _ = window.paint_image(bounds, bounds, Corners::default(), frame, 0, false);
+        }
+        let pane = this.downgrade();
+        window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+            if phase == DispatchPhase::Bubble {
+                let _ = pane.update(cx, |pane, _| {
+                    if let State::Offscreen { view } = &mut pane.state {
+                        view.mouse_move(e);
+                    }
+                });
+            }
+        });
+        let pane = this.downgrade();
+        window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+            if phase == DispatchPhase::Bubble {
+                let _ = pane.update(cx, |pane, _| {
+                    if let State::Offscreen { view } = &mut pane.state {
+                        view.mouse_up(e);
+                    }
+                });
+            }
+        });
     }
 }
 
@@ -463,15 +683,19 @@ impl Render for WebPane {
             _ => None,
         };
         let content = self.content.clone();
+        #[cfg(target_os = "linux")]
+        let offscreen = matches!(self.state, State::Offscreen { .. });
         let page = div()
             .flex_1()
             .min_h(px(0.))
             .relative()
             .child(
                 canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, cx| {
+                    |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
+                    move |bounds, _hitbox, window, cx| {
                         this.update(cx, |pane, cx| pane.sync(bounds, window, cx));
+                        #[cfg(target_os = "linux")]
+                        Self::paint_offscreen(&this, bounds, &_hitbox, window, cx);
                     },
                 )
                 .size_full(),
@@ -502,6 +726,19 @@ impl Render for WebPane {
                             .child("OPEN IN BROWSER"),
                     )
             }));
+        #[cfg(target_os = "linux")]
+        let page = page.when(offscreen, |page| {
+            page.on_any_mouse_down(cx.listener(|pane, e: &MouseDownEvent, _, _| {
+                if let State::Offscreen { view } = &mut pane.state {
+                    view.mouse_down(e);
+                }
+            }))
+            .on_scroll(cx.listener(|pane, e: &ScrollEvent, _, _| {
+                if let State::Offscreen { view } = &mut pane.state {
+                    view.scroll(e);
+                }
+            }))
+        });
         div().size_full().flex().flex_col().child(bar).child(page)
     }
 }

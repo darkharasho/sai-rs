@@ -85,6 +85,7 @@ pub fn scroll_steps(d: &ScrollDelta) -> (f64, f64) {
     }
 }
 
+#[allow(dead_code)] // keyboard forwarding is not wired yet
 fn single_char(s: &str) -> Option<char> {
     let mut c = s.chars();
     match (c.next(), c.next()) {
@@ -94,6 +95,7 @@ fn single_char(s: &str) -> Option<char> {
 }
 
 /// GDK keyval for a GPUI keystroke, or None for keys with no mapping.
+#[allow(dead_code)] // keyboard forwarding is not wired yet
 pub fn keyval_for(ks: &Keystroke) -> Option<u32> {
     let ch = ks.key_char.as_deref().and_then(single_char).or_else(|| {
         single_char(&ks.key).map(|c| {

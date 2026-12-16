@@ -1,5 +1,10 @@
-//! Offscreen GTK pages: GPUI input translated to GDK events.
-#![allow(dead_code)] // used by the offscreen view (next task)
+//! Offscreen GTK pages for native Wayland: WebKitGTK renders into a
+//! `gtk::OffscreenWindow`, frames are copied into GPUI images, and GPUI input
+//! is translated to GDK events.
 
-pub mod input;
+pub mod frame;
 pub(crate) mod gdk_events;
+pub mod input;
+pub mod view;
+
+pub use view::{OffscreenView, gtk_scale};

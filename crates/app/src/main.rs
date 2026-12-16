@@ -22,6 +22,8 @@ mod shell;
 mod terminal_view;
 mod titlebar;
 mod updater;
+#[cfg(debug_assertions)]
+mod web_selftest;
 mod workspace;
 
 use std::{borrow::Cow, path::PathBuf};
@@ -178,7 +180,16 @@ fn main() {
                 move |shell, window, cx| {
                     shell.backend = backend;
                     match mode {
-                        Mode::Web => shell.open_web(WebContent::Html(WEB_SPIKE_HTML.into()), "Web demo", window, cx),
+                        Mode::Web => {
+                            // Debug builds: `SAI_RS_WEB_SELFTEST=1` drives a test page instead.
+                            #[cfg(debug_assertions)]
+                            if std::env::var_os("SAI_RS_WEB_SELFTEST").is_some_and(|v| v == "1") {
+                                shell.open_web(WebContent::Html(web_selftest::PAGE.into()), "Selftest", window, cx);
+                                web_selftest::run(cx.entity(), window.window_handle(), cx);
+                                return;
+                            }
+                            shell.open_web(WebContent::Html(WEB_SPIKE_HTML.into()), "Web demo", window, cx)
+                        }
                         Mode::Open { path, bench } => {
                             let t0 = std::time::Instant::now();
                             match sai_buffer::Buffer::open(&path) {
