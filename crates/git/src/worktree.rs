@@ -166,6 +166,15 @@ pub enum MergeOutcome {
 
 /// Merge `branch` into the checked-out branch of `repo` with a merge commit.
 pub fn merge_into(repo: &Path, branch: &str, message: &str) -> io::Result<MergeOutcome> {
+    // A merge the user already has in progress is theirs: never touch it.
+    if run(repo, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])?
+        .status
+        .success()
+    {
+        return Ok(MergeOutcome::Refused(
+            "a merge is already in progress in the main checkout".into(),
+        ));
+    }
     let out = run(repo, &["merge", "--no-ff", "-m", message, branch])?;
     if out.status.success() {
         return Ok(MergeOutcome::Merged);
@@ -357,5 +366,37 @@ mod tests {
             "dirty\n"
         );
         assert_eq!(head(&repo).unwrap(), before);
+    }
+
+    #[test]
+    fn merge_refused_when_merge_in_progress() {
+        let (_g, repo, wt) = repo();
+        worktree_add(&repo, &wt, "sai/abc").unwrap();
+        std::fs::write(wt.join("a.txt"), "theirs\n").unwrap();
+        assert!(commit_all(&wt, "t").unwrap());
+        ok(&repo, &["branch", "other", "main"]);
+        ok(&repo, &["switch", "-q", "other"]);
+        std::fs::write(repo.join("a.txt"), "other\n").unwrap();
+        ok(&repo, &["commit", "-q", "-am", "o"]);
+        ok(&repo, &["switch", "-q", "main"]);
+        std::fs::write(repo.join("a.txt"), "main\n").unwrap();
+        ok(&repo, &["commit", "-q", "-am", "m"]);
+        // User's own conflicted merge, partly resolved by hand.
+        assert!(!run(&repo, &["merge", "other"]).unwrap().status.success());
+        std::fs::write(repo.join("a.txt"), "resolving\n").unwrap();
+        assert!(matches!(
+            merge_into(&repo, "sai/abc", "Merge chat").unwrap(),
+            MergeOutcome::Refused(_)
+        ));
+        assert!(
+            run(&repo, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+                .unwrap()
+                .status
+                .success()
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+            "resolving\n"
+        );
     }
 }
