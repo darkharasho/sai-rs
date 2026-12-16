@@ -192,7 +192,15 @@ fn main() {
                                 web_selftest::run(cx.entity(), window.window_handle(), cx);
                                 return;
                             }
-                            shell.open_web(WebContent::Html(WEB_SPIKE_HTML.into()), "Web demo", window, cx)
+                            shell.open_web(WebContent::Html(WEB_SPIKE_HTML.into()), "Web demo", window, cx);
+                            // Debug builds: `SAI_RS_OPEN_IMAGES=a.png:b.png` also opens image
+                            // tabs, for checking them headless.
+                            #[cfg(debug_assertions)]
+                            if let Some(paths) = std::env::var_os("SAI_RS_OPEN_IMAGES") {
+                                for p in std::env::split_paths(&paths) {
+                                    shell.open_image(&p.to_string_lossy(), window, cx);
+                                }
+                            }
                         }
                         Mode::Open { path, bench } => {
                             let t0 = std::time::Instant::now();

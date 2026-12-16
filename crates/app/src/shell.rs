@@ -284,18 +284,7 @@ impl Shell {
                         e.update(cx, |e, cx| e.goto_line(line, cx));
                     }
                 }
-                ChatViewEvent::OpenImage { src } => match ImageView::new(src, Some(&this.root)) {
-                    Some(view) => {
-                        let view = cx.new(|_| view);
-                        this.tabs.push(Tab::Image(view));
-                        let ix = this.tabs.len() - 1;
-                        this.activate(ix, window, cx);
-                    }
-                    None => {
-                        this.backend = format!("can't open {src}").into();
-                        cx.notify();
-                    }
-                },
+                ChatViewEvent::OpenImage { src } => this.open_image(src, window, cx),
                 ChatViewEvent::Preview { lang, code } => {
                     let html = match lang.to_ascii_lowercase().as_str() {
                         "mermaid" => mermaid_page(code),
@@ -922,6 +911,22 @@ impl Shell {
         self.activate(ix, window, cx);
     }
 
+    /// Open an image (a local path or an http(s) URL) in a new tab.
+    pub fn open_image(&mut self, src: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match ImageView::new(src, Some(&self.root)) {
+            Some(view) => {
+                let view = cx.new(|_| view);
+                self.tabs.push(Tab::Image(view));
+                let ix = self.tabs.len() - 1;
+                self.activate(ix, window, cx);
+            }
+            None => {
+                self.backend = format!("can't open {src}").into();
+                cx.notify();
+            }
+        }
+    }
+
     /// The active tab's web pane, if the active tab is a web tab.
     #[cfg(all(debug_assertions, target_os = "linux"))]
     pub fn active_web(&self) -> Option<Entity<WebPane>> {
@@ -1085,10 +1090,7 @@ impl Shell {
                 if !(url.starts_with("http://") || url.starts_with("https://")) {
                     return ToolResult::err("only http(s) URLs are allowed");
                 }
-                let title = url
-                    .trim_start_matches("https://")
-                    .trim_start_matches("http://");
-                let title: String = title.chars().take(40).collect();
+                let title = url_label(&url);
                 self.open_web(WebContent::Url(url.clone()), &title, window, cx);
                 ToolResult::ok(shown(&url))
             }
@@ -2498,6 +2500,16 @@ fn url_title(url: &str) -> String {
     if host.is_empty() { "Web".into() } else { host }
 }
 
+/// A tab title for a URL an agent opened: host and path, without the scheme
+/// or any `user:pass@`, cut to 40 chars.
+fn url_label(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(end);
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    format!("{host}{path}").chars().take(40).collect()
+}
+
 /// A self-contained page that renders Mermaid in the app's colours.
 fn mermaid_page(code: &str) -> String {
     let escaped = code
@@ -2521,13 +2533,20 @@ catch (e) {{ document.querySelector("main").innerHTML = '<div class="err">'+Stri
 
 #[cfg(test)]
 mod tests {
-    use super::url_title;
+    use super::{url_label, url_title};
 
     #[test]
     fn url_title_is_the_host() {
         assert_eq!(url_title("https://example.com/a?b#c"), "example.com");
         assert_eq!(url_title("http://localhost:3000/"), "localhost:3000");
         assert_eq!(url_title("https://"), "Web");
+    }
+
+    #[test]
+    fn url_label_keeps_path_drops_userinfo() {
+        assert_eq!(url_label("https://example.com/a/b?c"), "example.com/a/b?c");
+        assert_eq!(url_label("https://user:pass@host/p@x"), "host/p@x");
+        assert_eq!(url_label("http://h"), "h");
     }
 
     #[test]
