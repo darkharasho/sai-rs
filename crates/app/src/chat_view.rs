@@ -133,21 +133,35 @@ impl Parked {
     }
 }
 
-/// Messages held per chat while its worktree is being created. A chat
-/// listed here has a prepare in flight; there is never more than one.
+/// Messages held per chat while its worktree is being created. A chat in
+/// `pending` has a prepare in flight; there is never more than one. A
+/// prepare that finished while the user was on another chat leaves its
+/// messages in `ready`, sent when that chat is opened again.
 #[derive(Default)]
-struct Held(HashMap<String, Vec<String>>);
+struct Held {
+    pending: HashMap<String, Vec<String>>,
+    ready: HashMap<String, Ready>,
+}
+
+/// Held messages whose worktree prepare is over.
+#[derive(Debug, Default, PartialEq)]
+struct Ready {
+    texts: Vec<String>,
+    /// The worktree couldn't be made: send in the project folder without
+    /// trying again.
+    failed: bool,
+}
 
 impl Held {
     fn preparing(&self, chat_id: &str) -> bool {
-        self.0.contains_key(chat_id)
+        self.pending.contains_key(chat_id)
     }
 
     /// Hold `text` for `chat_id`. True when no prepare is in flight for it
     /// yet (the caller starts one). An empty text (send comments) after
     /// another adds nothing: the comments ride along with the first send.
     fn hold(&mut self, chat_id: &str, text: String) -> bool {
-        match self.0.get_mut(chat_id) {
+        match self.pending.get_mut(chat_id) {
             Some(held) => {
                 if !text.is_empty() || held.is_empty() {
                     held.push(text);
@@ -155,7 +169,7 @@ impl Held {
                 false
             }
             None => {
-                self.0.insert(chat_id.to_string(), vec![text]);
+                self.pending.insert(chat_id.to_string(), vec![text]);
                 true
             }
         }
@@ -163,7 +177,25 @@ impl Held {
 
     /// The prepare for `chat_id` finished: its held messages, in order.
     fn finish(&mut self, chat_id: &str) -> Vec<String> {
-        self.0.remove(chat_id).unwrap_or_default()
+        self.pending.remove(chat_id).unwrap_or_default()
+    }
+
+    /// The prepare finished while the user was elsewhere: keep its
+    /// messages for when the chat is opened again. False if there were none.
+    fn finish_away(&mut self, chat_id: &str, failed: bool) -> bool {
+        let texts = self.finish(chat_id);
+        if texts.is_empty() {
+            return false;
+        }
+        let r = self.ready.entry(chat_id.to_string()).or_default();
+        r.texts.extend(texts);
+        r.failed |= failed;
+        true
+    }
+
+    /// Messages waiting for `chat_id` to be opened (each handed out once).
+    fn take_ready(&mut self, chat_id: &str) -> Option<Ready> {
+        self.ready.remove(chat_id)
     }
 }
 
@@ -637,6 +669,7 @@ impl ChatView {
                 self.draft = None;
                 self.list.scroll_to_end();
                 cx.emit(ChatViewEvent::RootChanged);
+                self.send_ready(cx);
             }
             Err(e) => self.push_local(
                 ChatEvent::Error {
@@ -773,6 +806,7 @@ impl ChatView {
             self.start_ticker(cx);
         }
         cx.emit(ChatViewEvent::RootChanged);
+        self.send_ready(cx);
         cx.notify();
     }
 
@@ -1023,13 +1057,16 @@ impl ChatView {
         }
         let chat_id = self.chat_id.clone();
         let project = self.project.clone();
+        let provider = self.provider;
         cx.spawn(async move |this, cx| {
             let (id, root) = (chat_id.clone(), project.clone());
             let result = cx
                 .background_executor()
                 .spawn(async move { chat_worktree::prepare(&root, &id, at.as_deref()) })
                 .await;
-            let _ = this.update(cx, |this, cx| this.worktree_ready(&chat_id, result, cx));
+            let _ = this.update(cx, |this, cx| {
+                this.worktree_ready(&chat_id, provider, result, cx)
+            });
         })
         .detach();
     }
@@ -1037,28 +1074,44 @@ impl ChatView {
     fn worktree_ready(
         &mut self,
         chat_id: &str,
+        provider: ProviderKind,
         result: std::io::Result<chat_worktree::Prepared>,
         cx: &mut Context<Self>,
     ) {
-        let held = self.held.finish(chat_id);
         if self.chat_id != chat_id {
-            // The user is on another chat: the agent never saw the held
-            // messages, so drop them. Coming back to this chat before now
-            // counts as not switched away (same id). Still record the
-            // worktree in its log, if it has one, so reopening it runs there.
-            if let Ok(p) = result {
-                let path = log::chats_dir().join(format!("{chat_id}.jsonl"));
-                if path.exists()
-                    && let Ok(mut log) = ChatLog::append_to(&path)
-                {
-                    let _ = log.record(&ChatEvent::Worktree {
-                        path: p.path,
-                        branch: p.branch,
-                    });
-                }
+            // The user is on another chat (coming back before now counts as
+            // staying: same id). Keep the held messages for when the chat is
+            // opened again, and record the worktree in its log so it runs
+            // there. A brand-new chat has no log yet: create it so the chat
+            // shows in the list and can be reopened.
+            if !self.held.finish_away(chat_id, result.is_err()) && result.is_err() {
+                return;
             }
+            let dir = log::chats_dir();
+            let path = dir.join(format!("{chat_id}.jsonl"));
+            let log = if path.exists() {
+                ChatLog::append_to(&path)
+            } else {
+                ChatLog::create(
+                    &dir,
+                    &Header {
+                        chat_id: chat_id.to_string(),
+                        provider: provider.id().into(),
+                        project: self.project.clone(),
+                        created: log::now_secs(),
+                    },
+                )
+            };
+            if let (Ok(p), Ok(mut log)) = (result, log) {
+                let _ = log.record(&ChatEvent::Worktree {
+                    path: p.path,
+                    branch: p.branch,
+                });
+            }
+            cx.notify();
             return;
         }
+        let held = self.held.finish(chat_id);
         match result {
             Ok(p) => {
                 self.set_cwd(p.cwd, cx);
@@ -1084,12 +1137,47 @@ impl ChatView {
             // chat clears them) would send nothing and stall the queue.
             held.retain(|t| !t.is_empty());
         }
+        // Straight to the agent: planning again would retry a failed
+        // worktree for a chat that has no messages yet.
+        self.send_held(held, false, cx);
+        cx.notify();
+    }
+
+    /// Send held messages: the first now, the rest after it. `plan` runs
+    /// the first through `send_text` (picks the chat's worktree).
+    fn send_held(&mut self, held: Vec<String>, plan: bool, cx: &mut Context<Self>) {
         let mut held = held.into_iter();
-        if let Some(first) = held.next() {
-            // Straight to the agent: planning again would retry a failed
-            // worktree for a chat that has no messages yet.
+        let Some(first) = held.next() else { return };
+        if plan {
+            self.send_text(first, cx);
+        } else {
             self.send_now(first, cx);
-            self.queued.extend(held);
+        }
+        for text in held {
+            if self.held.preparing(&self.chat_id) {
+                self.held.hold(&self.chat_id, text);
+            } else {
+                self.queued.push(text);
+            }
+        }
+    }
+
+    /// Messages held for this chat while it was out of view: send them now
+    /// that it's open again.
+    fn send_ready(&mut self, cx: &mut Context<Self>) {
+        let Some(mut ready) = self.held.take_ready(&self.chat_id) else {
+            return;
+        };
+        if !self.has_pending_comments() {
+            ready.texts.retain(|t| !t.is_empty());
+        }
+        if ready.texts.is_empty() {
+            return;
+        }
+        if self.transcript.busy {
+            self.queued.extend(ready.texts);
+        } else {
+            self.send_held(ready.texts, !ready.failed, cx);
         }
         cx.notify();
     }
@@ -3348,6 +3436,35 @@ mod tests {
         h.hold("a", String::new());
         h.hold("a", "later".into());
         assert_eq!(h.finish("a"), ["", "later"]);
+    }
+
+    #[test]
+    fn held_messages_wait_for_reopen_when_user_switched_away() {
+        let mut h = Held::default();
+        h.hold("a", "one".into());
+        h.hold("a", "two".into());
+        assert!(h.finish_away("a", false), "kept, not dropped");
+        assert!(!h.preparing("a"));
+        assert!(h.take_ready("b").is_none());
+        assert_eq!(
+            h.take_ready("a"),
+            Some(Ready {
+                texts: vec!["one".into(), "two".into()],
+                failed: false,
+            })
+        );
+        assert!(h.take_ready("a").is_none(), "sent exactly once");
+    }
+
+    #[test]
+    fn held_messages_after_failure_are_ready_and_marked() {
+        let mut h = Held::default();
+        assert!(!h.finish_away("a", true), "nothing held, nothing kept");
+        h.hold("a", "one".into());
+        assert!(h.finish_away("a", true));
+        let r = h.take_ready("a").unwrap();
+        assert_eq!(r.texts, ["one"]);
+        assert!(r.failed);
     }
 
     #[test]
