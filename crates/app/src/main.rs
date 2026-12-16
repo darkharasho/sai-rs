@@ -2,8 +2,6 @@ mod account;
 mod actions;
 mod app_settings;
 mod canvas_view;
-// Wired in by later per-chat worktree tasks.
-#[allow(dead_code)]
 mod chat_worktree;
 mod chat_view;
 mod diff_view;

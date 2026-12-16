@@ -434,6 +434,20 @@ impl Shell {
             }
             self.saved_session = Some(s);
         }
+        // Chats whose worktrees hold no work don't need one on disk; the
+        // reopened chat is kept to avoid a pointless remove/recreate.
+        let keep: std::collections::HashSet<String> = self
+            .saved_session
+            .as_ref()
+            .and_then(|s| s.chat.clone())
+            .into_iter()
+            .collect();
+        let project = self.root.clone();
+        cx.background_executor()
+            .spawn(async move {
+                crate::chat_worktree::prune_idle(&project, &keep);
+            })
+            .detach();
         self._session_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
