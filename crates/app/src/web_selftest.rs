@@ -443,6 +443,31 @@ pub fn run(shell: Entity<Shell>, window: AnyWindowHandle, cx: &mut App) {
             },
         );
 
+        // select_escape_cancels: open the select, move down, press Escape:
+        // the menu closes and the value doesn't change.
+        if let Some(p) = r.at(cx, SELECT) {
+            r.click(cx, p, 1);
+        }
+        wait(cx, 300).await;
+        let opened = r.read(cx, |p| Some(p.page_menu_open())) == Some(true);
+        r.key(cx, "down");
+        r.key(cx, "escape");
+        wait(cx, 500).await;
+        let closed = r.read(cx, |p| Some(p.page_menu_open())) == Some(false);
+        if let Some(p) = r.pane(cx) {
+            cx.update(|cx| p.read(cx).page_eval("upd()"));
+        }
+        wait(cx, 200).await;
+        let t = r.title(cx);
+        r.check(
+            "select_escape_cancels",
+            if opened && closed && field(&t, "sel") == Some("one") {
+                Ok(())
+            } else {
+                Err(format!("menu opened {opened}, closed {closed}, title {t:?}"))
+            },
+        );
+
         // select_menu: open the select (the app draws its menu), pick the
         // next option with the keyboard. A screenshot is taken while it's open.
         if let Some(p) = r.at(cx, SELECT) {

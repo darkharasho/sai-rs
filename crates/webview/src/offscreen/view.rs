@@ -539,8 +539,9 @@ impl OffscreenView {
             && m.state.enabled(i)
             && m.highlighted != i
         {
+            // Only locally: WebKit's `select_item` would make every later
+            // `close` (Escape, a click outside, hiding) commit this item.
             m.highlighted = i;
-            m.menu.select_item(i as u32);
             self.menu_changed.set(true);
         }
     }
