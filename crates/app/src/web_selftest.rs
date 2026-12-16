@@ -560,6 +560,31 @@ pub fn run(shell: Entity<Shell>, window: AnyWindowHandle, cx: &mut App) {
         .await;
         r.check("app_keys_vs_page_keys", res);
 
+        // page_gets_unbound_ctrl_shift: ctrl-shift-z (redo) and
+        // ctrl-shift-left (select a word) aren't app shortcuts, so a focused
+        // page gets them.
+        if let Some(p) = r.at(cx, INPUT) {
+            r.click(cx, p, 1);
+        }
+        wait(cx, 200).await;
+        let mut seen = Vec::new();
+        for (keys, want) in [
+            ("ctrl-shift-z", "ctrl+Z"),
+            ("ctrl-shift-left", "ctrl+ArrowLeft"),
+        ] {
+            r.key(cx, keys);
+            wait_for(cx, 1000, |cx| field(&r.title(cx), "k") == Some(want)).await;
+            seen.push(field(&r.title(cx), "k").unwrap_or("").to_string());
+        }
+        r.check(
+            "page_gets_unbound_ctrl_shift",
+            if seen == ["ctrl+Z", "ctrl+ArrowLeft"] {
+                Ok(())
+            } else {
+                Err(format!("page saw {seen:?}"))
+            },
+        );
+
         // focus_isolation: ctrl-l from the page focuses the chat composer;
         // what's typed next must not reach the page.
         if let Some(p) = r.at(cx, INPUT) {
