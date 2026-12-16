@@ -8,6 +8,9 @@ use std::{ops::Range, rc::Rc};
 
 /// Called with the byte offset of a task marker's `[` when it's clicked.
 pub type TaskToggle = Rc<dyn Fn(usize, &mut gpui::Window, &mut App)>;
+/// Called with a clicked link's target: a URL, or a file path that may end
+/// in `:line`, `:line:col` or `#Lline`.
+pub type LinkHandler = Rc<dyn Fn(&str, &mut gpui::Window, &mut App)>;
 
 use gpui::{
     AnyElement, App, Div, Font, FontStyle, FontWeight, Hsla, InteractiveText, IntoElement,
@@ -44,6 +47,115 @@ impl Para {
     fn is_empty(&self) -> bool {
         self.text.trim().is_empty()
     }
+
+    fn push_link(&mut self, s: &str, style: Inline, target: String) {
+        let start = self.text.len();
+        self.push(
+            s,
+            Inline {
+                link: true,
+                ..style
+            },
+        );
+        self.links.push((start..self.text.len(), target));
+    }
+}
+
+/// The first `http://` or `https://` URL in `s`, without trailing
+/// punctuation (a closing bracket stays if the URL opened one).
+pub fn find_url(s: &str) -> Option<Range<usize>> {
+    let start = [s.find("https://"), s.find("http://")]
+        .into_iter()
+        .flatten()
+        .min()?;
+    let tail = &s[start..];
+    let mut end = tail
+        .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`' | '\''))
+        .unwrap_or(tail.len());
+    loop {
+        let url = &tail[..end];
+        let Some(last) = url.chars().last() else {
+            break;
+        };
+        let unbalanced = |open: char, close: char| {
+            last == close && url.matches(open).count() < url.matches(close).count()
+        };
+        if matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | '*' | '_')
+            || unbalanced('(', ')')
+            || unbalanced('[', ']')
+            || unbalanced('{', '}')
+        {
+            end -= last.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let scheme = if tail.starts_with("https://") { 8 } else { 7 };
+    (end > scheme).then(|| start..start + end)
+}
+
+/// Extensions that make a bare `name.ext` code span a file link.
+const FILE_EXTS: &[&str] = &[
+    "rs", "toml", "md", "mdx", "json", "jsonc", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go",
+    "c", "h", "cc", "cpp", "hpp", "java", "kt", "swift", "rb", "sh", "bash", "zsh", "fish", "yml",
+    "yaml", "lock", "txt", "html", "css", "scss", "sql", "nix", "zig", "lua", "vue", "svelte",
+    "cs", "ex", "exs", "dart", "php", "cfg", "ini", "conf", "xml", "gradle", "env", "log", "csv",
+    "svg", "ps1", "desktop", "service", "plist",
+];
+
+/// Whether a code span reads as a file path: `src/a.rs`, `Cargo.toml:12`,
+/// `./x/y.ts#L3`. Directories and `name.method` calls don't count.
+pub fn is_path_like(s: &str) -> bool {
+    let (path, _) = split_line_suffix(s);
+    if path.is_empty()
+        || path.len() > 300
+        || path.starts_with('-')
+        || !path.chars().all(|c| {
+            c.is_alphanumeric() || matches!(c, '/' | '\\' | '.' | '_' | '-' | '~' | '@' | '+')
+        })
+    {
+        return false;
+    }
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    if ext.is_empty()
+        || !ext.chars().any(|c| c.is_ascii_alphabetic())
+        || !ext.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return false;
+    }
+    let ext = ext.to_ascii_lowercase();
+    if path.contains(['/', '\\']) {
+        !stem.is_empty() || name.len() > 1
+    } else {
+        !stem.is_empty() && FILE_EXTS.contains(&ext.as_str())
+    }
+}
+
+/// Split `path:12`, `path:12:4` or `path#L12` into the path and its line.
+pub fn split_line_suffix(s: &str) -> (&str, Option<u64>) {
+    if let Some((p, frag)) = s.rsplit_once("#L") {
+        let n: String = frag.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(n) = n.parse() {
+            return (p, Some(n));
+        }
+    }
+    let mut parts = s.rsplitn(3, ':');
+    let last = parts.next().unwrap_or("");
+    let mid = parts.next();
+    let first = parts.next();
+    match (first, mid) {
+        (Some(p), Some(line)) if line.parse::<u64>().is_ok() && last.parse::<u64>().is_ok() => {
+            (p, line.parse().ok())
+        }
+        (_, Some(_)) if last.parse::<u64>().is_ok() => {
+            let p = &s[..s.len() - last.len() - 1];
+            (p, last.parse().ok())
+        }
+        _ => (s, None),
+    }
 }
 
 enum Frame {
@@ -74,6 +186,7 @@ struct Builder<'a> {
     id_counter: usize,
     id_prefix: SharedString,
     on_task: Option<TaskToggle>,
+    on_link: Option<LinkHandler>,
     /// Task marker waiting for its paragraph: (checked, source byte offset).
     pending_task: Option<(bool, usize)>,
 }
@@ -150,7 +263,13 @@ impl<'a> Builder<'a> {
                 SharedString::from(format!("{}-link-{}", self.id_prefix, self.id_counter)),
                 styled,
             )
-            .on_click(ranges, move |ix, _, cx: &mut App| cx.open_url(&urls[ix]))
+            .on_click(ranges, {
+                let on_link = self.on_link.clone();
+                move |ix, window, cx: &mut App| match &on_link {
+                    Some(f) => f(&urls[ix], window, cx),
+                    None => cx.open_url(&urls[ix]),
+                }
+            })
             .into_any_element()
         };
         let wrapped = div()
@@ -512,7 +631,19 @@ pub fn blocks(text: &str) -> Vec<Block> {
 /// Render `text` as markdown. `id_prefix` must be unique among siblings
 /// (it scopes element ids for scroll state and link hit-testing).
 pub fn render(text: &str, id_prefix: impl Into<SharedString>, base_size: f32, t: &Theme) -> Div {
-    render_interactive(text, id_prefix, base_size, t, None)
+    render_with(text, id_prefix, base_size, t, None, None)
+}
+
+/// Like [`render`], with clicked links going to `on_link` (URLs and file
+/// paths) instead of the browser.
+pub fn render_linked(
+    text: &str,
+    id_prefix: impl Into<SharedString>,
+    base_size: f32,
+    t: &Theme,
+    on_link: LinkHandler,
+) -> Div {
+    render_with(text, id_prefix, base_size, t, None, Some(on_link))
 }
 
 /// Like [`render`], with clickable task-list checkboxes.
@@ -522,6 +653,17 @@ pub fn render_interactive(
     base_size: f32,
     t: &Theme,
     on_task: Option<TaskToggle>,
+) -> Div {
+    render_with(text, id_prefix, base_size, t, on_task, None)
+}
+
+fn render_with(
+    text: &str,
+    id_prefix: impl Into<SharedString>,
+    base_size: f32,
+    t: &Theme,
+    on_task: Option<TaskToggle>,
+    on_link: Option<LinkHandler>,
 ) -> Div {
     let mut b = Builder {
         t,
@@ -534,6 +676,7 @@ pub fn render_interactive(
         id_counter: 0,
         id_prefix: id_prefix.into(),
         on_task,
+        on_link,
         pending_task: None,
     };
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
@@ -610,14 +753,32 @@ pub fn render_interactive(
             },
             Event::Text(s) => {
                 let style = b.inline;
-                b.para.push(&s, style);
+                if style.link {
+                    b.para.push(&s, style);
+                } else {
+                    // Bare URLs become links.
+                    let mut rest: &str = &s;
+                    while let Some(r) = find_url(rest) {
+                        b.para.push(&rest[..r.start], style);
+                        b.para
+                            .push_link(&rest[r.clone()], style, rest[r.clone()].to_string());
+                        rest = &rest[r.end..];
+                    }
+                    b.para.push(rest, style);
+                }
             }
             Event::Code(s) => {
                 let style = Inline {
                     code: true,
                     ..b.inline
                 };
-                b.para.push(&s, style);
+                // A code span that is a URL or a file path is a link.
+                let whole = find_url(&s).filter(|r| r.start == 0 && r.end == s.len());
+                if !style.link && (whole.is_some() || is_path_like(&s)) {
+                    b.para.push_link(&s, style, s.to_string());
+                } else {
+                    b.para.push(&s, style);
+                }
             }
             // Chat models mean their newlines; render soft breaks as breaks.
             Event::SoftBreak => {
@@ -700,5 +861,55 @@ mod block_tests {
     fn plain_text_is_one_block() {
         assert_eq!(texts("just words"), vec!["just words"]);
         assert!(blocks("   ").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls_in_text() {
+        let s = "see https://example.com/a_(b). and (http://x.io/y)";
+        let r = find_url(s).unwrap();
+        assert_eq!(&s[r.clone()], "https://example.com/a_(b)");
+        let rest = &s[r.end..];
+        let r2 = find_url(rest).unwrap();
+        assert_eq!(&rest[r2], "http://x.io/y");
+        assert!(find_url("https:// nothing").is_none());
+    }
+
+    #[test]
+    fn paths() {
+        for p in [
+            "src/main.rs",
+            "crates/ui/src/markdown.rs:42",
+            "Cargo.toml",
+            "./a/b.ts#L3",
+            "a.rs:1:5",
+            "~/x/.bashrc.d/y.sh",
+        ] {
+            assert!(is_path_like(p), "{p}");
+        }
+        for p in [
+            "t.fg",
+            "v0.1.6",
+            "self.base_size",
+            "and/or",
+            "foo()",
+            "cargo build",
+            "-j4",
+            "std::fs",
+        ] {
+            assert!(!is_path_like(p), "{p}");
+        }
+    }
+
+    #[test]
+    fn line_suffix() {
+        assert_eq!(split_line_suffix("a.rs:12"), ("a.rs", Some(12)));
+        assert_eq!(split_line_suffix("a.rs:12:4"), ("a.rs", Some(12)));
+        assert_eq!(split_line_suffix("a.rs#L7-L9"), ("a.rs", Some(7)));
+        assert_eq!(split_line_suffix("a.rs"), ("a.rs", None));
     }
 }

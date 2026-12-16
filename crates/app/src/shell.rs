@@ -16,7 +16,7 @@ use crate::{
     actions::*,
     app_settings::AppSettings,
     canvas_view::{self, CanvasView},
-    chat_view::ChatView,
+    chat_view::{ChatView, ChatViewEvent},
     diff_view::DiffView,
     editor_view::Editor,
     file_tree::{self, FileTree},
@@ -251,6 +251,19 @@ impl Shell {
                     this.open_file(path, window, cx);
                     if let Some(Tab::Editor(e)) = this.tabs.get(this.active) {
                         let line = *line;
+                        e.update(cx, |e, cx| e.goto_line(line, cx));
+                    }
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &chat,
+            window,
+            |this, _, ev: &ChatViewEvent, window, cx| match ev {
+                ChatViewEvent::OpenFile { path, line } => {
+                    this.open_file(path, window, cx);
+                    if let (Some(line), Some(Tab::Editor(e))) = (*line, this.tabs.get(this.active))
+                    {
                         e.update(cx, |e, cx| e.goto_line(line, cx));
                     }
                 }
