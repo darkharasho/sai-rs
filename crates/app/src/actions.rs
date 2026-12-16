@@ -173,7 +173,7 @@ fn defaults() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)> {
             ));
         }
         // A focused web page (native Wayland) gets these too; the shortcuts
-        // the app keeps are listed in `sai_webview`'s `app_keeps`.
+        // the app keeps are `sai_webview::app_kept_shortcuts`.
         for &keys in sai_webview::page_shortcut_blocks() {
             v.push((keys, Box::new(NoAction), Some(sai_webview::CONTEXT)));
         }
@@ -253,5 +253,21 @@ mod tests {
             "Toggle Sidebar"
         );
         assert_eq!(super::humanize("Quit"), "Quit");
+    }
+
+    /// Every shortcut a focused web page leaves to the app is an app-wide
+    /// binding, and none of them is handed to the page.
+    #[test]
+    fn web_page_kept_shortcuts_are_bound() {
+        let defaults = super::defaults();
+        for keys in sai_webview::app_kept_shortcuts() {
+            assert!(
+                defaults
+                    .iter()
+                    .any(|(k, _, ctx)| k == keys && matches!(*ctx, None | Some("Workspace"))),
+                "{keys} isn't a Workspace binding"
+            );
+            assert!(!sai_webview::page_shortcut_blocks().contains(keys), "{keys}");
+        }
     }
 }

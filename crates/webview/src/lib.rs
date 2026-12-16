@@ -10,14 +10,14 @@
 //! are copied into GPUI images and painted like any element, and GPUI mouse,
 //! keyboard and focus are forwarded as synthesized GDK events (see
 //! `offscreen`). A focused offscreen page has the [`CONTEXT`] key context;
-//! the app keeps the keys `app_keeps` names and binds `NoAction` there for
+//! the app keeps [`app_kept_shortcuts`] and binds `NoAction` there for
 //! [`page_shortcut_blocks`]. Running the app on X11 (see
 //! [`prefer_x11_for_webviews`]) still uses the child path, where the native
 //! view takes keys itself.
 
 mod offscreen;
 mod wayland_env;
-pub use offscreen::keys::{CONTEXT, page_shortcut_blocks};
+pub use offscreen::keys::{CONTEXT, app_kept_shortcuts, page_shortcut_blocks};
 pub use wayland_env::prepare_wayland;
 
 #[cfg(target_os = "linux")]

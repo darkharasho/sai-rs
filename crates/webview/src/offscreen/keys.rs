@@ -3,7 +3,7 @@
 //!
 //! Pure (no GTK), so it builds everywhere: the app's keymap names
 //! [`CONTEXT`] and [`page_shortcut_blocks`] on every non-macOS platform.
-use gpui::Keystroke;
+use gpui::{Keystroke, OperatingSystem};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -25,29 +25,55 @@ pub fn page_shortcut_blocks() -> &'static [&'static str] {
     ]
 }
 
-/// Keys that stay with the app while a page is focused: secondary-shift-*
-/// and secondary-alt-* shortcuts, F1, tab switching, ctrl-w (close tab),
-/// ctrl-l (back to chat) and ctrl-q (quit). Everything else goes to the page.
+/// The app shortcuts that stay with the app while a page is focused (GPUI
+/// keystroke syntax; `secondary` is ctrl off macOS): the command palette,
+/// panels, workspaces, new window, tab switching, ctrl-w (close tab), ctrl-l
+/// (back to chat) and quit. Every one is a Workspace (or global) binding in
+/// the app's default keymap; the app's tests check that.
+pub fn app_kept_shortcuts() -> &'static [&'static str] {
+    &[
+        "f1",
+        "secondary-shift-p",
+        "secondary-shift-o",
+        "secondary-shift-n",
+        "secondary-shift-c",
+        "secondary-shift-e",
+        "secondary-shift-g",
+        "secondary-shift-f",
+        "secondary-shift-x",
+        "secondary-alt-]",
+        "secondary-alt-[",
+        "ctrl-tab",
+        "ctrl-shift-tab",
+        "ctrl-pageup",
+        "ctrl-pagedown",
+        "ctrl-`",
+        "ctrl-shift-`",
+        "secondary-w",
+        "secondary-l",
+        "secondary-q",
+    ]
+}
+
+/// Whether a key press on a focused page is one of [`app_kept_shortcuts`],
+/// so it isn't forwarded to the page. Everything else goes to the page.
+///
+/// GPUI runs a matching binding's action before any key listener and stops
+/// there when the action is handled, so the page's listener never sees these
+/// keys in practice. This only keeps a kept shortcut whose action went
+/// unhandled from reaching the page; unbound combos (ctrl-shift-left,
+/// ctrl-shift-z, ...) are the page's.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn app_keeps(ks: &Keystroke) -> bool {
-    let m = &ks.modifiers;
-    // The app's modifier: cmd on macOS, ctrl elsewhere.
-    let secondary = if cfg!(target_os = "macos") {
-        m.platform
+    let os = if cfg!(target_os = "macos") {
+        OperatingSystem::Mac
     } else {
-        m.control
+        OperatingSystem::Linux
     };
-    if secondary && (m.shift || m.alt) {
-        return true;
-    }
-    let key = ks.key.as_str();
-    if key == "f1" {
-        return true;
-    }
-    if m.control && !m.alt && !m.platform && matches!(key, "tab" | "pageup" | "pagedown") {
-        return true;
-    }
-    secondary && matches!(key, "w" | "l" | "q")
+    app_kept_shortcuts().iter().any(|s| {
+        Keystroke::parse_with_os(s, os)
+            .is_ok_and(|k| k.key == ks.key && k.modifiers == ks.modifiers)
+    })
 }
 
 /// Holds keys typed right after a click until the click has had `hold` to
@@ -288,12 +314,34 @@ mod tests {
             "ctrl-l",
             "ctrl-q",
             "ctrl-alt-]",
+            "ctrl-alt-[",
+            "ctrl-shift-o",
+            "ctrl-shift-n",
         ] {
             assert!(app_keeps(&ks(k)), "{k}");
         }
+        // Unbound in the app, so they're the page's: text selection, redo,
+        // paste as plain text.
         for k in [
-            "ctrl-a", "ctrl-b", "ctrl-e", "ctrl-j", "ctrl-n", "ctrl-o", "ctrl-p", "ctrl-,", "a",
-            "enter", "escape",
+            "ctrl-a",
+            "ctrl-b",
+            "ctrl-e",
+            "ctrl-j",
+            "ctrl-n",
+            "ctrl-o",
+            "ctrl-p",
+            "ctrl-,",
+            "a",
+            "enter",
+            "escape",
+            "ctrl-shift-left",
+            "ctrl-shift-right",
+            "ctrl-shift-home",
+            "ctrl-shift-end",
+            "ctrl-shift-z",
+            "ctrl-shift-v",
+            "ctrl-alt-x",
+            "shift-tab",
         ] {
             assert!(!app_keeps(&ks(k)), "{k}");
         }
