@@ -78,10 +78,18 @@ fn own_appimage(
     let image = PathBuf::from(appimage?);
     let dir = PathBuf::from(appdir?);
     let dir = fs::canonicalize(&dir).unwrap_or(dir);
+    // AppImage managers rename files freely (`sairs.appimage`, `Sai_Rs-x86_64…`),
+    // so compare letters and digits only.
     let named_like_us = image
         .file_name()
-        .map(|n| n.to_string_lossy().to_lowercase())
-        .is_some_and(|n| n.contains("sai-rs") || n.contains("sai_rs"));
+        .map(|n| {
+            n.to_string_lossy()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect::<String>()
+                .to_lowercase()
+        })
+        .is_some_and(|n| n.contains("sairs"));
     (exe.starts_with(&dir) && named_like_us).then_some(image)
 }
 
@@ -327,6 +335,13 @@ fn apply(install: &Install, archive: &Path, work: &Path) -> io::Result<PathBuf> 
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         Install::Exe(exe) => {
+            // Inside an AppImage mount we couldn't match to its image file:
+            // the mount is read-only, and replacing it would do nothing.
+            if exe.to_string_lossy().contains("/.mount_") {
+                return Err(err(
+                    "can't find the AppImage file this copy runs from; download the new version from the release page",
+                ));
+            }
             let out = work.join("x");
             fs::create_dir_all(&out)?;
             run(Command::new("tar")
@@ -388,6 +403,15 @@ mod tests {
                 some("/tmp/.mount_saiRsY")
             ),
             Some("/home/u/sai-rs-0.1.0-x86_64.AppImage".into())
+        );
+        // Renamed by an AppImage manager.
+        assert_eq!(
+            own_appimage(
+                Path::new("/tmp/.mount_sairsZ/usr/bin/sai-rs"),
+                some("/home/u/AppImages/sairs.appimage"),
+                some("/tmp/.mount_sairsZ")
+            ),
+            Some("/home/u/AppImages/sairs.appimage".into())
         );
         // Inside a mount, but the image is some other app: refuse.
         assert_eq!(

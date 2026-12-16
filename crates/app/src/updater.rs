@@ -159,8 +159,12 @@ fn restart(cx: &mut App) {
     // Reopen the project that's in front.
     let root = cx
         .active_window()
-        .and_then(|w| w.downcast::<crate::shell::Shell>())
-        .and_then(|w| w.read(cx).ok().map(|s| s.root.clone()));
+        .and_then(|w| w.downcast::<crate::host::Host>())
+        .and_then(|w| {
+            w.read(cx)
+                .ok()
+                .map(|h| h.active_shell().read(cx).root.clone())
+        });
     let mut cmd = std::process::Command::new(&program);
     if let Some(root) = root {
         cmd.arg(root);
