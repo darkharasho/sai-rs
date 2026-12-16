@@ -200,6 +200,12 @@ pub struct Shell {
     git: Entity<GitPanel>,
     search: Entity<SearchPanel>,
     plugins: Entity<crate::plugins_panel::PluginsPanel>,
+    settings: Entity<crate::settings_pane::SettingsPane>,
+    /// The settings pane covers everything right of the rail.
+    settings_open: bool,
+    /// Layout settings last applied, so other settings changes don't reset
+    /// the live layout.
+    applied_layout: sai_settings::Layout,
     palette: Option<(Entity<CommandPalette>, Subscription, PickerKind)>,
     prev_focus: Option<FocusHandle>,
     /// Last session written to disk, to skip unchanged saves.
@@ -224,6 +230,7 @@ impl Shell {
         let search = cx.new(|cx| SearchPanel::new(root.clone(), window, cx));
         let plugins =
             cx.new(|cx| crate::plugins_panel::PluginsPanel::new(root.clone(), window, cx));
+        let settings = cx.new(|cx| crate::settings_pane::SettingsPane::new(window, cx));
         let mut subs = Vec::new();
         subs.push(cx.subscribe_in(
             &git,
@@ -292,7 +299,9 @@ impl Shell {
         ));
         subs.push(cx.observe(&git, |_, _, cx| cx.notify()));
         subs.push(cx.observe_global_in::<AppSettings>(window, |this, _, cx| {
-            this.load_layout(cx);
+            if AppSettings::get(cx).layout != this.applied_layout {
+                this.load_layout(cx);
+            }
             cx.notify();
         }));
         let mut this = Self {
@@ -313,6 +322,9 @@ impl Shell {
             git,
             search,
             plugins,
+            settings,
+            settings_open: false,
+            applied_layout: Default::default(),
             palette: None,
             prev_focus: None,
             saved_session: None,
@@ -420,6 +432,7 @@ impl Shell {
 
     fn load_layout(&mut self, cx: &App) {
         let l = &AppSettings::get(cx).layout;
+        self.applied_layout = l.clone();
         self.sidebar_visible = l.sidebar_visible;
         self.sidebar_width = l.sidebar_width;
         self.chat_share = l.chat_share;
@@ -1103,7 +1116,11 @@ impl Shell {
         let overlay = self.palette.is_some();
         for (i, tab) in self.tabs.iter().enumerate() {
             if let Tab::Web { view, .. } = tab {
-                let show = self.shown && i == self.active && !overlay && self.right_visible;
+                let show = self.shown
+                    && i == self.active
+                    && !overlay
+                    && self.right_visible
+                    && !self.settings_open;
                 view.update(cx, |v, _| v.set_visible(show));
             }
         }
@@ -1112,6 +1129,7 @@ impl Shell {
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.active = ix.min(self.tabs.len().saturating_sub(1));
         self.right_visible = true; // Opening anything brings the pane back.
+        self.settings_open = false;
         self.sync_webviews(cx);
         if let Some(t) = self.tabs.get(self.active) {
             t.focus(window, cx);
@@ -1217,7 +1235,13 @@ impl Shell {
     }
 
     fn show(&mut self, view: SidebarView, cx: &mut Context<Self>) {
-        if self.sidebar_visible && self.sidebar == view {
+        if self.settings_open {
+            // Leaving settings shows the view rather than toggling it off.
+            self.settings_open = false;
+            self.sync_webviews(cx);
+            self.sidebar = view;
+            self.sidebar_visible = true;
+        } else if self.sidebar_visible && self.sidebar == view {
             self.sidebar_visible = false;
         } else {
             self.sidebar = view;
@@ -1250,6 +1274,37 @@ impl Shell {
     }
 
     fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open {
+            self.close_settings(&crate::settings_pane::CloseSettings, window, cx);
+            return;
+        }
+        self.settings_open = true;
+        self.sync_webviews(cx);
+        self.settings.update(cx, |p, cx| p.shown(window, cx));
+        let h = self.settings.read(cx).focus_handle(cx);
+        window.focus(&h, cx);
+        cx.notify();
+    }
+
+    fn close_settings(
+        &mut self,
+        _: &crate::settings_pane::CloseSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_open = false;
+        self.sync_webviews(cx);
+        let handle = self.chat.read(cx).composer_focus(cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    fn open_settings_file(
+        &mut self,
+        _: &OpenSettingsFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let file = &cx.global::<AppSettings>().file;
         let path = file.path.clone();
         match file.ensure_exists() {
@@ -1515,9 +1570,10 @@ impl Shell {
             .gap(px(2.))
             .children(SidebarView::ALL.into_iter().map(|v| {
                 let on = if v == SidebarView::Terminal {
-                    matches!(self.tabs.get(self.active), Some(Tab::Terminal(_)))
+                    !self.settings_open
+                        && matches!(self.tabs.get(self.active), Some(Tab::Terminal(_)))
                 } else {
-                    self.sidebar_visible && self.sidebar == v
+                    !self.settings_open && self.sidebar_visible && self.sidebar == v
                 };
                 let (bg, fg) = if on {
                     (t.fg, t.bg)
@@ -1564,6 +1620,34 @@ impl Shell {
                     .child(v.number())
                     .child(v.short())
             }))
+            .child(div().flex_1())
+            .child({
+                let on = self.settings_open;
+                let (bg, fg) = if on {
+                    (t.fg, t.bg)
+                } else {
+                    (t.surface, t.faint)
+                };
+                div()
+                    .id("rail-settings")
+                    .mb(px(8.))
+                    .w(px(36.))
+                    .h(px(34.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .bg(bg)
+                    .text_color(fg)
+                    .when(!on, |d| d.hover(|d| d.bg(t.highlight).text_color(t.muted)))
+                    .cursor_pointer()
+                    .font_family(FONT_MONO)
+                    .text_size(px(10.))
+                    .line_height(px(11.))
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSettings), cx))
+                    .child("⚙")
+                    .child("SET")
+            })
     }
 
     fn sidebar(&mut self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2128,6 +2212,8 @@ impl Render for Shell {
             .on_action(cx.listener(Self::prev_tab))
             .on_action(cx.listener(Self::focus_pane))
             .on_action(cx.listener(Self::open_settings))
+            .on_action(cx.listener(Self::close_settings))
+            .on_action(cx.listener(Self::open_settings_file))
             .on_action(cx.listener(Self::reload_settings))
             .on_action(cx.listener(Self::reveal_config))
             .on_action(cx.listener(Self::open_web_demo))
@@ -2154,28 +2240,39 @@ impl Render for Shell {
                     .flex()
                     .overflow_hidden()
                     .child(self.rail(&t, cx))
-                    .when(self.sidebar_visible, |d| {
+                    .when(self.settings_open, |d| {
+                        d.child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .h_full()
+                                .child(self.settings.clone()),
+                        )
+                    })
+                    .when(!self.settings_open && self.sidebar_visible, |d| {
                         d.child(self.sidebar(&t, window, cx)).child(self.handle(
                             &t,
                             Drag::Sidebar,
                             cx,
                         ))
                     })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .h_full()
-                            .flex()
-                            .child(self.chat())
-                            .when(self.right_visible, |d| {
-                                d.child(self.handle(&t, Drag::Split, cx))
-                                    .child(self.right_pane(&t, window, cx))
-                            })
-                            .when(!self.right_visible, |d| {
-                                d.child(self.collapsed_right(&t, cx))
-                            }),
-                    )
+                    .when(!self.settings_open, |d| {
+                        d.child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .h_full()
+                                .flex()
+                                .child(self.chat())
+                                .when(self.right_visible, |d| {
+                                    d.child(self.handle(&t, Drag::Split, cx))
+                                        .child(self.right_pane(&t, window, cx))
+                                })
+                                .when(!self.right_visible, |d| {
+                                    d.child(self.collapsed_right(&t, cx))
+                                }),
+                        )
+                    })
                     .into_any_element(),
                 crate::onboarding::Gate::Needed => crate::onboarding::render(&t, window, cx),
                 crate::onboarding::Gate::Checking => div().flex_1().into_any_element(),
@@ -2188,7 +2285,9 @@ impl Render for Shell {
                     .top(px(32. - 4.5)),
             )
             .when(
-                self.sidebar_visible && gate == crate::onboarding::Gate::Open,
+                self.sidebar_visible
+                    && !self.settings_open
+                    && gate == crate::onboarding::Gate::Open,
                 |d| {
                     d.child(
                         crosshair(&t)

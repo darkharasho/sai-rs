@@ -58,18 +58,22 @@ impl SettingsPane {
             };
             let input = cx.new(|cx| TextInput::new(placeholder, cx));
             let ix = inputs.len();
-            subs.push(cx.subscribe_in(&input, window, move |this, _, ev: &InputEvent, _, cx| {
-                if matches!(ev, InputEvent::Submit) {
-                    this.commit(ix, cx);
-                }
-            }));
+            subs.push(
+                cx.subscribe_in(&input, window, move |this, _, ev: &InputEvent, _, cx| {
+                    if matches!(ev, InputEvent::Submit) {
+                        this.commit(ix, cx);
+                    }
+                }),
+            );
             let handle = input.focus_handle(cx);
             subs.push(cx.on_blur(&handle, window, move |this, _, cx| this.commit(ix, cx)));
             inputs.push((f, input));
         }
-        subs.push(cx.observe_global_in::<AppSettings>(window, |this, window, cx| {
-            this.sync_inputs(window, cx)
-        }));
+        subs.push(
+            cx.observe_global_in::<AppSettings>(window, |this, window, cx| {
+                this.sync_inputs(window, cx)
+            }),
+        );
         let mut this = Self {
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
@@ -124,7 +128,9 @@ impl SettingsPane {
                 self.error = None;
                 crate::app_settings::reapply(cx);
             }
-            Err(e) => self.error = Some(format!("Couldn't save {}.{}: {e}", f.section, f.key).into()),
+            Err(e) => {
+                self.error = Some(format!("Couldn't save {}.{}: {e}", f.section, f.key).into())
+            }
         }
         cx.notify();
     }
@@ -147,18 +153,23 @@ impl SettingsPane {
                 };
                 let int = *int;
                 let button = |dir: i32, cx: &mut Context<Self>| {
-                    seg(t, id(if dir > 0 { "up" } else { "down" }), if dir > 0 { "+" } else { "−" }, false)
-                        .w(px(24.))
-                        .justify_center()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let next = step(n, &f.kind, dir);
-                            let v = if int {
-                                SettingValue::Int(next as i64)
-                            } else {
-                                SettingValue::Float(next)
-                            };
-                            this.write(f, v, cx);
-                        }))
+                    seg(
+                        t,
+                        id(if dir > 0 { "up" } else { "down" }),
+                        if dir > 0 { "+" } else { "−" },
+                        false,
+                    )
+                    .w(px(24.))
+                    .justify_center()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let next = step(n, &f.kind, dir);
+                        let v = if int {
+                            SettingValue::Int(next as i64)
+                        } else {
+                            SettingValue::Float(next)
+                        };
+                        this.write(f, v, cx);
+                    }))
                 };
                 div()
                     .flex()
@@ -182,16 +193,12 @@ impl SettingsPane {
                 let on = value == SettingValue::Bool(true);
                 div()
                     .flex()
-                    .child(
-                        seg(t, id("off"), "OFF", !on).on_click(
-                            cx.listener(move |this, _, _, cx| this.write(f, SettingValue::Bool(false), cx)),
-                        ),
-                    )
-                    .child(
-                        seg_accent(t, id("on"), "ON", on).on_click(
-                            cx.listener(move |this, _, _, cx| this.write(f, SettingValue::Bool(true), cx)),
-                        ),
-                    )
+                    .child(seg(t, id("off"), "OFF", !on).on_click(cx.listener(
+                        move |this, _, _, cx| this.write(f, SettingValue::Bool(false), cx),
+                    )))
+                    .child(seg_accent(t, id("on"), "ON", on).on_click(cx.listener(
+                        move |this, _, _, cx| this.write(f, SettingValue::Bool(true), cx),
+                    )))
                     .into_any_element()
             }
             Kind::Choice(opts) => div()
@@ -274,7 +281,9 @@ impl SettingsPane {
                 .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
         };
         let line = match (&login, &code) {
-            (Some(l), _) => format!("Signed in as @{l}. Settings sync to your private sai-rs-config repo."),
+            (Some(l), _) => {
+                format!("Signed in as @{l}. Settings sync to your private sai-rs-config repo.")
+            }
             (None, Some(c)) => format!("Enter code {c} on GitHub to finish signing in."),
             (None, None) => "Sign in to sync settings across machines.".into(),
         };
@@ -289,11 +298,23 @@ impl SettingsPane {
                     .flex()
                     .gap(px(6.))
                     .when(login.is_some(), |d| {
-                        d.child(button("acct-sync", "SYNC NOW", Box::new(crate::account::SyncSettings)))
-                            .child(button("acct-out", "SIGN OUT", Box::new(crate::account::SignOut)))
+                        d.child(button(
+                            "acct-sync",
+                            "SYNC NOW",
+                            Box::new(crate::account::SyncSettings),
+                        ))
+                        .child(button(
+                            "acct-out",
+                            "SIGN OUT",
+                            Box::new(crate::account::SignOut),
+                        ))
                     })
                     .when(login.is_none() && code.is_none(), |d| {
-                        d.child(button("acct-in", "SIGN IN", Box::new(crate::account::SignIn)))
+                        d.child(button(
+                            "acct-in",
+                            "SIGN IN",
+                            Box::new(crate::account::SignIn),
+                        ))
                     }),
             )
             .children(status.map(|s| div().text_size(px(11.)).text_color(t.faint).child(s)))
@@ -364,7 +385,11 @@ impl Render for SettingsPane {
         };
         let mut sections: Vec<gpui::AnyElement> = Vec::new();
         for (i, sec) in SECTIONS.iter().enumerate() {
-            let rows: Vec<_> = sec.fields.iter().map(|f| self.row(f, &t, cx).into_any_element()).collect();
+            let rows: Vec<_> = sec
+                .fields
+                .iter()
+                .map(|f| self.row(f, &t, cx).into_any_element())
+                .collect();
             sections.push(
                 div()
                     .id(("settings-section", i))
@@ -425,7 +450,10 @@ impl Render for SettingsPane {
                             .when(on, |d| d.bg(t.fg))
                             .when(!on, |d| d.hover(|d| d.bg(t.highlight)))
                             .on_click(cx.listener(move |this, _, _, cx| this.jump(i, cx)))
-                            .child(label(format!("{:02}", i + 1), if on { t.bg } else { t.faint }))
+                            .child(label(
+                                format!("{:02}", i + 1),
+                                if on { t.bg } else { t.faint },
+                            ))
                             .child(label(title, if on { t.bg } else { t.muted }))
                     }))
                     .child(div().flex_1())

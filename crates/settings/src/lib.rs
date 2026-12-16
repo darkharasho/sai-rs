@@ -347,13 +347,22 @@ impl SettingValue {
             Self::Bool(b) => (*b).into(),
             Self::Float(f) => (*f).into(),
             Self::Int(i) => (*i).into(),
-            Self::List(l) => l.iter().map(String::as_str).collect::<toml_edit::Array>().into(),
+            Self::List(l) => l
+                .iter()
+                .map(String::as_str)
+                .collect::<toml_edit::Array>()
+                .into(),
         }
     }
 }
 
 /// Set `[section] key = value` in `text`, keeping comments and layout.
-pub fn set_in(text: &str, section: &str, key: &str, value: &SettingValue) -> Result<String, String> {
+pub fn set_in(
+    text: &str,
+    section: &str,
+    key: &str,
+    value: &SettingValue,
+) -> Result<String, String> {
     let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
     let table = doc
         .entry(section)
@@ -398,12 +407,24 @@ mod set_tests {
     #[test]
     fn set_keeps_comments() {
         let t = "# top\n[chat]\napprovals = \"ask\"     # ask | bypass\nx = 1\n";
-        let out = super::set_in(t, "chat", "approvals", &super::SettingValue::Str("bypass".into())).unwrap();
+        let out = super::set_in(
+            t,
+            "chat",
+            "approvals",
+            &super::SettingValue::Str("bypass".into()),
+        )
+        .unwrap();
         assert_eq!(
             out,
             "# top\n[chat]\napprovals = \"bypass\"     # ask | bypass\nx = 1\n"
         );
-        let out = super::set_in("", "chat", "approvals", &super::SettingValue::Str("bypass".into())).unwrap();
+        let out = super::set_in(
+            "",
+            "chat",
+            "approvals",
+            &super::SettingValue::Str("bypass".into()),
+        )
+        .unwrap();
         assert!(out.contains("[chat]") && out.contains("approvals = \"bypass\""));
     }
 }
@@ -456,7 +477,13 @@ mod tests {
         let text = "[ui]\nfont_size = 13.5 # prose\n\n[[keymap]]\nkeys = \"ctrl-k\"\naction = \"x\"\n\n[extra]\nfoo = 1\n";
         let t = set_in(text, "ui", "font_size", &SettingValue::Float(15.0)).unwrap();
         let t = set_in(&t, "ui", "custom_titlebar", &SettingValue::Bool(false)).unwrap();
-        let t = set_in(&t, "chat", "claude_args", &SettingValue::List(vec!["--a".into(), "b".into()])).unwrap();
+        let t = set_in(
+            &t,
+            "chat",
+            "claude_args",
+            &SettingValue::List(vec!["--a".into(), "b".into()]),
+        )
+        .unwrap();
         let t = set_in(&t, "editor", "tab_size", &SettingValue::Int(2)).unwrap();
         assert!(t.contains("# prose"));
         assert!(t.contains("[extra]") && t.contains("foo = 1"));
@@ -474,7 +501,11 @@ mod tests {
         let mut f = SettingsFile::load(dir.join("settings.toml"));
         f.set("editor", "tab_size", SettingValue::Int(2)).unwrap();
         assert_eq!(f.settings.editor.tab_size, 2);
-        assert!(fs::read_to_string(&f.path).unwrap().starts_with("# sai-rs settings."));
+        assert!(
+            fs::read_to_string(&f.path)
+                .unwrap()
+                .starts_with("# sai-rs settings.")
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

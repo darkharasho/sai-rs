@@ -3,11 +3,18 @@
 use sai_settings::{SettingValue, Settings, WebviewBackend};
 
 pub enum Kind {
-    Number { min: f64, max: f64, step: f64, int: bool },
+    Number {
+        min: f64,
+        max: f64,
+        step: f64,
+        int: bool,
+    },
     Toggle,
     /// (value written, LABEL shown).
     Choice(&'static [(&'static str, &'static str)]),
-    Text { placeholder: &'static str },
+    Text {
+        placeholder: &'static str,
+    },
     /// A list of strings, edited as one whitespace-separated line.
     Args,
 }
@@ -23,18 +30,29 @@ pub struct Field {
 }
 
 pub struct Section {
-    pub id: &'static str,
     pub title: &'static str,
     pub hint: Option<&'static str>,
     pub fields: &'static [Field],
 }
 
 const fn field(section: &'static str, key: &'static str, label: &'static str, kind: Kind) -> Field {
-    Field { section, key, label, hint: None, restart: false, kind }
+    Field {
+        section,
+        key,
+        label,
+        hint: None,
+        restart: false,
+        kind,
+    }
 }
 
 const fn num(min: f64, max: f64, step: f64) -> Kind {
-    Kind::Number { min, max, step, int: false }
+    Kind::Number {
+        min,
+        max,
+        step,
+        int: false,
+    }
 }
 
 const fn restart(mut f: Field) -> Field {
@@ -42,22 +60,27 @@ const fn restart(mut f: Field) -> Field {
     f
 }
 
-const MODEL: Kind = Kind::Text { placeholder: "CLI default" };
+const MODEL: Kind = Kind::Text {
+    placeholder: "CLI default",
+};
 
 // Limits match `Settings::sanitize`.
 pub const SECTIONS: &[Section] = &[
     Section {
-        id: "appearance",
         title: "APPEARANCE",
         hint: None,
         fields: &[
             field("ui", "font_size", "Chat text size", num(8., 32., 0.5)),
             field("ui", "mono_size", "UI mono size", num(8., 32., 0.5)),
-            restart(field("ui", "custom_titlebar", "Custom title bar", Kind::Toggle)),
+            restart(field(
+                "ui",
+                "custom_titlebar",
+                "Custom title bar",
+                Kind::Toggle,
+            )),
         ],
     },
     Section {
-        id: "editor",
         title: "EDITOR",
         hint: None,
         fields: &[
@@ -67,12 +90,16 @@ pub const SECTIONS: &[Section] = &[
                 "editor",
                 "tab_size",
                 "Tab size",
-                Kind::Number { min: 1., max: 16., step: 1., int: true },
+                Kind::Number {
+                    min: 1.,
+                    max: 16.,
+                    step: 1.,
+                    int: true,
+                },
             ),
         ],
     },
     Section {
-        id: "chat",
         title: "CHAT",
         hint: None,
         fields: &[
@@ -80,35 +107,51 @@ pub const SECTIONS: &[Section] = &[
                 "chat",
                 "provider",
                 "Provider",
-                Kind::Choice(&[("claude", "CLAUDE"), ("codex", "CODEX"), ("antigravity", "ANTIGRAVITY")]),
+                Kind::Choice(&[
+                    ("claude", "CLAUDE"),
+                    ("codex", "CODEX"),
+                    ("antigravity", "ANTIGRAVITY"),
+                ]),
             ),
             field(
                 "chat",
                 "approvals",
                 "Approvals",
-                Kind::Choice(&[("ask", "ASK"), ("auto-edits", "AUTO EDITS"), ("bypass", "BYPASS")]),
+                Kind::Choice(&[
+                    ("ask", "ASK"),
+                    ("auto-edits", "AUTO EDITS"),
+                    ("bypass", "BYPASS"),
+                ]),
             ),
             field("chat", "claude_model", "Claude model", MODEL),
             field("chat", "claude_args", "Claude extra args", Kind::Args),
             field("chat", "codex_model", "Codex model", MODEL),
             field("chat", "codex_args", "Codex extra args", Kind::Args),
             field("chat", "antigravity_model", "Antigravity model", MODEL),
-            field("chat", "antigravity_args", "Antigravity extra args", Kind::Args),
+            field(
+                "chat",
+                "antigravity_args",
+                "Antigravity extra args",
+                Kind::Args,
+            ),
         ],
     },
     Section {
-        id: "layout",
         title: "LAYOUT",
         hint: Some("Defaults for projects without a saved layout"),
         fields: &[
             field("layout", "sidebar_visible", "Show sidebar", Kind::Toggle),
-            field("layout", "sidebar_width", "Sidebar width", num(120., 800., 10.)),
+            field(
+                "layout",
+                "sidebar_width",
+                "Sidebar width",
+                num(120., 800., 10.),
+            ),
             field("layout", "chat_share", "Chat share", num(0.2, 0.8, 0.05)),
             field("layout", "right_visible", "Show right pane", Kind::Toggle),
         ],
     },
     Section {
-        id: "webview",
         title: "WEB PANES",
         hint: None,
         fields: &[restart(field(
@@ -119,7 +162,6 @@ pub const SECTIONS: &[Section] = &[
         ))],
     },
     Section {
-        id: "update",
         title: "UPDATES",
         hint: None,
         fields: &[field("update", "check", "Check for updates", Kind::Toggle)],
@@ -153,13 +195,11 @@ pub fn current(field: &Field, s: &Settings) -> SettingValue {
         ("layout", "sidebar_width") => widen(s.layout.sidebar_width),
         ("layout", "chat_share") => widen(s.layout.chat_share),
         ("layout", "right_visible") => Bool(s.layout.right_visible),
-        ("webview", "backend") => Str(
-            match s.webview.backend {
-                WebviewBackend::Auto => "auto",
-                WebviewBackend::X11 => "x11",
-            }
-            .into(),
-        ),
+        ("webview", "backend") => Str(match s.webview.backend {
+            WebviewBackend::Auto => "auto",
+            WebviewBackend::X11 => "x11",
+        }
+        .into()),
         ("update", "check") => Bool(s.update.check),
         (sec, key) => unreachable!("no setting {sec}.{key}"),
     }
@@ -213,12 +253,22 @@ mod tests {
 
     #[test]
     fn step_rounds_and_clamps() {
-        let k = Kind::Number { min: 8.0, max: 32.0, step: 0.5, int: false };
+        let k = Kind::Number {
+            min: 8.0,
+            max: 32.0,
+            step: 0.5,
+            int: false,
+        };
         assert_eq!(step(13.5, &k, -1), 13.0);
         assert_eq!(step(13.3, &k, 1), 13.5);
         assert_eq!(step(32.0, &k, 1), 32.0);
         assert_eq!(step(8.0, &k, -1), 8.0);
-        let c = Kind::Number { min: 0.2, max: 0.8, step: 0.05, int: false };
+        let c = Kind::Number {
+            min: 0.2,
+            max: 0.8,
+            step: 0.05,
+            int: false,
+        };
         assert_eq!(step(0.5, &c, 1), 0.55);
     }
 
