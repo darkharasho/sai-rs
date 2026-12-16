@@ -1,0 +1,361 @@
+//! Per-chat git worktrees: create, remove, summarize work and merge back.
+
+use std::{collections::BTreeMap, io, path::Path};
+
+use crate::{checked, diff_text, run};
+
+fn p(path: &Path) -> io::Result<&str> {
+    path.to_str()
+        .ok_or_else(|| io::Error::other("path is not valid UTF-8"))
+}
+
+/// Full sha of `HEAD`.
+pub fn head(repo: &Path) -> io::Result<String> {
+    Ok(checked(run(repo, &["rev-parse", "HEAD"])?)?
+        .trim()
+        .to_string())
+}
+
+fn branch_exists(repo: &Path, branch: &str) -> io::Result<bool> {
+    let r = format!("refs/heads/{branch}");
+    Ok(run(repo, &["show-ref", "--verify", "--quiet", &r])?
+        .status
+        .success())
+}
+
+/// Check out `branch` in a new worktree at `path`. An existing branch is
+/// reused as is (never reset); a missing one is created from `HEAD`.
+pub fn worktree_add(repo: &Path, path: &Path, branch: &str) -> io::Result<()> {
+    let _ = run(repo, &["worktree", "prune"])?;
+    let path = p(path)?;
+    let out = if branch_exists(repo, branch)? {
+        run(repo, &["worktree", "add", path, branch])?
+    } else {
+        run(repo, &["worktree", "add", "-b", branch, path, "HEAD"])?
+    };
+    checked(out).map(|_| ())
+}
+
+/// Remove a worktree (even with changes). Ok if it is already gone.
+pub fn worktree_remove(repo: &Path, path: &Path) -> io::Result<()> {
+    if path.exists() {
+        checked(run(repo, &["worktree", "remove", "--force", p(path)?])?)?;
+    }
+    checked(run(repo, &["worktree", "prune"])?).map(|_| ())
+}
+
+/// Delete a branch even if unmerged. Ok if it doesn't exist.
+pub fn branch_delete(repo: &Path, branch: &str) -> io::Result<()> {
+    if !branch_exists(repo, branch)? {
+        return Ok(());
+    }
+    checked(run(repo, &["branch", "-D", branch])?).map(|_| ())
+}
+
+/// The checked-out branch of `dir`, or None when detached.
+pub fn current_branch(dir: &Path) -> Option<String> {
+    let out = checked(run(dir, &["branch", "--show-current"]).ok()?).ok()?;
+    let b = out.trim();
+    (!b.is_empty()).then(|| b.to_string())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkSummary {
+    /// Merge base of the worktree and main.
+    pub base: String,
+    pub files: Vec<String>,
+    pub added: u32,
+    pub removed: u32,
+}
+
+impl WorkSummary {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+}
+
+/// Everything the worktree has done since it forked from `main_head`:
+/// commits, uncommitted edits and untracked files together.
+pub fn work_since(worktree: &Path, main_head: &str) -> io::Result<WorkSummary> {
+    let base = checked(run(worktree, &["merge-base", "HEAD", main_head])?)?
+        .trim()
+        .to_string();
+    let mut files: BTreeMap<String, ()> = BTreeMap::new();
+    let (mut added, mut removed) = (0u32, 0u32);
+    let num = checked(run(
+        worktree,
+        &["diff", "--numstat", "--no-renames", "-z", &base],
+    )?)?;
+    // -z: "<added>\t<removed>\t<path>\0" per file.
+    for rec in num.split('\0').filter(|r| !r.is_empty()) {
+        let mut it = rec.splitn(3, '\t');
+        let (a, r, f) = (it.next(), it.next(), it.next());
+        if let (Some(a), Some(r), Some(f)) = (a, r, f) {
+            added += a.parse::<u32>().unwrap_or(0);
+            removed += r.parse::<u32>().unwrap_or(0);
+            files.insert(f.to_string(), ());
+        }
+    }
+    let un = checked(run(
+        worktree,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )?)?;
+    for f in un.split('\0').filter(|f| !f.is_empty()) {
+        let lines = std::fs::read(worktree.join(f))
+            .map(|b| b.iter().filter(|&&c| c == b'\n').count() as u32)
+            .unwrap_or(0);
+        added += lines;
+        files.insert(f.to_string(), ());
+    }
+    Ok(WorkSummary {
+        base,
+        files: files.into_keys().collect(),
+        added,
+        removed,
+    })
+}
+
+/// Diff of one file against `base`, falling back to an untracked-file diff.
+pub fn diff_against(worktree: &Path, base: &str, rel: &str) -> io::Result<String> {
+    let d = checked(run(
+        worktree,
+        &[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "-U3",
+            base,
+            "--",
+            rel,
+        ],
+    )?)?;
+    if !d.is_empty() {
+        return Ok(d);
+    }
+    let un = checked(run(
+        worktree,
+        &["ls-files", "--others", "--exclude-standard", "--", rel],
+    )?)?;
+    if un.trim().is_empty() {
+        return Ok(d);
+    }
+    diff_text(worktree, rel, false, true)
+}
+
+/// Commit everything in the worktree. Returns whether a commit was made.
+pub fn commit_all(worktree: &Path, message: &str) -> io::Result<bool> {
+    checked(run(worktree, &["add", "-A"])?)?;
+    if run(worktree, &["diff", "--cached", "--quiet"])?
+        .status
+        .success()
+    {
+        return Ok(false);
+    }
+    checked(run(worktree, &["commit", "-q", "-m", message])?)?;
+    Ok(true)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MergeOutcome {
+    Merged,
+    /// Conflicting changes; the merge was aborted and `repo` is untouched.
+    Conflict(String),
+    /// Git refused to start the merge (e.g. dirty main); nothing changed.
+    Refused(String),
+}
+
+/// Merge `branch` into the checked-out branch of `repo` with a merge commit.
+pub fn merge_into(repo: &Path, branch: &str, message: &str) -> io::Result<MergeOutcome> {
+    let out = run(repo, &["merge", "--no-ff", "-m", message, branch])?;
+    if out.status.success() {
+        return Ok(MergeOutcome::Merged);
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if run(repo, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])?
+        .status
+        .success()
+    {
+        checked(run(repo, &["merge", "--abort"])?)?;
+        let text = if stdout.is_empty() {
+            stderr
+        } else {
+            format!("{stdout}\n{stderr}").trim().to_string()
+        };
+        return Ok(MergeOutcome::Conflict(text));
+    }
+    Ok(MergeOutcome::Refused(if stderr.is_empty() {
+        stdout
+    } else {
+        stderr
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        path::PathBuf,
+        sync::atomic::{AtomicU32, Ordering},
+    };
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn ok(dir: &Path, args: &[&str]) {
+        assert!(run(dir, args).unwrap().status.success(), "{args:?}");
+    }
+
+    /// (guard, repo, worktree path) with `a.txt = "one\n"` committed on main.
+    fn repo() -> (TempDir, PathBuf, PathBuf) {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "sai-git-wt-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        ok(&repo, &["init", "-q", "-b", "main"]);
+        ok(&repo, &["config", "user.email", "t@example.com"]);
+        ok(&repo, &["config", "user.name", "t"]);
+        ok(&repo, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        ok(&repo, &["add", "a.txt"]);
+        ok(&repo, &["commit", "-q", "-m", "init"]);
+        let wt = root.join("wt");
+        (TempDir(root), repo, wt)
+    }
+
+    #[test]
+    fn add_creates_branch_from_head() {
+        let (_g, repo, wt) = repo();
+        worktree_add(&repo, &wt, "sai/abc").unwrap();
+        assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "one\n");
+        assert_eq!(current_branch(&wt), Some("sai/abc".into()));
+    }
+
+    #[test]
+    fn add_reuses_existing_branch() {
+        let (_g, repo, wt) = repo();
+        worktree_add(&repo, &wt, "sai/abc").unwrap();
+        std::fs::write(wt.join("b.txt"), "b\n").unwrap();
+        assert!(commit_all(&wt, "b").unwrap());
+        let before = head(&wt).unwrap();
+        worktree_remove(&repo, &wt).unwrap();
+        worktree_add(&repo, &wt, "sai/abc").unwrap();
+        assert!(wt.join("b.txt").exists());
+        assert_eq!(head(&wt).unwrap(), before);
+    }
+
+    #[test]
+    fn remove_and_delete_are_idempotent() {
+        let (_g, repo, wt) = repo();
+        worktree_remove(&repo, &wt).unwrap();
+        branch_delete(&repo, "sai/nope").unwrap();
+        worktree_add(&repo, &wt, "sai/abc").unwrap();
+        worktree_remove(&repo, &wt).unwrap();
+        branch_delete(&repo, "sai/abc").unwrap();
+        branch_delete(&repo, "sai/abc").unwrap();
+    }
+
+    #[test]
+    fn work_since_counts_commits_edits_and_untracked() {
+        let (_g, repo, wt) = repo();
+        worktree_add(&repo, &wt, "sai/abc").unwrap();
+        assert!(work_since(&wt, &head(&repo).unwrap()).unwrap().is_empty());
+        std::fs::write(wt.join("c.txt"), "1\n2\n").unwrap();
+        assert!(commit_all(&wt, "c").unwrap());
+        std::fs::write(wt.join("a.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(wt.join("new.txt"), "x\ny\nz\n").unwrap();
+        let s = work_since(&wt, &head(&repo).unwrap()).unwrap();
+        assert_eq!(s.files, ["a.txt", "c.txt", "new.txt"]);
+        assert_eq!((s.added, s.removed), (6, 0));
+        let d = diff_against(&wt, &s.base, "new.txt").unwrap();
+        assert!(d.contains("+x"), "{d}");
+        let d = diff_against(&wt, &s.base, "c.txt").unwrap();
+        assert!(d.contains("+2"), "{d}");
+    }
+
+    #[test]
+    fn work_since_ignores_main_moving_on() {
+        let (_g, repo, wt) = repo();
+        worktree_add(&repo, &wt, "sai/abc").unwrap();
+        std::fs::write(repo.join("z.txt"), "z\n").unwrap();
+        ok(&repo, &["add", "z.txt"]);
+        ok(&repo, &["commit", "-q", "-m", "z"]);
+        assert!(work_since(&wt, &head(&repo).unwrap()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn merge_brings_work_into_main() {
+        let (_g, repo, wt) = repo();
+        worktree_add(&repo, &wt, "sai/abc").unwrap();
+        std::fs::write(wt.join("a.txt"), "edited\n").unwrap();
+        assert!(commit_all(&wt, "m").unwrap());
+        assert!(!commit_all(&wt, "again").unwrap());
+        assert_eq!(
+            merge_into(&repo, "sai/abc", "Merge chat").unwrap(),
+            MergeOutcome::Merged
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+            "edited\n"
+        );
+    }
+
+    #[test]
+    fn merge_conflict_aborts_cleanly() {
+        let (_g, repo, wt) = repo();
+        worktree_add(&repo, &wt, "sai/abc").unwrap();
+        std::fs::write(wt.join("a.txt"), "theirs\n").unwrap();
+        assert!(commit_all(&wt, "t").unwrap());
+        std::fs::write(repo.join("a.txt"), "ours\n").unwrap();
+        ok(&repo, &["commit", "-q", "-am", "o"]);
+        let before = head(&repo).unwrap();
+        assert!(matches!(
+            merge_into(&repo, "sai/abc", "Merge chat").unwrap(),
+            MergeOutcome::Conflict(_)
+        ));
+        assert_eq!(head(&repo).unwrap(), before);
+        assert!(
+            checked(run(&repo, &["status", "--porcelain"]).unwrap())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !run(&repo, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+                .unwrap()
+                .status
+                .success()
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+            "ours\n"
+        );
+    }
+
+    #[test]
+    fn merge_refused_when_main_dirty() {
+        let (_g, repo, wt) = repo();
+        worktree_add(&repo, &wt, "sai/abc").unwrap();
+        std::fs::write(wt.join("a.txt"), "theirs\n").unwrap();
+        assert!(commit_all(&wt, "t").unwrap());
+        std::fs::write(repo.join("a.txt"), "dirty\n").unwrap();
+        let before = head(&repo).unwrap();
+        assert!(matches!(
+            merge_into(&repo, "sai/abc", "Merge chat").unwrap(),
+            MergeOutcome::Refused(_)
+        ));
+        assert_eq!(
+            std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+            "dirty\n"
+        );
+        assert_eq!(head(&repo).unwrap(), before);
+    }
+}

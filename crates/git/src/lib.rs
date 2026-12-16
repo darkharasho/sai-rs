@@ -7,6 +7,9 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+mod worktree;
+pub use worktree::*;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
     Modified,
@@ -49,7 +52,7 @@ pub struct Status {
     pub files: Vec<FileStatus>,
 }
 
-fn git(dir: &Path) -> Command {
+pub(crate) fn git(dir: &Path) -> Command {
     let mut c = sai_host::command(
         "git",
         &[("GIT_TERMINAL_PROMPT", "0"), ("GIT_OPTIONAL_LOCKS", "0")],
@@ -63,11 +66,11 @@ fn git(dir: &Path) -> Command {
     c
 }
 
-fn run(dir: &Path, args: &[&str]) -> io::Result<Output> {
+pub(crate) fn run(dir: &Path, args: &[&str]) -> io::Result<Output> {
     git(dir).args(args).output()
 }
 
-fn checked(out: Output) -> io::Result<String> {
+pub(crate) fn checked(out: Output) -> io::Result<String> {
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
