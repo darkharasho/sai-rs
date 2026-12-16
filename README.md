@@ -7,10 +7,11 @@ sai-rs is a native Rust rewrite of the sai code editor that runs in its own desk
 Download the build for your platform from [Releases](https://github.com/darkharasho/sai-rs/releases/latest):
 
 - **Linux:** the `.AppImage` (`chmod +x` it), or the tarball. Needs GTK 3 and WebKitGTK 4.1 from your distro.
+- **Linux (Flatpak):** `flatpak install --user sai-rs-<version>-x86_64.flatpak` (pulls the GNOME runtime from Flathub). It runs your own tools from the host through `flatpak-spawn --host`: the provider CLIs, git and your login shell. It updates with each new bundle you install, not by itself.
 - **Windows:** unzip and run `sai-rs.exe`. The exe is signed.
 - **macOS:** open the `.dmg` and drag sai-rs to Applications. It's a universal build, notarized by Apple.
 
-sai-rs updates itself. When a new release is out, the status bar shows `update <version> available`; click it, then click `restart to update`. To turn the check off, set `[update] check = false`. See [docs/RELEASING.md](docs/RELEASING.md) for how releases are cut.
+The other builds update themselves. When a new release is out, the status bar shows `update <version> available`; click it, then click `restart to update`. To turn the check off, set `[update] check = false`. See [docs/RELEASING.md](docs/RELEASING.md) for how releases are cut.
 
 ## Development
 
