@@ -158,8 +158,9 @@ pub fn load(path: &Path) -> io::Result<(Header, Transcript)> {
             t.apply(&ev);
         }
     }
-    // A chat reloaded from disk is never mid-turn.
+    // A chat reloaded from disk is never mid-turn or running anything.
     t.busy = false;
+    t.background.clear();
     Ok((header, t))
 }
 
