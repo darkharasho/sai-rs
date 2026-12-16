@@ -6,7 +6,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use sai_chat::WorktreeRef;
-use sai_git::{branch_delete, current_branch, head, repo_root, work_since, worktree_add, worktree_remove};
+use sai_git::{
+    branch_delete, current_branch, head, repo_prefix, repo_root, work_since, worktree_add,
+    worktree_remove,
+};
 
 use crate::session::project_key;
 
@@ -55,8 +58,8 @@ pub fn tab_tag(path: &Path) -> Option<String> {
 
 /// `project` mapped into `worktree` (same subfolder of the repo).
 pub fn cwd_in(project: &Path, worktree: &Path) -> PathBuf {
-    repo_root(project)
-        .and_then(|r| project.strip_prefix(r).ok().map(|rel| worktree.join(rel)))
+    repo_prefix(project)
+        .map(|rel| worktree.join(rel))
         .unwrap_or_else(|| worktree.to_path_buf())
 }
 
@@ -206,6 +209,46 @@ pub fn plan(enabled: bool, recorded: Option<&WorktreeRef>, has_user_messages: bo
     }
 }
 
+/// Unlink seeded dependency links under `dir` (never recursing into them).
+fn unlink_links(dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let path = e.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        let linkish = meta.file_type().is_symlink() || is_junction(&path, &meta);
+        if linkish {
+            if LINK_DIRS.contains(&name.as_ref()) || name == "bundle" {
+                #[cfg(windows)]
+                let _ = std::fs::remove_dir(&path);
+                #[cfg(not(windows))]
+                let _ = std::fs::remove_file(&path);
+            }
+        } else if meta.is_dir() && name != ".git" {
+            unlink_links(&path);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn is_junction(_path: &Path, meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+}
+
+#[cfg(not(windows))]
+fn is_junction(_path: &Path, _meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// Remove a chat worktree, unlinking seeded dependency links first so the
+/// removal can never walk into the main checkout.
+pub fn remove_worktree(repo: &Path, path: &Path) -> io::Result<()> {
+    unlink_links(path);
+    worktree_remove(repo, path)
+}
+
 fn prune_idle_in(root: &Path, project: &Path, keep: &HashSet<String>) -> usize {
     let Some(repo) = repo_root(project) else { return 0 };
     let Ok(main_head) = head(&repo) else { return 0 };
@@ -216,12 +259,21 @@ fn prune_idle_in(root: &Path, project: &Path, keep: &HashSet<String>) -> usize {
         if !dir.is_dir() || keep.contains(e.file_name().to_string_lossy().as_ref()) {
             continue;
         }
+        // A linked `node_modules/` shows up as untracked (a `dir/` ignore rule
+        // doesn't match a symlink), so check for work with the links removed
+        // and put them back if there is any.
+        unlink_links(&dir);
         match work_since(&dir, &main_head) {
             Ok(w) if w.is_empty() => {}
-            _ => continue,
+            _ => {
+                let _ = seed_local_files(&repo, &dir);
+                continue;
+            }
         }
-        let branch = current_branch(&dir);
-        if worktree_remove(&repo, &dir).is_err() {
+        // Only ever delete the chat's own branch, never one the agent switched to.
+        let own = branch_name(e.file_name().to_string_lossy().as_ref());
+        let branch = current_branch(&dir).filter(|b| *b == own);
+        if remove_worktree(&repo, &dir).is_err() {
             continue;
         }
         if let Some(b) = branch {
@@ -393,5 +445,47 @@ mod tests {
             build_env(&d),
             vec![("CARGO_TARGET_DIR".to_string(), d.join("target").to_string_lossy().into_owned())]
         );
+    }
+
+    #[test]
+    fn prune_never_deletes_foreign_branch() {
+        let r = repo("prune-foreign");
+        let root = tmp("prune-foreign-root");
+        let w = worktree_path_in(&root, &r, "f");
+        prepare(&r, "f", Some(&w)).unwrap();
+        git(&r, &["branch", "other"]);
+        git(&w, &["switch", "-q", "other"]);
+        assert_eq!(prune_idle_in(&root, &r, &HashSet::new()), 1);
+        assert!(!w.exists());
+        let b = Command::new("git").current_dir(&r).args(["branch", "--list", "other"]).output().unwrap();
+        assert!(String::from_utf8_lossy(&b.stdout).contains("other"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_through_symlink_keeps_subfolder() {
+        let r = repo("symlink");
+        let link = tmp("symlink-link").join("via");
+        std::os::unix::fs::symlink(&r, &link).unwrap();
+        let wt = tmp("symlink-wt").join("wt");
+        let p = prepare(&link.join("sub"), "id", Some(&wt)).unwrap();
+        assert_eq!(p.cwd, wt.join("sub"));
+    }
+
+    #[test]
+    fn removal_never_touches_linked_deps() {
+        let r = repo("unlink");
+        std::fs::write(r.join(".gitignore"), "node_modules/\n").unwrap();
+        git(&r, &["add", ".gitignore"]);
+        git(&r, &["commit", "-qm", "ignore"]);
+        std::fs::create_dir_all(r.join("node_modules/p")).unwrap();
+        std::fs::write(r.join("node_modules/p/i.js"), "x").unwrap();
+        let root = tmp("unlink-root");
+        let w = worktree_path_in(&root, &r, "u");
+        prepare(&r, "u", Some(&w)).unwrap();
+        assert!(w.join("node_modules").exists());
+        assert_eq!(prune_idle_in(&root, &r, &HashSet::new()), 1);
+        assert!(!w.exists());
+        assert!(r.join("node_modules/p/i.js").exists());
     }
 }

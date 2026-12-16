@@ -16,6 +16,13 @@ pub fn head(repo: &Path) -> io::Result<String> {
         .to_string())
 }
 
+/// `dir` relative to its repo's top level (empty at the root), as git
+/// reports it, so it survives symlinked paths.
+pub fn repo_prefix(dir: &Path) -> Option<std::path::PathBuf> {
+    let out = checked(run(dir, &["rev-parse", "--show-prefix"]).ok()?).ok()?;
+    Some(std::path::PathBuf::from(out.trim()))
+}
+
 fn branch_exists(repo: &Path, branch: &str) -> io::Result<bool> {
     let r = format!("refs/heads/{branch}");
     Ok(run(repo, &["show-ref", "--verify", "--quiet", &r])?
@@ -239,6 +246,17 @@ mod tests {
         ok(&repo, &["commit", "-q", "-m", "init"]);
         let wt = root.join("wt");
         (TempDir(root), repo, wt)
+    }
+
+    #[test]
+    fn prefix_is_relative_to_toplevel() {
+        let (_g, repo, _wt) = repo();
+        std::fs::create_dir_all(repo.join("sub/deep")).unwrap();
+        assert_eq!(repo_prefix(&repo), Some(std::path::PathBuf::new()));
+        assert_eq!(
+            repo_prefix(&repo.join("sub/deep")),
+            Some(std::path::PathBuf::from("sub/deep"))
+        );
     }
 
     #[test]
