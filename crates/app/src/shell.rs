@@ -2473,13 +2473,12 @@ impl Render for Shell {
     }
 }
 
-/// A tab title for a URL: its host.
+/// A tab title for a URL: its host (and port), without any `user:pass@`.
 fn url_title(url: &str) -> String {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let host: String = rest
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host: String = host
         .chars()
         .take(40)
         .collect();
@@ -2505,4 +2504,24 @@ try {{ await mermaid.run({{querySelector:".mermaid"}}); }}
 catch (e) {{ document.querySelector("main").innerHTML = '<div class="err">'+String(e)+'</div>'; }}
 </script></head><body><main><pre class="mermaid">{escaped}</pre></main></body></html>"##
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::url_title;
+
+    #[test]
+    fn url_title_is_the_host() {
+        assert_eq!(url_title("https://example.com/a?b#c"), "example.com");
+        assert_eq!(url_title("http://localhost:3000/"), "localhost:3000");
+        assert_eq!(url_title("https://"), "Web");
+    }
+
+    #[test]
+    fn url_title_drops_userinfo() {
+        assert_eq!(url_title("https://user:pass@host/"), "host");
+        assert_eq!(url_title("https://a@b:c@host.dev:8080/x"), "host.dev:8080");
+        // An @ after the authority isn't userinfo.
+        assert_eq!(url_title("https://host/path@x"), "host");
+    }
 }
