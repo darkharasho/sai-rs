@@ -556,19 +556,17 @@ impl ChatView {
     }
 
     /// The main project root.
-    #[allow(dead_code)] // Used by the panels that follow the chat.
+    #[allow(dead_code)] // Reserved for panels that show the main project.
     pub fn project(&self) -> &Path {
         &self.project
     }
 
     /// The folder the agent works in (the chat's worktree, or the project).
-    #[allow(dead_code)] // Used by the panels that follow the chat.
     pub fn active_root(&self) -> &Path {
         &self.cwd
     }
 
     /// The chat's worktree, if it has one on disk.
-    #[allow(dead_code)] // Used by the panels that follow the chat.
     pub fn worktree_dir(&self) -> Option<&Path> {
         self.transcript
             .worktree
@@ -578,7 +576,7 @@ impl ChatView {
     }
 
     /// The chat's worktree branch, if the worktree is on disk.
-    #[allow(dead_code)] // Used by the panels that follow the chat.
+    #[allow(dead_code)] // Reserved for panels that show the branch name.
     pub fn worktree_branch(&self) -> Option<&str> {
         self.transcript
             .worktree

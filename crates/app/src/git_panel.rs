@@ -98,6 +98,22 @@ impl GitPanel {
         self.root.as_deref()
     }
 
+    /// Follow the active chat: work in `cwd`'s repo (a chat's worktree).
+    /// The other workspace folders' repos stay listed.
+    pub fn set_cwd(&mut self, cwd: PathBuf, cx: &mut Context<Self>) {
+        self.cwd = cwd;
+        let repo = sai_git::repo_root(&self.cwd);
+        if let Some(r) = &repo
+            && !self.repos.contains(r)
+        {
+            self.repos.push(r.clone());
+        }
+        if repo != self.root {
+            self.select_repo(repo, cx);
+        }
+        cx.notify();
+    }
+
     /// The workspace's folders changed: offer each one's repo.
     pub fn set_folders(&mut self, folders: &[PathBuf], cx: &mut Context<Self>) {
         let mut repos: Vec<PathBuf> = Vec::new();

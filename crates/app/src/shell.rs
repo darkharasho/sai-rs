@@ -47,7 +47,13 @@ pub enum Tab {
 impl Tab {
     fn title(&self, cx: &App) -> SharedString {
         match self {
-            Tab::Editor(e) => e.read(cx).title().into(),
+            Tab::Editor(e) => {
+                let e = e.read(cx);
+                match e.path().and_then(crate::chat_worktree::tab_tag) {
+                    Some(tag) => format!("{tag} · {}", e.title()).into(),
+                    None => e.title().into(),
+                }
+            }
             Tab::Web { title, .. } => title.clone(),
             Tab::Canvas(c) => c.read(cx).title().into(),
             Tab::Terminal(t) => t.read(cx).title().into(),
@@ -195,6 +201,8 @@ pub struct Shell {
     /// Short-lived notice from an agent (MCP `notify`) or the app.
     notice: Option<SharedString>,
     pub root: PathBuf,
+    /// What the panels show: the active chat's worktree, else `root`.
+    active_root: PathBuf,
     sidebar: SidebarView,
     sidebar_visible: bool,
     sidebar_width: f32,
@@ -272,7 +280,7 @@ impl Shell {
         subs.push(cx.subscribe_in(
             &chat,
             window,
-            |this, _, ev: &ChatViewEvent, window, cx| match ev {
+            |this, chat, ev: &ChatViewEvent, window, cx| match ev {
                 ChatViewEvent::OpenFile { path, line } => {
                     this.open_file(path, window, cx);
                     if let (Some(line), Some(Tab::Editor(e))) = (*line, this.tabs.get(this.active))
@@ -302,8 +310,10 @@ impl Shell {
                     this.open_web(WebContent::Html(html), "Preview", window, cx);
                 }
                 ChatViewEvent::TitleChanged => cx.notify(),
-                // Panels start following the chat's folder in a later step.
-                ChatViewEvent::RootChanged => cx.notify(),
+                ChatViewEvent::RootChanged => {
+                    let root = chat.read(cx).active_root().to_path_buf();
+                    this.set_active_root(root, cx);
+                }
             },
         ));
         subs.push(cx.observe(&git, |_, _, cx| cx.notify()));
@@ -318,6 +328,7 @@ impl Shell {
             tree: FileTree::new(root.clone()),
             backend: "".into(),
             notice: None,
+            active_root: root.clone(),
             root,
             sidebar: SidebarView::Chats,
             sidebar_visible: true,
@@ -542,6 +553,19 @@ impl Shell {
     }
 
     // ---- workspace folders -----------------------------------------------
+
+    /// Point the panels at the active chat's folder (its worktree).
+    fn set_active_root(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        if root == self.active_root {
+            return;
+        }
+        self.active_root = root.clone();
+        self.tree.set_root(root.clone());
+        self.git.update(cx, |g, cx| g.set_cwd(root, cx));
+        let all = self.tree.all_folders();
+        self.search.update(cx, |s, cx| s.set_roots(all, cx));
+        cx.notify();
+    }
 
     /// Set the workspace's extra folders and tell everything that spans them.
     fn set_folders(&mut self, folders: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -970,8 +994,13 @@ impl Shell {
     }
 
     fn new_terminal(&mut self, _: &NewTerminal, window: &mut Window, cx: &mut Context<Self>) {
-        let root = self.root.clone();
-        let view = cx.new(|cx| TerminalView::new(root, Vec::new(), cx));
+        let env = if self.active_root != self.root {
+            crate::chat_worktree::build_env(&self.root)
+        } else {
+            Vec::new()
+        };
+        let cwd = self.active_root.clone();
+        let view = cx.new(|cx| TerminalView::new(cwd, env, cx));
         cx.observe(&view, |_, _, cx| cx.notify()).detach();
         self.tabs.push(Tab::Terminal(view));
         let ix = self.tabs.len() - 1;
@@ -1458,6 +1487,20 @@ impl Shell {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "~".into());
         let others = self.others(cx);
+        let chat = self.chat.read(cx);
+        let branch_chip = chat.worktree_dir().map(|_| {
+            div()
+                .px(px(5.))
+                .h(px(16.))
+                .flex()
+                .items_center()
+                .border_1()
+                .border_color(t.line)
+                .rounded(px(1.))
+                .text_size(px(10.))
+                .text_color(t.muted)
+                .child(crate::chat_worktree::branch_label(chat.chat_id()).to_uppercase())
+        });
         let inset = titlebar::leading_inset();
         let bar = div()
             .id("titlebar")
@@ -1547,6 +1590,7 @@ impl Shell {
                                 .child(format!("+{}", self.tree.folders.len())),
                         )
                     })
+                    .children(branch_chip)
                     .child(div().text_color(t.faint).child("/"))
                     // A file from another workspace folder names that folder.
                     .children(
