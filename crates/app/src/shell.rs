@@ -10,7 +10,7 @@ use gpui::{
 };
 use sai_theme::{FONT_MONO, Theme};
 use sai_ui::{crosshair, keycap, label, panel_header};
-use sai_webview::{WebContent, WebPane};
+use sai_webview::{WebContent, WebPane, WebPaneEvent};
 
 use crate::{
     actions::*,
@@ -905,6 +905,15 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let view = cx.new(|_| WebPane::new(content));
+        // Windows the page opens (target=_blank, window.open) become tabs.
+        cx.subscribe_in(&view, window, |this, _, ev: &WebPaneEvent, window, cx| {
+            let WebPaneEvent::OpenUrl(url) = ev;
+            if url.starts_with("https://") || url.starts_with("http://") {
+                let title = url_title(url);
+                this.open_web(WebContent::Url(url.clone()), &title, window, cx);
+            }
+        })
+        .detach();
         self.tabs.push(Tab::Web {
             view,
             title: title.to_string().into(),
@@ -2462,6 +2471,19 @@ impl Render for Shell {
                     }),
             )
     }
+}
+
+/// A tab title for a URL: its host.
+fn url_title(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let host: String = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(40)
+        .collect();
+    if host.is_empty() { "Web".into() } else { host }
 }
 
 /// A self-contained page that renders Mermaid in the app's colours.

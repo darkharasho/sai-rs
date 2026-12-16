@@ -23,20 +23,21 @@ pub use wayland_env::prepare_wayland;
 #[cfg(target_os = "linux")]
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+use gpui::{
+    AnyElement, Corners, CursorStyle, DispatchPhase, ElementInputHandler, KeyDownEvent, KeyUpEvent,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PromptLevel, ScrollEvent, ScrollHandle, anchored,
+    deferred,
+};
 use gpui::{
     App, Bounds, Context, Entity, EntityInputHandler, FocusHandle, IntoElement, MouseButton,
     ParentElement, Pixels, Render, SharedString, Styled, Task, UTF16Selection, Window, canvas, div,
     prelude::*, px,
 };
 #[cfg(target_os = "linux")]
-use gpui::{
-    Corners, CursorStyle, DispatchPhase, ElementInputHandler, KeyDownEvent, KeyUpEvent,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollEvent,
-};
-#[cfg(target_os = "linux")]
-use offscreen::OffscreenView;
-#[cfg(target_os = "linux")]
 pub use offscreen::gtk_scale;
+#[cfg(target_os = "linux")]
+use offscreen::{OffscreenView, PageEvent};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use sai_theme::{FONT_MONO, Theme};
 use sai_ui::{InputEvent, TextInput};
@@ -51,6 +52,22 @@ pub enum WebContent {
     Url(String),
     Html(String),
 }
+
+/// What a pane asks of the app.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WebPaneEvent {
+    /// The page opened a window (`window.open`, a `target=_blank` link): open
+    /// this URL in a new tab.
+    OpenUrl(String),
+}
+
+impl gpui::EventEmitter<WebPaneEvent> for WebPane {}
+
+/// Where an offscreen page sends its requests (see `PageEvent`).
+#[cfg(target_os = "linux")]
+type PageEvents = async_channel::Sender<PageEvent>;
+#[cfg(not(target_os = "linux"))]
+type PageEvents = ();
 
 /// Platform setup. Call once on the main thread, before opening windows.
 ///
@@ -180,11 +197,23 @@ pub struct WebPane {
     /// The cursor the last render asked for (Offscreen only).
     #[cfg(target_os = "linux")]
     drawn_cursor: CursorStyle,
+    /// New windows and JS dialogs from the offscreen page.
+    #[cfg(target_os = "linux")]
+    events_tx: async_channel::Sender<PageEvent>,
+    #[cfg(target_os = "linux")]
+    events_rx: async_channel::Receiver<PageEvent>,
+    #[cfg(target_os = "linux")]
+    _events: Option<Task<()>>,
+    /// Scrolls a long option menu to the highlighted item.
+    #[cfg(target_os = "linux")]
+    menu_scroll: ScrollHandle,
 }
 
 impl WebPane {
     pub fn new(content: WebContent) -> Self {
         let (nav_tx, nav_rx) = async_channel::unbounded();
+        #[cfg(target_os = "linux")]
+        let (events_tx, events_rx) = async_channel::unbounded();
         Self {
             content,
             state: State::Pending,
@@ -200,6 +229,31 @@ impl WebPane {
             _pump: None,
             #[cfg(target_os = "linux")]
             drawn_cursor: CursorStyle::Arrow,
+            #[cfg(target_os = "linux")]
+            events_tx,
+            #[cfg(target_os = "linux")]
+            events_rx,
+            #[cfg(target_os = "linux")]
+            _events: None,
+            #[cfg(target_os = "linux")]
+            menu_scroll: ScrollHandle::new(),
+        }
+    }
+
+    /// Whether the page's `<select>` menu is open (offscreen only).
+    pub fn page_menu_open(&self) -> bool {
+        match &self.state {
+            #[cfg(target_os = "linux")]
+            State::Offscreen { view } => view.menu_open(),
+            _ => false,
+        }
+    }
+
+    /// The channel offscreen pages send `PageEvent`s on.
+    fn page_events(&self) -> PageEvents {
+        #[cfg(target_os = "linux")]
+        {
+            self.events_tx.clone()
         }
     }
 
@@ -330,6 +384,44 @@ impl WebPane {
             }));
             self.focus = Some(focus);
         }
+        #[cfg(target_os = "linux")]
+        if self._events.is_none() {
+            let rx = self.events_rx.clone();
+            self._events = Some(cx.spawn_in(window, async move |this, cx| {
+                while let Ok(ev) = rx.recv().await {
+                    match ev {
+                        PageEvent::OpenUrl(url) => {
+                            if this
+                                .update(cx, |_, cx| cx.emit(WebPaneEvent::OpenUrl(url)))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        // The page is blocked until it's answered; dropping
+                        // the dialog (pane gone) dismisses it.
+                        PageEvent::Dialog(dialog) => {
+                            let answer = this.update_in(cx, |_, window, cx| {
+                                let answers: &[&str] = if dialog.is_confirm() {
+                                    &["OK", "Cancel"]
+                                } else {
+                                    &["OK"]
+                                };
+                                window.prompt(
+                                    PromptLevel::Info,
+                                    &dialog.message(),
+                                    None,
+                                    answers,
+                                    cx,
+                                )
+                            });
+                            let Ok(answer) = answer else { break };
+                            dialog.answer(answer.await == Ok(0));
+                        }
+                    }
+                }
+            }));
+        }
         if self._nav.is_none() {
             let rx = self.nav_rx.clone();
             self._nav = Some(cx.spawn(async move |this, cx| {
@@ -399,7 +491,15 @@ impl WebPane {
         self.bounds = Some(bounds);
         match &mut self.state {
             State::Pending => {
-                self.state = Self::create(&self.content, bounds, self.nav_tx.clone(), window, cx);
+                let events = self.page_events();
+                self.state = Self::create(
+                    &self.content,
+                    bounds,
+                    self.nav_tx.clone(),
+                    events,
+                    window,
+                    cx,
+                );
                 match &mut self.state {
                     State::Live { .. } => eprintln!("sai-webview: live at {bounds:?}"),
                     #[cfg(target_os = "linux")]
@@ -434,11 +534,14 @@ impl WebPane {
         content: &WebContent,
         bounds: Bounds<Pixels>,
         nav: async_channel::Sender<String>,
+        events: PageEvents,
         window: &Window,
         cx: &mut App,
     ) -> State {
         let raw = match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
-            Ok(RawWindowHandle::Wayland(_)) => return Self::create_offscreen(content, nav, cx),
+            Ok(RawWindowHandle::Wayland(_)) => {
+                return Self::create_offscreen(content, nav, events, cx);
+            }
             Err(e) => return State::Unsupported(format!("no window handle: {e}").into()),
             Ok(raw) => raw,
         };
@@ -470,6 +573,7 @@ impl WebPane {
     fn create_offscreen(
         content: &WebContent,
         nav: async_channel::Sender<String>,
+        events: PageEvents,
         cx: &mut App,
     ) -> State {
         let unsupported = |e: String| {
@@ -487,7 +591,7 @@ impl WebPane {
             if let Err(e) = ensure_platform(cx) {
                 return unsupported(e);
             }
-            match OffscreenView::new(content, nav) {
+            match OffscreenView::new(content, nav, events) {
                 Ok(view) => State::Offscreen {
                     view: Box::new(view),
                 },
@@ -496,7 +600,7 @@ impl WebPane {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (content, nav, cx);
+            let _ = (content, nav, events, cx);
             unsupported("no offscreen renderer on this platform".into())
         }
     }
@@ -519,6 +623,12 @@ impl WebPane {
                         return;
                     };
                     view.tick(); // Keys held after a click.
+                    if view.take_menu_changed() {
+                        if let Some((_, hl)) = view.menu() {
+                            pane.menu_scroll.scroll_to_item(hl);
+                        }
+                        cx.notify();
+                    }
                     let old = view.frame();
                     if view.pump() {
                         // Free the replaced frame's atlas texture (GPUI defers
@@ -800,6 +910,14 @@ impl Render for WebPane {
         #[cfg(target_os = "linux")]
         let page = page.when(offscreen, |page| {
             page.on_any_mouse_down(cx.listener(|pane, e: &MouseDownEvent, window, cx| {
+                // A click on the page while a menu is open only closes it.
+                if let State::Offscreen { view } = &mut pane.state
+                    && view.menu_open()
+                {
+                    view.close_menu();
+                    cx.notify();
+                    return;
+                }
                 // Focus first, so the page is focused when the click lands.
                 pane.focus_page(window, cx);
                 if let State::Offscreen { view } = &mut pane.state {
@@ -812,7 +930,100 @@ impl Render for WebPane {
                 }
             }))
         });
+        #[cfg(target_os = "linux")]
+        let page = page.children(self.render_menu(&t, window, cx));
         div().size_full().flex().flex_col().child(bar).child(page)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl WebPane {
+    /// The open `<select>` menu: under the select (above it when there's no
+    /// room below), drawn over everything, in the app's style.
+    fn render_menu(
+        &self,
+        t: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let State::Offscreen { view } = &self.state else {
+            return None;
+        };
+        let (state, highlighted) = view.menu()?;
+        let height = offscreen::menu_height(state.items.len());
+        let origin = offscreen::menu_origin(state.anchor, height, window.viewport_size().height);
+        let rows = state
+            .items
+            .into_iter()
+            .enumerate()
+            .map(|(i, (label, enabled))| {
+                let row = div()
+                    .id(i)
+                    .flex_none()
+                    .h(px(offscreen::ROW_H))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .whitespace_nowrap()
+                    .child(label);
+                let row = if i == highlighted {
+                    row.bg(t.fg).text_color(t.bg)
+                } else if enabled {
+                    row.text_color(t.fg)
+                } else {
+                    row.text_color(t.faint)
+                };
+                row.when(enabled, |row| {
+                    row.cursor_pointer()
+                        .on_mouse_move(cx.listener(move |pane, _: &MouseMoveEvent, _, cx| {
+                            if let State::Offscreen { view } = &mut pane.state {
+                                view.menu_highlight(i);
+                                cx.notify();
+                            }
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |pane, _: &MouseDownEvent, _, cx| {
+                                if let State::Offscreen { view } = &mut pane.state {
+                                    view.menu_choose(i);
+                                }
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                })
+            });
+        let list = div()
+            .id("web-option-menu")
+            .occlude()
+            .flex()
+            .flex_col()
+            .min_w(state.anchor.size.width)
+            .max_h(height)
+            .overflow_y_scroll()
+            .track_scroll(&self.menu_scroll)
+            .bg(t.bg)
+            .border_1()
+            .border_color(t.line_strong)
+            .font_family(FONT_MONO)
+            .text_size(px(12.))
+            // Clicks elsewhere close it; clicks on the page are handled
+            // (and swallowed) by the page's own mouse-down listener.
+            .on_mouse_down_out(cx.listener(|pane, e: &MouseDownEvent, _, cx| {
+                if pane.bounds.is_some_and(|b| b.contains(&e.position)) {
+                    return;
+                }
+                if let State::Offscreen { view } = &mut pane.state {
+                    view.close_menu();
+                    cx.notify();
+                }
+            }))
+            .children(rows);
+        Some(
+            deferred(anchored().position(origin).snap_to_window().child(list))
+                .with_priority(1)
+                .into_any_element(),
+        )
     }
 }
 

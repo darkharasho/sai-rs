@@ -13,7 +13,11 @@ pub(crate) mod gdk_events;
 pub mod input;
 pub mod keys;
 #[cfg(target_os = "linux")]
+pub mod popup;
+#[cfg(target_os = "linux")]
 pub mod view;
 
 #[cfg(target_os = "linux")]
-pub use view::{OffscreenView, gtk_scale};
+pub use popup::{ROW_H, menu_height, menu_origin};
+#[cfg(target_os = "linux")]
+pub use view::{OffscreenView, PageEvent, gtk_scale};

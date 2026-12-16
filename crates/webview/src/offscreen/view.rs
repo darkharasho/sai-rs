@@ -6,6 +6,7 @@
 //! GPUI window's surface. Everything here runs on GPUI's main thread, which
 //! also pumps GTK (see `ensure_platform`).
 use super::keys::{HOLD, KeyGate, KeyPairs};
+use super::popup::{MenuAction, OptionMenuState, menu_key};
 use super::{frame, gdk_events, input};
 use crate::WebContent;
 use gpui::{
@@ -13,11 +14,14 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, Pixels, RenderImage, ScrollEvent,
 };
 use gtk::prelude::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
-use webkit2gtk::{HitTestResultExt, LoadEvent, WebView, WebViewExt};
+use webkit2gtk::{
+    FileChooserRequestExt, HitTestResultExt, LoadEvent, OptionMenu, OptionMenuExt, ScriptDialog,
+    ScriptDialogType, URIRequestExt, WebView, WebViewExt,
+};
 
 /// The integer scale GTK renders at: `GDK_SCALE` (set at startup on
 /// Wayland), else 1.
@@ -28,6 +32,49 @@ pub fn gtk_scale() -> i32 {
         .filter(|s| *s >= 1)
         .unwrap_or(1)
 }
+
+/// What the page asks of the app, sent from GTK signal handlers (which must
+/// return at once) to the pane.
+pub enum PageEvent {
+    /// `window.open` or a `target=_blank` link: open this URL in a new tab.
+    OpenUrl(String),
+    /// An alert or confirm for the app to show and answer.
+    Dialog(PageDialog),
+}
+
+/// A JS alert or confirm waiting for an answer. It holds a ref on WebKit's
+/// dialog; dropping it unanswered closes the dialog (WebKit then answers
+/// with its defaults: dismissed, not confirmed).
+pub struct PageDialog(ScriptDialog);
+
+impl PageDialog {
+    pub fn message(&self) -> String {
+        self.0.message().map(|m| m.to_string()).unwrap_or_default()
+    }
+
+    /// A confirm (OK/Cancel) rather than an alert (OK).
+    pub fn is_confirm(&self) -> bool {
+        self.0.dialog_type() == ScriptDialogType::Confirm
+    }
+
+    /// Answer and close it; `ok` is the confirm's result.
+    pub fn answer(self, ok: bool) {
+        if self.is_confirm() {
+            self.0.confirm_set_confirmed(ok);
+        }
+        self.0.close();
+    }
+}
+
+/// A `<select>`'s option menu while it's open (drawn by `WebPane`).
+struct OpenMenu {
+    menu: OptionMenu,
+    /// The anchor is in page coordinates here.
+    state: OptionMenuState,
+    highlighted: usize,
+}
+
+type MenuCell = Rc<RefCell<Option<OpenMenu>>>;
 
 pub struct OffscreenView {
     win: gtk::OffscreenWindow,
@@ -53,12 +100,17 @@ pub struct OffscreenView {
     gate: KeyGate,
     /// Pairs releases with the presses sent.
     pairs: KeyPairs,
+    /// The open option menu, set by `show-option-menu`.
+    menu: MenuCell,
+    /// The menu opened or closed since the pump last looked.
+    menu_changed: Rc<Cell<bool>>,
 }
 
 impl OffscreenView {
     pub fn new(
         content: &WebContent,
         nav_tx: async_channel::Sender<String>,
+        events: async_channel::Sender<PageEvent>,
     ) -> Result<Self, String> {
         // `ensure_platform` (lib.rs) has started GTK; guard anyway so a
         // misuse is an error rather than a GTK abort.
@@ -106,6 +158,10 @@ impl OffscreenView {
             }
         });
 
+        let menu: MenuCell = Rc::new(RefCell::new(None));
+        let menu_changed = Rc::new(Cell::new(false));
+        connect_popups(&webview, &menu, &menu_changed, events);
+
         match content {
             WebContent::Url(u) => webview.load_uri(u),
             WebContent::Html(h) => webview.load_html(h, None),
@@ -126,6 +182,8 @@ impl OffscreenView {
             focused: false,
             gate: KeyGate::new(HOLD),
             pairs: KeyPairs::default(),
+            menu,
+            menu_changed,
         })
     }
 
@@ -174,6 +232,7 @@ impl OffscreenView {
         }
         if !v {
             self.release_keys();
+            self.close_menu();
         }
         self.visible = v;
         if v {
@@ -342,6 +401,7 @@ impl OffscreenView {
                 self.forward(k);
             }
             self.release_keys();
+            self.close_menu();
         }
         if self.focused == focused {
             return;
@@ -356,6 +416,13 @@ impl OffscreenView {
     }
 
     pub fn key_down(&mut self, e: &KeyDownEvent) {
+        // An open menu takes keys before the gate: their presses never
+        // reach the page, so neither do their releases (`pairs` has no
+        // press to pair them with).
+        if self.menu_open() {
+            self.menu_key(&e.keystroke.key);
+            return;
+        }
         for k in self.gate.key(e.keystroke.clone(), Instant::now()) {
             self.forward(k);
         }
@@ -394,8 +461,13 @@ impl OffscreenView {
         }
     }
 
-    /// Send a key press to the page.
+    /// Send a key press to the page (or to the menu, if one opened while the
+    /// gate held the key).
     fn forward(&mut self, k: Keystroke) {
+        if self.menu_open() {
+            self.menu_key(&k.key);
+            return;
+        }
         let Some(win) = self.gdk_window() else {
             return;
         };
@@ -425,8 +497,201 @@ impl OffscreenView {
     }
 }
 
+impl OffscreenView {
+    pub fn menu_open(&self) -> bool {
+        self.menu.try_borrow().is_ok_and(|m| m.is_some())
+    }
+
+    /// The open option menu with its anchor in window coordinates, and the
+    /// highlighted item.
+    pub fn menu(&self) -> Option<(OptionMenuState, usize)> {
+        let m = self.menu.try_borrow().ok()?;
+        let m = m.as_ref()?;
+        let mut state = m.state.clone();
+        if let Some(b) = self.bounds {
+            state.anchor.origin += b.origin;
+        }
+        Some((state, m.highlighted))
+    }
+
+    /// True once after the menu opened or closed (the pane repaints).
+    pub fn take_menu_changed(&self) -> bool {
+        self.menu_changed.replace(false)
+    }
+
+    /// A key while the menu is open. Every key is eaten.
+    pub fn menu_key(&mut self, key: &str) {
+        let action = match self.menu.try_borrow().ok().as_deref() {
+            Some(Some(m)) => menu_key(&m.state, m.highlighted, key),
+            _ => return,
+        };
+        match action {
+            MenuAction::Move(i) => self.menu_highlight(i),
+            MenuAction::Choose(i) => self.menu_choose(i),
+            MenuAction::Close => self.close_menu(),
+            MenuAction::None => {}
+        }
+    }
+
+    pub fn menu_highlight(&mut self, i: usize) {
+        if let Ok(mut m) = self.menu.try_borrow_mut()
+            && let Some(m) = m.as_mut()
+            && m.state.enabled(i)
+            && m.highlighted != i
+        {
+            m.highlighted = i;
+            m.menu.select_item(i as u32);
+            self.menu_changed.set(true);
+        }
+    }
+
+    /// Pick item `i` (if it's enabled) and close the menu.
+    pub fn menu_choose(&mut self, i: usize) {
+        let Some(m) = self.take_menu() else {
+            return;
+        };
+        if m.state.enabled(i) {
+            m.menu.activate_item(i as u32);
+        }
+        m.menu.close();
+    }
+
+    pub fn close_menu(&mut self) {
+        if let Some(m) = self.take_menu() {
+            m.menu.close();
+        }
+    }
+
+    /// Take the menu out of its cell before calling into WebKit, whose
+    /// `close` signal handler looks at the cell again.
+    fn take_menu(&mut self) -> Option<OpenMenu> {
+        let m = self.menu.try_borrow_mut().ok()?.take()?;
+        self.menu_changed.set(true);
+        Some(m)
+    }
+}
+
+/// Handle what WebKit would otherwise open as separate GTK windows, which
+/// have no place to go from an offscreen window. Handlers only touch cells
+/// and channels and return at once.
+fn connect_popups(
+    webview: &WebView,
+    menu: &MenuCell,
+    menu_changed: &Rc<Cell<bool>>,
+    events: async_channel::Sender<PageEvent>,
+) {
+    // <select>: keep the items for WebPane to draw.
+    let (cell, changed) = (menu.clone(), menu_changed.clone());
+    webview.connect_show_option_menu(move |_, opt, _, rect| {
+        let items = (0..opt.n_items())
+            .map(|i| match opt.item(i) {
+                Some(mut it) => {
+                    let label = it.label().map(|l| l.to_string()).unwrap_or_default();
+                    let label = if it.is_group_child() {
+                        format!("  {label}")
+                    } else {
+                        label
+                    };
+                    (label, it.is_enabled() && !it.is_group_label())
+                }
+                None => (String::new(), false),
+            })
+            .collect::<Vec<_>>();
+        let selected = (0..opt.n_items())
+            .find(|&i| opt.item(i).is_some_and(|mut it| it.is_selected()))
+            .map(|i| i as usize);
+        let anchor = Bounds::new(
+            gpui::point(gpui::px(rect.x() as f32), gpui::px(rect.y() as f32)),
+            gpui::size(
+                gpui::px(rect.width() as f32),
+                gpui::px(rect.height() as f32),
+            ),
+        );
+        let state = OptionMenuState {
+            items,
+            selected,
+            anchor,
+        };
+        let highlighted = state.first_highlight();
+        // WebKit closes it itself when the select goes away or the page
+        // navigates; forget it then (only if it's still this menu).
+        let (c, ch) = (cell.clone(), changed.clone());
+        opt.connect_close(move |closed| {
+            if let Ok(mut m) = c.try_borrow_mut()
+                && m.as_ref().is_some_and(|m| &m.menu == closed)
+            {
+                *m = None;
+                ch.set(true);
+            }
+        });
+        let old = match cell.try_borrow_mut() {
+            Ok(mut m) => m.replace(OpenMenu {
+                menu: opt.clone(),
+                state,
+                highlighted,
+            }),
+            Err(_) => return false,
+        };
+        changed.set(true);
+        if let Some(old) = old {
+            old.menu.close();
+        }
+        true
+    });
+
+    // Context menu: suppressed (v1).
+    webview.connect_context_menu(|_, _, _, _| true);
+
+    // window.open / target=_blank: the app opens a tab; no WebView here.
+    let tx = events.clone();
+    webview.connect_create(move |_, action| {
+        if let Some(uri) = action.request().and_then(|r| r.uri())
+            && !uri.is_empty()
+            && uri != "about:blank"
+        {
+            let _ = tx.try_send(PageEvent::OpenUrl(uri.to_string()));
+        }
+        None
+    });
+
+    // File chooser: cancelled (v1).
+    webview.connect_run_file_chooser(|_, req| {
+        req.cancel();
+        true
+    });
+
+    // JS dialogs. Alert and confirm are answered asynchronously by the app
+    // (the event holds a ref; dropping it unanswered closes the dialog).
+    // Prompt and before-unload are dismissed at once with their defaults:
+    // the prompt's default text, and leaving the page.
+    webview.connect_script_dialog(move |_, dialog| {
+        match dialog.dialog_type() {
+            ScriptDialogType::Alert | ScriptDialogType::Confirm => {
+                if events
+                    .try_send(PageEvent::Dialog(PageDialog(dialog.clone())))
+                    .is_err()
+                {
+                    dialog.close();
+                }
+            }
+            ScriptDialogType::Prompt => {
+                let text = dialog.prompt_get_default_text().unwrap_or_default();
+                dialog.prompt_set_text(&text);
+                dialog.close();
+            }
+            ScriptDialogType::BeforeUnloadConfirm => {
+                dialog.confirm_set_confirmed(true);
+                dialog.close();
+            }
+            _ => dialog.close(),
+        }
+        true
+    });
+}
+
 impl Drop for OffscreenView {
     fn drop(&mut self) {
+        self.close_menu();
         // SAFETY: the offscreen window is a toplevel we own; nothing else
         // holds widget pointers into it, and the handlers connected above
         // only capture reference-counted cells.

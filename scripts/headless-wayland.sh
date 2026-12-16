@@ -6,7 +6,7 @@
 #   scripts/headless-wayland.sh [scale]   selftest at output scale (default 2)
 #
 # Builds nothing: run `cargo build` first (uses target/debug/sai-rs).
-# Output, logs and a screenshot of the page (page.png) go to /tmp/sai-wl/. Exits with sai-rs's
+# Output, logs and screenshots of the page (page.png, select.png) go to /tmp/sai-wl/. Exits with sai-rs's
 # exit code (0 when every selftest check passed).
 set -uo pipefail
 SCALE=${1:-2}
@@ -28,7 +28,9 @@ for _ in $(seq 100); do [ -S "$XDG_RUNTIME_DIR/$SOCK" ] && break; sleep 0.1; don
 
 # The selftest runs this before its last checks, while the page shows (it
 # closes the web tab and exits at the end, so a shot after that is empty).
-SHOT="cd '$OUT' && WAYLAND_DISPLAY=$SOCK weston-screenshooter >/dev/null 2>&1 && mv wayland-screenshot-*.png page.png"
+# It may also run it with SAI_RS_SHOT_NAME set (e.g. "select", while the
+# dropdown is open), which names the file instead of page.png.
+SHOT="cd '$OUT' && WAYLAND_DISPLAY=$SOCK weston-screenshooter >/dev/null 2>&1 && mv wayland-screenshot-*.png \${SAI_RS_SHOT_NAME:-page}.png"
 env -u DISPLAY -u APPIMAGE -u APPDIR -u ARGV0 \
   WAYLAND_DISPLAY=$SOCK GDK_BACKEND=wayland SAI_RS_WEB_SELFTEST=1 SAI_RS_SKIP_SIGNIN=1 \
   VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json \

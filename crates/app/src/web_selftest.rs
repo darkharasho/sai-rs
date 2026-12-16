@@ -45,6 +45,7 @@ body{font:16px sans-serif;margin:20px;background:#fff}
 <input id=inp oninput="upd()" placeholder="type here">
 <select id=sel onchange="upd()"><option>one</option><option>two</option><option>three</option></select>
 <div id=anim></div><a id=lnk href="#x" style="position:absolute;left:450px;top:75px">a link</a>
+<a id=blank target=_blank href="https://example.invalid/" style="position:absolute;left:450px;top:170px">new tab</a>
 <script>let n=0,h=0,l=0,k='';const held=new Set();function upd(){btn.textContent='clicks: '+n;
 document.title=`n=${n};h=${h};l=${l};m=${hov.matches(':hover')?1:0};v=${inp.value};y=${scrollY};sel=${sel.value};k=${k};d=${held.size}`}
 addEventListener('keydown',e=>{held.add(e.key.toLowerCase());if(e.ctrlKey)k='ctrl+'+e.key;upd()},true);
@@ -56,6 +57,8 @@ const BUTTON: (f32, f32) = (120., 85.);
 const HOVER: (f32, f32) = (330., 85.);
 const LINK: (f32, f32) = (465., 84.);
 const INPUT: (f32, f32) = (190., 178.);
+const SELECT: (f32, f32) = (120., 235.);
+const BLANK: (f32, f32) = (470., 179.);
 
 struct Run {
     shell: Entity<Shell>,
@@ -117,12 +120,22 @@ impl Run {
     }
 
     fn click(&self, cx: &mut AsyncApp, p: Point<Pixels>, click_count: usize) {
+        self.click_with(cx, p, MouseButton::Left, click_count);
+    }
+
+    fn click_with(
+        &self,
+        cx: &mut AsyncApp,
+        p: Point<Pixels>,
+        button: MouseButton,
+        click_count: usize,
+    ) {
         let modifiers = Modifiers::default();
         self.move_to(cx, p);
         self.send(
             cx,
             PlatformInput::MouseDown(MouseDownEvent {
-                button: MouseButton::Left,
+                button,
                 position: p,
                 modifiers,
                 click_count,
@@ -132,7 +145,7 @@ impl Run {
         self.send(
             cx,
             PlatformInput::MouseUp(MouseUpEvent {
-                button: MouseButton::Left,
+                button,
                 position: p,
                 modifiers,
                 click_count,
@@ -171,6 +184,18 @@ impl Run {
         let _ = cx.update_window(self.window, |_, w, cx| {
             focus.dispatch_action(action, w, cx);
         });
+    }
+
+    /// Run the runner's screenshot command (`SAI_RS_SELFTEST_SHOT`), naming
+    /// the file `name` (see scripts/headless-wayland.sh).
+    fn shot(&self, name: &str) {
+        if let Some(cmd) = std::env::var_os("SAI_RS_SELFTEST_SHOT") {
+            let _ = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(cmd)
+                .env("SAI_RS_SHOT_NAME", name)
+                .status();
+        }
     }
 
     fn page_focused(&self, cx: &mut AsyncApp) -> bool {
@@ -418,12 +443,121 @@ pub fn run(shell: Entity<Shell>, window: AnyWindowHandle, cx: &mut App) {
             },
         );
 
+        // select_menu: open the select (the app draws its menu), pick the
+        // next option with the keyboard. A screenshot is taken while it's open.
+        if let Some(p) = r.at(cx, SELECT) {
+            r.click(cx, p, 1);
+        }
+        wait(cx, 300).await;
+        let opened = r.read(cx, |p| Some(p.page_menu_open())) == Some(true);
+        r.shot("select");
+        r.key(cx, "down");
+        r.key(cx, "enter");
+        let ok = wait_for(cx, 1500, |cx| field(&r.title(cx), "sel") == Some("two")).await;
+        let closed = r.read(cx, |p| Some(p.page_menu_open())) == Some(false);
+        let t = r.title(cx);
+        r.check(
+            "select_menu",
+            if opened && ok && closed {
+                Ok(())
+            } else {
+                Err(format!("menu opened {opened}, closed {closed}, title {t:?}"))
+            },
+        );
+
+        // blank_link_opens_tab: a target=_blank link opens a new tab (its
+        // URL doesn't resolve; only the tab count matters). Then close it
+        // and go back to the selftest tab.
+        let res = async {
+            let page = r.pane(cx).ok_or("no web tab")?;
+            let tabs = cx.update(|cx| r.shell.read(cx).tab_count());
+            if let Some(p) = r.at(cx, BLANK) {
+                r.click(cx, p, 1);
+            }
+            let opened = wait_for(cx, 2000, |cx| {
+                cx.update(|cx| r.shell.read(cx).tab_count()) == tabs + 1
+            })
+            .await;
+            let after = cx.update(|cx| r.shell.read(cx).tab_count());
+            if opened {
+                r.dispatch(cx, &CloseTab);
+                for _ in 0..after {
+                    wait(cx, 100).await;
+                    if r.pane(cx).as_ref() == Some(&page) {
+                        break;
+                    }
+                    r.dispatch(cx, &PrevTab);
+                }
+                wait(cx, 300).await;
+            }
+            match (opened, r.pane(cx).as_ref() == Some(&page)) {
+                (false, _) => Err(format!("tabs {tabs} -> {after}")),
+                (true, false) => Err("couldn't get back to the selftest tab".to_string()),
+                (true, true) => Ok(()),
+            }
+        }
+        .await;
+        r.check("blank_link_opens_tab", res);
+
+        // context_menu_suppressed: after a right-click the page still takes
+        // a plain click (a GTK context menu would grab and eat it).
+        let before = field(&r.title(cx), "n").and_then(|n| n.parse::<u32>().ok());
+        if let Some(p) = r.at(cx, HOVER) {
+            r.click_with(cx, p, MouseButton::Right, 1);
+        }
+        wait(cx, 300).await;
+        if let Some(p) = r.at(cx, BUTTON) {
+            r.click(cx, p, 1);
+        }
+        let want = before.map(|n| (n + 1).to_string());
+        let ok = wait_for(cx, 1500, |cx| {
+            field(&r.title(cx), "n").map(str::to_string) == want
+        })
+        .await;
+        let t = r.title(cx);
+        r.check(
+            "context_menu_suppressed",
+            if ok {
+                Ok(())
+            } else {
+                Err(format!("want n={want:?}, title {t:?}"))
+            },
+        );
+
+        // confirm_dialog: a JS confirm shows the app's prompt; Escape answers
+        // Cancel and Enter answers OK. The page waits for each answer.
+        let res = async {
+            let mut got = Vec::new();
+            for key in ["escape", "enter"] {
+                if let Some(p) = r.pane(cx) {
+                    cx.update(|cx| {
+                        p.read(cx).page_eval(
+                            "setTimeout(()=>{document.title='c='+confirm('selftest?')},0)",
+                        )
+                    });
+                }
+                wait(cx, 500).await;
+                r.key(cx, key);
+                wait_for(cx, 1500, |cx| r.title(cx).starts_with("c=")).await;
+                got.push(r.title(cx));
+                if let Some(p) = r.pane(cx) {
+                    cx.update(|cx| p.read(cx).page_eval("upd()"));
+                }
+                wait(cx, 200).await;
+            }
+            if got == ["c=false", "c=true"] {
+                Ok(())
+            } else {
+                Err(format!("titles {got:?}"))
+            }
+        }
+        .await;
+        r.check("confirm_dialog", res);
+
         // A screenshot of the page while it's up, when the runner asks for
         // one (scripts/headless-wayland.sh points this at weston-screenshooter).
-        if let Some(cmd) = std::env::var_os("SAI_RS_SELFTEST_SHOT") {
-            wait(cx, 300).await;
-            let _ = std::process::Command::new("sh").arg("-c").arg(cmd).status();
-        }
+        wait(cx, 300).await;
+        r.shot("page");
 
         // scroll: five lines down in the middle of the page.
         if let Some(b) = r.bounds(cx) {
