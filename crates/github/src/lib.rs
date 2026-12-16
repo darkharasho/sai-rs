@@ -408,3 +408,37 @@ mod tests {
         assert!(!r.body_mut().read_to_string().unwrap().is_empty());
     }
 }
+
+/// A fetched resource: status, content type, body.
+pub struct Fetched {
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub body: Vec<u8>,
+}
+
+/// GET `url` (blocking), following redirects, with the body capped at
+/// `limit` bytes. For loading images shown in chat.
+pub fn fetch(url: &str, limit: u64) -> io::Result<Fetched> {
+    let mut res = agent()
+        .get(url)
+        .header("User-Agent", UA)
+        .call()
+        .map_err(|e| err(e.to_string()))?;
+    let status = res.status().as_u16();
+    let content_type = res
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let body = res
+        .body_mut()
+        .with_config()
+        .limit(limit)
+        .read_to_vec()
+        .map_err(|e| err(e.to_string()))?;
+    Ok(Fetched {
+        status,
+        content_type,
+        body,
+    })
+}

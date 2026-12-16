@@ -11,6 +11,78 @@ pub type TaskToggle = Rc<dyn Fn(usize, &mut gpui::Window, &mut App)>;
 /// Called with a clicked link's target: a URL, or a file path that may end
 /// in `:line`, `:line:col` or `#Lline`.
 pub type LinkHandler = Rc<dyn Fn(&str, &mut gpui::Window, &mut App)>;
+/// Called with a code block's language and text to preview it (HTML,
+/// SVG, mermaid).
+pub type PreviewHandler = Rc<dyn Fn(&str, &str, &mut gpui::Window, &mut App)>;
+
+/// What clicks in rendered markdown do, and where relative paths start.
+#[derive(Clone, Default)]
+pub struct Hooks {
+    /// Links and images; without it links open in the browser.
+    pub on_link: Option<LinkHandler>,
+    /// Adds a Preview button to previewable code blocks.
+    pub on_preview: Option<PreviewHandler>,
+    /// Base for relative image paths.
+    pub base_dir: Option<std::path::PathBuf>,
+}
+
+/// Code block languages [`Hooks::on_preview`] can show.
+pub fn previewable(lang: &str) -> bool {
+    matches!(
+        lang.to_ascii_lowercase().as_str(),
+        "html" | "htm" | "svg" | "mermaid"
+    )
+}
+
+/// Undo `%XX` escapes in a link target.
+pub fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && b[i + 1].is_ascii_hexdigit()
+            && b[i + 2].is_ascii_hexdigit()
+            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+        {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Where an image link points: a web URL, or a file resolved against
+/// `base`. `None` for sources we don't load (data: URIs and the like).
+pub fn image_source(src: &str, base: Option<&std::path::Path>) -> Option<gpui::ImageSource> {
+    let src = src.trim();
+    if src.starts_with("https://") || src.starts_with("http://") {
+        return Some(src.to_string().into());
+    }
+    let local = match src.strip_prefix("file://") {
+        Some(p) => percent_decode(p),
+        None if src.contains(':')
+            && !src.starts_with('/')
+            && !src.get(1..2).is_some_and(|c| c == ":") =>
+        {
+            return None;
+        }
+        None => percent_decode(src),
+    };
+    let path = std::path::Path::new(&local);
+    let path = if let Some(rest) = local.strip_prefix("~/") {
+        std::env::home_dir()?.join(rest)
+    } else if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base?.join(local.strip_prefix("./").unwrap_or(&local))
+    };
+    Some(path.into())
+}
 
 use gpui::{
     AnyElement, App, Div, Font, FontStyle, FontWeight, Hsla, InteractiveText, IntoElement,
@@ -59,6 +131,28 @@ impl Para {
         );
         self.links.push((start..self.text.len(), target));
     }
+}
+
+/// The value of attribute `name` in an HTML tag's attribute text.
+fn html_attr(attrs: &str, name: &str) -> Option<String> {
+    let lower = attrs.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(i) = lower[from..].find(name) {
+        let at = from + i;
+        from = at + name.len();
+        let before_ok = at == 0 || lower.as_bytes()[at - 1].is_ascii_whitespace();
+        let rest = attrs[from..].trim_start();
+        if !before_ok || !rest.starts_with('=') {
+            continue;
+        }
+        let rest = rest[1..].trim_start();
+        let value = match rest.chars().next()? {
+            q @ ('"' | '\'') => rest[1..].split(q).next()?,
+            _ => rest.split(|c: char| c.is_whitespace() || c == '>').next()?,
+        };
+        return Some(value.replace("&amp;", "&"));
+    }
+    None
 }
 
 /// The first `http://` or `https://` URL in `s`, without trailing
@@ -186,7 +280,9 @@ struct Builder<'a> {
     id_counter: usize,
     id_prefix: SharedString,
     on_task: Option<TaskToggle>,
-    on_link: Option<LinkHandler>,
+    hooks: Hooks,
+    /// Image being read: (source, alt text so far).
+    image: Option<(String, String)>,
     /// Task marker waiting for its paragraph: (checked, source byte offset).
     pending_task: Option<(bool, usize)>,
 }
@@ -264,7 +360,7 @@ impl<'a> Builder<'a> {
                 styled,
             )
             .on_click(ranges, {
-                let on_link = self.on_link.clone();
+                let on_link = self.hooks.on_link.clone();
                 move |ix, window, cx: &mut App| match &on_link {
                     Some(f) => f(&urls[ix], window, cx),
                     None => cx.open_url(&urls[ix]),
@@ -402,6 +498,153 @@ impl<'a> Builder<'a> {
         self.children().push(el.into_any_element());
     }
 
+    /// Raw HTML in a message. Common formatting tags render natively
+    /// (`<br>`, `<b>`, `<i>`, `<code>`, `<kbd>`, `<a>`, `<img>`,
+    /// `<details>`…); anything else shows as code, as before.
+    fn html(&mut self, s: &str) {
+        let mut rest = s;
+        while !rest.is_empty() {
+            let Some(open) = rest.find('<') else {
+                self.html_text(rest);
+                break;
+            };
+            self.html_text(&rest[..open]);
+            let Some(close) = rest[open..].find('>') else {
+                self.html_text(&rest[open..]);
+                break;
+            };
+            let tag = &rest[open..open + close + 1];
+            if !self.html_tag(tag) {
+                let style = Inline {
+                    code: true,
+                    ..self.inline
+                };
+                self.para.push(tag, style);
+            }
+            rest = &rest[open + close + 1..];
+        }
+    }
+
+    fn html_text(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        let text = s
+            .replace("&nbsp;", "\u{a0}")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&amp;", "&");
+        let style = self.inline;
+        self.para.push(&text, style);
+    }
+
+    /// Apply one tag; `false` if it isn't one we render.
+    fn html_tag(&mut self, tag: &str) -> bool {
+        let inner = tag.trim_start_matches('<').trim_end_matches('>').trim();
+        if inner.starts_with("!--") {
+            return true;
+        }
+        let closing = inner.starts_with('/');
+        let inner = inner.trim_start_matches('/').trim_end_matches('/').trim();
+        let name_end = inner
+            .find(|c: char| c.is_whitespace())
+            .unwrap_or(inner.len());
+        let name = inner[..name_end].to_ascii_lowercase();
+        let attrs = &inner[name_end..];
+        let on = !closing;
+        match name.as_str() {
+            "br" => {
+                let style = self.inline;
+                self.para.push("\n", style);
+            }
+            "b" | "strong" => self.inline.bold = on,
+            "i" | "em" => self.inline.italic = on,
+            "s" | "del" | "strike" => self.inline.strike = on,
+            "code" | "kbd" | "samp" | "tt" => self.inline.code = on,
+            "a" if on => {
+                let Some(href) = html_attr(attrs, "href") else {
+                    return true;
+                };
+                self.inline.link = true;
+                self.para
+                    .links
+                    .push((self.para.text.len()..self.para.text.len(), href));
+            }
+            "a" => {
+                if self.inline.link {
+                    self.inline.link = false;
+                    let end = self.para.text.len();
+                    if let Some((r, _)) = self.para.links.last_mut() {
+                        r.end = end;
+                    }
+                }
+            }
+            "img" if on => {
+                if let Some(src) = html_attr(attrs, "src") {
+                    let alt = html_attr(attrs, "alt").unwrap_or_default();
+                    self.flush_para();
+                    self.image_block(&src, &alt);
+                }
+            }
+            "p" | "div" | "details" | "summary" | "picture" | "source" | "center" => {
+                self.flush_para();
+            }
+            "img" | "u" | "ins" | "mark" | "small" | "sup" | "sub" | "span" | "font" => {}
+            _ => return false,
+        }
+        true
+    }
+
+    /// An image on its own row, scaled down to fit; click to open it.
+    fn image_block(&mut self, src: &str, alt: &str) {
+        self.id_counter += 1;
+        let id = SharedString::from(format!("{}-img-{}", self.id_prefix, self.id_counter));
+        let label = if alt.trim().is_empty() {
+            src.to_string()
+        } else {
+            alt.trim().to_string()
+        };
+        let fallback = {
+            let t = *self.t;
+            let label = label.clone();
+            let size = self.base_size;
+            move || {
+                div()
+                    .px(px(8.))
+                    .py(px(4.))
+                    .border_1()
+                    .border_color(t.line)
+                    .text_size(px(size * 0.9))
+                    .text_color(t.faint)
+                    .child(format!("image: {label}"))
+                    .into_any_element()
+            }
+        };
+        let body: AnyElement = match image_source(src, self.hooks.base_dir.as_deref()) {
+            Some(source) => gpui::img(source)
+                .max_w_full()
+                .max_h(px(self.base_size * 30.))
+                .with_fallback(fallback)
+                .into_any_element(),
+            None => fallback(),
+        };
+        let on_link = self.hooks.on_link.clone();
+        let target = src.to_string();
+        let el = div()
+            .id(id)
+            .flex()
+            .when(on_link.is_some(), |d| d.cursor_pointer())
+            .child(body)
+            .on_click(move |_, window, cx| {
+                if let Some(f) = &on_link {
+                    f(&target, window, cx);
+                }
+            });
+        self.children().push(el.into_any_element());
+    }
+
     fn code_block(&mut self, lang: String, code: String) {
         let t = self.t;
         self.id_counter += 1;
@@ -409,6 +652,9 @@ impl<'a> Builder<'a> {
         // Whole-pixel cells keep columns lined up where text runs meet
         // drawn box lines and fallback glyphs.
         let size = (self.base_size * 0.88 * MONO_CELL_EM).round().max(1.) / MONO_CELL_EM;
+        let preview = self.hooks.on_preview.clone().filter(|_| previewable(&lang));
+        let preview_id =
+            SharedString::from(format!("{}-preview-{}", self.id_prefix, self.id_counter));
         let el = div()
             .flex()
             .flex_col()
@@ -427,7 +673,20 @@ impl<'a> Builder<'a> {
                         .font_family(FONT_MONO)
                         .text_size(px(10.))
                         .text_color(t.faint)
-                        .child(lang.to_uppercase()),
+                        .child(lang.to_uppercase())
+                        .when_some(preview, |d, f| {
+                            let (lang, code) = (lang.clone(), code.clone());
+                            d.justify_between().child(
+                                div()
+                                    .id(preview_id)
+                                    .px(px(6.))
+                                    .cursor_pointer()
+                                    .text_color(t.accent)
+                                    .hover(|d| d.bg(t.raised))
+                                    .child("PREVIEW ↗")
+                                    .on_click(move |_, window, cx| f(&lang, &code, window, cx)),
+                            )
+                        }),
                 )
             })
             .child(
@@ -631,19 +890,18 @@ pub fn blocks(text: &str) -> Vec<Block> {
 /// Render `text` as markdown. `id_prefix` must be unique among siblings
 /// (it scopes element ids for scroll state and link hit-testing).
 pub fn render(text: &str, id_prefix: impl Into<SharedString>, base_size: f32, t: &Theme) -> Div {
-    render_with(text, id_prefix, base_size, t, None, None)
+    render_with(text, id_prefix, base_size, t, None, Hooks::default())
 }
 
-/// Like [`render`], with clicked links going to `on_link` (URLs and file
-/// paths) instead of the browser.
+/// Like [`render`], with clicks going to `hooks`.
 pub fn render_linked(
     text: &str,
     id_prefix: impl Into<SharedString>,
     base_size: f32,
     t: &Theme,
-    on_link: LinkHandler,
+    hooks: Hooks,
 ) -> Div {
-    render_with(text, id_prefix, base_size, t, None, Some(on_link))
+    render_with(text, id_prefix, base_size, t, None, hooks)
 }
 
 /// Like [`render`], with clickable task-list checkboxes.
@@ -654,7 +912,7 @@ pub fn render_interactive(
     t: &Theme,
     on_task: Option<TaskToggle>,
 ) -> Div {
-    render_with(text, id_prefix, base_size, t, on_task, None)
+    render_with(text, id_prefix, base_size, t, on_task, Hooks::default())
 }
 
 fn render_with(
@@ -663,7 +921,7 @@ fn render_with(
     base_size: f32,
     t: &Theme,
     on_task: Option<TaskToggle>,
-    on_link: Option<LinkHandler>,
+    hooks: Hooks,
 ) -> Div {
     let mut b = Builder {
         t,
@@ -676,7 +934,8 @@ fn render_with(
         id_counter: 0,
         id_prefix: id_prefix.into(),
         on_task,
-        on_link,
+        hooks,
+        image: None,
         pending_task: None,
     };
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
@@ -695,8 +954,23 @@ fn render_with(
                 _ => continue,
             }
         }
+        if let Some((_, alt)) = b.image.as_mut() {
+            match ev {
+                Event::Text(s) | Event::Code(s) => alt.push_str(&s),
+                Event::End(TagEnd::Image) => {
+                    let (src, alt) = b.image.take().unwrap();
+                    b.image_block(&src, &alt);
+                }
+                _ => {}
+            }
+            continue;
+        }
         match ev {
             Event::Start(tag) => match tag {
+                Tag::Image { dest_url, .. } => {
+                    b.flush_para();
+                    b.image = Some((dest_url.to_string(), String::new()));
+                }
                 Tag::Paragraph => b.flush_para(),
                 Tag::Heading { level, .. } => b.push_frame(Frame::Heading(level)),
                 Tag::BlockQuote(_) => b.push_frame(Frame::Quote),
@@ -800,13 +1074,7 @@ fn render_with(
                 let line = div().h(px(1.)).bg(t.line).my(px(4.));
                 b.children().push(line.into_any_element());
             }
-            Event::Html(s) | Event::InlineHtml(s) => {
-                let style = Inline {
-                    code: true,
-                    ..b.inline
-                };
-                b.para.push(&s, style);
-            }
+            Event::Html(s) | Event::InlineHtml(s) => b.html(&s),
             _ => {}
         }
     }
@@ -911,5 +1179,23 @@ mod tests {
         assert_eq!(split_line_suffix("a.rs:12:4"), ("a.rs", Some(12)));
         assert_eq!(split_line_suffix("a.rs#L7-L9"), ("a.rs", Some(7)));
         assert_eq!(split_line_suffix("a.rs"), ("a.rs", None));
+    }
+
+    #[test]
+    fn attrs() {
+        let a = r#" src="a b.png" alt='hi there' width=40"#;
+        assert_eq!(html_attr(a, "src").as_deref(), Some("a b.png"));
+        assert_eq!(html_attr(a, "alt").as_deref(), Some("hi there"));
+        assert_eq!(html_attr(a, "width").as_deref(), Some("40"));
+        assert_eq!(html_attr(" data-src=x", "src"), None);
+    }
+
+    #[test]
+    fn image_sources() {
+        let base = std::path::Path::new("/p");
+        assert!(image_source("data:image/png;base64,xx", Some(base)).is_none());
+        assert!(image_source("https://x.io/a.png", None).is_some());
+        assert!(image_source("a.png", Some(base)).is_some());
+        assert!(image_source("a.png", None).is_none());
     }
 }

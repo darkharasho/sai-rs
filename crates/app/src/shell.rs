@@ -267,6 +267,27 @@ impl Shell {
                         e.update(cx, |e, cx| e.goto_line(line, cx));
                     }
                 }
+                ChatViewEvent::OpenImage { src } => {
+                    let title = src.rsplit(['/', '\\']).next().unwrap_or(src).to_string();
+                    match image_page(src) {
+                        Ok(html) => this.open_web(WebContent::Html(html), &title, window, cx),
+                        Err(e) => {
+                            this.backend = format!("can't open {src}: {e}").into();
+                            cx.notify();
+                        }
+                    }
+                }
+                ChatViewEvent::Preview { lang, code } => {
+                    let html = match lang.to_ascii_lowercase().as_str() {
+                        "mermaid" => mermaid_page(code),
+                        "svg" => format!(
+                            "<!doctype html><html><body style=\"margin:0;display:grid;\
+                             place-items:center;min-height:100vh\">{code}</body></html>"
+                        ),
+                        _ => code.clone(),
+                    };
+                    this.open_web(WebContent::Html(html), "Preview", window, cx);
+                }
             },
         ));
         subs.push(cx.observe(&git, |_, _, cx| cx.notify()));
@@ -2207,6 +2228,40 @@ impl Render for Shell {
 }
 
 /// A self-contained page that renders Mermaid in the app's colours.
+/// A page showing one image, centred and scaled down to fit. Local files
+/// are inlined, since the page has no file access.
+fn image_page(src: &str) -> std::io::Result<String> {
+    use base64::Engine as _;
+    let url = if src.starts_with("https://") || src.starts_with("http://") {
+        src.replace('"', "%22")
+    } else {
+        let bytes = std::fs::read(src)?;
+        let ext = Path::new(src)
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let mime = match ext.as_str() {
+            "jpg" | "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            "svg" => "image/svg+xml",
+            "bmp" => "image/bmp",
+            "ico" => "image/x-icon",
+            "avif" => "image/avif",
+            _ => "image/png",
+        };
+        format!(
+            "data:{mime};base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        )
+    };
+    Ok(format!(
+        r#"<!doctype html><html><head><meta charset="utf-8"></head>
+<body style="margin:0;background:#0b0d10;display:grid;place-items:center;min-height:100vh">
+<img src="{url}" style="max-width:100%;max-height:100vh;object-fit:contain"></body></html>"#
+    ))
+}
+
 fn mermaid_page(code: &str) -> String {
     let escaped = code
         .replace('&', "&amp;")

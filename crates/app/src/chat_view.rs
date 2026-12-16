@@ -175,32 +175,32 @@ fn fmt_tokens(n: u64) -> String {
 
 /// Asks the workspace to show a file.
 pub enum ChatViewEvent {
-    OpenFile { path: PathBuf, line: Option<u64> },
+    OpenFile {
+        path: PathBuf,
+        line: Option<u64>,
+    },
+    /// Show an image full size: a web URL or a local file.
+    OpenImage {
+        src: String,
+    },
+    /// Render a code block (HTML, SVG, mermaid) in a web tab.
+    Preview {
+        lang: String,
+        code: String,
+    },
+}
+
+const IMAGE_EXTS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "avif",
+];
+
+fn is_image_path(p: &str) -> bool {
+    let p = p.split(['?', '#']).next().unwrap_or(p);
+    p.rsplit_once('.')
+        .is_some_and(|(_, e)| IMAGE_EXTS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
 impl gpui::EventEmitter<ChatViewEvent> for ChatView {}
-
-/// Undo `%XX` escapes in a link target.
-fn percent_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%'
-            && i + 2 < b.len()
-            && b[i + 1].is_ascii_hexdigit()
-            && b[i + 2].is_ascii_hexdigit()
-            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
-        {
-            out.push(v);
-            i += 3;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
 
 impl ChatView {
     /// A clicked link: web addresses open in the browser, file paths (with
@@ -209,13 +209,21 @@ impl ChatView {
         let target = target.trim();
         let local = target
             .strip_prefix("file://")
-            .map(percent_decode)
+            .map(markdown::percent_decode)
             .or_else(|| {
                 (!target.contains("://") && !target.starts_with("mailto:"))
-                    .then(|| percent_decode(target))
+                    .then(|| markdown::percent_decode(target))
             });
         let Some(local) = local else {
-            cx.open_url(target);
+            if (target.starts_with("https://") || target.starts_with("http://"))
+                && is_image_path(target)
+            {
+                cx.emit(ChatViewEvent::OpenImage {
+                    src: target.to_string(),
+                });
+            } else {
+                cx.open_url(target);
+            }
             return;
         };
         let (path, line) = markdown::split_line_suffix(&local);
@@ -224,7 +232,11 @@ impl ChatView {
             Some(rest) => std::env::home_dir().unwrap_or_default().join(rest),
             None => self.cwd.join(path),
         };
-        if path.is_file() {
+        if path.is_file() && is_image_path(&path.to_string_lossy()) {
+            cx.emit(ChatViewEvent::OpenImage {
+                src: path.to_string_lossy().into_owned(),
+            });
+        } else if path.is_file() {
             cx.emit(ChatViewEvent::OpenFile { path, line });
         } else if local.starts_with("www.") {
             cx.open_url(&format!("https://{local}"));
@@ -1046,9 +1058,25 @@ impl ChatView {
     ) -> AnyElement {
         let blocks = markdown::blocks(text);
         let me = cx.entity().downgrade();
-        let on_link: markdown::LinkHandler = std::rc::Rc::new(move |target, _, cx| {
-            let _ = me.update(cx, |this, cx| this.open_link(target, cx));
+        let on_link: markdown::LinkHandler = {
+            let me = me.clone();
+            std::rc::Rc::new(move |target, _, cx| {
+                let _ = me.update(cx, |this, cx| this.open_link(target, cx));
+            })
+        };
+        let on_preview: markdown::PreviewHandler = std::rc::Rc::new(move |lang, code, _, cx| {
+            let _ = me.update(cx, |_, cx| {
+                cx.emit(ChatViewEvent::Preview {
+                    lang: lang.to_string(),
+                    code: code.to_string(),
+                })
+            });
         });
+        let hooks = markdown::Hooks {
+            on_link: Some(on_link),
+            on_preview: Some(on_preview),
+            base_dir: Some(self.cwd.clone()),
+        };
         let mut col = div().w_full().flex().flex_col();
         for (bi, b) in blocks.iter().enumerate() {
             let src = text[b.range.clone()].to_string();
@@ -1073,7 +1101,7 @@ impl ChatView {
                         format!("m{ix}-{bi}"),
                         font_size,
                         t,
-                        on_link.clone(),
+                        hooks.clone(),
                     ))
                     .child(
                         div()

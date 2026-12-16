@@ -8,6 +8,7 @@ mod editor_view;
 mod file_tree;
 mod git_panel;
 mod host;
+mod http;
 mod onboarding;
 mod palette;
 mod plugins_panel;
@@ -129,6 +130,7 @@ fn main() {
                 .add_fonts(FONTS.iter().map(|f| Cow::Borrowed(*f)).collect())
                 .expect("bundled fonts load");
             cx.set_global(Theme::dark());
+            cx.set_http_client(http::client());
             sai_webview::init(cx);
             app_settings::init(settings, cx);
             account::init(cx);
