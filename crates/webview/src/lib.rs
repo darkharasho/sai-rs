@@ -8,6 +8,9 @@
 //! there the pane falls back to "open in browser" unless the app runs on X11
 //! (see [`prefer_x11_for_webviews`]).
 
+mod wayland_env;
+pub use wayland_env::prepare_wayland;
+
 #[cfg(target_os = "linux")]
 use std::time::Duration;
 

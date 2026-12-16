@@ -78,6 +78,9 @@ fn main() {
     let want_x11 = std::env::var_os("SAI_RS_X11").is_some_and(|v| v == "1")
         || settings.settings.webview.backend == sai_settings::WebviewBackend::X11;
     let forced_x11 = want_x11 && sai_webview::prefer_x11_for_webviews();
+    if !forced_x11 {
+        sai_webview::prepare_wayland();
+    }
     titlebar::set_custom(settings.settings.ui.custom_titlebar);
 
     let args: Vec<String> = std::env::args().skip(1).collect();
