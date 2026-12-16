@@ -1497,6 +1497,7 @@ impl Shell {
                 .border_1()
                 .border_color(t.line)
                 .rounded(px(1.))
+                .font_family(FONT_MONO)
                 .text_size(px(10.))
                 .text_color(t.muted)
                 .child(crate::chat_worktree::branch_label(chat.chat_id()).to_uppercase())
@@ -1598,7 +1599,7 @@ impl Shell {
                             .get(self.active)
                             .and_then(|tab| tab.path(cx))
                             .and_then(|p| self.tree.folder_of(&p))
-                            .filter(|f| *f != self.root)
+                            .filter(|f| *f != self.tree.root)
                             .map(|f| {
                                 div()
                                     .flex()
@@ -1813,7 +1814,7 @@ impl Shell {
         let active_path = self.tabs.get(self.active).and_then(|tab| tab.path(cx));
         let t = *t;
         let count = rows.len();
-        let root = self.root.clone();
+        let root = self.tree.root.clone();
         let shell = cx.entity().downgrade();
         uniform_list(
             "file-tree",

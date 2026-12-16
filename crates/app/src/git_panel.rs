@@ -33,6 +33,8 @@ pub struct GitPanel {
     root: Option<PathBuf>,
     /// Repos of the workspace's folders, when there are several.
     repos: Vec<PathBuf>,
+    /// Repos of the workspace folders alone (`repos` also holds the chat's).
+    folder_repos: Vec<PathBuf>,
     status: Status,
     message: Entity<TextInput>,
     busy: Option<SharedString>,
@@ -49,6 +51,17 @@ fn change_color(t: &Theme, c: &Change) -> gpui::Rgba {
         Change::Conflicted => t.red,
         _ => t.yellow,
     }
+}
+
+/// The workspace folders' repos plus the chat's repo, if it isn't one already.
+fn with_repo(folder_repos: &[PathBuf], chat: Option<&PathBuf>) -> Vec<PathBuf> {
+    let mut v = folder_repos.to_vec();
+    if let Some(r) = chat
+        && !v.contains(r)
+    {
+        v.push(r.clone());
+    }
+    v
 }
 
 impl GitPanel {
@@ -77,6 +90,7 @@ impl GitPanel {
             focus: cx.focus_handle(),
             root: sai_git::repo_root(&cwd),
             repos: Vec::new(),
+            folder_repos: Vec::new(),
             cwd,
             status: Status::default(),
             message,
@@ -103,11 +117,7 @@ impl GitPanel {
     pub fn set_cwd(&mut self, cwd: PathBuf, cx: &mut Context<Self>) {
         self.cwd = cwd;
         let repo = sai_git::repo_root(&self.cwd);
-        if let Some(r) = &repo
-            && !self.repos.contains(r)
-        {
-            self.repos.push(r.clone());
-        }
+        self.repos = with_repo(&self.folder_repos, repo.as_ref());
         if repo != self.root {
             self.select_repo(repo, cx);
         }
@@ -130,7 +140,8 @@ impl GitPanel {
                 self.select_repo(first, cx);
             }
         }
-        self.repos = repos;
+        self.folder_repos = repos.clone();
+        self.repos = with_repo(&repos, sai_git::repo_root(&self.cwd).as_ref());
         cx.notify();
     }
 
@@ -652,5 +663,19 @@ impl Render for GitPanel {
             .font_family(FONT_MONO)
             .on_mouse_down(MouseButton::Left, |_, _, _| {})
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod repo_tests {
+    use super::*;
+
+    #[test]
+    fn chat_repo_is_added_once_and_not_kept() {
+        let a = PathBuf::from("/a");
+        let wt = PathBuf::from("/wt");
+        assert_eq!(with_repo(&[a.clone()], Some(&wt)), vec![a.clone(), wt]);
+        assert_eq!(with_repo(&[a.clone()], Some(&a)), vec![a.clone()]);
+        assert_eq!(with_repo(&[a.clone()], None), vec![a]);
     }
 }
