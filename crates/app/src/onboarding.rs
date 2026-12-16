@@ -354,7 +354,7 @@ fn provider_step(t: &Theme, unlocked: bool, cx: &App) -> Div {
                             Box::new(OpenSignInPage),
                         ));
                     }
-                    if kind == ProviderKind::Claude {
+                    if matches!(kind, ProviderKind::Claude | ProviderKind::Antigravity) {
                         r = r.child(action_button(
                             t,
                             "paste",

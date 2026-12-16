@@ -159,11 +159,17 @@ fn sign_in(kind: ProviderKind, cx: &mut App) {
                     return;
                 }
                 match ev {
-                    LoginEvent::Url(url) => update(cx, |s| {
-                        if let Some(p) = s.pending.as_mut() {
-                            p.url = Some(url);
+                    LoginEvent::Url(url) => {
+                        // agy runs with --no-browser, so the page is ours to open.
+                        if kind == ProviderKind::Antigravity {
+                            cx.open_url(&url);
                         }
-                    }),
+                        update(cx, |s| {
+                            if let Some(p) = s.pending.as_mut() {
+                                p.url = Some(url);
+                            }
+                        })
+                    }
                     LoginEvent::Output(line) => update(cx, |s| {
                         s.message.insert(kind, line.into());
                     }),

@@ -1424,14 +1424,17 @@ impl ChatView {
                             Box::new(OpenSignInPage),
                         ))
                     })
-                    .when(kind == ProviderKind::Claude, |d| {
-                        d.child(button(
-                            "auth-paste",
-                            "Paste code",
-                            false,
-                            Box::new(PasteSignInCode),
-                        ))
-                    })
+                    .when(
+                        matches!(kind, ProviderKind::Claude | ProviderKind::Antigravity),
+                        |d| {
+                            d.child(button(
+                                "auth-paste",
+                                "Paste code",
+                                false,
+                                Box::new(PasteSignInCode),
+                            ))
+                        },
+                    )
                     .child(button(
                         "auth-cancel",
                         "Cancel",

@@ -148,9 +148,12 @@ impl Login {
         match kind {
             ProviderKind::Claude => cmd.args(["auth", "login"]),
             ProviderKind::Codex => cmd.arg("login"),
-            ProviderKind::Antigravity => cmd.arg("login"),
+            // agy's own localhost callback rejects a redirect meant for an
+            // earlier run ("Invalid or missing state parameter"); its
+            // no-browser mode lands on a hosted page with a code to paste.
+            ProviderKind::Antigravity => cmd.args(["login", "--no-browser"]),
         };
-        // Claude reads a pasted code from stdin when the browser can't
+        // Claude and agy read a pasted code from stdin when the browser can't
         // redirect back to it.
         cmd.stdin(Stdio::piped());
         let mut child = cmd.spawn()?;

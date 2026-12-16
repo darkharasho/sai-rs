@@ -50,7 +50,7 @@ Drawn from artcraft, delta.dev and zed.dev:
   - [x] Same scroll check on native Wayland, focused: p50 8.34 ms (120 fps), p95 8.71, but p99 24.9 / max 41.9 ms. Look into the occasional dropped frames when the real editor lands (phase 3)
   - [x] CI builds: Linux and Windows green; macOS waiting on a free GitHub runner
 - [x] **1. Shell + theme:** layout, hairline grid, command palette, keybindings, TOML settings (live reload), resizable panes, custom title bar (CSD on Linux, caption areas on Windows, traffic lights on macOS), placeholder `S/` logo
-  - [ ] Final logo + app icon (placeholder in `assets/logo.svg`)
+  - [x] Final logo + app icon (kanji 才 on amber, `assets/logo.svg`)
 - [x] **2. Chat:**
   - [x] Provider trait + Claude/Codex/Antigravity adapters (protocols checked against claude 2.1, codex 0.172, agy 1.5)
   - [x] Streamed markdown and tool-call cards
@@ -111,8 +111,8 @@ Drawn from artcraft, delta.dev and zed.dev:
   - [x] Live update test (Linux tarball): download, sha256 check, swap, restart into the new binary
   - [x] Updater fix: an inherited `$APPIMAGE` no longer points it at another app's AppImage (fixed in v0.1.1)
   - [x] Tag v0.1.1: published; real v0.1.0 → v0.1.1 upgrade verified (footer chip → install → restart)
-  - [ ] Flatpak (not started; the AppImage covers Linux for now)
-  - [ ] Final logo (icons are generated from the placeholder `S/`)
+  - [x] Flatpak (release bundle `sai-rs-<version>-x86_64.flatpak`, host tools via flatpak-spawn)
+  - [x] Final logo (kanji 才; icons regenerated from `assets/logo.svg`)
 - [x] **Sign-in gate:** first launch requires GitHub, then at least one AI provider; each provider signs in through its own CLI's OAuth (no terminal), with status dots and a sign-in bar in chat
 - [x] **Layout:** collapsible right pane (ctrl-J, » / «); project switcher on the title-bar project name (ctrl-shift-O)
 - [x] **Conversation:** speaker gutter, tool runs fold into one activity line, comment on any block of a reply (pending until sent, linked to the answer)
