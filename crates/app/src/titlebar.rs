@@ -38,22 +38,18 @@ pub fn leading_inset() -> Pixels {
     if is_macos() && custom() { px(72.) } else { px(0.) }
 }
 
-/// The amber logo block: `S/` set in ink on accent, the app's inverted
-/// "active" voice.
-pub fn logo(t: &Theme, size: f32) -> Div {
-    div()
-        .flex_none()
-        .size(px(size))
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(t.accent)
-        .font_family(FONT_MONO)
-        .font_weight(gpui::FontWeight::BOLD)
-        .text_size(px(size * 0.5))
-        .line_height(px(size))
-        .text_color(t.accent_ink)
-        .child("S/")
+/// The app mark: the kanji 才 ("sai") in ink on the amber block, drawn
+/// from the same PNGs as the app icon (the 2x size for crisp HiDPI).
+pub fn logo(_t: &Theme, size: f32) -> Div {
+    use std::sync::{Arc, LazyLock};
+    static SMALL: LazyLock<Arc<gpui::Image>> = LazyLock::new(|| {
+        Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, include_bytes!("../../../assets/icons/icon_64.png").to_vec()))
+    });
+    static LARGE: LazyLock<Arc<gpui::Image>> = LazyLock::new(|| {
+        Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, include_bytes!("../../../assets/icons/icon_128.png").to_vec()))
+    });
+    let image = if size <= 32. { SMALL.clone() } else { LARGE.clone() };
+    div().flex_none().size(px(size)).child(gpui::img(image).size(px(size)))
 }
 
 /// Makes `bar` a drag handle (double-click maximises, right-click opens the

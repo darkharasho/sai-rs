@@ -1,5 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
-  <!-- sai-rs mark: "S/" in ink on the amber accent block. Placeholder until a final mark. -->
+  <!-- sai-rs mark: the kanji 才 (read "sai") as three flat ink strokes on the amber accent block. -->
   <rect width="64" height="64" fill="#c8943e"/>
-  <text x="32" y="43" text-anchor="middle" font-family="Lilex, monospace" font-weight="700" font-size="30" fill="#1a1408">S/</text>
+  <rect x="10" y="20" width="44" height="7" fill="#1a1408"/>
+  <rect x="36" y="9" width="7" height="46" fill="#1a1408"/>
+  <path d="M14 52 L36 30 L41 35 L19 57 Z" fill="#1a1408"/>
 </svg>
