@@ -198,6 +198,38 @@ impl Run {
         }
     }
 
+    /// The frame fits the page rect: paint size × GTK scale and, when the
+    /// window's scale is GTK's, exactly the device pixels it's drawn on (no
+    /// resampling).
+    fn frame_fits(&self, cx: &mut AsyncApp, gtk_scale: i32) -> Result<(), String> {
+        let paint = self.read(cx, |p| p.page_paint_bounds());
+        let frame = self.read(cx, |p| p.page_frame_size());
+        let window_scale = cx
+            .update_window(self.window, |_, w, _| w.scale_factor())
+            .unwrap_or(0.);
+        let (Some(paint), Some((w, h))) = (paint, frame) else {
+            return Err(format!("paint {paint:?} frame {frame:?}"));
+        };
+        let want = (
+            (f32::from(paint.size.width).round() as i32 * gtk_scale) as u32,
+            (f32::from(paint.size.height).round() as i32 * gtk_scale) as u32,
+        );
+        if (w, h) != want {
+            return Err(format!("frame {w}x{h}, want {}x{} ({paint:?})", want.0, want.1));
+        }
+        if (window_scale - gtk_scale as f32).abs() < 0.01 {
+            let (l, t, r, b) = sai_webview::snap_to_device(paint, window_scale);
+            if ((r - l) as u32, (b - t) as u32) != (w, h) {
+                return Err(format!(
+                    "frame {w}x{h} drawn over {}x{} device px",
+                    r - l,
+                    b - t
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn page_focused(&self, cx: &mut AsyncApp) -> bool {
         let Some(pane) = self.pane(cx) else {
             return false;
@@ -264,23 +296,13 @@ pub fn run(shell: Entity<Shell>, window: AnyWindowHandle, cx: &mut App) {
         println!("selftest: page bounds {bounds:?}, gtk scale {scale}");
 
         // frame
-        let res = match (ready, bounds, r.read(cx, |p| p.page_frame_size())) {
-            (false, ..) => Err(format!(
+        let res = if ready {
+            r.frame_fits(cx, scale)
+        } else {
+            Err(format!(
                 "no loaded frame after 20 s (title {:?})",
                 r.title(cx)
-            )),
-            (true, Some(b), Some((w, h))) => {
-                let want = (
-                    (f32::from(b.size.width).round() as i32 * scale) as u32,
-                    (f32::from(b.size.height).round() as i32 * scale) as u32,
-                );
-                if (w, h) == want {
-                    Ok(())
-                } else {
-                    Err(format!("frame {w}x{h}, want {}x{}", want.0, want.1))
-                }
-            }
-            _ => Err("no bounds or frame".into()),
+            ))
         };
         r.check("frame", res);
 
@@ -630,26 +652,9 @@ pub fn run(shell: Entity<Shell>, window: AnyWindowHandle, cx: &mut App) {
             let _ = cx.update_window(r.window, |_, w, _| w.resize(sz));
         }
         wait(cx, 600).await;
-        let ok = wait_for(cx, 2000, |cx| {
-            let (b, f) = (r.bounds(cx), r.read(cx, |p| p.page_frame_size()));
-            match (b, f) {
-                (Some(b), Some((w, h))) => {
-                    w == (f32::from(b.size.width).round() as i32 * scale) as u32
-                        && h == (f32::from(b.size.height).round() as i32 * scale) as u32
-                }
-                _ => false,
-            }
-        })
-        .await;
-        let (b, f) = (r.bounds(cx), r.read(cx, |p| p.page_frame_size()));
-        r.check(
-            "resize_tiny",
-            if ok {
-                Ok(())
-            } else {
-                Err(format!("bounds {b:?} frame {f:?}"))
-            },
-        );
+        wait_for(cx, 2000, |cx| r.frame_fits(cx, scale).is_ok()).await;
+        let res = r.frame_fits(cx, scale);
+        r.check("resize_tiny", res);
 
         // leak: the animated page stays visible for 30 s; resident memory
         // must not keep growing (frame buffers or GTK objects leaking).

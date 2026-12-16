@@ -84,7 +84,8 @@ pub struct OffscreenView {
     /// From `mouse-target-changed`.
     cursor: Rc<Cell<CursorStyle>>,
     frame: Option<Arc<RenderImage>>,
-    /// The page's bounds in window coordinates.
+    /// Where the page is drawn, in window coordinates: the pane's page area
+    /// snapped to device pixels. Input is mapped relative to it.
     bounds: Option<Bounds<Pixels>>,
     /// The offscreen window's logical size.
     size: (i32, i32),
@@ -207,12 +208,18 @@ impl OffscreenView {
         self.frame.clone()
     }
 
-    pub fn set_bounds(&mut self, b: Bounds<Pixels>) {
-        self.bounds = Some(b);
-        let size = (
-            f32::from(b.size.width).round() as i32,
-            f32::from(b.size.height).round() as i32,
-        );
+    /// Where frames are drawn, in window coordinates (see `frame::page_rect`).
+    pub fn paint_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.bounds
+    }
+
+    /// The pane's page area moved or resized (window coordinates, at the
+    /// window's `scale`). The page is drawn at [`Self::paint_bounds`], which
+    /// can be a fraction of a pixel inside `b` so frames stay pixel-exact.
+    pub fn set_bounds(&mut self, b: Bounds<Pixels>, window_scale: f32) {
+        let rect = frame::page_rect(b, window_scale, self.scale);
+        self.bounds = Some(rect.paint);
+        let size = rect.logical;
         if size != self.size {
             self.size = size;
             if size.0 >= 1 && size.1 >= 1 {

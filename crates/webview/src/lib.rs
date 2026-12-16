@@ -35,7 +35,7 @@ use gpui::{
     prelude::*, px,
 };
 #[cfg(target_os = "linux")]
-pub use offscreen::gtk_scale;
+pub use offscreen::{frame::snap_to_device, gtk_scale};
 #[cfg(target_os = "linux")]
 use offscreen::{OffscreenView, PageEvent};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -276,6 +276,16 @@ impl WebPane {
         self.script(js);
     }
 
+    /// Where the offscreen page is drawn, in window coordinates: the page
+    /// area snapped to device pixels (offscreen only).
+    pub fn page_paint_bounds(&self) -> Option<Bounds<Pixels>> {
+        match &self.state {
+            #[cfg(target_os = "linux")]
+            State::Offscreen { view } => view.paint_bounds(),
+            _ => None,
+        }
+    }
+
     /// The last offscreen frame's size in device pixels (offscreen only).
     pub fn page_frame_size(&self) -> Option<(u32, u32)> {
         match &self.state {
@@ -508,7 +518,7 @@ impl WebPane {
                             "sai-webview: offscreen at {bounds:?} (scale {})",
                             gtk_scale()
                         );
-                        view.set_bounds(bounds);
+                        view.set_bounds(bounds, window.scale_factor());
                         view.set_visible(self.visible);
                         self.start_pump(cx);
                     }
@@ -517,7 +527,7 @@ impl WebPane {
                 }
             }
             #[cfg(target_os = "linux")]
-            State::Offscreen { view } => view.set_bounds(bounds),
+            State::Offscreen { view } => view.set_bounds(bounds, window.scale_factor()),
             State::Live { webview, last } => {
                 if *last != Some(bounds) {
                     if let Err(e) = webview.set_bounds(rect(bounds)) {
@@ -659,10 +669,10 @@ impl WebPane {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let Some((frame, cursor)) = this.update(cx, |pane, _| match &pane.state {
+        let Some((frame, paint, cursor)) = this.update(cx, |pane, _| match &pane.state {
             State::Offscreen { view } => {
                 pane.drawn_cursor = view.cursor();
-                Some((view.frame(), pane.drawn_cursor))
+                Some((view.frame(), view.paint_bounds(), pane.drawn_cursor))
             }
             _ => None,
         }) else {
@@ -673,8 +683,11 @@ impl WebPane {
         if let Some(focus) = this.read(cx).focus.clone() {
             window.handle_input(&focus, ElementInputHandler::new(bounds, this.clone()), cx);
         }
+        // Into the device-pixel-snapped rect the frame was sized for, so
+        // each frame pixel covers one device pixel.
         if let Some(frame) = frame {
-            let _ = window.paint_image(bounds, bounds, Corners::default(), frame, 0, false);
+            let at = paint.unwrap_or(bounds);
+            let _ = window.paint_image(at, at, Corners::default(), frame, 0, false);
         }
         let pane = this.downgrade();
         window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
