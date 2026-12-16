@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use sai_chat::WorktreeRef;
 use sai_git::{
     branch_delete, current_branch, head, repo_prefix, repo_root, work_since, worktree_add,
-    worktree_remove,
+    worktree_lock, worktree_lock_reason, worktree_remove, worktree_unlock,
 };
 
 use crate::session::project_key;
@@ -22,7 +22,7 @@ const LINK_DIRS: [&str; 3] = ["node_modules", ".venv", "venv"];
 
 /// Root holding every chat worktree.
 pub fn worktrees_root() -> PathBuf {
-    sai_settings::data_dir().join("worktrees")
+    sai_settings::data_local_dir().join("worktrees")
 }
 
 fn worktree_path_in(root: &Path, repo: &Path, chat_id: &str) -> PathBuf {
@@ -44,8 +44,61 @@ pub fn branch_label(chat_id: &str) -> String {
     format!("SAI/{}", chat_id.chars().take(4).collect::<String>().to_uppercase())
 }
 
-fn tab_tag_in(root: &Path, path: &Path) -> Option<String> {
-    let mut parts = path.strip_prefix(root).ok()?.components();
+/// `path` with symlinks resolved, even when it (or its tail) no longer
+/// exists: the nearest existing ancestor is resolved and the rest appended.
+pub fn canonical(path: &Path) -> Option<PathBuf> {
+    if let Ok(p) = path.canonicalize() {
+        return Some(p);
+    }
+    let mut tail = Vec::new();
+    let mut at = path;
+    loop {
+        tail.push(at.file_name()?);
+        at = at.parent()?;
+        if let Ok(mut p) = at.canonicalize() {
+            p.extend(tail.iter().rev());
+            return Some(p);
+        }
+    }
+}
+
+/// A test for "is inside `dir`" that sees through symlinks (`/home` vs
+/// `/var/home`). `dir` is resolved once.
+pub fn under(dir: &Path) -> impl Fn(&Path) -> bool + use<> {
+    let raw = dir.to_path_buf();
+    let canon = canonical(dir);
+    move |p: &Path| {
+        p.starts_with(&raw)
+            || canon
+                .as_ref()
+                .is_some_and(|c| canonical(p).is_some_and(|p| p.starts_with(c)))
+    }
+}
+
+/// `path` is `dir` or inside it, symlinks seen through.
+#[cfg(test)]
+fn is_under(path: &Path, dir: &Path) -> bool {
+    under(dir)(path)
+}
+
+/// A file of worktree `wt` at the same place in the main checkout `main`.
+pub fn relocate(path: &Path, wt: &Path, main: &Path) -> Option<PathBuf> {
+    let rel = match path.strip_prefix(wt) {
+        Ok(r) => r.to_path_buf(),
+        Err(_) => canonical(path)?
+            .strip_prefix(canonical(wt)?)
+            .ok()?
+            .to_path_buf(),
+    };
+    Some(main.join(rel))
+}
+
+fn tab_tag_in(root: &Path, canon_root: Option<&Path>, path: &Path) -> Option<String> {
+    let rel = match path.strip_prefix(root) {
+        Ok(r) => r.to_path_buf(),
+        Err(_) => canonical(path)?.strip_prefix(canon_root?).ok()?.to_path_buf(),
+    };
+    let mut parts = rel.components();
     parts.next()?; // project key
     let id = parts.next()?.as_os_str().to_string_lossy().into_owned();
     Some(branch_label(&id))
@@ -53,7 +106,13 @@ fn tab_tag_in(root: &Path, path: &Path) -> Option<String> {
 
 /// Tab tag for a file inside a chat worktree, else `None`.
 pub fn tab_tag(path: &Path) -> Option<String> {
-    tab_tag_in(&worktrees_root(), path)
+    static ROOT: std::sync::OnceLock<(PathBuf, Option<PathBuf>)> = std::sync::OnceLock::new();
+    let (root, canon) = ROOT.get_or_init(|| {
+        let r = worktrees_root();
+        let c = canonical(&r);
+        (r, c)
+    });
+    tab_tag_in(root, canon.as_deref(), path)
 }
 
 /// `project` mapped into `worktree` (same subfolder of the repo).
@@ -80,6 +139,7 @@ pub fn prepare(project: &Path, chat_id: &str, at: Option<&Path>) -> io::Result<P
     }
     let branch = branch_name(chat_id);
     worktree_add(&repo, &path, &branch)?;
+    let _ = claim(&path);
     let _ = seed_local_files(&repo, &path);
     let cwd = cwd_in(project, &path);
     Ok(Prepared { path, branch, cwd })
@@ -96,10 +156,13 @@ fn link_dir(src: &Path, dst: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        let out = std::process::Command::new("cmd")
+        use std::os::windows::process::CommandExt;
+        let out = sai_host::command("cmd", &[])
             .args(["/C", "mklink", "/J"])
             .arg(dst)
             .arg(src)
+            .stdin(std::process::Stdio::null())
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .output()?;
         if out.status.success() {
             Ok(())
@@ -141,16 +204,8 @@ fn copy_tree(src: &Path, dst: &Path) {
 /// Copy small gitignored config files and link dependency dirs from `main`
 /// into `wt`. Per-entry errors are ignored.
 pub fn seed_local_files(main: &Path, wt: &Path) -> io::Result<()> {
-    let out = std::process::Command::new("git")
-        .current_dir(main)
-        .args(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"])
-        .output()?;
-    if !out.status.success() {
-        return Err(io::Error::other("git ls-files failed"));
-    }
     let mut linked: Vec<String> = Vec::new();
-    for raw in out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()) {
-        let entry = String::from_utf8_lossy(raw).into_owned();
+    for entry in sai_git::ignored_entries(main)? {
         let (rel, is_dir) = match entry.strip_suffix('/') {
             Some(d) => (d, true),
             None => (entry.as_str(), false),
@@ -193,16 +248,7 @@ fn exclude_links(main: &Path, lines: &[String]) -> io::Result<()> {
     if lines.is_empty() {
         return Ok(());
     }
-    let out = std::process::Command::new("git")
-        .current_dir(main)
-        .args(["rev-parse", "--git-common-dir"])
-        .output()?;
-    if !out.status.success() {
-        return Err(io::Error::other("git rev-parse failed"));
-    }
-    let common = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-    let common = if common.is_absolute() { common } else { main.join(common) };
-    let file = common.join("info").join("exclude");
+    let file = sai_git::common_dir(main)?.join("info").join("exclude");
     let existing = std::fs::read_to_string(&file).unwrap_or_default();
     let have: HashSet<&str> = existing.lines().map(str::trim).collect();
     let new: Vec<&String> = lines.iter().filter(|l| !have.contains(l.as_str())).collect();
@@ -260,8 +306,10 @@ pub fn plan(enabled: bool, recorded: Option<&WorktreeRef>, has_user_messages: bo
 }
 
 /// Unlink seeded dependency links under `dir` (never recursing into them).
-fn unlink_links(dir: &Path) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+/// Returns how many links couldn't be removed.
+fn unlink_links(dir: &Path) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    let mut left = 0;
     for e in rd.flatten() {
         let path = e.path();
         let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
@@ -271,14 +319,18 @@ fn unlink_links(dir: &Path) {
         if linkish {
             if LINK_DIRS.contains(&name.as_ref()) || name == "bundle" {
                 #[cfg(windows)]
-                let _ = std::fs::remove_dir(&path);
+                let r = std::fs::remove_dir(&path);
                 #[cfg(not(windows))]
-                let _ = std::fs::remove_file(&path);
+                let r = std::fs::remove_file(&path);
+                if r.is_err() && std::fs::symlink_metadata(&path).is_ok() {
+                    left += 1;
+                }
             }
         } else if meta.is_dir() && name != ".git" {
-            unlink_links(&path);
+            left += unlink_links(&path);
         }
     }
+    left
 }
 
 #[cfg(windows)]
@@ -293,10 +345,139 @@ fn is_junction(_path: &Path, _meta: &std::fs::Metadata) -> bool {
 }
 
 /// Remove a chat worktree, unlinking seeded dependency links first so the
-/// removal can never walk into the main checkout.
+/// removal can never walk into the main checkout. Our own (or a stale)
+/// lock is lifted first; a live lock held by someone else makes it fail.
 pub fn remove_worktree(repo: &Path, path: &Path) -> io::Result<()> {
-    unlink_links(path);
+    claimed().remove(path);
+    match lock_state(repo, path) {
+        Lock::Ours | Lock::Stale => worktree_unlock(repo, path)?,
+        Lock::None | Lock::Held => {}
+    }
+    remove_unlocked(repo, path)
+}
+
+/// Remove a worktree that isn't locked; a locked one is left untouched.
+fn remove_unlocked(repo: &Path, path: &Path) -> io::Result<()> {
+    if let Some(r) = worktree_lock_reason(repo, path) {
+        return Err(io::Error::other(format!("the worktree is locked ({r})")));
+    }
+    if unlink_links(path) > 0 {
+        return Err(io::Error::other(
+            "a linked dependency folder couldn't be unlinked; remove it by hand first",
+        ));
+    }
     worktree_remove(repo, path)
+}
+
+/// Lock reason marking a worktree in use by this process.
+fn our_reason() -> String {
+    format!("sai-rs {}", std::process::id())
+}
+
+/// Whether process `pid` is running. Unsure answers say yes.
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/proc").join(pid.to_string()).exists()
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        sai_host::command("kill", &[])
+            .args(["-0", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map_or(true, |s| s.success())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let out = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .stdin(std::process::Stdio::null())
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .output();
+        match out {
+            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+                .contains(&format!("\"{pid}\"")),
+            _ => true,
+        }
+    }
+}
+
+/// Who holds a worktree's lock.
+#[derive(Debug, PartialEq)]
+enum Lock {
+    None,
+    /// This process.
+    Ours,
+    /// Another live sai-rs, or anyone else.
+    Held,
+    /// A sai-rs that is no longer running.
+    Stale,
+}
+
+fn classify(reason: Option<&str>, ours: &str, alive: impl Fn(u32) -> bool) -> Lock {
+    let Some(r) = reason else { return Lock::None };
+    if r == ours {
+        return Lock::Ours;
+    }
+    match r.strip_prefix("sai-rs ").and_then(|p| p.trim().parse::<u32>().ok()) {
+        Some(pid) if !alive(pid) => Lock::Stale,
+        _ => Lock::Held,
+    }
+}
+
+fn lock_state(repo: &Path, path: &Path) -> Lock {
+    classify(
+        worktree_lock_reason(repo, path).as_deref(),
+        &our_reason(),
+        pid_alive,
+    )
+}
+
+/// Mark the worktree at `dir` as in use by this process, so no other
+/// prune (here or in another sai-rs) removes it. A stale lock is taken
+/// over; a live one held by someone else is left alone.
+pub fn claim(dir: &Path) -> io::Result<()> {
+    let r = match lock_state(dir, dir) {
+        Lock::Ours | Lock::Held => Ok(()),
+        Lock::Stale => {
+            worktree_unlock(dir, dir)?;
+            worktree_lock(dir, dir, &our_reason())
+        }
+        Lock::None => worktree_lock(dir, dir, &our_reason()),
+    };
+    if r.is_ok() {
+        claimed().insert(dir.to_path_buf());
+    }
+    r
+}
+
+/// Worktrees this process has claimed, so a send needn't ask git again.
+fn claimed() -> std::sync::MutexGuard<'static, HashSet<PathBuf>> {
+    static SET: std::sync::LazyLock<std::sync::Mutex<HashSet<PathBuf>>> =
+        std::sync::LazyLock::new(Default::default);
+    SET.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// [`claim`] unless this process already did (cheap enough for every send).
+pub fn claim_once(dir: &Path) -> io::Result<()> {
+    if claimed().contains(dir) {
+        return Ok(());
+    }
+    claim(dir)
+}
+
+/// Drop this process's lock on `dir`, if it holds one.
+#[cfg(test)]
+fn release(dir: &Path) -> io::Result<()> {
+    claimed().remove(dir);
+    if lock_state(dir, dir) == Lock::Ours {
+        worktree_unlock(dir, dir)?;
+    }
+    Ok(())
 }
 
 fn prune_idle_in(root: &Path, project: &Path, keep: &HashSet<String>) -> usize {
@@ -309,14 +490,26 @@ fn prune_idle_in(root: &Path, project: &Path, keep: &HashSet<String>) -> usize {
         if !dir.is_dir() || keep.contains(e.file_name().to_string_lossy().as_ref()) {
             continue;
         }
+        // In use here or by another running sai-rs, or locked by the user.
+        match lock_state(&repo, &dir) {
+            Lock::None => {}
+            Lock::Stale => {
+                if worktree_unlock(&repo, &dir).is_err() {
+                    continue;
+                }
+            }
+            Lock::Ours | Lock::Held => continue,
+        }
         match work_since(&dir, &main_head) {
             Ok(w) if w.is_empty() => {}
             _ => continue,
         }
+        // A chat may have claimed it meanwhile: removal re-checks the lock
+        // (and `worktree remove --force` refuses a locked worktree too).
         // Only ever delete the chat's own branch, never one the agent switched to.
         let own = branch_name(e.file_name().to_string_lossy().as_ref());
         let branch = current_branch(&dir).filter(|b| *b == own);
-        if remove_worktree(&repo, &dir).is_err() {
+        if remove_unlocked(&repo, &dir).is_err() {
             continue;
         }
         if let Some(b) = branch {
@@ -390,9 +583,150 @@ mod tests {
         let root = Path::new("/data/worktrees");
         let repo = Path::new("/home/u/app");
         let p = worktree_path_in(root, repo, "3f2a1b9c").join("src/x.rs");
-        assert_eq!(tab_tag_in(root, &p), Some("SAI/3F2A".to_string()));
-        assert_eq!(tab_tag_in(root, Path::new("/tmp/x.rs")), None);
-        assert_eq!(tab_tag_in(root, root), None);
+        assert_eq!(tab_tag_in(root, None, &p), Some("SAI/3F2A".to_string()));
+        assert_eq!(tab_tag_in(root, None, Path::new("/tmp/x.rs")), None);
+        assert_eq!(tab_tag_in(root, None, root), None);
+    }
+
+    /// (real dir, symlink to it) — like `/var/home` and `/home`.
+    #[cfg(unix)]
+    fn linked(name: &str) -> (PathBuf, PathBuf) {
+        let real = tmp(name);
+        let link = tmp(&format!("{name}-link")).join("via");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        (real, link)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn under_sees_through_symlinks() {
+        let (real, link) = linked("under");
+        let wt = link.join("key/id");
+        std::fs::create_dir_all(real.join("key/id/src")).unwrap();
+        std::fs::write(real.join("key/id/src/x.rs"), "x").unwrap();
+        assert!(is_under(&real.join("key/id/src/x.rs"), &wt));
+        assert!(is_under(&wt.join("src/x.rs"), &real.join("key/id")));
+        // Missing files (and a deleted worktree) still resolve.
+        assert!(is_under(&real.join("key/id/new.rs"), &wt));
+        assert!(is_under(&real.join("key/gone/a.rs"), &link.join("key/gone")));
+        assert!(!is_under(&real.join("key/other/x.rs"), &wt));
+        assert!(!is_under(Path::new("/tmp/x.rs"), &wt));
+        assert_eq!(
+            canonical(&link.join("key/gone/a.rs")),
+            Some(real.join("key/gone/a.rs"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tab_tag_and_relocate_through_symlink() {
+        let (real, link) = linked("tag");
+        std::fs::create_dir_all(real.join("key/3f2a1b9c/src")).unwrap();
+        let canon = canonical(&link);
+        let file = real.join("key/3f2a1b9c/src/x.rs");
+        assert_eq!(tab_tag_in(&link, canon.as_deref(), &file), Some("SAI/3F2A".into()));
+        assert_eq!(tab_tag_in(&link, canon.as_deref(), Path::new("/tmp/x.rs")), None);
+        let main = Path::new("/main");
+        assert_eq!(
+            relocate(&file, &link.join("key/3f2a1b9c"), main),
+            Some(main.join("src/x.rs"))
+        );
+        assert_eq!(relocate(Path::new("/tmp/x.rs"), &link.join("key/3f2a1b9c"), main), None);
+    }
+
+    #[test]
+    fn lock_classes() {
+        let alive = |p: u32| p == 7;
+        assert_eq!(classify(None, "sai-rs 1", alive), Lock::None);
+        assert_eq!(classify(Some("sai-rs 1"), "sai-rs 1", alive), Lock::Ours);
+        assert_eq!(classify(Some("sai-rs 7"), "sai-rs 1", alive), Lock::Held);
+        assert_eq!(classify(Some("sai-rs 9"), "sai-rs 1", alive), Lock::Stale);
+        assert_eq!(classify(Some(""), "sai-rs 1", alive), Lock::Held);
+        assert_eq!(classify(Some("on usb drive"), "sai-rs 1", alive), Lock::Held);
+        assert!(pid_alive(std::process::id()));
+    }
+
+    /// A pid that just exited.
+    fn dead_pid() -> u32 {
+        let mut c = Command::new("true").spawn().unwrap();
+        let pid = c.id();
+        c.wait().unwrap();
+        pid
+    }
+
+    #[test]
+    fn prune_skips_worktree_in_use() {
+        let r = repo("prune-lock");
+        let root = tmp("prune-lock-root");
+        let w = worktree_path_in(&root, &r, "l");
+        prepare(&r, "l", Some(&w)).unwrap();
+        // prepare claims it for this process.
+        assert_eq!(worktree_lock_reason(&r, &w), Some(our_reason()));
+        assert_eq!(prune_idle_in(&root, &r, &HashSet::new()), 0);
+        assert!(w.exists());
+        claim(&w).unwrap(); // idempotent
+        release(&w).unwrap();
+        assert_eq!(worktree_lock_reason(&r, &w), None);
+        // Someone else's lock is respected too.
+        worktree_lock(&r, &w, "kept on purpose").unwrap();
+        assert_eq!(prune_idle_in(&root, &r, &HashSet::new()), 0);
+        assert!(w.exists());
+        release(&w).unwrap(); // not ours: left alone
+        assert_eq!(worktree_lock_reason(&r, &w).as_deref(), Some("kept on purpose"));
+        assert!(remove_worktree(&r, &w).is_err());
+        assert!(w.exists());
+    }
+
+    #[test]
+    fn prune_takes_over_stale_lock() {
+        let pid = dead_pid();
+        assert!(!pid_alive(pid));
+        let r = repo("prune-stale");
+        let root = tmp("prune-stale-root");
+        let w = worktree_path_in(&root, &r, "s");
+        prepare(&r, "s", Some(&w)).unwrap();
+        worktree_unlock(&r, &w).unwrap();
+        worktree_lock(&r, &w, &format!("sai-rs {pid}")).unwrap();
+        assert_eq!(prune_idle_in(&root, &r, &HashSet::new()), 1);
+        assert!(!w.exists());
+    }
+
+    #[test]
+    fn claim_takes_over_stale_lock_and_remove_unlocks_own() {
+        let r = repo("claim-stale");
+        let w = tmp("claim-stale-wt").join("wt");
+        prepare(&r, "c", Some(&w)).unwrap();
+        worktree_unlock(&r, &w).unwrap();
+        worktree_lock(&r, &w, &format!("sai-rs {}", dead_pid())).unwrap();
+        claim(&w).unwrap();
+        assert_eq!(worktree_lock_reason(&r, &w), Some(our_reason()));
+        remove_worktree(&r, &w).unwrap();
+        assert!(!w.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removal_stops_when_a_link_survives() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = repo("survive");
+        std::fs::write(r.join(".gitignore"), "node_modules/\n").unwrap();
+        git(&r, &["add", ".gitignore"]);
+        git(&r, &["commit", "-qm", "ignore"]);
+        std::fs::create_dir_all(r.join("sub/node_modules/p")).unwrap();
+        std::fs::write(r.join("sub/node_modules/p/i.js"), "x").unwrap();
+        let w = tmp("survive-wt").join("wt");
+        prepare(&r, "v", Some(&w)).unwrap();
+        assert!(std::fs::symlink_metadata(w.join("sub/node_modules")).unwrap().file_type().is_symlink());
+        let sub = w.join("sub");
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let res = remove_worktree(&r, &w);
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(res.is_err());
+        assert!(w.join("sub/node_modules").exists());
+        assert!(r.join("sub/node_modules/p/i.js").exists());
+        remove_worktree(&r, &w).unwrap();
+        assert!(!w.exists());
+        assert!(r.join("sub/node_modules/p/i.js").exists());
     }
 
     #[test]
@@ -459,6 +793,9 @@ mod tests {
         let dirty = worktree_path_in(&root, &r, "dirty");
         prepare(&r, "clean", Some(&clean)).unwrap();
         prepare(&r, "dirty", Some(&dirty)).unwrap();
+        // Left over from an earlier run: no longer claimed.
+        release(&clean).unwrap();
+        release(&dirty).unwrap();
         std::fs::write(dirty.join("README"), "edited").unwrap();
         assert_eq!(prune_idle_in(&root, &r, &HashSet::new()), 1);
         assert!(!clean.exists());
@@ -498,6 +835,7 @@ mod tests {
         prepare(&r, "f", Some(&w)).unwrap();
         git(&r, &["branch", "other"]);
         git(&w, &["switch", "-q", "other"]);
+        release(&w).unwrap();
         assert_eq!(prune_idle_in(&root, &r, &HashSet::new()), 1);
         assert!(!w.exists());
         let b = Command::new("git").current_dir(&r).args(["branch", "--list", "other"]).output().unwrap();
@@ -527,6 +865,7 @@ mod tests {
         let w = worktree_path_in(&root, &r, "u");
         prepare(&r, "u", Some(&w)).unwrap();
         assert!(w.join("node_modules").exists());
+        release(&w).unwrap();
         assert_eq!(prune_idle_in(&root, &r, &HashSet::new()), 1);
         assert!(!w.exists());
         assert!(r.join("node_modules/p/i.js").exists());

@@ -249,6 +249,14 @@ pub fn data_dir() -> PathBuf {
         .join(APP_DIR)
 }
 
+/// `<local data dir>/sai-rs`, for bulky machine-local state (never synced
+/// with a Windows roaming profile). Same as [`data_dir`] on Linux.
+pub fn data_local_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(APP_DIR)
+}
+
 pub fn settings_path() -> PathBuf {
     config_dir().join("settings.toml")
 }

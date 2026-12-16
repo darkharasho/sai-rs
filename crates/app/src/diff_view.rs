@@ -1,6 +1,6 @@
 //! Diff tab: one file's changes, unified or side by side.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui::{
     Context, EventEmitter, MouseButton, SharedString, UniformListScrollHandle, Window, div,
@@ -50,6 +50,11 @@ impl DiffView {
         };
         this.reload();
         this
+    }
+
+    /// The repo (or worktree) the diff runs in.
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     /// A chat worktree's file against `base` (its merge base with main).

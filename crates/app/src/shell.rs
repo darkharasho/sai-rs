@@ -319,6 +319,9 @@ impl Shell {
                 ChatViewEvent::Worktree(action) => {
                     this.worktree_action(chat.clone(), *action, window, cx)
                 }
+                ChatViewEvent::WorktreeClosed { dir, main } => {
+                    this.close_worktree_tabs(dir, main.as_deref(), window, cx)
+                }
             },
         ));
         subs.push(cx.observe(&git, |_, _, cx| cx.notify()));
@@ -1047,12 +1050,84 @@ impl Shell {
         self.activate(ix, window, cx);
     }
 
-    /// An editor tab inside `dir` has unsaved edits.
+    /// An editor tab inside `dir` has unsaved edits (symlinked spellings
+    /// of the same folder count).
     fn dirty_under(&self, dir: &Path, cx: &App) -> bool {
+        let under = crate::chat_worktree::under(dir);
         self.tabs.iter().any(|t| {
             matches!(t, Tab::Editor(e)
-                if e.read(cx).is_dirty() && e.read(cx).path().is_some_and(|p| p.starts_with(dir)))
+                if e.read(cx).is_dirty() && e.read(cx).path().is_some_and(&under))
         })
+    }
+
+    /// A chat worktree was merged or discarded: close its clean editor tabs
+    /// and its diff tabs. After a merge, an editor tab is swapped for the
+    /// same file in the main checkout (`main`) when that exists.
+    fn close_worktree_tabs(
+        &mut self,
+        dir: &Path,
+        main: Option<&Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let under = crate::chat_worktree::under(dir);
+        let active = self.active;
+        // Every file already open (before any swap), plus the ones swapped
+        // in below, so a main-checkout file is never opened twice.
+        let mut open_paths: Vec<PathBuf> = self.tabs.iter().filter_map(|t| t.path(cx)).collect();
+        let mut kept: Vec<Tab> = Vec::with_capacity(self.tabs.len());
+        let mut new_active = None;
+        let mut changed = false;
+        for (ix, tab) in std::mem::take(&mut self.tabs).into_iter().enumerate() {
+            let replace = match &tab {
+                Tab::Editor(e) if !e.read(cx).is_dirty() => {
+                    e.read(cx).path().filter(|p| under(p)).map(|p| {
+                        main.and_then(|m| crate::chat_worktree::relocate(p, dir, m))
+                            .filter(|m| m.is_file())
+                    })
+                }
+                Tab::Diff(d) if under(d.read(cx).root()) => Some(None),
+                _ => None,
+            };
+            let tab = match replace {
+                None => Some(tab),
+                Some(to) => {
+                    changed = true;
+                    let open = to.filter(|to| {
+                        !open_paths
+                            .iter()
+                            .any(|p| crate::editor_view::same_file(p, to))
+                    });
+                    if let Some(to) = &open {
+                        open_paths.push(to.clone());
+                    }
+                    open.and_then(|to| sai_buffer::Buffer::open(&to).ok())
+                        .map(|buffer| {
+                            let editor = cx.new(|cx| Editor::new(buffer, false, cx));
+                            cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+                            Tab::Editor(editor)
+                        })
+                }
+            };
+            if let Some(tab) = tab {
+                if ix <= active {
+                    new_active = Some(kept.len());
+                }
+                kept.push(tab);
+            }
+        }
+        self.tabs = kept;
+        if !changed {
+            return;
+        }
+        if self.tabs.is_empty() {
+            self.active = 0;
+            window.focus(&self.focus, cx);
+        } else {
+            let a = new_active.unwrap_or(0).min(self.tabs.len() - 1);
+            self.activate(a, window, cx);
+        }
+        cx.notify();
     }
 
     /// DIFF / MERGE / DISCARD from the chat's worktree card.
@@ -1727,7 +1802,9 @@ impl Shell {
                         )
                     })
                     .children(branch_chip)
-                    .child(div().text_color(t.faint).child("/"))
+                    .when(self.tabs.get(self.active).is_some(), |d| {
+                        d.child(div().text_color(t.faint).child("/"))
+                    })
                     // A file from another workspace folder names that folder.
                     .children(
                         self.tabs
