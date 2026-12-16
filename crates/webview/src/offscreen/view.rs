@@ -663,8 +663,8 @@ fn connect_popups(
 
     // JS dialogs. Alert and confirm are answered asynchronously by the app
     // (the event holds a ref; dropping it unanswered closes the dialog).
-    // Prompt and before-unload are dismissed at once with their defaults:
-    // the prompt's default text, and leaving the page.
+    // Prompt and before-unload are answered at once: the prompt as
+    // cancelled (null), before-unload as leaving the page.
     webview.connect_script_dialog(move |_, dialog| {
         match dialog.dialog_type() {
             ScriptDialogType::Alert | ScriptDialogType::Confirm => {
@@ -675,11 +675,8 @@ fn connect_popups(
                     dialog.close();
                 }
             }
-            ScriptDialogType::Prompt => {
-                let text = dialog.prompt_get_default_text().unwrap_or_default();
-                dialog.prompt_set_text(&text);
-                dialog.close();
-            }
+            // No text is set, so the page gets null, as if cancelled.
+            ScriptDialogType::Prompt => dialog.close(),
             ScriptDialogType::BeforeUnloadConfirm => {
                 dialog.confirm_set_confirmed(true);
                 dialog.close();
