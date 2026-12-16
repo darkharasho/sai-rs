@@ -138,6 +138,19 @@ pub fn prepare(project: &Path, chat_id: &str, at: Option<&Path>) -> io::Result<P
         std::fs::create_dir_all(parent)?;
     }
     let branch = branch_name(chat_id);
+    // A folder deleted behind our back stays registered, and git won't
+    // prune (or re-add) a locked entry: lift our own or a dead run's lock.
+    if !path.exists() {
+        match lock_state(&repo, &path) {
+            Lock::Ours | Lock::Stale => worktree_unlock(&repo, &path)?,
+            Lock::None => {}
+            Lock::Held => {
+                return Err(io::Error::other(
+                    "its worktree folder is missing but locked by another sai-rs",
+                ));
+            }
+        }
+    }
     worktree_add(&repo, &path, &branch)?;
     let _ = claim(&path);
     let _ = seed_local_files(&repo, &path);
@@ -369,40 +382,59 @@ fn remove_unlocked(repo: &Path, path: &Path) -> io::Result<()> {
     worktree_remove(repo, path)
 }
 
-/// Lock reason marking a worktree in use by this process.
-fn our_reason() -> String {
-    format!("sai-rs {}", std::process::id())
+/// Where each running sai-rs keeps a marker file it holds an OS lock on
+/// for its whole life. Another run that can take the lock knows the owner
+/// is gone. Unlike pids this works across Flatpak sandboxes (where every
+/// instance is pid 2) and never mistakes a reused pid for a live owner.
+fn runs_dir() -> PathBuf {
+    if cfg!(test) {
+        std::env::temp_dir().join("sai-rs-test-runs")
+    } else {
+        worktrees_root().join(".runs")
+    }
 }
 
-/// Whether process `pid` is running. Unsure answers say yes.
-fn pid_alive(pid: u32) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        Path::new("/proc").join(pid.to_string()).exists()
+/// This run's token (`<pid>-<start nanos>`), its marker created and
+/// locked on first use.
+fn run_token() -> &'static str {
+    static RUN: std::sync::OnceLock<(String, Option<std::fs::File>)> = std::sync::OnceLock::new();
+    &RUN.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let token = format!("{}-{nanos}", std::process::id());
+        let dir = runs_dir();
+        let file = std::fs::create_dir_all(&dir)
+            .and_then(|()| std::fs::File::create(dir.join(format!("{token}.lock"))))
+            .ok()
+            .filter(|f| f.lock().is_ok());
+        (token, file)
+    })
+    .0
+}
+
+/// Lock reason marking a worktree in use by this run.
+fn our_reason() -> String {
+    format!("sai-rs {}", run_token())
+}
+
+/// Whether the run behind `token` is still going. A missing marker, or one
+/// nobody holds, means it isn't; unsure answers say it is.
+fn token_alive(token: &str) -> bool {
+    if token.is_empty() || !token.chars().all(|c| c.is_ascii_digit() || c == '-') {
+        return true; // Not one of ours; leave it alone.
     }
-    #[cfg(all(unix, not(target_os = "linux")))]
-    {
-        sai_host::command("kill", &[])
-            .args(["-0", &pid.to_string()])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map_or(true, |s| s.success())
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let out = std::process::Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
-            .stdin(std::process::Stdio::null())
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .output();
-        match out {
-            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-                .contains(&format!("\"{pid}\"")),
-            _ => true,
+    let path = runs_dir().join(format!("{token}.lock"));
+    let Ok(file) = std::fs::File::open(&path) else {
+        return path.exists();
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            let _ = std::fs::remove_file(&path);
+            false
         }
+        Err(_) => true,
     }
 }
 
@@ -410,7 +442,7 @@ fn pid_alive(pid: u32) -> bool {
 #[derive(Debug, PartialEq)]
 enum Lock {
     None,
-    /// This process.
+    /// This run.
     Ours,
     /// Another live sai-rs, or anyone else.
     Held,
@@ -418,13 +450,13 @@ enum Lock {
     Stale,
 }
 
-fn classify(reason: Option<&str>, ours: &str, alive: impl Fn(u32) -> bool) -> Lock {
+fn classify(reason: Option<&str>, ours: &str, alive: impl Fn(&str) -> bool) -> Lock {
     let Some(r) = reason else { return Lock::None };
     if r == ours {
         return Lock::Ours;
     }
-    match r.strip_prefix("sai-rs ").and_then(|p| p.trim().parse::<u32>().ok()) {
-        Some(pid) if !alive(pid) => Lock::Stale,
+    match r.strip_prefix("sai-rs ") {
+        Some(token) if !alive(token.trim()) => Lock::Stale,
         _ => Lock::Held,
     }
 }
@@ -433,7 +465,7 @@ fn lock_state(repo: &Path, path: &Path) -> Lock {
     classify(
         worktree_lock_reason(repo, path).as_deref(),
         &our_reason(),
-        pid_alive,
+        token_alive,
     )
 }
 
@@ -636,22 +668,34 @@ mod tests {
 
     #[test]
     fn lock_classes() {
-        let alive = |p: u32| p == 7;
-        assert_eq!(classify(None, "sai-rs 1", alive), Lock::None);
-        assert_eq!(classify(Some("sai-rs 1"), "sai-rs 1", alive), Lock::Ours);
-        assert_eq!(classify(Some("sai-rs 7"), "sai-rs 1", alive), Lock::Held);
-        assert_eq!(classify(Some("sai-rs 9"), "sai-rs 1", alive), Lock::Stale);
-        assert_eq!(classify(Some(""), "sai-rs 1", alive), Lock::Held);
-        assert_eq!(classify(Some("on usb drive"), "sai-rs 1", alive), Lock::Held);
-        assert!(pid_alive(std::process::id()));
+        let alive = |t: &str| t == "7-1";
+        assert_eq!(classify(None, "sai-rs 1-1", alive), Lock::None);
+        assert_eq!(classify(Some("sai-rs 1-1"), "sai-rs 1-1", alive), Lock::Ours);
+        assert_eq!(classify(Some("sai-rs 7-1"), "sai-rs 1-1", alive), Lock::Held);
+        assert_eq!(classify(Some("sai-rs 9-1"), "sai-rs 1-1", alive), Lock::Stale);
+        assert_eq!(classify(Some(""), "sai-rs 1-1", alive), Lock::Held);
+        assert_eq!(classify(Some("on usb drive"), "sai-rs 1-1", alive), Lock::Held);
     }
 
-    /// A pid that just exited.
-    fn dead_pid() -> u32 {
-        let mut c = Command::new("true").spawn().unwrap();
-        let pid = c.id();
-        c.wait().unwrap();
-        pid
+    #[test]
+    fn run_tokens_tell_live_from_gone() {
+        // This run holds its marker, even when asked through another handle.
+        assert!(token_alive(run_token()));
+        // A marker nobody holds (its run crashed) is stale and cleaned up.
+        let dead = format!("{}-1", std::process::id());
+        let marker = runs_dir().join(format!("{dead}.lock"));
+        std::fs::write(&marker, "").unwrap();
+        assert!(!token_alive(&dead));
+        assert!(!marker.exists());
+        // No marker at all: gone. Odd tokens: not ours to judge.
+        assert!(!token_alive("123-456"));
+        assert!(token_alive("../../etc/passwd"));
+        assert!(token_alive(""));
+    }
+
+    /// A lock reason left by a run that is no longer going.
+    fn dead_reason() -> String {
+        "sai-rs 1-1".to_string()
     }
 
     #[test]
@@ -679,14 +723,12 @@ mod tests {
 
     #[test]
     fn prune_takes_over_stale_lock() {
-        let pid = dead_pid();
-        assert!(!pid_alive(pid));
         let r = repo("prune-stale");
         let root = tmp("prune-stale-root");
         let w = worktree_path_in(&root, &r, "s");
         prepare(&r, "s", Some(&w)).unwrap();
         worktree_unlock(&r, &w).unwrap();
-        worktree_lock(&r, &w, &format!("sai-rs {pid}")).unwrap();
+        worktree_lock(&r, &w, &dead_reason()).unwrap();
         assert_eq!(prune_idle_in(&root, &r, &HashSet::new()), 1);
         assert!(!w.exists());
     }
@@ -697,11 +739,33 @@ mod tests {
         let w = tmp("claim-stale-wt").join("wt");
         prepare(&r, "c", Some(&w)).unwrap();
         worktree_unlock(&r, &w).unwrap();
-        worktree_lock(&r, &w, &format!("sai-rs {}", dead_pid())).unwrap();
+        worktree_lock(&r, &w, &dead_reason()).unwrap();
         claim(&w).unwrap();
         assert_eq!(worktree_lock_reason(&r, &w), Some(our_reason()));
         remove_worktree(&r, &w).unwrap();
         assert!(!w.exists());
+    }
+
+    #[test]
+    fn recreates_a_deleted_locked_worktree() {
+        let r = repo("recreate-locked");
+        let w = tmp("recreate-locked-wt").join("wt");
+        prepare(&r, "d", Some(&w)).unwrap();
+        // Our lock, folder deleted behind our back.
+        std::fs::remove_dir_all(&w).unwrap();
+        prepare(&r, "d", Some(&w)).unwrap();
+        assert!(w.join("sub/a.txt").exists());
+        // A dead run's lock, folder deleted.
+        worktree_unlock(&r, &w).unwrap();
+        worktree_lock(&r, &w, &dead_reason()).unwrap();
+        std::fs::remove_dir_all(&w).unwrap();
+        prepare(&r, "d", Some(&w)).unwrap();
+        assert_eq!(worktree_lock_reason(&r, &w), Some(our_reason()));
+        // Someone else's live lock: refused, nothing forced.
+        worktree_unlock(&r, &w).unwrap();
+        worktree_lock(&r, &w, "kept on purpose").unwrap();
+        std::fs::remove_dir_all(&w).unwrap();
+        assert!(prepare(&r, "d", Some(&w)).is_err());
     }
 
     #[cfg(unix)]

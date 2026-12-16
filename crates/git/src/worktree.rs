@@ -69,7 +69,13 @@ pub fn worktree_unlock(repo: &Path, path: &Path) -> io::Result<()> {
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
-    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+    // A deleted worktree folder can't be canonicalized; resolve its parent.
+    fn canon(p: &Path) -> Option<std::path::PathBuf> {
+        p.canonicalize()
+            .ok()
+            .or_else(|| Some(p.parent()?.canonicalize().ok()?.join(p.file_name()?)))
+    }
+    a == b || matches!((canon(a), canon(b)), (Some(x), Some(y)) if x == y)
 }
 
 /// Why the worktree at `path` is locked (empty if no reason was given),
