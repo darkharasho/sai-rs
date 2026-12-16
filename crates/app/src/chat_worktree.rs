@@ -148,6 +148,7 @@ pub fn seed_local_files(main: &Path, wt: &Path) -> io::Result<()> {
     if !out.status.success() {
         return Err(io::Error::other("git ls-files failed"));
     }
+    let mut linked: Vec<String> = Vec::new();
     for raw in out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()) {
         let entry = String::from_utf8_lossy(raw).into_owned();
         let (rel, is_dir) = match entry.strip_suffix('/') {
@@ -168,7 +169,9 @@ pub fn seed_local_files(main: &Path, wt: &Path) -> io::Result<()> {
                     if let Some(parent) = dst.parent() {
                         let _ = std::fs::create_dir_all(parent);
                     }
-                    let _ = link_dir(&src, &dst);
+                    if link_dir(&src, &dst).is_ok() {
+                        linked.push(format!("/{rel}"));
+                    }
                 }
             } else if COPY_DIRS.contains(&first) {
                 copy_tree(&src, &dst);
@@ -177,7 +180,54 @@ pub fn seed_local_files(main: &Path, wt: &Path) -> io::Result<()> {
             let _ = copy_small(&src, &dst);
         }
     }
+    let _ = exclude_links(main, &linked);
     Ok(())
+}
+
+const EXCLUDE_MARKER: &str = "# sai-rs worktree links";
+
+/// Add anchored `lines` to the repo's shared `info/exclude`, so a linked
+/// dependency symlink (which `dir/` ignore rules don't match) isn't seen as
+/// untracked work. Already-present lines are skipped.
+fn exclude_links(main: &Path, lines: &[String]) -> io::Result<()> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let out = std::process::Command::new("git")
+        .current_dir(main)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()?;
+    if !out.status.success() {
+        return Err(io::Error::other("git rev-parse failed"));
+    }
+    let common = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    let common = if common.is_absolute() { common } else { main.join(common) };
+    let file = common.join("info").join("exclude");
+    let existing = std::fs::read_to_string(&file).unwrap_or_default();
+    let have: HashSet<&str> = existing.lines().map(str::trim).collect();
+    let new: Vec<&String> = lines.iter().filter(|l| !have.contains(l.as_str())).collect();
+    if new.is_empty() {
+        return Ok(());
+    }
+    let mut add = String::new();
+    if !existing.is_empty() && !existing.ends_with('\n') {
+        add.push('\n');
+    }
+    if !have.contains(EXCLUDE_MARKER) {
+        add.push_str(EXCLUDE_MARKER);
+        add.push('\n');
+    }
+    for l in new {
+        add.push_str(l);
+        add.push('\n');
+    }
+    std::fs::create_dir_all(file.parent().unwrap())?;
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file)?
+        .write_all(add.as_bytes())
 }
 
 /// Env vars for agents and terminals running in a worktree.
@@ -259,16 +309,9 @@ fn prune_idle_in(root: &Path, project: &Path, keep: &HashSet<String>) -> usize {
         if !dir.is_dir() || keep.contains(e.file_name().to_string_lossy().as_ref()) {
             continue;
         }
-        // A linked `node_modules/` shows up as untracked (a `dir/` ignore rule
-        // doesn't match a symlink), so check for work with the links removed
-        // and put them back if there is any.
-        unlink_links(&dir);
         match work_since(&dir, &main_head) {
             Ok(w) if w.is_empty() => {}
-            _ => {
-                let _ = seed_local_files(&repo, &dir);
-                continue;
-            }
+            _ => continue,
         }
         // Only ever delete the chat's own branch, never one the agent switched to.
         let own = branch_name(e.file_name().to_string_lossy().as_ref());
@@ -487,5 +530,26 @@ mod tests {
         assert_eq!(prune_idle_in(&root, &r, &HashSet::new()), 1);
         assert!(!w.exists());
         assert!(r.join("node_modules/p/i.js").exists());
+    }
+
+    #[test]
+    fn linked_deps_are_not_work_and_excludes_dedupe() {
+        let r = repo("excl");
+        std::fs::write(r.join(".gitignore"), "node_modules/\n").unwrap();
+        git(&r, &["add", ".gitignore"]);
+        git(&r, &["commit", "-qm", "ignore"]);
+        std::fs::create_dir_all(r.join("node_modules/p")).unwrap();
+        std::fs::write(r.join("node_modules/p/i.js"), "x").unwrap();
+        let wt = tmp("excl-wt").join("wt");
+        prepare(&r, "e", Some(&wt)).unwrap();
+        assert!(sai_git::work_since(&wt, &head(&r).unwrap()).unwrap().is_empty());
+        let st = Command::new("git").current_dir(&wt).args(["status", "--porcelain"]).output().unwrap();
+        assert!(st.stdout.is_empty(), "{}", String::from_utf8_lossy(&st.stdout));
+        let wt2 = tmp("excl-wt2").join("wt");
+        prepare(&r, "e2", Some(&wt2)).unwrap();
+        seed_local_files(&r, &wt).unwrap();
+        let ex = std::fs::read_to_string(r.join(".git/info/exclude")).unwrap();
+        assert_eq!(ex.lines().filter(|l| *l == "/node_modules").count(), 1);
+        assert_eq!(ex.lines().filter(|l| *l == EXCLUDE_MARKER).count(), 1);
     }
 }
