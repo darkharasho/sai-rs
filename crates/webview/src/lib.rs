@@ -286,6 +286,16 @@ impl WebPane {
         }
     }
 
+    /// Whether the page's JS alert or confirm is waiting for an answer
+    /// (offscreen only).
+    pub fn dialog_pending(&self) -> bool {
+        match &self.state {
+            #[cfg(target_os = "linux")]
+            State::Offscreen { view } => view.dialog_pending(),
+            _ => false,
+        }
+    }
+
     /// How many frames the offscreen page has copied (offscreen only).
     pub fn page_frames_copied(&self) -> Option<u64> {
         match &self.state {
@@ -417,8 +427,9 @@ impl WebPane {
                                 break;
                             }
                         }
-                        // The page is blocked until it's answered; dropping
-                        // the dialog (pane gone) dismisses it.
+                        // The page is blocked until it's answered. If the
+                        // pane goes first, its view closes the dialog and
+                        // this answer does nothing.
                         PageEvent::Dialog(dialog) => {
                             let answer = this.update_in(cx, |_, window, cx| {
                                 let answers: &[&str] = if dialog.is_confirm() {

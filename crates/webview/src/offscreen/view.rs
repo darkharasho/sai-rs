@@ -42,27 +42,47 @@ pub enum PageEvent {
     Dialog(PageDialog),
 }
 
-/// A JS alert or confirm waiting for an answer. It holds a ref on WebKit's
-/// dialog; dropping it unanswered closes the dialog (WebKit then answers
-/// with its defaults: dismissed, not confirmed).
-pub struct PageDialog(ScriptDialog);
+/// JS dialogs sent to the app and not answered yet. The view closes them
+/// before it destroys its WebView (see `Drop`).
+type DialogCell = Rc<RefCell<Vec<ScriptDialog>>>;
+
+/// A JS alert or confirm waiting for an answer. Answering it after its page
+/// is gone does nothing: the view closed it (unanswered: dismissed, not
+/// confirmed) while its WebView was still alive, since WebKit runs the
+/// dialog's completion handler on close.
+pub struct PageDialog {
+    dialog: ScriptDialog,
+    pending: std::rc::Weak<RefCell<Vec<ScriptDialog>>>,
+}
 
 impl PageDialog {
     pub fn message(&self) -> String {
-        self.0.message().map(|m| m.to_string()).unwrap_or_default()
+        self.dialog.message().map(|m| m.to_string()).unwrap_or_default()
     }
 
     /// A confirm (OK/Cancel) rather than an alert (OK).
     pub fn is_confirm(&self) -> bool {
-        self.0.dialog_type() == ScriptDialogType::Confirm
+        self.dialog.dialog_type() == ScriptDialogType::Confirm
     }
 
-    /// Answer and close it; `ok` is the confirm's result.
+    /// Answer and close it; `ok` is the confirm's result. A no-op once the
+    /// page is gone.
     pub fn answer(self, ok: bool) {
+        let Some(pending) = self.pending.upgrade() else {
+            return;
+        };
+        let Ok(mut pending) = pending.try_borrow_mut() else {
+            return;
+        };
+        let Some(i) = pending.iter().position(|d| d == &self.dialog) else {
+            return;
+        };
+        pending.remove(i);
+        drop(pending);
         if self.is_confirm() {
-            self.0.confirm_set_confirmed(ok);
+            self.dialog.confirm_set_confirmed(ok);
         }
-        self.0.close();
+        self.dialog.close();
     }
 }
 
@@ -107,6 +127,8 @@ pub struct OffscreenView {
     menu: MenuCell,
     /// The menu opened or closed since the pump last looked.
     menu_changed: Rc<Cell<bool>>,
+    /// JS dialogs the app hasn't answered yet.
+    dialogs: DialogCell,
 }
 
 impl OffscreenView {
@@ -163,7 +185,8 @@ impl OffscreenView {
 
         let menu: MenuCell = Rc::new(RefCell::new(None));
         let menu_changed = Rc::new(Cell::new(false));
-        connect_popups(&webview, &menu, &menu_changed, events);
+        let dialogs: DialogCell = Rc::default();
+        connect_popups(&webview, &menu, &menu_changed, &dialogs, events);
 
         match content {
             WebContent::Url(u) => webview.load_uri(u),
@@ -188,6 +211,7 @@ impl OffscreenView {
             pairs: KeyPairs::default(),
             menu,
             menu_changed,
+            dialogs,
         })
     }
 
@@ -210,6 +234,11 @@ impl OffscreenView {
 
     pub fn frame(&self) -> Option<Arc<RenderImage>> {
         self.frame.clone()
+    }
+
+    /// Whether a JS alert or confirm is waiting for the app's answer.
+    pub fn dialog_pending(&self) -> bool {
+        self.dialogs.try_borrow().is_ok_and(|d| !d.is_empty())
     }
 
     /// How many frames have been copied from the page.
@@ -595,6 +624,7 @@ fn connect_popups(
     webview: &WebView,
     menu: &MenuCell,
     menu_changed: &Rc<Cell<bool>>,
+    dialogs: &DialogCell,
     events: async_channel::Sender<PageEvent>,
 ) {
     // <select>: keep the items for WebPane to draw.
@@ -677,27 +707,31 @@ fn connect_popups(
         true
     });
 
-    // JS dialogs. Alert and confirm are answered asynchronously by the app
-    // (the event holds a ref; dropping it unanswered closes the dialog).
-    // Prompt and before-unload are answered at once: the prompt as
-    // cancelled (null), before-unload as leaving the page.
+    // JS dialogs. Alert and confirm are answered asynchronously by the app;
+    // the view keeps a ref to them in `dialogs` so it can close any still
+    // open before its WebView goes away. The rest are answered right here,
+    // without calling `close`: WebKit closes a dialog nobody else holds a
+    // ref to when this handler returns. (Closing it from inside the handler
+    // crashes WebKitGTK 2.52 once the handler returns.) The prompt gets no
+    // text, so the page sees null, as if cancelled; before-unload leaves
+    // the page.
+    let dialogs = dialogs.clone();
     webview.connect_script_dialog(move |_, dialog| {
         match dialog.dialog_type() {
             ScriptDialogType::Alert | ScriptDialogType::Confirm => {
-                if events
-                    .try_send(PageEvent::Dialog(PageDialog(dialog.clone())))
-                    .is_err()
-                {
-                    dialog.close();
+                if let Ok(mut pending) = dialogs.try_borrow_mut() {
+                    let event = PageEvent::Dialog(PageDialog {
+                        dialog: dialog.clone(),
+                        pending: Rc::downgrade(&dialogs),
+                    });
+                    // If the pane is gone, the dialog is dismissed on return.
+                    if events.try_send(event).is_ok() {
+                        pending.push(dialog.clone());
+                    }
                 }
             }
-            // No text is set, so the page gets null, as if cancelled.
-            ScriptDialogType::Prompt => dialog.close(),
-            ScriptDialogType::BeforeUnloadConfirm => {
-                dialog.confirm_set_confirmed(true);
-                dialog.close();
-            }
-            _ => dialog.close(),
+            ScriptDialogType::BeforeUnloadConfirm => dialog.confirm_set_confirmed(true),
+            _ => {}
         }
         true
     });
@@ -706,6 +740,17 @@ fn connect_popups(
 impl Drop for OffscreenView {
     fn drop(&mut self) {
         self.close_menu();
+        // Unanswered dialogs are closed while the WebView still exists:
+        // closing runs WebKit's completion handler for the page. The app's
+        // `PageDialog`s (dropped after this view) then only free their ref.
+        let dialogs = self
+            .dialogs
+            .try_borrow_mut()
+            .map(|mut d| std::mem::take(&mut *d))
+            .unwrap_or_default();
+        for d in dialogs {
+            d.close();
+        }
         // SAFETY: the offscreen window is a toplevel we own; nothing else
         // holds widget pointers into it, and the handlers connected above
         // only capture reference-counted cells.

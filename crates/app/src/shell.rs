@@ -1251,6 +1251,19 @@ impl Shell {
             .tabs
             .get(ix)
             .is_some_and(|t| t.page_focused(window, cx));
+        let page_dialog = matches!(
+            self.tabs.get(ix),
+            Some(Tab::Web { view, .. }) if view.read(cx).dialog_pending()
+        );
+        // The page's JS alert/confirm has no one to answer to now.
+        if page_dialog && crate::prompt::dismiss(window, cx) {
+            // Closing the prompt hands focus back to where it was, the closed
+            // page; take it back for the active tab afterwards.
+            cx.defer_in(window, |this, window, cx| {
+                let a = this.active;
+                this.switch_to(a, true, window, cx);
+            });
+        }
         if ix < self.tabs.len() {
             if let Tab::Web { view, .. } = &self.tabs[ix] {
                 view.update(cx, |v, _| v.set_visible(false));

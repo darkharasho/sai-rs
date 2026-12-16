@@ -2,9 +2,12 @@
 //! Linux, which has no native prompt here) is a white rounded box; macOS and
 //! Windows keep their native dialogs.
 
+use std::cell::RefCell;
+
 use gpui::{
-    App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, PromptButton, PromptHandle,
-    PromptLevel, PromptResponse, RenderablePromptHandle, Window, div, prelude::*, px, rgba,
+    AnyWindowHandle, App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent,
+    PromptButton, PromptHandle, PromptLevel, PromptResponse, RenderablePromptHandle, WeakEntity,
+    Window, div, prelude::*, px, rgba,
 };
 use sai_theme::{FONT_MONO, FONT_SANS, Theme};
 use sai_ui::label;
@@ -14,6 +17,28 @@ pub fn init(cx: &mut App) {
         return;
     }
     cx.set_prompt_builder(build);
+}
+
+thread_local! {
+    /// The dialog last shown and the window it's in (GPUI shows one prompt
+    /// per window; a new one replaces the old).
+    static SHOWN: RefCell<Option<(AnyWindowHandle, WeakEntity<Dialog>)>> =
+        const { RefCell::new(None) };
+}
+
+/// Answer the dialog showing in `window` with its cancel button, as Escape
+/// does (for a dialog whose asker is gone, e.g. a closed web page's
+/// confirm). False when there's none.
+pub fn dismiss(window: &Window, cx: &mut App) -> bool {
+    let shown = SHOWN.with_borrow_mut(|s| match s {
+        Some((w, _)) if *w == window.window_handle() => s.take(),
+        _ => None,
+    });
+    let Some(dialog) = shown.and_then(|(_, d)| d.upgrade()) else {
+        return false;
+    };
+    dialog.update(cx, |d, cx| cx.emit(PromptResponse(d.cancel_ix())));
+    true
 }
 
 fn build(
@@ -32,6 +57,7 @@ fn build(
         actions: actions.to_vec(),
         focus: cx.focus_handle(),
     });
+    SHOWN.with_borrow_mut(|s| *s = Some((window.window_handle(), view.downgrade())));
     handle.with_view(view, window, cx)
 }
 

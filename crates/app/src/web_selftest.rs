@@ -237,6 +237,12 @@ impl Run {
         Ok(())
     }
 
+    fn eval(&self, cx: &mut AsyncApp, js: &str) {
+        if let Some(p) = self.pane(cx) {
+            cx.update(|cx| p.read(cx).page_eval(js));
+        }
+    }
+
     fn page_focused(&self, cx: &mut AsyncApp) -> bool {
         let Some(pane) = self.pane(cx) else {
             return false;
@@ -627,6 +633,92 @@ pub fn run(shell: Entity<Shell>, window: AnyWindowHandle, cx: &mut App) {
         }
         .await;
         r.check("confirm_dialog", res);
+
+        // prompt_returns_null: a JS prompt is answered as cancelled.
+        r.eval(
+            cx,
+            "setTimeout(()=>{document.title='p='+prompt('selftest?','default')},0)",
+        );
+        let ok = wait_for(cx, 1500, |cx| r.title(cx).starts_with("p=")).await;
+        let t = r.title(cx);
+        r.check(
+            "prompt_returns_null",
+            if ok && t == "p=null" {
+                Ok(())
+            } else {
+                Err(format!("title {t:?}"))
+            },
+        );
+        r.eval(cx, "upd()");
+        wait(cx, 200).await;
+
+        // close_with_pending_confirm: close a tab whose page is waiting on a
+        // confirm. The app's prompt goes away, the app keeps running, the
+        // tab shown next has focus, and the selftest page still draws.
+        let res = async {
+            let page = r.pane(cx).ok_or("no web tab")?;
+            let tabs = cx.update(|cx| r.shell.read(cx).tab_count());
+            let _ = cx.update_window(r.window, |_, w, cx| {
+                r.shell.update(cx, |s, cx| {
+                    s.open_web(
+                        WebContent::Html(
+                            "<script>setTimeout(()=>{document.title='c='+confirm('pending')},300)</script>"
+                                .into(),
+                        ),
+                        "Confirm",
+                        w,
+                        cx,
+                    )
+                })
+            });
+            let doomed = r.pane(cx).ok_or("no confirm tab")?;
+            let pending = wait_for(cx, 5000, |cx| {
+                cx.update(|cx| doomed.read(cx).dialog_pending())
+                    && cx
+                        .update_window(r.window, |_, w, _| w.has_active_prompt())
+                        .unwrap_or(false)
+            })
+            .await;
+            if !pending {
+                return Err("the confirm never showed".to_string());
+            }
+            let weak = doomed.downgrade();
+            drop(doomed);
+            r.dispatch(cx, &CloseTab);
+            wait(cx, 500).await;
+            let alive = cx.update_window(r.window, |_, w, _| w.refresh()).is_ok();
+            let prompt = cx
+                .update_window(r.window, |_, w, _| w.has_active_prompt())
+                .unwrap_or(true);
+            let after = cx.update(|cx| r.shell.read(cx).tab_count());
+            // The tab shown now (a web tab) has focus, not the closed page.
+            let focused = r.page_focused(cx);
+            let dropped = weak.upgrade().is_none();
+            for _ in 0..after {
+                if r.pane(cx).as_ref() == Some(&page) {
+                    break;
+                }
+                r.dispatch(cx, &PrevTab);
+                wait(cx, 100).await;
+            }
+            let back = r.pane(cx).as_ref() == Some(&page);
+            let f0 = r.read(cx, |p| p.page_frames_copied()).unwrap_or(0);
+            let drawing = wait_for(cx, 2000, |cx| {
+                r.read(cx, |p| p.page_frames_copied()).unwrap_or(0) > f0
+            })
+            .await;
+            if alive && !prompt && after == tabs && focused && dropped && back && drawing {
+                Ok(())
+            } else {
+                Err(format!(
+                    "window alive {alive}, prompt still up {prompt}, tabs {tabs} -> {after}, \
+                     shown tab focused {focused}, closed pane dropped {dropped}, \
+                     back on page {back}, page drawing {drawing}"
+                ))
+            }
+        }
+        .await;
+        r.check("close_with_pending_confirm", res);
 
         // A screenshot of the page while it's up, when the runner asks for
         // one (scripts/headless-wayland.sh points this at weston-screenshooter).
