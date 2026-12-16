@@ -26,7 +26,11 @@ use sai_ui::{
     keycap, label, markdown, panel_header,
 };
 
-use crate::{actions::FocusChat, app_settings::AppSettings};
+use crate::{
+    actions::FocusChat,
+    app_settings::AppSettings,
+    chat_worktree::{self, Plan},
+};
 
 gpui::actions!(chat, [StopTurn, CycleProvider]);
 
@@ -67,6 +71,7 @@ struct Parked {
     session: Box<dyn Session>,
     log: Option<ChatLog>,
     log_path: Option<PathBuf>,
+    project: PathBuf,
     cwd: PathBuf,
     session_mode: ApprovalMode,
     turn_started: Option<Instant>,
@@ -136,7 +141,13 @@ pub struct ChatView {
     log: Option<ChatLog>,
     log_path: Option<PathBuf>,
     chat_id: String,
+    /// The main project root (what the chat log records as its project).
+    project: PathBuf,
+    /// Where the agent runs: the chat's worktree, or `project`.
     cwd: PathBuf,
+    /// Messages held while the chat's worktree is being created; the first
+    /// is sent once it's ready, the rest queue behind it.
+    preparing: Option<Vec<String>>,
     /// The workspace's other folders, passed to the agent as extra dirs.
     extra_dirs: Vec<PathBuf>,
     composer: Entity<TextInput>,
@@ -326,6 +337,8 @@ pub enum ChatViewEvent {
     },
     /// A chat got its summarized title (the chat list should redraw).
     TitleChanged,
+    /// The folder the chat works in changed (its worktree or the project).
+    RootChanged,
 }
 
 const IMAGE_EXTS: &[&str] = &[
@@ -421,7 +434,9 @@ impl ChatView {
             log: None,
             log_path: None,
             chat_id: uuid::Uuid::new_v4().to_string(),
+            project: cwd.clone(),
             cwd,
+            preparing: None,
             extra_dirs: Vec::new(),
             composer,
             list,
@@ -474,6 +489,66 @@ impl ChatView {
         &self.chat_id
     }
 
+    /// The main project root.
+    #[allow(dead_code)] // Used by the panels that follow the chat.
+    pub fn project(&self) -> &Path {
+        &self.project
+    }
+
+    /// The folder the agent works in (the chat's worktree, or the project).
+    #[allow(dead_code)] // Used by the panels that follow the chat.
+    pub fn active_root(&self) -> &Path {
+        &self.cwd
+    }
+
+    /// The chat's worktree, if it has one on disk.
+    #[allow(dead_code)] // Used by the panels that follow the chat.
+    pub fn worktree_dir(&self) -> Option<&Path> {
+        self.transcript
+            .worktree
+            .as_ref()
+            .filter(|w| w.path.exists())
+            .map(|w| w.path.as_path())
+    }
+
+    /// The chat's worktree branch, if the worktree is on disk.
+    #[allow(dead_code)] // Used by the panels that follow the chat.
+    pub fn worktree_branch(&self) -> Option<&str> {
+        self.transcript
+            .worktree
+            .as_ref()
+            .filter(|w| w.path.exists())
+            .map(|w| w.branch.as_str())
+    }
+
+    /// Move the agent to another folder. An idle session restarts there
+    /// on the next message.
+    fn set_cwd(&mut self, cwd: PathBuf, cx: &mut Context<Self>) {
+        if cwd == self.cwd {
+            return;
+        }
+        self.cwd = cwd;
+        if !self.transcript.busy {
+            self.stop_session();
+        }
+        cx.emit(ChatViewEvent::RootChanged);
+    }
+
+    /// Where a loaded chat runs: its worktree if that's still on disk.
+    fn cwd_for(project: &Path, transcript: &Transcript) -> PathBuf {
+        match &transcript.worktree {
+            Some(w) if w.path.exists() => chat_worktree::cwd_in(project, &w.path),
+            _ => project.to_path_buf(),
+        }
+    }
+
+    fn has_user_messages(&self) -> bool {
+        self.transcript
+            .items
+            .iter()
+            .any(|i| matches!(i, Item::User(_)))
+    }
+
     /// Start over with an empty chat (the old one stays in history).
     pub fn new_chat(&mut self, cx: &mut Context<Self>) {
         self.park_or_stop();
@@ -489,6 +564,7 @@ impl ChatView {
         self.list.reset(0);
         self.provider = default_provider(cx);
         self.provider_pinned = false;
+        self.set_cwd(self.project.clone(), cx);
         cx.notify();
     }
 
@@ -514,7 +590,8 @@ impl ChatView {
                 self.provider = ProviderKind::from_id(&header.provider).unwrap_or(self.provider);
                 self.chat_id = header.chat_id;
                 self.completed.remove(&self.chat_id);
-                self.cwd = header.project;
+                self.cwd = Self::cwd_for(&header.project, &transcript);
+                self.project = header.project;
                 self.list.reset(transcript.items.len());
                 self.transcript = transcript;
                 self.log = ChatLog::append_to(path).ok();
@@ -525,6 +602,7 @@ impl ChatView {
                 self.comments.clear();
                 self.draft = None;
                 self.list.scroll_to_end();
+                cx.emit(ChatViewEvent::RootChanged);
             }
             Err(e) => self.push_local(
                 ChatEvent::Error {
@@ -607,6 +685,9 @@ impl ChatView {
     /// Switching to another chat: keep a working agent running in the
     /// background instead of killing it mid-turn.
     fn park_or_stop(&mut self) {
+        // Messages still waiting on a worktree are dropped with the view;
+        // see `prepare_worktree`.
+        self.preparing = None;
         let running = self.transcript.busy || !self.queued.is_empty();
         let Some(session) = self.session.take().filter(|_| running) else {
             self.stop_session();
@@ -618,6 +699,7 @@ impl ChatView {
             session,
             log: self.log.take(),
             log_path: self.log_path.take(),
+            project: self.project.clone(),
             cwd: self.cwd.clone(),
             session_mode: self.session_mode,
             turn_started: self.turn_started.take(),
@@ -637,6 +719,7 @@ impl ChatView {
     fn unpark(&mut self, id: String, p: Parked, cx: &mut Context<Self>) {
         self.chat_id = id;
         self.provider = p.provider;
+        self.project = p.project;
         self.cwd = p.cwd;
         self.list.reset(p.transcript.items.len());
         self.transcript = p.transcript;
@@ -658,6 +741,7 @@ impl ChatView {
         if self.transcript.busy {
             self.start_ticker(cx);
         }
+        cx.emit(ChatViewEvent::RootChanged);
         cx.notify();
     }
 
@@ -797,7 +881,11 @@ impl ChatView {
             approvals: self.session_mode,
             extra_args,
             extra_dirs: self.extra_dirs.clone(),
-            env: Vec::new(),
+            env: if self.cwd != self.project {
+                chat_worktree::build_env(&self.project)
+            } else {
+                Vec::new()
+            },
         };
         let (tx, rx) = async_channel::unbounded::<ChatEvent>();
         match providers::start(self.provider, opts, tx) {
@@ -840,7 +928,7 @@ impl ChatView {
         let header = Header {
             chat_id: self.chat_id.clone(),
             provider: self.provider.id().into(),
-            project: self.cwd.clone(),
+            project: self.project.clone(),
             created: log::now_secs(),
         };
         let dir = log::chats_dir();
@@ -863,6 +951,11 @@ impl ChatView {
             self.answer_question(id, Vec::new(), Some(text), cx);
             return;
         }
+        if let Some(held) = self.preparing.as_mut() {
+            held.push(text);
+            cx.notify();
+            return;
+        }
         if self.transcript.busy {
             self.queued.push(text);
             cx.notify();
@@ -872,6 +965,94 @@ impl ChatView {
     }
 
     fn send_text(&mut self, text: String, cx: &mut Context<Self>) {
+        let enabled = AppSettings::get(cx).chat.worktrees;
+        match chat_worktree::plan(
+            enabled,
+            self.transcript.worktree.as_ref(),
+            self.has_user_messages(),
+        ) {
+            Plan::Use(path) => {
+                let cwd = chat_worktree::cwd_in(&self.project, &path);
+                self.set_cwd(cwd, cx);
+            }
+            Plan::Create(at) => return self.prepare_worktree(text, at, cx),
+            Plan::MainRoot => {}
+        }
+        self.send_now(text, cx);
+    }
+
+    /// Create the chat's worktree off the UI thread, holding `text` (and
+    /// anything typed meanwhile) until it's ready.
+    fn prepare_worktree(&mut self, text: String, at: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.preparing = Some(vec![text]);
+        let chat_id = self.chat_id.clone();
+        let project = self.project.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (id, root) = (chat_id.clone(), project.clone());
+            let result = cx
+                .background_executor()
+                .spawn(async move { chat_worktree::prepare(&root, &id, at.as_deref()) })
+                .await;
+            let _ = this.update(cx, |this, cx| this.worktree_ready(&chat_id, result, cx));
+        })
+        .detach();
+    }
+
+    fn worktree_ready(
+        &mut self,
+        chat_id: &str,
+        result: std::io::Result<chat_worktree::Prepared>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.chat_id != chat_id {
+            // The user moved to another chat before the agent ever saw the
+            // held messages: they were dropped on switching (park_or_stop).
+            // Still record the worktree in that chat's log, if it has one,
+            // so reopening it runs there.
+            if let Ok(p) = result {
+                let path = log::chats_dir().join(format!("{chat_id}.jsonl"));
+                if path.exists()
+                    && let Ok(mut log) = ChatLog::append_to(&path)
+                {
+                    let _ = log.record(&ChatEvent::Worktree {
+                        path: p.path,
+                        branch: p.branch,
+                    });
+                }
+            }
+            return;
+        }
+        match result {
+            Ok(p) => {
+                self.set_cwd(p.cwd, cx);
+                self.ensure_log();
+                self.push_local(
+                    ChatEvent::Worktree {
+                        path: p.path,
+                        branch: p.branch,
+                    },
+                    cx,
+                );
+            }
+            Err(e) => self.push_local(
+                ChatEvent::Notice {
+                    text: format!("Running in the project folder: {e}"),
+                },
+                cx,
+            ),
+        }
+        let mut held = self.preparing.take().unwrap_or_default().into_iter();
+        if let Some(first) = held.next() {
+            // Straight to the agent: planning again would retry a failed
+            // worktree for a chat that has no messages yet.
+            self.send_now(first, cx);
+            self.queued.extend(held);
+        }
+        cx.notify();
+    }
+
+    fn send_now(&mut self, text: String, cx: &mut Context<Self>) {
         self.apply_approvals(cx);
         if !self.ensure_session(cx) {
             return;
@@ -881,11 +1062,7 @@ impl ChatView {
         if text.trim().is_empty() {
             return;
         }
-        let first = !self
-            .transcript
-            .items
-            .iter()
-            .any(|i| matches!(i, Item::User(_)));
+        let first = !self.has_user_messages();
         if first && AppSettings::get(cx).chat.auto_title {
             self.generate_title(&text, cx);
         }
@@ -2004,6 +2181,14 @@ impl ChatView {
                 )
                 .into_any_element()
         };
+        if self.preparing.is_some() {
+            return Some(row(
+                "·".into(),
+                t.faint,
+                "Preparing worktree…".into(),
+                String::new(),
+            ));
+        }
         let Some(started) = self.turn_started.filter(|_| self.transcript.busy) else {
             return self.last_turn.map(|d| {
                 row(
@@ -3052,6 +3237,7 @@ mod tests {
             session: Box::new(fake.clone()),
             log: None,
             log_path: None,
+            project: PathBuf::new(),
             cwd: PathBuf::new(),
             session_mode: ApprovalMode::Ask,
             turn_started: Some(Instant::now()),

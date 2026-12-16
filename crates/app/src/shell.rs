@@ -302,6 +302,8 @@ impl Shell {
                     this.open_web(WebContent::Html(html), "Preview", window, cx);
                 }
                 ChatViewEvent::TitleChanged => cx.notify(),
+                // Panels start following the chat's folder in a later step.
+                ChatViewEvent::RootChanged => cx.notify(),
             },
         ));
         subs.push(cx.observe(&git, |_, _, cx| cx.notify()));

@@ -123,6 +123,8 @@ pub struct Chat {
     /// Name new chats with a short summary (one Claude Haiku call) instead
     /// of their first line.
     pub auto_title: bool,
+    /// Run each chat in its own git worktree.
+    pub worktrees: bool,
     pub claude_args: Vec<String>,
     pub codex_args: Vec<String>,
     pub antigravity_args: Vec<String>,
@@ -201,6 +203,7 @@ impl Default for Chat {
             codex_model: String::new(),
             antigravity_model: String::new(),
             auto_title: true,
+            worktrees: true,
             claude_args: Vec::new(),
             codex_args: Vec::new(),
             antigravity_args: Vec::new(),
@@ -295,6 +298,7 @@ claude_model = ""     # empty = the CLI's default
 codex_model = ""
 antigravity_model = ""
 auto_title = true     # name chats with a short summary (one Claude Haiku call)
+worktrees = true     # run each chat in its own git worktree
 
 [update]
 check = true          # look for new releases on start and every 6 hours
@@ -494,6 +498,15 @@ mod tests {
     #[test]
     fn template_parses_to_defaults() {
         assert_eq!(Settings::parse(TEMPLATE).unwrap(), Settings::default());
+    }
+
+    #[test]
+    fn worktrees_default_on() {
+        assert!(Chat::default().worktrees);
+        let s = Settings::parse("[chat]\nprovider = \"codex\"\n").unwrap();
+        assert!(s.chat.worktrees);
+        let s = Settings::parse("[chat]\nworktrees = false\n").unwrap();
+        assert!(!s.chat.worktrees);
     }
 
     #[test]
