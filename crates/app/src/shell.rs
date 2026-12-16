@@ -1,7 +1,12 @@
 //! The workspace window: title bar, rail, sidebar, chat, right pane, status
 //! bar, plus the command palette overlay and pane resizing.
 
-use std::path::{Path, PathBuf};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 use gpui::{
     AnyView, App, BorrowAppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
@@ -16,7 +21,7 @@ use crate::{
     actions::*,
     app_settings::AppSettings,
     canvas_view::{self, CanvasView},
-    chat_view::{ChatStatus, ChatView, ChatViewEvent},
+    chat_view::{ChatStatus, ChatView, ChatViewEvent, WorktreeAction},
     diff_view::DiffView,
     editor_view::Editor,
     file_tree::{self, FileTree},
@@ -44,7 +49,13 @@ pub enum Tab {
 impl Tab {
     fn title(&self, cx: &App) -> SharedString {
         match self {
-            Tab::Editor(e) => e.read(cx).title().into(),
+            Tab::Editor(e) => {
+                let e = e.read(cx);
+                match e.path().and_then(crate::chat_worktree::tab_tag) {
+                    Some(tag) => format!("{tag} · {}", e.title()).into(),
+                    None => e.title().into(),
+                }
+            }
             Tab::Web { title, .. } => title.clone(),
             Tab::Canvas(c) => c.read(cx).title().into(),
             Tab::Terminal(t) => t.read(cx).title().into(),
@@ -102,6 +113,8 @@ enum PickerKind {
     /// Added workspace folders, to remove one.
     Folders(Vec<PathBuf>),
     Branches(PathBuf, Vec<String>),
+    /// A chat's changed files: (worktree, merge base, paths in it).
+    WorktreeFiles(PathBuf, String, Vec<String>),
 }
 
 const RAIL_W: f32 = 48.;
@@ -203,10 +216,16 @@ pub struct Shell {
     /// Short-lived notice from an agent (MCP `notify`) or the app.
     notice: Option<SharedString>,
     pub root: PathBuf,
+    /// What the panels show: the active chat's worktree, else `root`.
+    active_root: PathBuf,
     sidebar: SidebarView,
     sidebar_visible: bool,
     sidebar_width: f32,
     chat_share: f32,
+    /// Each chat's place in the chat list: its log's modified time as of
+    /// the last time it was idle, so a running chat moves only when its
+    /// turn ends, not on every event it logs.
+    chat_order: RefCell<HashMap<String, SystemTime>>,
     right_visible: bool,
     drag: Option<Drag>,
     chat: Entity<ChatView>,
@@ -276,7 +295,7 @@ impl Shell {
         subs.push(cx.subscribe_in(
             &chat,
             window,
-            |this, _, ev: &ChatViewEvent, window, cx| match ev {
+            |this, chat, ev: &ChatViewEvent, window, cx| match ev {
                 ChatViewEvent::OpenFile { path, line } => {
                     this.open_file(path, window, cx);
                     if let (Some(line), Some(Tab::Editor(e))) = (*line, this.tabs.get(this.active))
@@ -296,6 +315,20 @@ impl Shell {
                     };
                     this.open_web(WebContent::Html(html), "Preview", window, cx);
                 }
+                ChatViewEvent::RunInTerminal { command } => {
+                    this.run_in_terminal(command, window, cx)
+                }
+                ChatViewEvent::TitleChanged | ChatViewEvent::StatusChanged => cx.notify(),
+                ChatViewEvent::RootChanged => {
+                    let root = chat.read(cx).active_root().to_path_buf();
+                    this.set_active_root(root, cx);
+                }
+                ChatViewEvent::Worktree(action) => {
+                    this.worktree_action(chat.clone(), *action, window, cx)
+                }
+                ChatViewEvent::WorktreeClosed { dir, main } => {
+                    this.close_worktree_tabs(dir, main.as_deref(), window, cx)
+                }
             },
         ));
         subs.push(cx.observe(&git, |_, _, cx| cx.notify()));
@@ -310,11 +343,13 @@ impl Shell {
             tree: FileTree::new(root.clone()),
             backend: "".into(),
             notice: None,
+            active_root: root.clone(),
             root,
             sidebar: SidebarView::Chats,
             sidebar_visible: true,
             sidebar_width: 220.,
             chat_share: 0.5,
+            chat_order: RefCell::default(),
             right_visible: true,
             drag: None,
             chat,
@@ -409,6 +444,20 @@ impl Shell {
             }
             self.saved_session = Some(s);
         }
+        // Chats whose worktrees hold no work don't need one on disk; the
+        // reopened chat is kept to avoid a pointless remove/recreate.
+        let keep: std::collections::HashSet<String> = self
+            .saved_session
+            .as_ref()
+            .and_then(|s| s.chat.clone())
+            .into_iter()
+            .collect();
+        let project = self.root.clone();
+        cx.background_executor()
+            .spawn(async move {
+                crate::chat_worktree::prune_idle(&project, &keep);
+            })
+            .detach();
         self._session_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -490,6 +539,12 @@ impl Shell {
                         this.remove_folder(&dir, cx);
                     }
                 }
+                (Some(PickerKind::WorktreeFiles(dir, base, files)), Some(ix)) => {
+                    if let Some(file) = files.get(ix) {
+                        let path = dir.join(file);
+                        this.open_diff_against(dir, path, base, window, cx);
+                    }
+                }
                 _ => {}
             }
         });
@@ -533,6 +588,19 @@ impl Shell {
     }
 
     // ---- workspace folders -----------------------------------------------
+
+    /// Point the panels at the active chat's folder (its worktree).
+    fn set_active_root(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        if root == self.active_root {
+            return;
+        }
+        self.active_root = root.clone();
+        self.tree.set_root(root.clone());
+        self.git.update(cx, |g, cx| g.set_cwd(root, cx));
+        let all = self.tree.all_folders();
+        self.search.update(cx, |s, cx| s.set_roots(all, cx));
+        cx.notify();
+    }
 
     /// Set the workspace's extra folders and tell everything that spans them.
     fn set_folders(&mut self, folders: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -983,6 +1051,7 @@ impl Shell {
         for (ix, tab) in self.tabs.iter().enumerate() {
             if let Tab::Diff(d) = tab
                 && d.read(cx).path == path
+                && d.read(cx).base().is_none()
                 && d.read(cx).title().ends_with("(staged)") == staged
             {
                 d.update(cx, |d, cx| {
@@ -1004,13 +1073,215 @@ impl Shell {
         self.activate(ix, window, cx);
     }
 
+    /// A chat worktree's file against the commit the chat branched from.
+    fn open_diff_against(
+        &mut self,
+        root: PathBuf,
+        path: PathBuf,
+        base: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for (ix, tab) in self.tabs.iter().enumerate() {
+            if let Tab::Diff(d) = tab
+                && d.read(cx).path == path
+                && d.read(cx).base().is_some()
+            {
+                d.update(cx, |d, cx| {
+                    d.set_base(base);
+                    cx.notify();
+                });
+                self.activate(ix, window, cx);
+                return;
+            }
+        }
+        let view = cx.new(|_| DiffView::against(root, path, base));
+        self.tabs.push(Tab::Diff(view));
+        let ix = self.tabs.len() - 1;
+        self.activate(ix, window, cx);
+    }
+
+    /// An editor tab inside `dir` has unsaved edits (symlinked spellings
+    /// of the same folder count).
+    fn dirty_under(&self, dir: &Path, cx: &App) -> bool {
+        let under = crate::chat_worktree::under(dir);
+        self.tabs.iter().any(|t| {
+            matches!(t, Tab::Editor(e)
+                if e.read(cx).is_dirty() && e.read(cx).path().is_some_and(&under))
+        })
+    }
+
+    /// A chat worktree was merged or discarded: close its clean editor tabs
+    /// and its diff tabs. After a merge, an editor tab is swapped for the
+    /// same file in the main checkout (`main`) when that exists.
+    fn close_worktree_tabs(
+        &mut self,
+        dir: &Path,
+        main: Option<&Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let under = crate::chat_worktree::under(dir);
+        let active = self.active;
+        // Every file already open (before any swap), plus the ones swapped
+        // in below, so a main-checkout file is never opened twice.
+        let mut open_paths: Vec<PathBuf> = self.tabs.iter().filter_map(|t| t.path(cx)).collect();
+        let mut kept: Vec<Tab> = Vec::with_capacity(self.tabs.len());
+        let mut new_active = None;
+        let mut changed = false;
+        for (ix, tab) in std::mem::take(&mut self.tabs).into_iter().enumerate() {
+            let replace = match &tab {
+                Tab::Editor(e) if !e.read(cx).is_dirty() => {
+                    e.read(cx).path().filter(|p| under(p)).map(|p| {
+                        main.and_then(|m| crate::chat_worktree::relocate(p, dir, m))
+                            .filter(|m| m.is_file())
+                    })
+                }
+                Tab::Diff(d) if under(d.read(cx).root()) => Some(None),
+                _ => None,
+            };
+            let tab = match replace {
+                None => Some(tab),
+                Some(to) => {
+                    changed = true;
+                    let open = to.filter(|to| {
+                        !open_paths
+                            .iter()
+                            .any(|p| crate::editor_view::same_file(p, to))
+                    });
+                    if let Some(to) = &open {
+                        open_paths.push(to.clone());
+                    }
+                    open.and_then(|to| sai_buffer::Buffer::open(&to).ok())
+                        .map(|buffer| {
+                            let editor = cx.new(|cx| Editor::new(buffer, false, cx));
+                            cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+                            Tab::Editor(editor)
+                        })
+                }
+            };
+            if let Some(tab) = tab {
+                if ix <= active {
+                    new_active = Some(kept.len());
+                }
+                kept.push(tab);
+            }
+        }
+        self.tabs = kept;
+        if !changed {
+            return;
+        }
+        if self.tabs.is_empty() {
+            self.active = 0;
+            window.focus(&self.focus, cx);
+        } else {
+            let a = new_active.unwrap_or(0).min(self.tabs.len() - 1);
+            self.activate(a, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// DIFF / MERGE / DISCARD from the chat's worktree card.
+    fn worktree_action(
+        &mut self,
+        chat: Entity<ChatView>,
+        action: WorktreeAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let c = chat.read(cx);
+        let Some(dir) = c.worktree_dir().map(Path::to_path_buf) else {
+            return;
+        };
+        let label = c.branch_label();
+        let branch = c.worktree_branch().unwrap_or_default().to_string();
+        let chat_id = c.chat_id().to_string();
+        if action == WorktreeAction::Diff {
+            let Some(work) = c.work().cloned() else {
+                return;
+            };
+            let items = work
+                .files
+                .iter()
+                .map(|f| Command {
+                    action: Box::new(QuickOpen),
+                    title: f.clone().into(),
+                    id: "".into(),
+                    keys: None,
+                })
+                .collect();
+            self.open_picker(
+                items,
+                "Show changes in…",
+                PickerKind::WorktreeFiles(dir, work.base, work.files),
+                window,
+                cx,
+            );
+            return;
+        }
+        let unsaved = format!("Save or revert your edits in {label} first.");
+        if self.dirty_under(&dir, cx) {
+            chat.update(cx, |c, cx| c.notice(unsaved, cx));
+            return;
+        }
+        if action == WorktreeAction::Merge {
+            chat.update(cx, |c, cx| c.merge(cx));
+            return;
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Discard this chat's changes?",
+            Some(&format!(
+                "Deletes branch {branch} and its worktree. This can't be undone."
+            )),
+            &["Discard", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(0) = answer.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                // The user may have switched chats or edited while asked.
+                if chat.read(cx).chat_id() != chat_id {
+                    return;
+                }
+                if this.dirty_under(&dir, cx) {
+                    chat.update(cx, |c, cx| c.notice(unsaved, cx));
+                    return;
+                }
+                chat.update(cx, |c, cx| c.discard(cx));
+            });
+        })
+        .detach();
+    }
+
     fn new_terminal(&mut self, _: &NewTerminal, window: &mut Window, cx: &mut Context<Self>) {
-        let root = self.root.clone();
-        let view = cx.new(|cx| TerminalView::new(root, cx));
+        let env = if self.active_root != self.root {
+            crate::chat_worktree::build_env(&self.root)
+        } else {
+            Vec::new()
+        };
+        let cwd = self.active_root.clone();
+        let view = cx.new(|cx| TerminalView::new(cwd, env, cx));
         cx.observe(&view, |_, _, cx| cx.notify()).detach();
         self.tabs.push(Tab::Terminal(view));
         let ix = self.tabs.len() - 1;
         self.activate(ix, window, cx);
+    }
+
+    /// Type `command` into the newest live terminal (opening one if there
+    /// is none) and press enter.
+    fn run_in_terminal(&mut self, command: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let live = self.tabs.iter().rposition(|t| match t {
+            Tab::Terminal(v) => !v.read(cx).exited(),
+            _ => false,
+        });
+        match live {
+            Some(ix) => self.activate(ix, window, cx),
+            None => self.new_terminal(&NewTerminal, window, cx),
+        }
+        if let Some(Tab::Terminal(v)) = self.tabs.get(self.active) {
+            v.update(cx, |v, _| v.run(command));
+        }
     }
 
     fn show_terminal(&mut self, _: &ShowTerminal, window: &mut Window, cx: &mut Context<Self>) {
@@ -1530,6 +1801,21 @@ impl Shell {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "~".into());
         let others = self.others(cx);
+        let chat = self.chat.read(cx);
+        let branch_chip = chat.worktree_dir().map(|_| {
+            div()
+                .px(px(5.))
+                .h(px(16.))
+                .flex()
+                .items_center()
+                .border_1()
+                .border_color(t.line)
+                .rounded(px(1.))
+                .font_family(FONT_MONO)
+                .text_size(px(10.))
+                .text_color(t.muted)
+                .child(crate::chat_worktree::branch_label(chat.chat_id()).to_uppercase())
+        });
         let inset = titlebar::leading_inset();
         let bar = div()
             .id("titlebar")
@@ -1619,14 +1905,17 @@ impl Shell {
                                 .child(format!("+{}", self.tree.folders.len())),
                         )
                     })
-                    .child(div().text_color(t.faint).child("/"))
+                    .children(branch_chip)
+                    .when(self.tabs.get(self.active).is_some(), |d| {
+                        d.child(div().text_color(t.faint).child("/"))
+                    })
                     // A file from another workspace folder names that folder.
                     .children(
                         self.tabs
                             .get(self.active)
                             .and_then(|tab| tab.path(cx))
                             .and_then(|p| self.tree.folder_of(&p))
-                            .filter(|f| *f != self.root)
+                            .filter(|f| *f != self.tree.root)
                             .map(|f| {
                                 div()
                                     .flex()
@@ -1841,7 +2130,7 @@ impl Shell {
         let active_path = self.tabs.get(self.active).and_then(|tab| tab.path(cx));
         let t = *t;
         let count = rows.len();
-        let root = self.root.clone();
+        let root = self.tree.root.clone();
         let shell = cx.entity().downgrade();
         uniform_list(
             "file-tree",
@@ -1945,11 +2234,23 @@ impl Shell {
 
     fn chat_list(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.chat.read(cx).chat_id().to_string();
-        let chats: Vec<_> = sai_chat::log::list(&sai_chat::log::chats_dir())
+        let mut chats: Vec<_> = sai_chat::log::list(&sai_chat::log::chats_dir())
             .into_iter()
             .filter(|c| c.header.project == self.root)
-            .take(200)
             .collect();
+        {
+            let chat = self.chat.read(cx);
+            let mut order = self.chat_order.borrow_mut();
+            // Stable sort: `list` is already newest first.
+            chats.sort_by_cached_key(|c| {
+                let busy = matches!(
+                    chat.chat_status(&c.header.chat_id),
+                    Some(ChatStatus::Running | ChatStatus::Background | ChatStatus::NeedsYou)
+                );
+                std::cmp::Reverse(list_time(&mut order, &c.header.chat_id, c.modified, busy))
+            });
+        }
+        chats.truncate(200);
         div()
             .flex()
             .flex_col()
@@ -2017,6 +2318,8 @@ impl Shell {
                                 let (text, color) = match s {
                                     ChatStatus::NeedsYou => ("● NEEDS YOU", t.red),
                                     ChatStatus::Running => ("● RUNNING", t.accent),
+                                    ChatStatus::Background => ("● BACKGROUND", t.muted),
+                                    ChatStatus::Complete => ("● COMPLETE", t.green),
                                 };
                                 div().text_color(color).child(text)
                             })),
@@ -2316,6 +2619,23 @@ impl Shell {
 /// `CommandPalette` is both an action and a view type; alias the action.
 use crate::actions::CommandPalette as CommandPalette_;
 
+/// Where a chat sorts in the chat list. An idle chat sorts by its log's
+/// modified time; a running one keeps the time it had when it was last
+/// idle, since its log changes with every event.
+fn list_time(
+    held: &mut HashMap<String, SystemTime>,
+    chat_id: &str,
+    modified: SystemTime,
+    busy: bool,
+) -> SystemTime {
+    if busy {
+        *held.entry(chat_id.to_string()).or_insert(modified)
+    } else {
+        held.insert(chat_id.to_string(), modified);
+        modified
+    }
+}
+
 impl Focusable for Shell {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -2555,5 +2875,26 @@ mod tests {
         assert_eq!(url_title("https://a@b:c@host.dev:8080/x"), "host.dev:8080");
         // An @ after the authority isn't userinfo.
         assert_eq!(url_title("https://host/path@x"), "host");
+    }
+}
+
+#[cfg(test)]
+mod list_order_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn running_chat_keeps_its_place_until_the_turn_ends() {
+        let t = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+        let mut held = HashMap::new();
+        assert_eq!(list_time(&mut held, "a", t(10), false), t(10));
+        // Every logged event bumps the log's time; the place holds.
+        assert_eq!(list_time(&mut held, "a", t(20), true), t(10));
+        assert_eq!(list_time(&mut held, "a", t(30), true), t(10));
+        // Turn over: it moves to its latest time.
+        assert_eq!(list_time(&mut held, "a", t(40), false), t(40));
+        // A chat first seen mid-turn sorts by its time then.
+        assert_eq!(list_time(&mut held, "b", t(50), true), t(50));
+        assert_eq!(list_time(&mut held, "b", t(60), true), t(50));
     }
 }

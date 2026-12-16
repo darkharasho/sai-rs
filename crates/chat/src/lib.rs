@@ -9,8 +9,9 @@ pub mod log;
 pub mod plugins;
 pub mod process;
 pub mod providers;
+pub mod title;
 pub mod transcript;
 
-pub use event::{ChatEvent, Question, QuestionOption, Usage};
+pub use event::{BackgroundTask, ChatEvent, Question, QuestionOption, Usage, WorktreeRef};
 pub use providers::{ApprovalMode, ProviderKind, Session, StartOptions};
 pub use transcript::{ApprovalState, Item, ToolStatus, Transcript};

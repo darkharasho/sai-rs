@@ -209,6 +209,7 @@ impl Terminal {
         shell: Option<String>,
         cols: usize,
         rows: usize,
+        extra_env: &[(String, String)],
     ) -> io::Result<Self> {
         let size = Size {
             cols: cols.max(2),
@@ -224,6 +225,9 @@ impl Terminal {
         env.insert("TERM".to_string(), "xterm-256color".to_string());
         env.insert("COLORTERM".to_string(), "truecolor".to_string());
         env.insert("TERM_PROGRAM".to_string(), "sai-rs".to_string());
+        for (k, v) in extra_env {
+            env.insert(k.clone(), v.clone());
+        }
         // In a Flatpak the shell runs on the host; the env has to go along.
         let shell = shell.or_else(default_shell).map(|s| {
             let vars: Vec<(&str, &str)> =
@@ -805,7 +809,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn runs_a_shell_command() {
-        let t = Terminal::spawn(std::env::temp_dir(), Some("/bin/sh".into()), 80, 24).unwrap();
+        let t = Terminal::spawn(std::env::temp_dir(), Some("/bin/sh".into()), 80, 24, &[]).unwrap();
         t.write(b"echo sai-term-$((40+2))\r".to_vec());
         let p = Palette {
             ansi: [0; 16],
@@ -823,6 +827,34 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n");
             if text.contains("sai-term-42") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no output:\n{text}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn passes_extra_env() {
+        let t = Terminal::spawn(std::env::temp_dir(), Some("/bin/sh".into()), 80, 24, &[("SAI_T".into(), "42".into())]).unwrap();
+        t.write(b"echo sai-env-$SAI_T\r".to_vec());
+        let p = Palette {
+            ansi: [0; 16],
+            fg: 0xffffff,
+            bg: 0,
+            cursor: 0xffffff,
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = t.snapshot(&p);
+            let text: String = snap
+                .rows
+                .iter()
+                .map(|r| r.iter().map(|x| x.text.as_str()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if text.contains("sai-env-42") {
                 break;
             }
             assert!(Instant::now() < deadline, "no output:\n{text}");

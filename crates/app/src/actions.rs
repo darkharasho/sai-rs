@@ -123,6 +123,16 @@ fn defaults() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)> {
         ("secondary-e", Box::new(FocusEditor), w),
         ("escape", Box::new(crate::chat_view::StopTurn), Some("Chat")),
         (
+            "secondary-c",
+            Box::new(sai_ui::text_input::Copy),
+            Some("Chat"),
+        ),
+        (
+            "secondary-a",
+            Box::new(sai_ui::text_input::SelectAll),
+            Some("Chat"),
+        ),
+        (
             "secondary-shift-.",
             Box::new(crate::chat_view::CycleProvider),
             Some("Chat"),

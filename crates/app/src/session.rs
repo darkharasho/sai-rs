@@ -26,7 +26,8 @@ pub struct Session {
     pub folders: Vec<PathBuf>,
 }
 
-fn path_for(root: &Path) -> PathBuf {
+/// Stable per-project key: `<safe-name>-<016x hash>`.
+pub fn project_key(root: &Path) -> String {
     let mut h = DefaultHasher::new();
     root.hash(&mut h);
     let name = root
@@ -43,9 +44,13 @@ fn path_for(root: &Path) -> PathBuf {
             }
         })
         .collect();
+    format!("{safe}-{:016x}", h.finish())
+}
+
+fn path_for(root: &Path) -> PathBuf {
     sai_settings::data_dir()
         .join("sessions")
-        .join(format!("{safe}-{:016x}.json", h.finish()))
+        .join(format!("{}.json", project_key(root)))
 }
 
 pub fn load(root: &Path) -> Option<Session> {

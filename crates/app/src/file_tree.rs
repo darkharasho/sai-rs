@@ -75,6 +75,19 @@ impl FileTree {
         }
     }
 
+    /// Point the tree at another root (a chat's worktree), keeping open
+    /// folders open by remapping them from the old root to the new one.
+    pub fn set_root(&mut self, root: PathBuf) {
+        if root == self.root {
+            return;
+        }
+        let remap = |set: &HashSet<PathBuf>| remap_paths(set, &self.root, &root);
+        self.expanded = remap(&self.expanded);
+        self.collapsed = remap(&self.collapsed);
+        self.cache.clear();
+        self.root = root;
+    }
+
     /// Every folder in the workspace, `root` first.
     pub fn all_folders(&self) -> Vec<PathBuf> {
         std::iter::once(self.root.clone())
@@ -183,6 +196,17 @@ impl FileTree {
     }
 }
 
+/// `paths` with entries under `old` moved to the same place under `new`.
+fn remap_paths(paths: &HashSet<PathBuf>, old: &Path, new: &Path) -> HashSet<PathBuf> {
+    paths
+        .iter()
+        .map(|p| match p.strip_prefix(old) {
+            Ok(rel) => new.join(rel),
+            Err(_) => p.clone(),
+        })
+        .collect()
+}
+
 pub fn folder_name(dir: &Path) -> String {
     dir.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -250,6 +274,17 @@ mod tests {
         assert!(files.contains(&PathBuf::from("src/a.rs")));
         assert!(!files.iter().any(|f| f.starts_with("target")));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn set_root_remaps_open_folders() {
+        let mut t = FileTree::new(PathBuf::from("/p"));
+        t.expanded.insert(PathBuf::from("/p/src"));
+        t.collapsed.insert(PathBuf::from("/p"));
+        t.set_root(PathBuf::from("/wt/"));
+        assert!(t.expanded.contains(Path::new("/wt/src")));
+        assert!(t.collapsed.contains(Path::new("/wt")));
+        assert!(t.cache.is_empty());
     }
 
     #[test]

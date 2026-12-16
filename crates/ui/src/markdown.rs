@@ -14,6 +14,17 @@ pub type LinkHandler = Rc<dyn Fn(&str, &mut gpui::Window, &mut App)>;
 /// Called with a code block's language and text to preview it (HTML,
 /// SVG, mermaid).
 pub type PreviewHandler = Rc<dyn Fn(&str, &str, &mut gpui::Window, &mut App)>;
+/// Called with a shell code block's command to run it in a terminal.
+pub type RunHandler = Rc<dyn Fn(&str, &mut gpui::Window, &mut App)>;
+
+/// Makes rendered text mouse-selectable: paragraphs register in `reg`
+/// under `(item, block, n)`.
+#[derive(Clone)]
+pub struct Select {
+    pub reg: crate::selection::Shared,
+    pub item: usize,
+    pub block: usize,
+}
 
 /// What clicks in rendered markdown do, and where relative paths start.
 #[derive(Clone, Default)]
@@ -24,6 +35,57 @@ pub struct Hooks {
     pub on_preview: Option<PreviewHandler>,
     /// Base for relative image paths.
     pub base_dir: Option<std::path::PathBuf>,
+    /// Adds a Run button to shell code blocks.
+    pub on_run: Option<RunHandler>,
+    /// Text selection; `None` leaves text unselectable.
+    pub select: Option<Select>,
+}
+
+/// Code block languages that hold shell commands.
+pub fn runnable(lang: &str) -> bool {
+    matches!(
+        lang.to_ascii_lowercase().as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "fish"
+            | "shell"
+            | "console"
+            | "terminal"
+            | "shellsession"
+            | "ps1"
+            | "powershell"
+            | "pwsh"
+            | "cmd"
+            | "bat"
+            | "nu"
+    )
+}
+
+/// The command to type for a shell code block: in transcripts (lines
+/// starting `$ `) only the prompted lines, without the prompt.
+pub fn command_text(code: &str) -> String {
+    let prompted: Vec<&str> = code
+        .lines()
+        .filter_map(|l| {
+            let l = l.trim_start();
+            l.strip_prefix("$ ").or_else(|| (l == "$").then_some(""))
+        })
+        .collect();
+    let cmd = if prompted.is_empty() {
+        code.to_string()
+    } else {
+        prompted.join("\n")
+    };
+    cmd.trim_matches('\n').to_string()
+}
+
+/// Background of selected text.
+pub fn selection_color(t: &Theme) -> Hsla {
+    gpui::Rgba {
+        a: 0.35,
+        ..t.accent
+    }
+    .into()
 }
 
 /// Code block languages [`Hooks::on_preview`] can show.
@@ -285,11 +347,47 @@ struct Builder<'a> {
     image: Option<(String, String)>,
     /// Task marker waiting for its paragraph: (checked, source byte offset).
     pending_task: Option<(bool, usize)>,
+    /// Paragraphs registered for selection so far.
+    seq: usize,
 }
 
 impl<'a> Builder<'a> {
     fn children(&mut self) -> &mut Vec<AnyElement> {
         &mut self.stack.last_mut().unwrap().1
+    }
+
+    /// The next selection key and the selected bytes of a `len`-byte
+    /// paragraph there.
+    fn next_key(&mut self, len: usize) -> Option<(crate::selection::Key, Option<Range<usize>>)> {
+        let sel = self.hooks.select.as_ref()?;
+        let key = (sel.item, sel.block, self.seq);
+        self.seq += 1;
+        let range = sel.reg.borrow().range_for(key, len);
+        Some((key, range))
+    }
+
+    /// Register a laid-out paragraph and wrap it to record where it's drawn.
+    fn track(
+        &self,
+        key: Option<crate::selection::Key>,
+        text: SharedString,
+        layout: Option<gpui::TextLayout>,
+        joiner: &'static str,
+        el: AnyElement,
+    ) -> AnyElement {
+        match (key, self.hooks.select.as_ref()) {
+            (Some(key), Some(sel)) => {
+                sel.reg
+                    .borrow_mut()
+                    .register(key, text, layout.clone(), joiner);
+                if layout.is_some() {
+                    crate::selection::track(&sel.reg, key, el)
+                } else {
+                    el
+                }
+            }
+            _ => el,
+        }
     }
 
     fn run_font(&self, s: Inline, heading: bool) -> Font {
@@ -342,7 +440,23 @@ impl<'a> Builder<'a> {
             })
             .collect();
         let text: SharedString = para.text.into();
-        let styled = StyledText::new(text).with_runs(runs);
+        let sel = self.next_key(text.len());
+        let runs = crate::selection::highlight_runs(
+            runs,
+            sel.as_ref().and_then(|(_, r)| r.clone()),
+            selection_color(t),
+        );
+        let styled = StyledText::new(text.clone()).with_runs(runs);
+        let layout = styled.layout().clone();
+        let joiner = if self
+            .stack
+            .iter()
+            .any(|(f, _)| matches!(f, Frame::Item(_) | Frame::TableCell))
+        {
+            "\n"
+        } else {
+            "\n\n"
+        };
         let size = match heading {
             Some(HeadingLevel::H1) => self.base_size * 1.45,
             Some(HeadingLevel::H2) => self.base_size * 1.25,
@@ -368,6 +482,7 @@ impl<'a> Builder<'a> {
             })
             .into_any_element()
         };
+        let el = self.track(sel.map(|(k, _)| k), text, Some(layout), joiner, el);
         let wrapped = div()
             .text_size(px(size))
             .line_height(px(size * 1.55))
@@ -653,48 +768,96 @@ impl<'a> Builder<'a> {
         // drawn box lines and fallback glyphs.
         let size = (self.base_size * 0.88 * MONO_CELL_EM).round().max(1.) / MONO_CELL_EM;
         let preview = self.hooks.on_preview.clone().filter(|_| previewable(&lang));
-        let preview_id =
-            SharedString::from(format!("{}-preview-{}", self.id_prefix, self.id_counter));
+        let run = self.hooks.on_run.clone().filter(|_| runnable(&lang));
+        let (prefix, n) = (self.id_prefix.clone(), self.id_counter);
+        let id = |what: &str| SharedString::from(format!("{prefix}-{what}-{n}"));
+        let group = id("cb");
+        let button = |id: SharedString, text: &'static str, color: Rgba| {
+            div()
+                .id(id)
+                .px(px(6.))
+                .cursor_pointer()
+                .text_color(color)
+                .hover(|d| d.bg(t.raised))
+                .child(text)
+        };
+        let copy = || {
+            let code = code.clone();
+            button(id("copy"), "COPY", t.muted).on_click(move |_, _, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(code.clone()))
+            })
+        };
+        let sel_color = selection_color(t);
+        let mut lines = Vec::new();
+        for (i, l) in code.lines().enumerate() {
+            let sel = self.next_key(l.len());
+            let (row, layout) = code_line(
+                l,
+                size,
+                t.fg,
+                sel.as_ref().and_then(|(_, r)| r.clone()),
+                sel_color,
+            );
+            let joiner = if i == 0 { "\n\n" } else { "\n" };
+            lines.push(self.track(
+                sel.map(|(k, _)| k),
+                l.to_string().into(),
+                layout,
+                joiner,
+                row.into_any_element(),
+            ));
+        }
+        let header = !lang.is_empty() || run.is_some();
         let el = div()
+            .group(group.clone())
+            .relative()
             .flex()
             .flex_col()
             .border_1()
             .border_color(t.line)
             .bg(t.bg)
-            .when(!lang.is_empty(), |d| {
+            .when(header, |d| {
                 d.child(
                     div()
-                        .px(px(10.))
+                        .pl(px(10.))
+                        .pr(px(4.))
                         .h(px(20.))
                         .flex()
                         .items_center()
+                        .justify_between()
                         .border_b_1()
                         .border_color(t.line)
                         .font_family(FONT_MONO)
                         .text_size(px(10.))
                         .text_color(t.faint)
                         .child(lang.to_uppercase())
-                        .when_some(preview, |d, f| {
-                            let (lang, code) = (lang.clone(), code.clone());
-                            d.justify_between().child(
-                                div()
-                                    .id(preview_id)
-                                    .px(px(6.))
-                                    .cursor_pointer()
-                                    .text_color(t.accent)
-                                    .hover(|d| d.bg(t.raised))
-                                    .child("PREVIEW ↗")
-                                    .on_click(move |_, window, cx| f(&lang, &code, window, cx)),
-                            )
-                        }),
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.))
+                                .when_some(run, |d, f| {
+                                    let cmd = command_text(&code);
+                                    d.child(
+                                        button(id("run"), "RUN ▸", t.accent)
+                                            .on_click(move |_, window, cx| f(&cmd, window, cx)),
+                                    )
+                                })
+                                .when_some(preview, |d, f| {
+                                    let (lang, code) = (lang.clone(), code.clone());
+                                    d.child(
+                                        button(id("preview"), "PREVIEW ↗", t.accent).on_click(
+                                            move |_, window, cx| f(&lang, &code, window, cx),
+                                        ),
+                                    )
+                                })
+                                .child(copy()),
+                        ),
                 )
             })
             .child(
                 div()
-                    .id(SharedString::from(format!(
-                        "{}-code-{}",
-                        self.id_prefix, self.id_counter
-                    )))
+                    .id(id("code"))
                     .overflow_x_scroll()
                     .px(px(10.))
                     .py(px(8.))
@@ -702,30 +865,55 @@ impl<'a> Builder<'a> {
                     .text_size(px(size))
                     .line_height(px(size * MONO_LINE_EM))
                     .text_color(t.fg)
-                    .child(
-                        div()
-                            .whitespace_nowrap()
-                            .flex()
-                            .flex_col()
-                            .children(code.lines().map(|l| code_line(l, size, t.fg))),
-                    ),
-            );
+                    .child(div().whitespace_nowrap().flex().flex_col().children(lines)),
+            )
+            .when(!header, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(4.))
+                        .right(px(4.))
+                        .bg(t.bg)
+                        .border_1()
+                        .border_color(t.line)
+                        .font_family(FONT_MONO)
+                        .text_size(px(10.))
+                        .opacity(0.)
+                        .group_hover(group.clone(), |s| s.opacity(1.))
+                        .child(copy()),
+                )
+            });
         self.children().push(el.into_any_element());
     }
 }
 
-/// One line of a code block. Characters the mono font lacks come from
+/// One line of a code block, and its layout when the line is one text
+/// element (selectable). Characters the mono font lacks come from
 /// fallback fonts with their own widths, which breaks box drawings and
 /// tables, so each sits in a box one cell wide (two for wide characters).
 /// Light box-drawing characters are drawn as 1px lines, like a terminal
 /// does: the font's thin strokes join badly and pick up colour fringes.
-fn code_line(line: &str, size: f32, fg: Rgba) -> Div {
+fn code_line(
+    line: &str,
+    size: f32,
+    fg: Rgba,
+    sel: Option<Range<usize>>,
+    sel_color: Hsla,
+) -> (Div, Option<gpui::TextLayout>) {
     let row = div().flex().flex_row();
-    if line.is_empty() {
-        return row.child(" ");
-    }
     if line.chars().all(|c| mono_has(c) && box_arms(c).is_none()) {
-        return row.child(line.to_string());
+        let text = if line.is_empty() { " " } else { line };
+        let styled = StyledText::new(text.to_string()).with_highlights(sel.map(|r| {
+            (
+                r,
+                gpui::HighlightStyle {
+                    background_color: Some(sel_color),
+                    ..Default::default()
+                },
+            )
+        }));
+        let layout = styled.layout().clone();
+        return (row.child(styled), Some(layout));
     }
     let cell = size * MONO_CELL_EM;
     let mut row = row;
@@ -770,7 +958,7 @@ fn code_line(line: &str, size: f32, fg: Rgba) -> Div {
     if !run.is_empty() {
         row = row.child(run);
     }
-    row
+    (row, None)
 }
 
 /// Which way a light box-drawing character's lines go: up, down, left, right.
@@ -937,6 +1125,7 @@ fn render_with(
         hooks,
         image: None,
         pending_task: None,
+        seq: 0,
     };
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     for (ev, range) in Parser::new_ext(text, opts).into_offset_iter() {

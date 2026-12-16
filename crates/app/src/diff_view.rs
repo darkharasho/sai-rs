@@ -1,6 +1,6 @@
 //! Diff tab: one file's changes, unified or side by side.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui::{
     Context, EventEmitter, MouseButton, SharedString, UniformListScrollHandle, Window, div,
@@ -31,6 +31,8 @@ pub struct DiffView {
     pub path: PathBuf,
     staged: bool,
     untracked: bool,
+    /// A chat's work against the commit it branched from (no staging).
+    base: Option<String>,
     hunks: Vec<Hunk>,
     /// The diff's file header and each hunk's raw text, for staging hunks.
     patch: (String, Vec<String>),
@@ -42,18 +44,51 @@ pub struct DiffView {
 impl DiffView {
     pub fn new(root: PathBuf, path: PathBuf, staged: bool, untracked: bool) -> Self {
         let mut this = Self {
-            root,
-            path,
             staged,
             untracked,
+            ..Self::new_unloaded(root, path)
+        };
+        this.reload();
+        this
+    }
+
+    /// The repo (or worktree) the diff runs in.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// A chat worktree's file against `base` (its merge base with main).
+    pub fn against(root: PathBuf, path: PathBuf, base: String) -> Self {
+        let mut this = Self::new_unloaded(root, path);
+        this.base = Some(base);
+        this.reload();
+        this
+    }
+
+    fn new_unloaded(root: PathBuf, path: PathBuf) -> Self {
+        Self {
+            root,
+            path,
+            staged: false,
+            untracked: false,
+            base: None,
             hunks: Vec::new(),
             patch: (String::new(), Vec::new()),
             error: None,
             split: false,
             scroll: UniformListScrollHandle::new(),
-        };
-        this.reload();
-        this
+        }
+    }
+
+    /// The base a chat diff compares against, if this is one.
+    pub fn base(&self) -> Option<&str> {
+        self.base.as_deref()
+    }
+
+    /// Compare against another base (a chat diff reopened later).
+    pub fn set_base(&mut self, base: String) {
+        self.base = Some(base);
+        self.reload();
     }
 
     pub fn reload(&mut self) {
@@ -63,7 +98,11 @@ impl DiffView {
             .unwrap_or(&self.path)
             .to_string_lossy()
             .into_owned();
-        match sai_git::diff_text(&self.root, &rel, self.staged, self.untracked) {
+        let text = match &self.base {
+            Some(base) => sai_git::diff_against(&self.root, base, &rel),
+            None => sai_git::diff_text(&self.root, &rel, self.staged, self.untracked),
+        };
+        match text {
             Ok(text) => {
                 self.hunks = sai_git::parse_diff(&text);
                 self.patch = sai_git::split_patch(&text);
@@ -79,7 +118,14 @@ impl DiffView {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        format!("Δ {name}{}", if self.staged { " (staged)" } else { "" })
+        let side = if self.base.is_some() {
+            " (chat)"
+        } else if self.staged {
+            " (staged)"
+        } else {
+            ""
+        };
+        format!("Δ {name}{side}")
     }
 
     /// Stage hunk `i` (or unstage it in a staged diff).
@@ -191,8 +237,9 @@ impl Render for DiffView {
             .to_string_lossy()
             .into_owned();
         let view = cx.entity().downgrade();
-        // Untracked files stage whole, from the git panel.
-        let hunk_action = (!self.untracked).then_some(if self.staged {
+        // Untracked files stage whole, from the git panel; chat diffs span
+        // commits, so there's nothing to stage.
+        let hunk_action = (!self.untracked && self.base.is_none()).then_some(if self.staged {
             "Unstage hunk"
         } else {
             "Stage hunk"

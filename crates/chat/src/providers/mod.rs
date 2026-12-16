@@ -86,6 +86,8 @@ pub struct StartOptions {
     pub extra_args: Vec<String>,
     /// More folders the agent may read and write besides `cwd`.
     pub extra_dirs: Vec<PathBuf>,
+    /// Extra environment variables for the agent process.
+    pub env: Vec<(String, String)>,
 }
 
 /// A running chat with one provider.

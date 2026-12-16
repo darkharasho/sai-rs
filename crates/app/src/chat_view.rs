@@ -8,7 +8,8 @@ use std::{
 
 use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, Focusable, FollowMode, FontWeight,
-    ListAlignment, ListState, MouseButton, SharedString, Subscription, Task, Window, div, list,
+    ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, SharedString, Subscription, Task, Window, anchored, canvas, deferred, div, list,
     prelude::*, px,
 };
 use sai_chat::{
@@ -18,15 +19,21 @@ use sai_chat::{
     log::{self, ChatLog, Header},
     providers,
 };
+use sai_git::{MergeOutcome, WorkSummary};
 use sai_github::runs::{self, Run, State as RunState};
 use sai_theme::{FONT_MONO, FONT_SANS, Theme};
 use sai_ui::{
     InputEvent, TextInput,
     card::{self, Tone},
-    keycap, label, markdown, panel_header,
+    keycap, label, markdown, panel_header, selection,
+    text_input::{Copy, SelectAll},
 };
 
-use crate::{actions::FocusChat, app_settings::AppSettings};
+use crate::{
+    actions::FocusChat,
+    app_settings::AppSettings,
+    chat_worktree::{self, Plan},
+};
 
 gpui::actions!(chat, [StopTurn, CycleProvider]);
 
@@ -52,12 +59,17 @@ struct Draft {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChatStatus {
     Running,
+    /// Between turns, with work still going in the background.
+    Background,
     /// Waiting on an approval or an answer.
     NeedsYou,
+    /// Finished a turn out of view; cleared when the chat is opened.
+    Complete,
 }
 
 /// A chat moved out of view while its agent was still working. It keeps
-/// running (and logging) until the turn ends, then is dropped; the log on
+/// running (and logging) until the turn and any background work end, then
+/// is dropped; the log on
 /// disk has everything, and reopening resumes the provider session.
 struct Parked {
     provider: ProviderKind,
@@ -65,6 +77,7 @@ struct Parked {
     session: Box<dyn Session>,
     log: Option<ChatLog>,
     log_path: Option<PathBuf>,
+    project: PathBuf,
     cwd: PathBuf,
     session_mode: ApprovalMode,
     turn_started: Option<Instant>,
@@ -75,12 +88,15 @@ struct Parked {
     picks: HashMap<String, Vec<Vec<usize>>>,
     provider_pinned: bool,
     events: Option<Task<()>>,
+    /// Background work just ended between turns; Claude reports on it in a
+    /// turn of its own, so the agent must live until that turn is done.
+    report_due: bool,
 }
 
 impl Parked {
     /// Still has something to do or show (worth keeping the agent alive).
     fn live(&self) -> bool {
-        self.transcript.busy || !self.queued.is_empty()
+        self.transcript.working() || self.report_due || !self.queued.is_empty()
     }
 
     /// Apply events while out of view: log them, auto-allow sai-rs tools,
@@ -98,11 +114,27 @@ impl Parked {
                 }
                 continue;
             }
-            if let ChatEvent::Exited { .. } = ev {
-                self.queued.clear();
-                self.events = None;
+            match ev {
+                ChatEvent::Exited { .. } => {
+                    self.queued.clear();
+                    self.events = None;
+                    self.report_due = false;
+                }
+                ChatEvent::BackgroundTasks { tasks }
+                    if tasks.is_empty()
+                        && !self.transcript.background.is_empty()
+                        && !self.transcript.busy =>
+                {
+                    self.report_due = true;
+                }
+                ChatEvent::TurnDone { .. } => self.report_due = false,
+                _ => {}
             }
             self.record(ev);
+        }
+        if self.transcript.busy && self.turn_started.is_none() {
+            // A turn the agent started by itself.
+            self.turn_started = Some(Instant::now());
         }
         if !self.transcript.busy {
             self.turn_started = None;
@@ -126,6 +158,72 @@ impl Parked {
     }
 }
 
+/// Messages held per chat while its worktree is being created. A chat in
+/// `pending` has a prepare in flight; there is never more than one. A
+/// prepare that finished while the user was on another chat leaves its
+/// messages in `ready`, sent when that chat is opened again.
+#[derive(Default)]
+struct Held {
+    pending: HashMap<String, Vec<String>>,
+    ready: HashMap<String, Ready>,
+}
+
+/// Held messages whose worktree prepare is over.
+#[derive(Debug, Default, PartialEq)]
+struct Ready {
+    texts: Vec<String>,
+    /// The worktree couldn't be made: send in the project folder without
+    /// trying again.
+    failed: bool,
+}
+
+impl Held {
+    fn preparing(&self, chat_id: &str) -> bool {
+        self.pending.contains_key(chat_id)
+    }
+
+    /// Hold `text` for `chat_id`. True when no prepare is in flight for it
+    /// yet (the caller starts one). An empty text (send comments) after
+    /// another adds nothing: the comments ride along with the first send.
+    fn hold(&mut self, chat_id: &str, text: String) -> bool {
+        match self.pending.get_mut(chat_id) {
+            Some(held) => {
+                if !text.is_empty() || held.is_empty() {
+                    held.push(text);
+                }
+                false
+            }
+            None => {
+                self.pending.insert(chat_id.to_string(), vec![text]);
+                true
+            }
+        }
+    }
+
+    /// The prepare for `chat_id` finished: its held messages, in order.
+    fn finish(&mut self, chat_id: &str) -> Vec<String> {
+        self.pending.remove(chat_id).unwrap_or_default()
+    }
+
+    /// The prepare finished while the user was elsewhere: keep its
+    /// messages for when the chat is opened again. False if there were none.
+    fn finish_away(&mut self, chat_id: &str, failed: bool) -> bool {
+        let texts = self.finish(chat_id);
+        if texts.is_empty() {
+            return false;
+        }
+        let r = self.ready.entry(chat_id.to_string()).or_default();
+        r.texts.extend(texts);
+        r.failed |= failed;
+        true
+    }
+
+    /// Messages waiting for `chat_id` to be opened (each handed out once).
+    fn take_ready(&mut self, chat_id: &str) -> Option<Ready> {
+        self.ready.remove(chat_id)
+    }
+}
+
 pub struct ChatView {
     focus: FocusHandle,
     provider: ProviderKind,
@@ -134,7 +232,13 @@ pub struct ChatView {
     log: Option<ChatLog>,
     log_path: Option<PathBuf>,
     chat_id: String,
+    /// The main project root (what the chat log records as its project).
+    project: PathBuf,
+    /// Where the agent runs: the chat's worktree, or `project`.
     cwd: PathBuf,
+    /// Messages held while a chat's worktree is being created; the first
+    /// is sent once it's ready, the rest queue behind it.
+    held: Held,
     /// The workspace's other folders, passed to the agent as extra dirs.
     extra_dirs: Vec<PathBuf>,
     composer: Entity<TextInput>,
@@ -167,9 +271,23 @@ pub struct ChatView {
     last_turn: Option<Duration>,
     /// Chats switched away from mid-turn, by chat id.
     parked: HashMap<String, Parked>,
+    /// Chats whose turn ended while out of view, not opened since.
+    completed: HashSet<String>,
+    /// Every chat's status as last announced to the chat list.
+    statuses: Vec<(String, ChatStatus)>,
+    /// (chat id, its summarized title if it has one), for the header.
+    title: Option<(String, Option<String>)>,
+    /// Mouse-selected transcript text.
+    sel: selection::Shared,
+    /// Right-click menu: where, and the transcript item under it.
+    menu: Option<(Point<Pixels>, Option<usize>)>,
     _subs: Vec<Subscription>,
     /// Live CI cards, by the `watch_github_run` tool call's id.
     watches: HashMap<String, Watch>,
+    /// What the shown chat's worktree has done since it branched.
+    work: Option<WorkSummary>,
+    /// Chats whose worktree is being merged or discarded right now.
+    closing: HashSet<String>,
 }
 
 /// A live CI card's state; polling stops when the task drops.
@@ -318,6 +436,54 @@ pub enum ChatViewEvent {
         lang: String,
         code: String,
     },
+    /// Type a command into a terminal and run it.
+    RunInTerminal {
+        command: String,
+    },
+    /// A chat got its summarized title (the chat list should redraw).
+    TitleChanged,
+    /// A chat started or stopped running, needing you, or working in the
+    /// background (the chat list should redraw).
+    StatusChanged,
+    /// The folder the chat works in changed (its worktree or the project).
+    RootChanged,
+    /// A button on the worktree card was clicked.
+    Worktree(WorktreeAction),
+    /// The chat's worktree `dir` was merged or discarded and is gone.
+    /// `main` is the checkout it merged into (None when discarded).
+    WorktreeClosed {
+        dir: PathBuf,
+        main: Option<PathBuf>,
+    },
+}
+
+/// What a merge/discard job did: notices, and whether the worktree went.
+struct Closed {
+    notices: Vec<String>,
+    /// Some(main checkout) after a merge, None after a discard.
+    removed: Option<Option<PathBuf>>,
+}
+
+/// What the worktree card's buttons ask for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorktreeAction {
+    Diff,
+    Merge,
+    Discard,
+}
+
+/// Remove a chat's worktree (dependency links unlinked first, so the main
+/// checkout's copies survive) and its branch.
+fn remove_chat_worktree(repo: &Path, dir: &Path, branch: &str) -> std::io::Result<()> {
+    chat_worktree::remove_worktree(repo, dir)?;
+    sai_git::branch_delete(repo, branch)
+}
+
+/// The card's summary: `SAI/3F2A  4 files  +120 −18`.
+fn card_line(label: &str, w: &WorkSummary) -> String {
+    let n = w.files.len();
+    let files = if n == 1 { "file" } else { "files" };
+    format!("{label}  {n} {files}  +{} \u{2212}{}", w.added, w.removed)
 }
 
 const IMAGE_EXTS: &[&str] = &[
@@ -413,7 +579,9 @@ impl ChatView {
             log: None,
             log_path: None,
             chat_id: uuid::Uuid::new_v4().to_string(),
+            project: cwd.clone(),
             cwd,
+            held: Held::default(),
             extra_dirs: Vec::new(),
             composer,
             list,
@@ -434,7 +602,14 @@ impl ChatView {
             last_turn: None,
             watches: HashMap::new(),
             parked: HashMap::new(),
+            completed: HashSet::new(),
+            statuses: Vec::new(),
+            title: None,
+            sel: selection::Registry::shared(),
+            menu: None,
             _subs: subs,
+            work: None,
+            closing: HashSet::new(),
         }
     }
 
@@ -464,6 +639,258 @@ impl ChatView {
         &self.chat_id
     }
 
+    /// The main project root.
+    #[allow(dead_code)] // Reserved for panels that show the main project.
+    pub fn project(&self) -> &Path {
+        &self.project
+    }
+
+    /// The folder the agent works in (the chat's worktree, or the project).
+    pub fn active_root(&self) -> &Path {
+        &self.cwd
+    }
+
+    /// The chat's worktree, if it has one on disk.
+    pub fn worktree_dir(&self) -> Option<&Path> {
+        self.transcript
+            .worktree
+            .as_ref()
+            .filter(|w| w.path.exists())
+            .map(|w| w.path.as_path())
+    }
+
+    /// The chat's worktree branch, if the worktree is on disk.
+    pub fn worktree_branch(&self) -> Option<&str> {
+        self.transcript
+            .worktree
+            .as_ref()
+            .filter(|w| w.path.exists())
+            .map(|w| w.branch.as_str())
+    }
+
+    /// Move the agent to another folder. An idle session restarts there
+    /// on the next message.
+    fn set_cwd(&mut self, cwd: PathBuf, cx: &mut Context<Self>) {
+        if cwd == self.cwd {
+            return;
+        }
+        self.cwd = cwd;
+        if !self.transcript.busy {
+            self.stop_session();
+        }
+        cx.emit(ChatViewEvent::RootChanged);
+        self.refresh_work(cx);
+    }
+
+    /// What the chat's worktree has done since it branched, if anything.
+    pub fn work(&self) -> Option<&WorkSummary> {
+        self.work.as_ref().filter(|w| !w.is_empty())
+    }
+
+    /// Short label of the chat's branch, e.g. `SAI/3F2A`.
+    pub fn branch_label(&self) -> String {
+        chat_worktree::branch_label(&self.chat_id)
+    }
+
+    /// Recount the worktree's changes off the UI thread.
+    fn refresh_work(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self.worktree_dir().map(Path::to_path_buf) else {
+            if self.work.take().is_some() {
+                cx.notify();
+            }
+            return;
+        };
+        let (chat_id, project) = (self.chat_id.clone(), self.project.clone());
+        cx.spawn(async move |this, cx| {
+            let wt = dir.clone();
+            let work = cx
+                .background_executor()
+                .spawn(async move {
+                    let repo = sai_git::repo_root(&project)?;
+                    let head = sai_git::head(&repo).ok()?;
+                    sai_git::work_since(&wt, &head).ok()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                // The user may have moved to another chat meanwhile.
+                if this.chat_id == chat_id && this.worktree_dir() == Some(dir.as_path()) {
+                    this.work = work;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Show a line in the chat (and its log).
+    pub fn notice(&mut self, text: String, cx: &mut Context<Self>) {
+        self.push_local(ChatEvent::Notice { text }, cx);
+    }
+
+    /// The chat's title: its summarized one, else its first message.
+    fn chat_title(&self) -> Option<String> {
+        sai_chat::title::read(&log::chats_dir(), &self.chat_id)
+            .or_else(|| self.transcript.title())
+            .filter(|t| !t.trim().is_empty())
+    }
+
+    /// The worktree card's MERGE/DISCARD can run now.
+    fn can_close_worktree(&self) -> bool {
+        !self.transcript.busy
+            && !self.held.preparing(&self.chat_id)
+            && !self.closing.contains(&self.chat_id)
+    }
+
+    /// Commit leftover edits, merge the chat's branch into the main
+    /// checkout's branch, then remove the worktree and branch.
+    pub fn merge(&mut self, cx: &mut Context<Self>) {
+        let (Some(dir), Some(branch)) = (
+            self.worktree_dir().map(Path::to_path_buf),
+            self.worktree_branch().map(str::to_string),
+        ) else {
+            return;
+        };
+        if !self.can_close_worktree() {
+            return;
+        }
+        let label = self.branch_label();
+        let title = self
+            .chat_title()
+            .unwrap_or_else(|| format!("sai-rs chat {label}"));
+        let project = self.project.clone();
+        self.close_worktree(dir.clone(), cx, move || {
+            let fail = |text: String| Closed {
+                notices: vec![text],
+                removed: None,
+            };
+            let Some(repo) = sai_git::repo_root(&project) else {
+                return fail(format!("Couldn't merge {label}: not a git repository"));
+            };
+            let main = sai_git::status(&repo)
+                .ok()
+                .and_then(|s| s.branch)
+                .unwrap_or_else(|| "the current branch".into());
+            // Never merge a branch the agent switched away from.
+            if sai_git::current_branch(&dir).as_deref() != Some(branch.as_str()) {
+                return fail(format!(
+                    "Couldn't merge {label}: its worktree isn't on {branch}"
+                ));
+            }
+            if let Err(e) = sai_git::commit_all(&dir, &title) {
+                return fail(format!("Couldn't merge {label}: {e}"));
+            }
+            match sai_git::merge_into(&repo, &branch, &format!("Merge chat: {title}")) {
+                Ok(MergeOutcome::Merged) => {
+                    let mut notices = vec![format!("Merged {label} into {main}.")];
+                    if let Err(e) = remove_chat_worktree(&repo, &dir, &branch) {
+                        notices.push(format!("Couldn't remove {label}'s worktree: {e}"));
+                    }
+                    let removed = (!dir.exists()).then_some(Some(repo));
+                    Closed { notices, removed }
+                }
+                Ok(MergeOutcome::Conflict(_)) => fail(format!(
+                    "{label} conflicts with {main}; nothing changed. Ask the agent to rebase \
+                     onto {main}, then merge again."
+                )),
+                Ok(MergeOutcome::Refused(e)) => fail(format!("Couldn't merge {label}: {e}")),
+                Err(e) => fail(format!("Couldn't merge {label}: {e}")),
+            }
+        });
+    }
+
+    /// Delete the chat's worktree and branch, work and all.
+    pub fn discard(&mut self, cx: &mut Context<Self>) {
+        let (Some(dir), Some(branch)) = (
+            self.worktree_dir().map(Path::to_path_buf),
+            self.worktree_branch().map(str::to_string),
+        ) else {
+            return;
+        };
+        if !self.can_close_worktree() {
+            return;
+        }
+        let label = self.branch_label();
+        let project = self.project.clone();
+        self.close_worktree(dir.clone(), cx, move || {
+            let r = sai_git::repo_root(&project)
+                .ok_or_else(|| std::io::Error::other("not a git repository"))
+                .and_then(|repo| remove_chat_worktree(&repo, &dir, &branch));
+            let notices = match r {
+                Ok(()) => vec![format!("Discarded {label}.")],
+                Err(e) => vec![format!("Couldn't discard {label}: {e}")],
+            };
+            Closed {
+                notices,
+                removed: (!dir.exists()).then_some(None),
+            }
+        });
+    }
+
+    /// Stop the agent, run `job` (merge or discard) off the UI thread, then
+    /// show its notices and move the chat back to the project folder.
+    fn close_worktree(
+        &mut self,
+        dir: PathBuf,
+        cx: &mut Context<Self>,
+        job: impl FnOnce() -> Closed + Send + 'static,
+    ) {
+        // No agent may keep running in a folder about to be deleted.
+        self.stop_session();
+        let chat_id = self.chat_id.clone();
+        let log_path = self.log_path.clone();
+        self.closing.insert(chat_id.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let Closed { notices, removed } =
+                cx.background_executor().spawn(async move { job() }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.closing.remove(&chat_id);
+                // Tabs into the deleted folder close whichever chat is shown.
+                if let Some(main) = removed {
+                    cx.emit(ChatViewEvent::WorktreeClosed { dir, main });
+                }
+                if this.chat_id != chat_id {
+                    // Shown again when the chat is reopened (it then runs
+                    // in the project folder if the worktree is gone).
+                    if let Some(mut log) = log_path.and_then(|p| ChatLog::append_to(&p).ok()) {
+                        for text in notices {
+                            let _ = log.record(&ChatEvent::Notice { text });
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
+                for text in notices {
+                    this.notice(text, cx);
+                }
+                if this.worktree_dir().is_none() {
+                    this.stop_session();
+                    let project = this.project.clone();
+                    this.set_cwd(project, cx);
+                }
+                this.work = None;
+                this.refresh_work(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Where a loaded chat runs: its worktree if that's still on disk.
+    fn cwd_for(project: &Path, transcript: &Transcript) -> PathBuf {
+        match &transcript.worktree {
+            Some(w) if w.path.exists() => chat_worktree::cwd_in(project, &w.path),
+            _ => project.to_path_buf(),
+        }
+    }
+
+    fn has_user_messages(&self) -> bool {
+        self.transcript
+            .items
+            .iter()
+            .any(|i| matches!(i, Item::User(_)))
+    }
+
     /// Start over with an empty chat (the old one stays in history).
     pub fn new_chat(&mut self, cx: &mut Context<Self>) {
         self.park_or_stop();
@@ -477,8 +904,11 @@ impl ChatView {
         self.comments.clear();
         self.draft = None;
         self.list.reset(0);
+        self.sel.borrow_mut().reset();
         self.provider = default_provider(cx);
         self.provider_pinned = false;
+        self.work = None;
+        self.set_cwd(self.project.clone(), cx);
         cx.notify();
     }
 
@@ -503,8 +933,11 @@ impl ChatView {
                 self.park_or_stop();
                 self.provider = ProviderKind::from_id(&header.provider).unwrap_or(self.provider);
                 self.chat_id = header.chat_id;
-                self.cwd = header.project;
+                self.completed.remove(&self.chat_id);
+                self.cwd = Self::cwd_for(&header.project, &transcript);
+                self.project = header.project;
                 self.list.reset(transcript.items.len());
+                self.sel.borrow_mut().reset();
                 self.transcript = transcript;
                 self.log = ChatLog::append_to(path).ok();
                 self.log_path = Some(path.to_path_buf());
@@ -514,6 +947,10 @@ impl ChatView {
                 self.comments.clear();
                 self.draft = None;
                 self.list.scroll_to_end();
+                cx.emit(ChatViewEvent::RootChanged);
+                self.work = None;
+                self.refresh_work(cx);
+                self.send_ready(cx);
             }
             Err(e) => self.push_local(
                 ChatEvent::Error {
@@ -557,9 +994,10 @@ impl ChatView {
         })
     }
 
-    /// This chat, or one switched away from, is running a turn.
+    /// This chat, or one switched away from, is running a turn or has
+    /// background work going.
     pub fn busy(&self) -> bool {
-        self.transcript.busy || self.parked.values().any(|p| p.transcript.busy)
+        self.transcript.working() || self.parked.values().any(|p| p.transcript.working())
     }
 
     /// What the chat with this id is doing, if it's open or running out
@@ -567,13 +1005,23 @@ impl ChatView {
     pub fn chat_status(&self, chat_id: &str) -> Option<ChatStatus> {
         let transcript = if chat_id == self.chat_id {
             &self.transcript
+        } else if let Some(p) = self.parked.get(chat_id) {
+            &p.transcript
         } else {
-            &self.parked.get(chat_id)?.transcript
+            // Finished out of view: its agent is gone, only the mark is left.
+            return self
+                .completed
+                .contains(chat_id)
+                .then_some(ChatStatus::Complete);
         };
         if Self::waiting_on_user(transcript) {
             Some(ChatStatus::NeedsYou)
         } else if transcript.busy {
             Some(ChatStatus::Running)
+        } else if !transcript.background.is_empty() {
+            Some(ChatStatus::Background)
+        } else if self.completed.contains(chat_id) {
+            Some(ChatStatus::Complete)
         } else {
             None
         }
@@ -586,7 +1034,7 @@ impl ChatView {
             return;
         }
         self.extra_dirs = dirs;
-        if !self.transcript.busy && self.session.is_some() {
+        if !self.transcript.working() && self.session.is_some() {
             self.stop_session();
         }
     }
@@ -594,7 +1042,7 @@ impl ChatView {
     /// Switching to another chat: keep a working agent running in the
     /// background instead of killing it mid-turn.
     fn park_or_stop(&mut self) {
-        let running = self.transcript.busy || !self.queued.is_empty();
+        let running = self.transcript.working() || !self.queued.is_empty();
         let Some(session) = self.session.take().filter(|_| running) else {
             self.stop_session();
             return;
@@ -605,6 +1053,7 @@ impl ChatView {
             session,
             log: self.log.take(),
             log_path: self.log_path.take(),
+            project: self.project.clone(),
             cwd: self.cwd.clone(),
             session_mode: self.session_mode,
             turn_started: self.turn_started.take(),
@@ -615,6 +1064,7 @@ impl ChatView {
             picks: std::mem::take(&mut self.picks),
             provider_pinned: self.provider_pinned,
             events: self._events.take(),
+            report_due: false,
         };
         self.parked.insert(self.chat_id.clone(), parked);
         self.stop_session();
@@ -624,8 +1074,10 @@ impl ChatView {
     fn unpark(&mut self, id: String, p: Parked, cx: &mut Context<Self>) {
         self.chat_id = id;
         self.provider = p.provider;
+        self.project = p.project;
         self.cwd = p.cwd;
         self.list.reset(p.transcript.items.len());
+        self.sel.borrow_mut().reset();
         self.transcript = p.transcript;
         self.session = Some(p.session);
         self.log = p.log;
@@ -645,6 +1097,10 @@ impl ChatView {
         if self.transcript.busy {
             self.start_ticker(cx);
         }
+        cx.emit(ChatViewEvent::RootChanged);
+        self.work = None;
+        self.refresh_work(cx);
+        self.send_ready(cx);
         cx.notify();
     }
 
@@ -652,6 +1108,7 @@ impl ChatView {
     fn route_events(&mut self, chat_id: &str, events: Vec<ChatEvent>, cx: &mut Context<Self>) {
         if chat_id == self.chat_id && self.session.is_some() {
             self.on_events(events, cx);
+            self.announce_statuses(cx);
             return;
         }
         let Some(p) = self.parked.get_mut(chat_id) else {
@@ -661,7 +1118,9 @@ impl ChatView {
         if !p.live() {
             // Turn over: the log has it all; stop the agent.
             self.parked.remove(chat_id);
+            self.completed.insert(chat_id.to_string());
         }
+        self.announce_statuses(cx);
         cx.notify();
     }
 
@@ -746,7 +1205,7 @@ impl ChatView {
         };
         if session.set_approvals(mode) {
             self.session_mode = mode;
-        } else if !self.transcript.busy {
+        } else if !self.transcript.working() {
             self.stop_session();
         }
     }
@@ -783,6 +1242,11 @@ impl ChatView {
             approvals: self.session_mode,
             extra_args,
             extra_dirs: self.extra_dirs.clone(),
+            env: if self.cwd != self.project {
+                chat_worktree::build_env(&self.project)
+            } else {
+                Vec::new()
+            },
         };
         let (tx, rx) = async_channel::unbounded::<ChatEvent>();
         match providers::start(self.provider, opts, tx) {
@@ -825,7 +1289,7 @@ impl ChatView {
         let header = Header {
             chat_id: self.chat_id.clone(),
             provider: self.provider.id().into(),
-            project: self.cwd.clone(),
+            project: self.project.clone(),
             created: log::now_secs(),
         };
         let dir = log::chats_dir();
@@ -836,6 +1300,9 @@ impl ChatView {
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
+        if self.closing.contains(&self.chat_id) {
+            return; // The text stays in the composer until it's done.
+        }
         let text = self.composer.read(cx).text().trim().to_string();
         if text.is_empty() && !self.has_pending_comments() {
             return;
@@ -857,6 +1324,166 @@ impl ChatView {
     }
 
     fn send_text(&mut self, text: String, cx: &mut Context<Self>) {
+        // Every path (typed, queued, send comments) waits on a worktree
+        // that is still being made.
+        if self.held.preparing(&self.chat_id) {
+            self.held.hold(&self.chat_id, text);
+            cx.notify();
+            return;
+        }
+        let enabled = AppSettings::get(cx).chat.worktrees;
+        match chat_worktree::plan(
+            enabled,
+            self.transcript.worktree.as_ref(),
+            self.has_user_messages(),
+        ) {
+            Plan::Use(path) => {
+                // Keep a background prune (here or in another sai-rs) off it.
+                let _ = chat_worktree::claim_once(&path);
+                let cwd = chat_worktree::cwd_in(&self.project, &path);
+                self.set_cwd(cwd, cx);
+            }
+            Plan::Create(at) => return self.prepare_worktree(text, at, cx),
+            Plan::MainRoot => {}
+        }
+        self.send_now(text, cx);
+    }
+
+    /// Create the chat's worktree off the UI thread, holding `text` (and
+    /// anything typed meanwhile) until it's ready.
+    fn prepare_worktree(&mut self, text: String, at: Option<PathBuf>, cx: &mut Context<Self>) {
+        cx.notify();
+        if !self.held.hold(&self.chat_id, text) {
+            return; // One prepare per chat; this one waits on it.
+        }
+        let chat_id = self.chat_id.clone();
+        let project = self.project.clone();
+        let provider = self.provider;
+        cx.spawn(async move |this, cx| {
+            let (id, root) = (chat_id.clone(), project.clone());
+            let result = cx
+                .background_executor()
+                .spawn(async move { chat_worktree::prepare(&root, &id, at.as_deref()) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.worktree_ready(&chat_id, provider, result, cx)
+            });
+        })
+        .detach();
+    }
+
+    fn worktree_ready(
+        &mut self,
+        chat_id: &str,
+        provider: ProviderKind,
+        result: std::io::Result<chat_worktree::Prepared>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.chat_id != chat_id {
+            // The user is on another chat (coming back before now counts as
+            // staying: same id). Keep the held messages for when the chat is
+            // opened again, and record the worktree in its log so it runs
+            // there. A brand-new chat has no log yet: create it so the chat
+            // shows in the list and can be reopened.
+            if !self.held.finish_away(chat_id, result.is_err()) && result.is_err() {
+                return;
+            }
+            let dir = log::chats_dir();
+            let path = dir.join(format!("{chat_id}.jsonl"));
+            let log = if path.exists() {
+                ChatLog::append_to(&path)
+            } else {
+                ChatLog::create(
+                    &dir,
+                    &Header {
+                        chat_id: chat_id.to_string(),
+                        provider: provider.id().into(),
+                        project: self.project.clone(),
+                        created: log::now_secs(),
+                    },
+                )
+            };
+            if let (Ok(p), Ok(mut log)) = (result, log) {
+                let _ = log.record(&ChatEvent::Worktree {
+                    path: p.path,
+                    branch: p.branch,
+                });
+            }
+            cx.notify();
+            return;
+        }
+        let held = self.held.finish(chat_id);
+        match result {
+            Ok(p) => {
+                self.set_cwd(p.cwd, cx);
+                self.ensure_log();
+                self.push_local(
+                    ChatEvent::Worktree {
+                        path: p.path,
+                        branch: p.branch,
+                    },
+                    cx,
+                );
+            }
+            Err(e) => self.push_local(
+                ChatEvent::Notice {
+                    text: format!("Running in the project folder: {e}"),
+                },
+                cx,
+            ),
+        }
+        let mut held = held;
+        if !self.has_pending_comments() {
+            // A held "send comments" whose comments are gone (reopening the
+            // chat clears them) would send nothing and stall the queue.
+            held.retain(|t| !t.is_empty());
+        }
+        // Straight to the agent: planning again would retry a failed
+        // worktree for a chat that has no messages yet.
+        self.send_held(held, false, cx);
+        cx.notify();
+    }
+
+    /// Send held messages: the first now, the rest after it. `plan` runs
+    /// the first through `send_text` (picks the chat's worktree).
+    fn send_held(&mut self, held: Vec<String>, plan: bool, cx: &mut Context<Self>) {
+        let mut held = held.into_iter();
+        let Some(first) = held.next() else { return };
+        if plan {
+            self.send_text(first, cx);
+        } else {
+            self.send_now(first, cx);
+        }
+        for text in held {
+            if self.held.preparing(&self.chat_id) {
+                self.held.hold(&self.chat_id, text);
+            } else {
+                self.queued.push(text);
+            }
+        }
+    }
+
+    /// Messages held for this chat while it was out of view: send them now
+    /// that it's open again.
+    fn send_ready(&mut self, cx: &mut Context<Self>) {
+        let Some(mut ready) = self.held.take_ready(&self.chat_id) else {
+            return;
+        };
+        if !self.has_pending_comments() {
+            ready.texts.retain(|t| !t.is_empty());
+        }
+        if ready.texts.is_empty() {
+            return;
+        }
+        if self.transcript.busy {
+            self.queued.extend(ready.texts);
+        } else {
+            self.send_held(ready.texts, !ready.failed, cx);
+        }
+        cx.notify();
+    }
+
+    fn send_now(&mut self, text: String, cx: &mut Context<Self>) {
         self.apply_approvals(cx);
         if !self.ensure_session(cx) {
             return;
@@ -865,6 +1492,10 @@ impl ChatView {
         let text = self.attach_comments(text, cx);
         if text.trim().is_empty() {
             return;
+        }
+        let first = !self.has_user_messages();
+        if first && AppSettings::get(cx).chat.auto_title {
+            self.generate_title(&text, cx);
         }
         self.push_local(ChatEvent::User { text: text.clone() }, cx);
         if let Some(s) = self.session.as_mut()
@@ -883,6 +1514,223 @@ impl ChatView {
         self.turn_started = Some(Instant::now());
         self.last_turn = None;
         self.start_ticker(cx);
+    }
+
+    /// Name the chat from its first message, in the background. The title
+    /// lands beside the log even if the user has moved to another chat.
+    fn generate_title(&mut self, first_message: &str, cx: &mut Context<Self>) {
+        let chat_id = self.chat_id.clone();
+        let dir = log::chats_dir();
+        if sai_chat::title::read(&dir, &chat_id).is_some() {
+            return;
+        }
+        let (message, cwd) = (first_message.to_string(), self.cwd.clone());
+        cx.spawn(async move |this, cx| {
+            let title = cx
+                .background_executor()
+                .spawn(async move {
+                    let title = sai_chat::title::generate(&message, &cwd)?;
+                    sai_chat::title::write(&dir, &chat_id, &title).ok()?;
+                    Some((chat_id, title))
+                })
+                .await;
+            let Some((chat_id, title)) = title else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.chat_id == chat_id {
+                    this.title = Some((chat_id, Some(title)));
+                }
+                cx.emit(ChatViewEvent::TitleChanged);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn sel_mouse_down(&mut self, ev: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        let mut reg = self.sel.borrow_mut();
+        match reg.hit(ev.position) {
+            Some(at) if ev.click_count == 2 => reg.select_word(at),
+            Some(at) if ev.click_count >= 3 => reg.select_paragraph(at),
+            Some(at) => reg.start(at),
+            None => reg.clear(),
+        }
+        drop(reg);
+        cx.notify();
+    }
+
+    fn open_menu(&mut self, ev: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let item = self.sel.borrow().hit(ev.position).map(|(k, _)| k.0);
+        self.menu = Some((ev.position, item));
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn copy_selection(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.sel.borrow().selected_text() {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        }
+        self.menu = None;
+        cx.notify();
+    }
+
+    fn select_all_text(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.sel.borrow_mut().select_all(None);
+        self.menu = None;
+        cx.notify();
+    }
+
+    /// The raw text of a user or assistant message.
+    fn message_text(&self, ix: usize) -> Option<String> {
+        match self.transcript.items.get(ix)? {
+            Item::User(s) | Item::Assistant(s) => Some(s.clone()),
+            _ => None,
+        }
+    }
+
+    /// While a selection drag is on, follow the mouse anywhere in the
+    /// window, not only over the transcript.
+    fn drag_tracker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let reg = self.sel.clone();
+        let me = cx.entity().downgrade();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                if !reg.borrow().dragging {
+                    return;
+                }
+                let (r, m) = (reg.clone(), me.clone());
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase != gpui::DispatchPhase::Bubble {
+                        return;
+                    }
+                    let mut reg = r.borrow_mut();
+                    if !reg.dragging {
+                        return;
+                    }
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        reg.dragging = false;
+                        return;
+                    }
+                    if let Some(at) = reg.hit(ev.position) {
+                        reg.extend(at);
+                    }
+                    drop(reg);
+                    let _ = m.update(cx, |_, cx| cx.notify());
+                });
+                let r = reg.clone();
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, _| {
+                    if phase == gpui::DispatchPhase::Bubble {
+                        r.borrow_mut().dragging = false;
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
+    /// The right-click menu over the transcript.
+    fn context_menu(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (pos, item) = self.menu?;
+        let selected = self.sel.borrow().selected_text();
+        let message = item.and_then(|ix| self.message_text(ix).map(|m| (ix, m)));
+        let primary = if cfg!(target_os = "macos") {
+            "⌘"
+        } else {
+            "Ctrl+"
+        };
+        let row = |id: &'static str, text: &'static str, keys: Option<String>, on: bool| {
+            div()
+                .id(id)
+                .h(px(24.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(24.))
+                .text_color(if on { t.fg } else { t.faint })
+                .when(on, |d| d.cursor_pointer().hover(|d| d.bg(t.highlight)))
+                .child(text)
+                .children(keys.map(|k| {
+                    div()
+                        .font_family(FONT_MONO)
+                        .text_size(px(10.5))
+                        .text_color(t.faint)
+                        .child(k)
+                }))
+        };
+        let sep = || div().my(px(3.)).h(px(1.)).bg(t.line);
+        let has_sel = selected.is_some();
+        let menu = div()
+            .occlude()
+            .min_w(px(200.))
+            .py(px(4.))
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.line_strong)
+            .font_family(FONT_SANS)
+            .text_size(px(12.))
+            .flex()
+            .flex_col()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.menu = None;
+                cx.notify();
+            }))
+            .child(
+                row("cm-copy", "Copy", Some(format!("{primary}C")), has_sel).when(has_sel, |d| {
+                    d.on_click(
+                        cx.listener(|this, _, window, cx| this.copy_selection(&Copy, window, cx)),
+                    )
+                }),
+            )
+            .child(row("cm-run", "Run in terminal", None, has_sel).when_some(
+                selected,
+                |d, text| {
+                    d.on_click(cx.listener(move |this, _, _, cx| {
+                        this.menu = None;
+                        cx.emit(ChatViewEvent::RunInTerminal {
+                            command: text.trim_end().to_string(),
+                        });
+                        cx.notify();
+                    }))
+                },
+            ))
+            .child(sep())
+            .when_some(message, |d, (ix, text)| {
+                d.child(
+                    row("cm-copy-msg", "Copy message", None, true).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+                            this.menu = None;
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(
+                    row("cm-sel-msg", "Select message", None, true).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.sel.borrow_mut().select_all(Some(ix));
+                            this.menu = None;
+                            cx.notify();
+                        },
+                    )),
+                )
+            })
+            .child(
+                row("cm-all", "Select all", Some(format!("{primary}A")), true).on_click(
+                    cx.listener(|this, _, window, cx| this.select_all_text(&SelectAll, window, cx)),
+                ),
+            );
+        Some(
+            deferred(anchored().position(pos).snap_to_window().child(menu))
+                .with_priority(1)
+                .into_any_element(),
+        )
     }
 
     fn stop_turn(&mut self, _: &StopTurn, window: &mut Window, cx: &mut Context<Self>) {
@@ -1009,6 +1857,23 @@ impl ChatView {
     /// Apply an event that originates here (user message, local errors).
     fn push_local(&mut self, ev: ChatEvent, cx: &mut Context<Self>) {
         self.on_events(vec![ev], cx);
+        self.announce_statuses(cx);
+    }
+
+    /// Tell the chat list when any chat's status changed. Checked per event
+    /// batch rather than per frame: the list reads the chats folder.
+    fn announce_statuses(&mut self, cx: &mut Context<Self>) {
+        let mut now: Vec<(String, ChatStatus)> = std::iter::once(&self.chat_id)
+            .chain(self.parked.keys())
+            .chain(self.completed.iter())
+            .filter_map(|id| Some((id.clone(), self.chat_status(id)?)))
+            .collect();
+        now.sort_by(|a, b| a.0.cmp(&b.0));
+        now.dedup();
+        if now != self.statuses {
+            self.statuses = now;
+            cx.emit(ChatViewEvent::StatusChanged);
+        }
     }
 
     fn on_events(&mut self, events: Vec<ChatEvent>, cx: &mut Context<Self>) {
@@ -1045,7 +1910,8 @@ impl ChatView {
                     .items
                     .iter()
                     .rposition(|i| matches!(i, Item::Question { id: t, .. } if t == id)),
-                ChatEvent::TurnDone { .. } => Some(0),
+                // Tool cards show whether their task still runs.
+                ChatEvent::TurnDone { .. } | ChatEvent::BackgroundTasks { .. } => Some(0),
                 _ => None,
             };
             if let Some(t) = target {
@@ -1056,6 +1922,12 @@ impl ChatView {
                 self._events = None;
             }
             self.transcript.apply(ev);
+        }
+        if self.transcript.busy && self.turn_started.is_none() {
+            // A turn the agent started by itself (a background task ended).
+            self.turn_started = Some(Instant::now());
+            self.last_turn = None;
+            self.start_ticker(cx);
         }
         if !self.transcript.busy
             && let Some(started) = self.turn_started.take()
@@ -1070,6 +1942,12 @@ impl ChatView {
                     let _ = this.update(cx, |this, cx| this.apply_approvals(cx));
                 });
             }
+        }
+        if events
+            .iter()
+            .any(|e| matches!(e, ChatEvent::TurnDone { .. }))
+        {
+            self.refresh_work(cx);
         }
         let send_next = !self.transcript.busy && !self.queued.is_empty();
         // sai-rs's own tools only draw tabs and write canvases: allow them.
@@ -1233,7 +2111,7 @@ impl ChatView {
 
     /// Send pending comments now, without a message.
     fn send_comments(&mut self, cx: &mut Context<Self>) {
-        if !self.has_pending_comments() {
+        if !self.has_pending_comments() || self.closing.contains(&self.chat_id) {
             return;
         }
         if self.transcript.busy {
@@ -1259,7 +2137,7 @@ impl ChatView {
             .filter(|i| *i != usize::MAX)
     }
 
-    fn user_body(&self, text: &str, t: &Theme, font_size: f32) -> AnyElement {
+    fn user_body(&self, ix: usize, text: &str, t: &Theme, font_size: f32) -> AnyElement {
         let (sent, rest) = sai_chat::comments::split(text);
         div()
             .pl(px(10.))
@@ -1310,7 +2188,25 @@ impl ChatView {
                         .child(c.text)
                 }))
             })
-            .when(!rest.trim().is_empty(), |d| d.child(rest.to_string()))
+            .when(!rest.trim().is_empty(), |d| {
+                let text: SharedString = rest.to_string().into();
+                let key = (ix, 0, 0);
+                let range = self.sel.borrow().range_for(key, text.len());
+                let styled = gpui::StyledText::new(text.clone()).with_highlights(range.map(|r| {
+                    (
+                        r,
+                        gpui::HighlightStyle {
+                            background_color: Some(markdown::selection_color(t)),
+                            ..Default::default()
+                        },
+                    )
+                }));
+                let layout = styled.layout().clone();
+                self.sel
+                    .borrow_mut()
+                    .register(key, text, Some(layout), "\n\n");
+                d.child(selection::track(&self.sel, key, styled))
+            })
             .into_any_element()
     }
 
@@ -1330,11 +2226,21 @@ impl ChatView {
                 let _ = me.update(cx, |this, cx| this.open_link(target, cx));
             })
         };
-        let on_preview: markdown::PreviewHandler = std::rc::Rc::new(move |lang, code, _, cx| {
+        let on_preview: markdown::PreviewHandler = {
+            let me = me.clone();
+            std::rc::Rc::new(move |lang, code, _, cx| {
+                let _ = me.update(cx, |_, cx| {
+                    cx.emit(ChatViewEvent::Preview {
+                        lang: lang.to_string(),
+                        code: code.to_string(),
+                    })
+                });
+            })
+        };
+        let on_run: markdown::RunHandler = std::rc::Rc::new(move |command, _, cx| {
             let _ = me.update(cx, |_, cx| {
-                cx.emit(ChatViewEvent::Preview {
-                    lang: lang.to_string(),
-                    code: code.to_string(),
+                cx.emit(ChatViewEvent::RunInTerminal {
+                    command: command.to_string(),
                 })
             });
         });
@@ -1342,6 +2248,8 @@ impl ChatView {
             on_link: Some(on_link),
             on_preview: Some(on_preview),
             base_dir: Some(self.cwd.clone()),
+            on_run: Some(on_run),
+            select: None,
         };
         let mut col = div().w_full().flex().flex_col();
         for (bi, b) in blocks.iter().enumerate() {
@@ -1367,7 +2275,14 @@ impl ChatView {
                         format!("m{ix}-{bi}"),
                         font_size,
                         t,
-                        hooks.clone(),
+                        markdown::Hooks {
+                            select: Some(markdown::Select {
+                                reg: self.sel.clone(),
+                                item: ix,
+                                block: bi,
+                            }),
+                            ..hooks.clone()
+                        },
                     ))
                     .child(
                         div()
@@ -1514,6 +2429,60 @@ impl ChatView {
                     .child(c.text.clone()),
             )
             .into_any_element()
+    }
+
+    /// `SAI/3F2A  4 files  +120 −18   [DIFF] [MERGE] [DISCARD]` above the
+    /// composer while the chat's worktree holds work.
+    fn worktree_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.worktree_dir()?;
+        let work = self.work()?;
+        let enabled = self.can_close_worktree();
+        let button = |id: &'static str, text: &'static str, action, on: bool| {
+            div()
+                .id(id)
+                .h(px(20.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .border_1()
+                .border_color(t.line)
+                .when(on, |d| {
+                    d.cursor_pointer().hover(|d| d.bg(t.highlight)).on_click(
+                        cx.listener(move |_, _, _, cx| cx.emit(ChatViewEvent::Worktree(action))),
+                    )
+                })
+                .child(label(text, if on { t.muted } else { t.faint }))
+        };
+        Some(
+            div()
+                .px(px(12.))
+                .h(px(28.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .border_b_1()
+                .border_color(t.line)
+                .font_family(FONT_MONO)
+                .text_size(px(11.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_color(t.muted)
+                        .child(card_line(&self.branch_label(), work)),
+                )
+                .child(button("wt-diff", "Diff", WorktreeAction::Diff, true))
+                .child(button("wt-merge", "Merge", WorktreeAction::Merge, enabled))
+                .child(button(
+                    "wt-discard",
+                    "Discard",
+                    WorktreeAction::Discard,
+                    enabled,
+                ))
+                .into_any_element(),
+        )
     }
 
     /// "2 comments pending · Send now" above the composer.
@@ -1949,6 +2918,22 @@ impl ChatView {
                 )
                 .into_any_element()
         };
+        if self.held.preparing(&self.chat_id) {
+            return Some(row(
+                "·".into(),
+                t.faint,
+                "Preparing worktree…".into(),
+                String::new(),
+            ));
+        }
+        if self.closing.contains(&self.chat_id) {
+            return Some(row(
+                "·".into(),
+                t.faint,
+                format!("Closing {}…", self.branch_label()),
+                String::new(),
+            ));
+        }
         let Some(started) = self.turn_started.filter(|_| self.transcript.busy) else {
             return self.last_turn.map(|d| {
                 row(
@@ -2091,6 +3076,12 @@ impl ChatView {
                 )
             })
             .count();
+        let background = run
+            .iter()
+            .filter(|i| {
+                matches!(i, Item::Tool { id, .. } if self.transcript.background_task(id).is_some())
+            })
+            .count();
         let line = div()
             .id(("activity", head))
             .min_h(px(22.))
@@ -2115,6 +3106,13 @@ impl ChatView {
             })
             .when(failed > 0, |d| {
                 d.child(div().text_color(t.red).child(format!("· {failed} failed")))
+            })
+            .when(background > 0, |d| {
+                d.child(
+                    div()
+                        .text_color(t.accent)
+                        .child(format!("· {background} in background")),
+                )
             });
         let mut col = div().flex().flex_col().gap(px(6.)).child(line);
         if open {
@@ -2302,7 +3300,7 @@ impl ChatView {
         };
         let expanded = self.expanded.contains(&ix);
         let body = match item {
-            Item::User(text) => self.user_body(text, &t, font_size),
+            Item::User(text) => self.user_body(ix, text, &t, font_size),
             Item::Assistant(text) => {
                 let text = text.clone();
                 self.assistant_body(ix, &text, &t, font_size, cx)
@@ -2343,13 +3341,15 @@ impl ChatView {
                     .into_any_element()
             }
             Item::Tool {
+                id,
                 name,
                 input,
                 output,
                 status,
-                ..
             } => {
+                let in_background = self.transcript.background_task(id).is_some();
                 let color = match status {
+                    _ if in_background => t.accent,
                     ToolStatus::Running => t.accent,
                     ToolStatus::Done => t.green,
                     ToolStatus::Failed => t.red,
@@ -2399,7 +3399,10 @@ impl ChatView {
                                             .child(format!("({summary})")),
                                     ),
                             )
-                            .when(!show_output && lines.len() > 1, |d| {
+                            .when(in_background, |d| {
+                                d.child(div().flex_none().text_color(t.accent).child("background"))
+                            })
+                            .when(!in_background && !show_output && lines.len() > 1, |d| {
                                 d.child(
                                     div()
                                         .flex_none()
@@ -2624,6 +3627,7 @@ impl ChatView {
 
     fn footer(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let comments_bar = self.comments_bar(t, cx);
+        let worktree_card = self.worktree_card(t, cx);
         let s = AppSettings::get(cx);
         let ui = &s.ui;
         let approvals = approval_mode(&s.chat.approvals);
@@ -2654,6 +3658,38 @@ impl ChatView {
             .flex_col()
             .children(self.auth_bar(t, cx))
             .children(comments_bar)
+            .children(self.transcript.background.iter().map(|task| {
+                div()
+                    .px(px(12.))
+                    .h(px(24.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .border_b_1()
+                    .border_color(t.line)
+                    .font_family(FONT_MONO)
+                    .text_size(px(11.))
+                    .child(label("Background", t.accent))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_color(t.muted)
+                            .child(if task.description.is_empty() {
+                                task.id.clone()
+                            } else {
+                                task.description.clone()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(t.faint)
+                            .child(task.kind_label()),
+                    )
+            }))
             .children(self.queued.iter().enumerate().map(|(i, q)| {
                 div()
                     .px(px(12.))
@@ -2691,6 +3727,7 @@ impl ChatView {
                             .child("✕"),
                     )
             }))
+            .children(worktree_card)
             .child(
                 div()
                     .px(px(12.))
@@ -2830,9 +3867,20 @@ impl Render for ChatView {
         let t = *cx.global::<Theme>();
         let keys = crate::actions::keys_for(window, &FocusChat, cx);
         let empty = self.transcript.items.is_empty();
+        self.sel.borrow_mut().begin_frame();
+        if self
+            .title
+            .as_ref()
+            .is_none_or(|(id, _)| *id != self.chat_id)
+        {
+            let saved = sai_chat::title::read(&log::chats_dir(), &self.chat_id);
+            self.title = Some((self.chat_id.clone(), saved));
+        }
         let title: SharedString = self
-            .transcript
-            .title()
+            .title
+            .as_ref()
+            .and_then(|(_, t)| t.clone())
+            .or_else(|| self.transcript.title())
             .unwrap_or_else(|| "Chat".into())
             .into();
         div()
@@ -2840,6 +3888,8 @@ impl Render for ChatView {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::stop_turn))
             .on_action(cx.listener(Self::cycle_provider))
+            .on_action(cx.listener(Self::copy_selection))
+            .on_action(cx.listener(Self::select_all_text))
             .size_full()
             .flex()
             .flex_col()
@@ -2877,16 +3927,29 @@ impl Render for ChatView {
                     )
                     .into_any_element()
             } else {
-                list(
-                    self.list.clone(),
-                    cx.processor(|this, ix: usize, window, cx| this.render_item(ix, window, cx)),
-                )
-                .flex_1()
-                .pb(px(16.))
-                .into_any_element()
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::sel_mouse_down))
+                    .on_mouse_down(MouseButton::Right, cx.listener(Self::open_menu))
+                    .child(
+                        list(
+                            self.list.clone(),
+                            cx.processor(|this, ix: usize, window, cx| {
+                                this.render_item(ix, window, cx)
+                            }),
+                        )
+                        .flex_1()
+                        .pb(px(16.)),
+                    )
+                    .into_any_element()
             })
             .children(self.live_line(&t))
             .child(self.footer(&t, window, cx))
+            .child(self.drag_tracker(cx))
+            .children(self.context_menu(&t, cx))
             .on_mouse_down(MouseButton::Left, |_, _, _| {})
     }
 }
@@ -2987,6 +4050,7 @@ mod tests {
             session: Box::new(fake.clone()),
             log: None,
             log_path: None,
+            project: PathBuf::new(),
             cwd: PathBuf::new(),
             session_mode: ApprovalMode::Ask,
             turn_started: Some(Instant::now()),
@@ -2997,6 +4061,7 @@ mod tests {
             picks: HashMap::new(),
             provider_pinned: false,
             events: Some(Task::ready(())),
+            report_due: false,
         }
     }
 
@@ -3018,6 +4083,36 @@ mod tests {
         assert!(!p.live());
     }
 
+    /// Background work keeps a parked agent alive past its turn, and
+    /// until Claude's own report on it is done.
+    #[test]
+    fn background_chat_waits_for_background_work_and_its_report() {
+        let fake = Fake::default();
+        let mut p = parked(&fake);
+        let task = sai_chat::BackgroundTask {
+            id: "b1".into(),
+            kind: "local_bash".into(),
+            description: "sleep".into(),
+            tool_id: None,
+        };
+        p.on_events(vec![
+            ChatEvent::BackgroundTasks { tasks: vec![task] },
+            done(),
+        ]);
+        assert!(p.live(), "the background shell still runs");
+        p.on_events(vec![ChatEvent::BackgroundTasks { tasks: vec![] }]);
+        assert!(p.live(), "Claude reports on it next");
+        p.on_events(vec![ChatEvent::TurnStarted]);
+        assert!(p.turn_started.is_some());
+        p.on_events(vec![
+            ChatEvent::Text {
+                text: "done".into(),
+            },
+            done(),
+        ]);
+        assert!(!p.live());
+    }
+
     #[test]
     fn background_chat_sends_queued_messages() {
         let fake = Fake::default();
@@ -3028,6 +4123,80 @@ mod tests {
         assert!(p.live(), "the queued message started a new turn");
         p.on_events(vec![done()]);
         assert!(!p.live());
+    }
+
+    #[test]
+    fn held_messages_start_one_prepare_and_keep_order() {
+        let mut h = Held::default();
+        assert!(!h.preparing("a"));
+        assert!(h.hold("a", "one".into()), "first message starts the prepare");
+        assert!(h.preparing("a"));
+        // Away and back (or a second send path): no second prepare.
+        assert!(!h.hold("a", "two".into()));
+        assert!(h.hold("b", "other".into()), "other chats are independent");
+        assert!(!h.hold("a", "three".into()));
+        assert_eq!(h.finish("a"), ["one", "two", "three"]);
+        assert!(!h.preparing("a"));
+        assert!(h.preparing("b"));
+        assert!(h.finish("a").is_empty());
+    }
+
+    #[test]
+    fn held_send_comments_never_replaces_messages() {
+        let mut h = Held::default();
+        h.hold("a", "msg".into());
+        assert!(!h.hold("a", String::new()));
+        assert_eq!(h.finish("a"), ["msg"], "comments ride along with msg");
+        h.hold("a", String::new());
+        h.hold("a", "later".into());
+        assert_eq!(h.finish("a"), ["", "later"]);
+    }
+
+    #[test]
+    fn held_messages_wait_for_reopen_when_user_switched_away() {
+        let mut h = Held::default();
+        h.hold("a", "one".into());
+        h.hold("a", "two".into());
+        assert!(h.finish_away("a", false), "kept, not dropped");
+        assert!(!h.preparing("a"));
+        assert!(h.take_ready("b").is_none());
+        assert_eq!(
+            h.take_ready("a"),
+            Some(Ready {
+                texts: vec!["one".into(), "two".into()],
+                failed: false,
+            })
+        );
+        assert!(h.take_ready("a").is_none(), "sent exactly once");
+    }
+
+    #[test]
+    fn held_messages_after_failure_are_ready_and_marked() {
+        let mut h = Held::default();
+        assert!(!h.finish_away("a", true), "nothing held, nothing kept");
+        h.hold("a", "one".into());
+        assert!(h.finish_away("a", true));
+        let r = h.take_ready("a").unwrap();
+        assert_eq!(r.texts, ["one"]);
+        assert!(r.failed);
+    }
+
+    #[test]
+    fn card_line_format() {
+        let w = WorkSummary {
+            base: "b".into(),
+            files: vec!["a".into(); 4],
+            added: 120,
+            removed: 18,
+        };
+        assert_eq!(card_line("SAI/3F2A", &w), "SAI/3F2A  4 files  +120 −18");
+        let one = WorkSummary {
+            files: vec!["a".into()],
+            added: 1,
+            removed: 0,
+            ..w
+        };
+        assert_eq!(card_line("SAI/3F2A", &one), "SAI/3F2A  1 file  +1 −0");
     }
 
     #[test]

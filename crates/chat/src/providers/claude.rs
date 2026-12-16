@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use super::{ApprovalMode, Session, StartOptions, summarize_input};
 use crate::{
-    event::{ChatEvent, Question, Usage},
+    event::{BackgroundTask, ChatEvent, Question, Usage},
     process::{LineParser, Process, Writer},
 };
 
@@ -86,7 +86,8 @@ impl ClaudeSession {
             ..Default::default()
         };
         // Lets the TodoWrite-style task tools appear on newer CLIs (as sai does).
-        let env = [("CLAUDE_CODE_ENABLE_TODO_TOOLS", "1")];
+        let mut env = vec![("CLAUDE_CODE_ENABLE_TODO_TOOLS", "1")];
+        env.extend(opts.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         let process = Process::spawn(program, &args(&opts), &opts.cwd, &env, parser, events)?;
         Ok(Self { process, pending })
     }
@@ -197,6 +198,14 @@ pub struct ClaudeParser {
     model: Option<String>,
     /// `total_cost_usd` is cumulative per process; turn cost is the difference.
     last_total_cost: f64,
+    /// Prompt size of this turn's latest top-level API call. `result.usage`
+    /// sums every call in the turn, so it overstates the context window.
+    context_tokens: Option<u64>,
+    /// Running background tasks, as last reported.
+    background: Vec<BackgroundTask>,
+    /// Task id → the tool call that started it (`task_started` carries it;
+    /// `background_tasks_changed` doesn't).
+    task_tools: HashMap<String, String>,
 }
 
 fn tool_result_text(content: &Value) -> String {
@@ -242,9 +251,49 @@ impl ClaudeParser {
             cache_read_tokens: cache_read,
             cache_write_tokens: cache_write,
             cost_usd: cost,
-            context_tokens: None,
+            context_tokens: self.context_tokens.take(),
             context_window,
         }
+    }
+}
+
+impl ClaudeParser {
+    fn background_event(&mut self, subtype: &str, d: &Value, out: &mut Vec<ChatEvent>) {
+        let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        match subtype {
+            "background_tasks_changed" => {
+                let tasks = d["tasks"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                self.background = tasks
+                    .iter()
+                    .map(|t| {
+                        let id = s(t, "task_id");
+                        BackgroundTask {
+                            tool_id: self.task_tools.get(&id).cloned(),
+                            kind: s(t, "task_type"),
+                            description: s(t, "description"),
+                            id,
+                        }
+                    })
+                    .collect();
+                let live: Vec<&str> = self.background.iter().map(|t| t.id.as_str()).collect();
+                self.task_tools.retain(|id, _| live.contains(&id.as_str()));
+            }
+            "task_started" => {
+                let (id, tool) = (s(d, "task_id"), s(d, "tool_use_id"));
+                if id.is_empty() || tool.is_empty() {
+                    return;
+                }
+                self.task_tools.insert(id.clone(), tool.clone());
+                match self.background.iter_mut().find(|t| t.id == id) {
+                    Some(t) if t.tool_id.is_none() => t.tool_id = Some(tool),
+                    _ => return,
+                }
+            }
+            _ => return,
+        }
+        out.push(ChatEvent::BackgroundTasks {
+            tasks: self.background.clone(),
+        });
     }
 }
 
@@ -254,7 +303,8 @@ impl LineParser for ClaudeParser {
             return;
         };
         let ty = d.get("type").and_then(Value::as_str).unwrap_or("");
-        if ty == "system" && d.get("subtype").and_then(Value::as_str) == Some("init") {
+        let subtype = d.get("subtype").and_then(Value::as_str).unwrap_or("");
+        if ty == "system" && subtype == "init" {
             self.model = d.get("model").and_then(Value::as_str).map(str::to_string);
         }
         if !self.session_sent
@@ -268,6 +318,14 @@ impl LineParser for ClaudeParser {
                 id: id.to_string(),
                 model: self.model.clone(),
             });
+        }
+        if ty == "system" && subtype == "init" {
+            // Every turn opens with init, including the ones Claude starts
+            // by itself when a background task finishes.
+            out.push(ChatEvent::TurnStarted);
+        }
+        if ty == "system" {
+            self.background_event(subtype, &d, out);
         }
         // Subagent traffic carries a parent tool id; the parent's tool card
         // stands for it.
@@ -297,6 +355,15 @@ impl LineParser for ClaudeParser {
                 }
             }
             "assistant" if top_level => {
+                if let Some(u) = d["message"].get("usage").filter(|u| u.is_object()) {
+                    let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+                    let prompt = n("input_tokens")
+                        + n("cache_read_input_tokens")
+                        + n("cache_creation_input_tokens");
+                    if prompt > 0 {
+                        self.context_tokens = Some(prompt);
+                    }
+                }
                 let Some(blocks) = d["message"]["content"].as_array() else {
                     return;
                 };
@@ -469,6 +536,8 @@ mod tests {
                 model: Some("claude-haiku-5-5".into())
             }
         );
+        assert_eq!(ev[1], ChatEvent::TurnStarted);
+        let ev = &ev[1..];
         assert_eq!(ev[1], ChatEvent::TextDelta { text: "hi".into() });
         assert!(matches!(&ev[2], ChatEvent::ToolStart { name, .. } if name == "Bash"));
         assert!(
@@ -488,6 +557,57 @@ mod tests {
         assert_eq!(u.cost_usd, Some(0.0044));
     }
 
+    /// `result.usage` sums every API call in the turn; the meter must show
+    /// the last top-level call's prompt instead, ignoring subagent calls.
+    #[test]
+    fn context_is_last_call_not_turn_sum() {
+        let ev = parse(&[
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{}}],"usage":{"input_tokens":3,"cache_read_input_tokens":30000,"cache_creation_input_tokens":500,"output_tokens":40}},"parent_tool_use_id":null}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"sub"}],"usage":{"input_tokens":9,"cache_read_input_tokens":90000,"cache_creation_input_tokens":0,"output_tokens":5}},"parent_tool_use_id":"t1"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"done"}],"usage":{"input_tokens":2,"cache_read_input_tokens":30500,"cache_creation_input_tokens":700,"output_tokens":12}},"parent_tool_use_id":null}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"usage":{"input_tokens":5,"cache_read_input_tokens":60500,"cache_creation_input_tokens":1200,"output_tokens":52},"modelUsage":{"m":{"contextWindow":200000}}}"#,
+            r#"{"type":"result","subtype":"error_during_execution","is_error":true,"usage":{"input_tokens":0}}"#,
+        ]);
+        let usages: Vec<_> = ev
+            .iter()
+            .filter_map(|e| match e {
+                ChatEvent::TurnDone { usage: Some(u), .. } => Some(u),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(usages[0].context_tokens, Some(2 + 30500 + 700));
+        assert_eq!(usages[0].cache_read_tokens, 60500);
+        // A turn with no assistant call doesn't reuse the previous turn's figure.
+        assert_eq!(usages[1].context_tokens, None);
+    }
+
+    /// Shapes captured from claude 2.1.325: a background `sleep`, then the
+    /// turn Claude starts by itself when it finishes.
+    #[test]
+    fn background_tasks() {
+        let ev = parse(&[
+            r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","run_id":"r","task_type":"local_bash","description":"Sleep 6 seconds"}]}"#,
+            r#"{"type":"system","subtype":"task_started","task_id":"b1","run_id":"r","tool_use_id":"t1","description":"Sleep 6 seconds","is_backgrounded":true,"task_type":"local_bash"}"#,
+            r#"{"type":"system","subtype":"task_updated","task_id":"b1","patch":{"status":"completed"}}"#,
+            r#"{"type":"system","subtype":"task_notification","task_id":"b1","tool_use_id":"t1","status":"completed","summary":"done"}"#,
+            r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#,
+            r#"{"type":"system","subtype":"init","session_id":"s1","model":"m"}"#,
+        ]);
+        let lists: Vec<&Vec<BackgroundTask>> = ev
+            .iter()
+            .filter_map(|e| match e {
+                ChatEvent::BackgroundTasks { tasks } => Some(tasks),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lists.len(), 3);
+        assert_eq!(lists[0][0].tool_id, None);
+        assert_eq!(lists[1][0].tool_id.as_deref(), Some("t1"));
+        assert_eq!(lists[1][0].kind_label(), "shell");
+        assert!(lists[2].is_empty());
+        assert!(ev.contains(&ChatEvent::TurnStarted));
+    }
+
     #[test]
     fn subagent_frames_are_skipped() {
         let ev = parse(&[
@@ -505,6 +625,7 @@ mod tests {
             approvals: ApprovalMode::Bypass,
             extra_args: vec![],
             extra_dirs: vec!["/other".into()],
+            env: Vec::new(),
         };
         let a: Vec<String> = args(&opts)
             .into_iter()

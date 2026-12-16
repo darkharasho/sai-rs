@@ -56,7 +56,7 @@ pub fn wrap_line(disp: &str, cols: usize) -> Vec<Range<usize>> {
 impl Editor {
     /// Whether rows are wrapped right now.
     pub(super) fn wrapping(&self) -> bool {
-        self.soft_wrap && self.buffer.line_count() <= MAX_WRAP_LINES
+        self.soft_wrap_on() && self.buffer.line_count() <= MAX_WRAP_LINES
     }
 
     /// Rebuild the wrap map if the text, width or tab size changed.

@@ -2,6 +2,7 @@ mod account;
 mod actions;
 mod app_settings;
 mod canvas_view;
+mod chat_worktree;
 mod chat_view;
 mod diff_view;
 mod editor_view;

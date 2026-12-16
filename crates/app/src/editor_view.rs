@@ -30,6 +30,7 @@ use crate::app_settings::AppSettings;
 mod find;
 mod marks;
 mod multi;
+mod save;
 mod wrap;
 
 actions!(
@@ -224,14 +225,21 @@ pub struct Editor {
     /// Buffer version `marks` were computed for.
     marks_version: u64,
     marks_task: Option<Task<()>>,
-    soft_wrap: bool,
+    /// This file's own wrap choice (alt-z); `None` follows the setting.
+    soft_wrap: Option<bool>,
     wrap: wrap::WrapMap,
     /// Inline blame for the cursor line: (line, buffer version, blame).
     blame: Option<(usize, u64, sai_git::Blame)>,
     /// The (line, version) a blame is running or done for.
     blame_for: Option<(usize, u64)>,
     blame_task: Option<Task<()>>,
-    blame_on: bool,
+    /// This file's own blame choice; `None` follows the setting.
+    blame_on: Option<bool>,
+    /// Editor settings as of the last render.
+    cfg: sai_settings::Editor,
+    /// Buffer version an auto save is waiting on.
+    auto_save_for: Option<u64>,
+    auto_save_task: Option<Task<()>>,
     /// Cursors besides the primary one (`anchor`/`cursor`).
     extra: Vec<multi::Sel>,
     _watch: Option<Task<()>>,
@@ -255,6 +263,27 @@ fn expand_tabs(line: &str, tab: usize) -> (String, Vec<usize>) {
     }
     map.push(col);
     (out, map)
+}
+
+/// `disp` (from [`expand_tabs`]) with the whitespace of `raw` from char
+/// `from` on drawn: `·` for a space, `→` then spaces for a tab. Each
+/// display column stays one char, so `map` still holds.
+fn show_whitespace(raw: &str, disp: &str, map: &[usize], from: usize) -> String {
+    let dot = if sai_theme::mono_has('·') { '·' } else { ' ' };
+    let arrow = if sai_theme::mono_has('→') {
+        '→'
+    } else {
+        ' '
+    };
+    let mut cols: Vec<char> = disp.chars().collect();
+    for (ci, ch) in raw.chars().enumerate().skip(from) {
+        match ch {
+            ' ' => cols[map[ci]] = dot,
+            '\t' => cols[map[ci]] = arrow,
+            _ => {}
+        }
+    }
+    cols.into_iter().collect()
 }
 
 fn mtime(path: &Path) -> Option<SystemTime> {
@@ -313,12 +342,15 @@ impl Editor {
             marks: Vec::new(),
             marks_version: u64::MAX,
             marks_task: None,
-            soft_wrap: false,
+            soft_wrap: None,
             wrap: wrap::WrapMap::default(),
             blame: None,
             blame_for: None,
             blame_task: None,
-            blame_on: true,
+            blame_on: None,
+            cfg: AppSettings::get(cx).editor.clone(),
+            auto_save_for: None,
+            auto_save_task: None,
             extra: Vec::new(),
             _watch: None,
         };
@@ -570,7 +602,7 @@ impl Editor {
     }
 
     fn indent_unit(&self) -> String {
-        if self.uses_tabs {
+        if (self.cfg.detect_indentation && self.uses_tabs) || !self.cfg.insert_spaces {
             "\t".into()
         } else {
             " ".repeat(AppSettings::tab_size_or(4))
@@ -758,12 +790,13 @@ impl Editor {
     fn newline(&mut self, _: &Newline, _: &mut Window, cx: &mut Context<Self>) {
         let (line, col) = self.buffer.char_to_line_col(self.selection().start);
         let text = self.buffer.display_line(line);
+        let auto = self.cfg.auto_indent;
         let mut indent: String = text
             .chars()
-            .take_while(|c| *c == ' ' || *c == '\t')
+            .take_while(|c| auto && (*c == ' ' || *c == '\t'))
             .collect();
         let before = text.chars().take(col).collect::<String>();
-        if before.trim_end().ends_with(['{', '(', '[', ':']) {
+        if auto && before.trim_end().ends_with(['{', '(', '[', ':']) {
             indent.push_str(&self.indent_unit());
         }
         let nl = self.buffer.line_ending().as_str().to_string();
@@ -968,14 +1001,40 @@ impl Editor {
     }
 
     pub fn save_now(&mut self, cx: &mut Context<Self>) {
+        self.cfg = AppSettings::get(cx).editor.clone();
+        self.clean_up_for_save();
+        self.write_to_disk(true, cx);
+    }
+
+    /// Write the buffer out. `report` shows "Saved" (auto saves don't).
+    fn write_to_disk(&mut self, report: bool, cx: &mut Context<Self>) {
         match self.buffer.save() {
             Ok(()) => {
                 self.disk_mtime = self.buffer.path().and_then(mtime);
-                self.status = Some("Saved".into());
+                if report {
+                    self.status = Some("Saved".into());
+                }
             }
             Err(e) => self.status = Some(format!("Save failed: {e}").into()),
         }
         cx.notify();
+    }
+
+    fn soft_wrap_on(&self) -> bool {
+        self.soft_wrap.unwrap_or(self.cfg.soft_wrap)
+    }
+
+    fn blame_enabled(&self) -> bool {
+        self.blame_on.unwrap_or(self.cfg.inline_blame)
+    }
+
+    /// The editor's font: the setting, or the bundled mono font.
+    fn font_name(&self) -> SharedString {
+        if self.cfg.font_family.is_empty() {
+            FONT_MONO.into()
+        } else {
+            self.cfg.font_family.clone().into()
+        }
     }
 
     // ---- mouse -------------------------------------------------------
@@ -1140,8 +1199,20 @@ impl Editor {
         let raw = self.buffer.display_line(ix);
         let (disp, map) = expand_tabs(&raw, tab);
         let fg: Hsla = t.fg.into();
+        let faint: Hsla = t.faint.into();
+        // Whitespace shown from this char on (`usize::MAX` = none).
+        let ws_from = match self.cfg.show_whitespace.as_str() {
+            "all" => 0,
+            "trailing" => raw.trim_end_matches([' ', '\t']).chars().count(),
+            _ => usize::MAX,
+        };
+        let disp = if ws_from == usize::MAX {
+            disp
+        } else {
+            show_whitespace(&raw, &disp, &map, ws_from)
+        };
         // Runs over the display string's bytes.
-        let mono = font(FONT_MONO);
+        let mono = font(self.font_name());
         let mut runs: Vec<TextRun> = Vec::new();
         let mut span_i = 0;
         let mut disp_iter = disp.char_indices().peekable();
@@ -1154,6 +1225,11 @@ impl Editor {
                 .filter(|s| s.cols.start <= ci && ci < s.cols.end)
                 .map(|s| Self::color(t, s.highlight))
                 .unwrap_or(fg);
+            let color = if ci >= ws_from && (ch == ' ' || ch == '\t') {
+                faint
+            } else {
+                color
+            };
             let width = if ch == '\t' { map[ci + 1] - map[ci] } else { 1 };
             let mut bytes = 0;
             for _ in 0..width {
@@ -1230,13 +1306,20 @@ impl Editor {
             .filter_map(|(a, b, cur)| clamp((a, b)).map(|(a, b)| (a, b, cur)))
             .collect();
         let mark = self.mark_for(ix);
+        let numbers = self.cfg.line_numbers;
+        // The guide sits at a screen column, so wrapped rows share it.
+        let ruler =
+            (self.cfg.ruler > 0).then_some(PAD_LEFT + self.cfg.ruler as f32 * cw - self.scroll_x);
         let text = StyledText::new(SharedString::from(disp)).with_runs(runs);
         div()
             .id(r)
             .h(px(row_h))
             .w_full()
             .flex()
-            .when(is_current && sel.is_empty(), |d| d.bg(t.surface))
+            .when(
+                is_current && sel.is_empty() && self.cfg.highlight_current_line,
+                |d| d.bg(t.surface),
+            )
             .child(
                 div()
                     .flex_none()
@@ -1259,10 +1342,12 @@ impl Editor {
                     .text_color(if is_current { t.muted } else { t.faint })
                     .border_r_1()
                     .border_color(t.line)
-                    .when(first_piece, |d| {
+                    .when(numbers && first_piece, |d| {
                         d.child(SharedString::from((ix + 1).to_string()))
                     })
-                    .when(!first_piece, |d| d.child(SharedString::from("·"))),
+                    .when(numbers && !first_piece, |d| {
+                        d.child(SharedString::from("·"))
+                    }),
             )
             .child(
                 div()
@@ -1279,6 +1364,15 @@ impl Editor {
                     )
                     .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
                         this.mouse_move(r, ev, cx)
+                    }))
+                    .children(ruler.filter(|x| *x >= 0.).map(|x| {
+                        div()
+                            .absolute()
+                            .top_0()
+                            .h_full()
+                            .left(px(x))
+                            .w(px(1.))
+                            .bg(t.line)
                     }))
                     .children(hits.into_iter().map(|(a, b, current)| {
                         div()
@@ -1493,15 +1587,22 @@ impl Render for Editor {
         }
         self.reparse_if_needed();
         let t = *cx.global::<Theme>();
-        let ed = &AppSettings::get(cx).editor;
-        let (font_size, row_h) = (ed.font_size, ed.line_height);
-        let font_id = window.text_system().resolve_font(&font(FONT_MONO));
+        if self.cfg != AppSettings::get(cx).editor {
+            self.cfg = AppSettings::get(cx).editor.clone();
+        }
+        let (font_size, row_h) = (self.cfg.font_size, self.cfg.line_height);
+        let font_id = window.text_system().resolve_font(&font(self.font_name()));
         self.char_w = window
             .text_system()
             .advance(font_id, px(font_size), 'm')
             .map(|s| f32::from(s.width))
             .unwrap_or(font_size * 0.6);
-        let gutter_w = self.buffer.line_count().to_string().len().max(3) as f32 * self.char_w + 22.;
+        // Without numbers the gutter keeps room for the change marks.
+        let gutter_w = if self.cfg.line_numbers {
+            self.buffer.line_count().to_string().len().max(3) as f32 * self.char_w + 22.
+        } else {
+            12.
+        };
         // Soft wrap: fit rows to the text area (one frame behind a resize).
         if self.wrapping() {
             let width = self
@@ -1535,6 +1636,7 @@ impl Render for Editor {
         self.refresh_matches(false);
         self.schedule_marks(cx);
         self.schedule_blame(cx);
+        self.schedule_auto_save(cx);
         let find_bar = self.find_bar(&t, cx);
         let bounds_cell = self.text_bounds.clone();
         let entity = cx.entity();
@@ -1672,12 +1774,12 @@ impl Render for Editor {
                 }),
             )
             .on_action(cx.listener(|this, _: &ToggleInlineBlame, _, cx| {
-                this.blame_on = !this.blame_on;
+                this.blame_on = Some(!this.blame_enabled());
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleSoftWrap, _, cx| {
-                this.soft_wrap = !this.soft_wrap;
-                if this.soft_wrap && this.buffer.line_count() > wrap::MAX_WRAP_LINES {
+                this.soft_wrap = Some(!this.soft_wrap_on());
+                if this.soft_wrap_on() && this.buffer.line_count() > wrap::MAX_WRAP_LINES {
                     this.status = Some("Soft wrap is off for files this large".into());
                 }
                 this.autoscroll = true;
@@ -1693,7 +1795,7 @@ impl Render for Editor {
             .flex()
             .flex_col()
             .bg(t.bg)
-            .font_family(FONT_MONO)
+            .font_family(self.font_name())
             .text_size(px(font_size))
             .line_height(px(row_h))
             .children(find_bar)
@@ -1791,7 +1893,15 @@ impl<T> TapTime for T {
 
 #[cfg(test)]
 mod tests {
-    use super::expand_tabs;
+    use super::{expand_tabs, show_whitespace};
+
+    #[test]
+    fn whitespace_marks_keep_columns() {
+        let raw = "a\tb  ";
+        let (disp, map) = expand_tabs(raw, 4);
+        assert_eq!(show_whitespace(raw, &disp, &map, 0), "a→  b··");
+        assert_eq!(show_whitespace(raw, &disp, &map, 3), "a   b··");
+    }
 
     #[test]
     fn tabs_expand_to_stops() {

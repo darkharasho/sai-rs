@@ -112,6 +112,11 @@ impl CodexSession {
         events: Sender<ChatEvent>,
     ) -> io::Result<Self> {
         let cwd = opts.cwd.clone();
+        let env_owned = opts.env.clone();
+        let env: Vec<(&str, &str)> = env_owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
         let mut args: Vec<std::ffi::OsString> = vec!["app-server".into()];
         args.extend(opts.extra_args.iter().map(Into::into));
         let state = Arc::new(Mutex::new(State {
@@ -128,7 +133,7 @@ impl CodexSession {
             state: state.clone(),
             ..Default::default()
         };
-        let process = Process::spawn(program, &args, &cwd, &[], parser, events)?;
+        let process = Process::spawn(program, &args, &cwd, &env, parser, events)?;
         state.lock().unwrap().request(
             &process.writer,
             "initialize",
@@ -204,6 +209,7 @@ impl Default for State {
                 approvals: ApprovalMode::Ask,
                 extra_args: vec![],
                 extra_dirs: vec![],
+                env: Vec::new(),
             },
             next_id: 0,
             pending: HashMap::new(),

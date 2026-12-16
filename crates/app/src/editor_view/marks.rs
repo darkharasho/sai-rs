@@ -84,7 +84,7 @@ impl Editor {
 
     /// Blame the cursor's line a moment after the cursor settles there.
     pub(super) fn schedule_blame(&mut self, cx: &mut Context<Self>) {
-        if !self.blame_on || self.head.is_none() || self.buffer.len_chars() > MAX_CHARS {
+        if !self.blame_enabled() || self.head.is_none() || self.buffer.len_chars() > MAX_CHARS {
             return;
         }
         let line = self.buffer.char_to_line(self.cursor);
@@ -133,7 +133,7 @@ impl Editor {
     /// Text shown after the cursor line: "Author, 3 days ago · summary".
     pub(super) fn blame_text(&self, line: usize) -> Option<String> {
         let (l, v, b) = self.blame.as_ref()?;
-        if *l != line || *v != self.buffer.version() || !self.blame_on {
+        if *l != line || *v != self.buffer.version() || !self.blame_enabled() {
             return None;
         }
         if b.uncommitted {

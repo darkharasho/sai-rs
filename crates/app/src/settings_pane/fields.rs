@@ -97,6 +97,66 @@ pub const SECTIONS: &[Section] = &[
                     int: true,
                 },
             ),
+            field(
+                "editor",
+                "font_family",
+                "Font",
+                Kind::Text {
+                    placeholder: "Lilex",
+                },
+            ),
+            field("editor", "soft_wrap", "Soft wrap", Kind::Toggle),
+            field("editor", "line_numbers", "Line numbers", Kind::Toggle),
+            field(
+                "editor",
+                "highlight_current_line",
+                "Highlight current line",
+                Kind::Toggle,
+            ),
+            field("editor", "inline_blame", "Inline blame", Kind::Toggle),
+            field(
+                "editor",
+                "ruler",
+                "Ruler column",
+                Kind::Number {
+                    min: 0.,
+                    max: 400.,
+                    step: 1.,
+                    int: true,
+                },
+            ),
+            field(
+                "editor",
+                "show_whitespace",
+                "Show whitespace",
+                Kind::Choice(&[("none", "NONE"), ("trailing", "TRAILING"), ("all", "ALL")]),
+            ),
+            field("editor", "auto_indent", "Auto indent", Kind::Toggle),
+            field(
+                "editor",
+                "insert_spaces",
+                "Indent with spaces",
+                Kind::Toggle,
+            ),
+            field(
+                "editor",
+                "detect_indentation",
+                "Detect indentation",
+                Kind::Toggle,
+            ),
+            field(
+                "editor",
+                "trim_trailing_whitespace",
+                "Trim trailing whitespace on save",
+                Kind::Toggle,
+            ),
+            field(
+                "editor",
+                "insert_final_newline",
+                "Final newline on save",
+                Kind::Toggle,
+            ),
+            field("editor", "auto_save", "Auto save", Kind::Toggle),
         ],
     },
     Section {
@@ -123,6 +183,8 @@ pub const SECTIONS: &[Section] = &[
                     ("bypass", "BYPASS"),
                 ]),
             ),
+            field("chat", "auto_title", "Summarized chat titles", Kind::Toggle),
+            field("chat", "worktrees", "Run each chat in its own worktree", Kind::Toggle),
             field("chat", "claude_model", "Claude model", MODEL),
             field("chat", "claude_args", "Claude extra args", Kind::Args),
             field("chat", "codex_model", "Codex model", MODEL),
@@ -183,8 +245,23 @@ pub fn current(field: &Field, s: &Settings) -> SettingValue {
         ("editor", "font_size") => widen(s.editor.font_size),
         ("editor", "line_height") => widen(s.editor.line_height),
         ("editor", "tab_size") => Int(s.editor.tab_size as i64),
+        ("editor", "font_family") => Str(s.editor.font_family.clone()),
+        ("editor", "soft_wrap") => Bool(s.editor.soft_wrap),
+        ("editor", "line_numbers") => Bool(s.editor.line_numbers),
+        ("editor", "highlight_current_line") => Bool(s.editor.highlight_current_line),
+        ("editor", "inline_blame") => Bool(s.editor.inline_blame),
+        ("editor", "ruler") => Int(s.editor.ruler as i64),
+        ("editor", "show_whitespace") => Str(s.editor.show_whitespace.clone()),
+        ("editor", "auto_indent") => Bool(s.editor.auto_indent),
+        ("editor", "insert_spaces") => Bool(s.editor.insert_spaces),
+        ("editor", "detect_indentation") => Bool(s.editor.detect_indentation),
+        ("editor", "trim_trailing_whitespace") => Bool(s.editor.trim_trailing_whitespace),
+        ("editor", "insert_final_newline") => Bool(s.editor.insert_final_newline),
+        ("editor", "auto_save") => Bool(s.editor.auto_save),
         ("chat", "provider") => Str(s.chat.provider.clone()),
         ("chat", "approvals") => Str(s.chat.approvals.clone()),
+        ("chat", "auto_title") => Bool(s.chat.auto_title),
+        ("chat", "worktrees") => Bool(s.chat.worktrees),
         ("chat", "claude_model") => Str(s.chat.claude_model.clone()),
         ("chat", "codex_model") => Str(s.chat.codex_model.clone()),
         ("chat", "antigravity_model") => Str(s.chat.antigravity_model.clone()),
@@ -329,7 +406,12 @@ mod tests {
 
     #[test]
     fn args_with_spaces_round_trip() {
-        let args = vec!["--append-system-prompt".to_string(), "be terse".into(), "Bash(git log:*)".into(), "it's".into()];
+        let args = vec![
+            "--append-system-prompt".to_string(),
+            "be terse".into(),
+            "Bash(git log:*)".into(),
+            "it's".into(),
+        ];
         assert_eq!(parse_args(&join_args(&args)), args);
         assert_eq!(parse_args(r#"--a "b c" 'd e'"#), vec!["--a", "b c", "d e"]);
         assert_eq!(join_args(&["--x".into(), "y".into()]), "--x y");
