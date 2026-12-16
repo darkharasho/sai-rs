@@ -48,6 +48,84 @@ struct Draft {
     _sub: Subscription,
 }
 
+/// A chat's state, as shown in the chat list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatStatus {
+    Running,
+    /// Waiting on an approval or an answer.
+    NeedsYou,
+}
+
+/// A chat moved out of view while its agent was still working. It keeps
+/// running (and logging) until the turn ends, then is dropped; the log on
+/// disk has everything, and reopening resumes the provider session.
+struct Parked {
+    provider: ProviderKind,
+    transcript: Transcript,
+    session: Box<dyn Session>,
+    log: Option<ChatLog>,
+    log_path: Option<PathBuf>,
+    cwd: PathBuf,
+    session_mode: ApprovalMode,
+    turn_started: Option<Instant>,
+    queued: Vec<String>,
+    comments: Vec<Comment>,
+    expanded: HashSet<usize>,
+    open_runs: HashSet<usize>,
+    picks: HashMap<String, Vec<Vec<usize>>>,
+    provider_pinned: bool,
+    events: Option<Task<()>>,
+}
+
+impl Parked {
+    /// Still has something to do or show (worth keeping the agent alive).
+    fn live(&self) -> bool {
+        self.transcript.busy || !self.queued.is_empty()
+    }
+
+    /// Apply events while out of view: log them, auto-allow sai-rs tools,
+    /// and send queued messages once a turn ends.
+    fn on_events(&mut self, events: Vec<ChatEvent>) {
+        for ev in &events {
+            if let ChatEvent::Approval { id, tool, .. } = ev
+                && tool.starts_with("mcp__sai-rs__")
+            {
+                if self.session.respond(id, true).is_ok() {
+                    self.record(&ChatEvent::ApprovalAnswered {
+                        id: id.clone(),
+                        allow: true,
+                    });
+                }
+                continue;
+            }
+            if let ChatEvent::Exited { .. } = ev {
+                self.queued.clear();
+                self.events = None;
+            }
+            self.record(ev);
+        }
+        if !self.transcript.busy {
+            self.turn_started = None;
+            if !self.queued.is_empty() && self.events.is_some() {
+                let next = self.queued.remove(0);
+                if self.session.send(&next).is_ok() {
+                    self.record(&ChatEvent::User { text: next });
+                    self.turn_started = Some(Instant::now());
+                } else {
+                    self.queued.clear();
+                }
+            }
+        }
+    }
+
+    fn record(&mut self, ev: &ChatEvent) {
+        if let Some(log) = self.log.as_mut() {
+            let _ = log.record(ev);
+        }
+        self.transcript.apply(ev);
+    }
+}
+
 pub struct ChatView {
     focus: FocusHandle,
     provider: ProviderKind,
@@ -87,6 +165,8 @@ pub struct ChatView {
     _ticker: Option<Task<()>>,
     /// How long the last finished turn took ("✻ Worked for 12s").
     last_turn: Option<Duration>,
+    /// Chats switched away from mid-turn, by chat id.
+    parked: HashMap<String, Parked>,
     _subs: Vec<Subscription>,
     /// Live CI cards, by the `watch_github_run` tool call's id.
     watches: HashMap<String, Watch>,
@@ -353,6 +433,7 @@ impl ChatView {
             _ticker: None,
             last_turn: None,
             watches: HashMap::new(),
+            parked: HashMap::new(),
             _subs: subs,
         }
     }
@@ -385,7 +466,7 @@ impl ChatView {
 
     /// Start over with an empty chat (the old one stays in history).
     pub fn new_chat(&mut self, cx: &mut Context<Self>) {
-        self.stop_session();
+        self.park_or_stop();
         self.transcript = Transcript::default();
         self.log = None;
         self.log_path = None;
@@ -403,9 +484,23 @@ impl ChatView {
 
     /// Load a saved chat. The provider session resumes on the next message.
     pub fn open_saved(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if self.log_path.as_deref() == Some(path) {
+            return; // Already showing it.
+        }
+        if let Some(id) = self
+            .parked
+            .iter()
+            .find(|(_, p)| p.log_path.as_deref() == Some(path))
+            .map(|(id, _)| id.clone())
+        {
+            self.park_or_stop();
+            let p = self.parked.remove(&id).expect("found above");
+            self.unpark(id, p, cx);
+            return;
+        }
         match log::load(path) {
             Ok((header, transcript)) => {
-                self.stop_session();
+                self.park_or_stop();
                 self.provider = ProviderKind::from_id(&header.provider).unwrap_or(self.provider);
                 self.chat_id = header.chat_id;
                 self.cwd = header.project;
@@ -433,7 +528,15 @@ impl ChatView {
     /// A turn is running.
     /// An approval is waiting on the user.
     pub fn needs_approval(&self) -> bool {
-        self.transcript.items.iter().rev().take(50).any(|i| {
+        Self::waiting_on_user(&self.transcript)
+            || self
+                .parked
+                .values()
+                .any(|p| Self::waiting_on_user(&p.transcript))
+    }
+
+    fn waiting_on_user(transcript: &Transcript) -> bool {
+        transcript.items.iter().rev().take(50).any(|i| {
             matches!(
                 i,
                 Item::Approval {
@@ -454,8 +557,26 @@ impl ChatView {
         })
     }
 
+    /// This chat, or one switched away from, is running a turn.
     pub fn busy(&self) -> bool {
-        self.transcript.busy
+        self.transcript.busy || self.parked.values().any(|p| p.transcript.busy)
+    }
+
+    /// What the chat with this id is doing, if it's open or running out
+    /// of view (for the chat list).
+    pub fn chat_status(&self, chat_id: &str) -> Option<ChatStatus> {
+        let transcript = if chat_id == self.chat_id {
+            &self.transcript
+        } else {
+            &self.parked.get(chat_id)?.transcript
+        };
+        if Self::waiting_on_user(transcript) {
+            Some(ChatStatus::NeedsYou)
+        } else if transcript.busy {
+            Some(ChatStatus::Running)
+        } else {
+            None
+        }
     }
 
     /// The workspace's folders changed. An idle session restarts on the
@@ -465,9 +586,100 @@ impl ChatView {
             return;
         }
         self.extra_dirs = dirs;
-        if !self.busy() && self.session.is_some() {
+        if !self.transcript.busy && self.session.is_some() {
             self.stop_session();
         }
+    }
+
+    /// Switching to another chat: keep a working agent running in the
+    /// background instead of killing it mid-turn.
+    fn park_or_stop(&mut self) {
+        let running = self.transcript.busy || !self.queued.is_empty();
+        let Some(session) = self.session.take().filter(|_| running) else {
+            self.stop_session();
+            return;
+        };
+        let parked = Parked {
+            provider: self.provider,
+            transcript: std::mem::take(&mut self.transcript),
+            session,
+            log: self.log.take(),
+            log_path: self.log_path.take(),
+            cwd: self.cwd.clone(),
+            session_mode: self.session_mode,
+            turn_started: self.turn_started.take(),
+            queued: std::mem::take(&mut self.queued),
+            comments: std::mem::take(&mut self.comments),
+            expanded: std::mem::take(&mut self.expanded),
+            open_runs: std::mem::take(&mut self.open_runs),
+            picks: std::mem::take(&mut self.picks),
+            provider_pinned: self.provider_pinned,
+            events: self._events.take(),
+        };
+        self.parked.insert(self.chat_id.clone(), parked);
+        self.stop_session();
+    }
+
+    /// Bring a background chat back into view, still running.
+    fn unpark(&mut self, id: String, p: Parked, cx: &mut Context<Self>) {
+        self.chat_id = id;
+        self.provider = p.provider;
+        self.cwd = p.cwd;
+        self.list.reset(p.transcript.items.len());
+        self.transcript = p.transcript;
+        self.session = Some(p.session);
+        self.log = p.log;
+        self.log_path = p.log_path;
+        self.session_mode = p.session_mode;
+        self.turn_started = p.turn_started;
+        self.queued = p.queued;
+        self.comments = p.comments;
+        self.expanded = p.expanded;
+        self.open_runs = p.open_runs;
+        self.picks = p.picks;
+        self.provider_pinned = p.provider_pinned;
+        self._events = p.events;
+        self.draft = None;
+        self.watches.clear();
+        self.list.scroll_to_end();
+        if self.transcript.busy {
+            self.start_ticker(cx);
+        }
+        cx.notify();
+    }
+
+    /// Events from an agent, routed to whichever chat it belongs to.
+    fn route_events(&mut self, chat_id: &str, events: Vec<ChatEvent>, cx: &mut Context<Self>) {
+        if chat_id == self.chat_id && self.session.is_some() {
+            self.on_events(events, cx);
+            return;
+        }
+        let Some(p) = self.parked.get_mut(chat_id) else {
+            return;
+        };
+        p.on_events(events);
+        if !p.live() {
+            // Turn over: the log has it all; stop the agent.
+            self.parked.remove(chat_id);
+        }
+        cx.notify();
+    }
+
+    fn start_ticker(&mut self, cx: &mut Context<Self>) {
+        self._ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let busy = this.update(cx, |this, cx| {
+                    cx.notify();
+                    this.transcript.busy
+                });
+                if !matches!(busy, Ok(true)) {
+                    break;
+                }
+            }
+        }));
     }
 
     fn stop_session(&mut self) {
@@ -576,6 +788,7 @@ impl ChatView {
         match providers::start(self.provider, opts, tx) {
             Ok(session) => {
                 self.session = Some(session);
+                let chat_id = self.chat_id.clone();
                 self._events = Some(cx.spawn(async move |this, cx| {
                     while let Ok(ev) = rx.recv().await {
                         // Drain whatever else arrived so a burst of deltas is one update.
@@ -584,7 +797,7 @@ impl ChatView {
                             batch.push(more);
                         }
                         if this
-                            .update(cx, |this, cx| this.on_events(batch, cx))
+                            .update(cx, |this, cx| this.route_events(&chat_id, batch, cx))
                             .is_err()
                         {
                             break;
@@ -669,20 +882,7 @@ impl ChatView {
         }
         self.turn_started = Some(Instant::now());
         self.last_turn = None;
-        self._ticker = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(100))
-                    .await;
-                let busy = this.update(cx, |this, cx| {
-                    cx.notify();
-                    this.transcript.busy
-                });
-                if !matches!(busy, Ok(true)) {
-                    break;
-                }
-            }
-        }));
+        self.start_ticker(cx);
     }
 
     fn stop_turn(&mut self, _: &StopTurn, window: &mut Window, cx: &mut Context<Self>) {
@@ -2751,4 +2951,95 @@ fn connector(t: &Theme, body: gpui::Div, more: Option<usize>) -> gpui::Div {
                     )
                 }),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io,
+        sync::{Arc, Mutex},
+    };
+
+    use super::*;
+
+    /// Records what the chat asked the agent to do.
+    #[derive(Clone, Default)]
+    struct Fake(Arc<Mutex<Vec<String>>>);
+
+    impl Session for Fake {
+        fn send(&mut self, text: &str) -> io::Result<()> {
+            self.0.lock().unwrap().push(format!("send {text}"));
+            Ok(())
+        }
+        fn interrupt(&mut self) {}
+        fn respond(&mut self, id: &str, allow: bool) -> io::Result<()> {
+            self.0.lock().unwrap().push(format!("respond {id} {allow}"));
+            Ok(())
+        }
+    }
+
+    fn parked(fake: &Fake) -> Parked {
+        let mut transcript = Transcript::default();
+        transcript.apply(&ChatEvent::User { text: "go".into() });
+        Parked {
+            provider: ProviderKind::Claude,
+            transcript,
+            session: Box::new(fake.clone()),
+            log: None,
+            log_path: None,
+            cwd: PathBuf::new(),
+            session_mode: ApprovalMode::Ask,
+            turn_started: Some(Instant::now()),
+            queued: Vec::new(),
+            comments: Vec::new(),
+            expanded: HashSet::new(),
+            open_runs: HashSet::new(),
+            picks: HashMap::new(),
+            provider_pinned: false,
+            events: Some(Task::ready(())),
+        }
+    }
+
+    fn done() -> ChatEvent {
+        ChatEvent::TurnDone {
+            usage: None,
+            stop_reason: None,
+        }
+    }
+
+    #[test]
+    fn background_chat_keeps_running_until_turn_ends() {
+        let fake = Fake::default();
+        let mut p = parked(&fake);
+        assert!(p.live());
+        p.on_events(vec![ChatEvent::TextDelta { text: "hi".into() }]);
+        assert!(p.live());
+        p.on_events(vec![done()]);
+        assert!(!p.live());
+    }
+
+    #[test]
+    fn background_chat_sends_queued_messages() {
+        let fake = Fake::default();
+        let mut p = parked(&fake);
+        p.queued = vec!["next".into()];
+        p.on_events(vec![done()]);
+        assert_eq!(*fake.0.lock().unwrap(), ["send next"]);
+        assert!(p.live(), "the queued message started a new turn");
+        p.on_events(vec![done()]);
+        assert!(!p.live());
+    }
+
+    #[test]
+    fn background_chat_allows_sai_rs_tools() {
+        let fake = Fake::default();
+        let mut p = parked(&fake);
+        p.on_events(vec![ChatEvent::Approval {
+            id: "a1".into(),
+            title: String::new(),
+            detail: String::new(),
+            tool: "mcp__sai-rs__canvas_write".into(),
+        }]);
+        assert_eq!(*fake.0.lock().unwrap(), ["respond a1 true"]);
+    }
 }

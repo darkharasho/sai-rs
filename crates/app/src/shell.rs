@@ -16,7 +16,7 @@ use crate::{
     actions::*,
     app_settings::AppSettings,
     canvas_view::{self, CanvasView},
-    chat_view::{ChatView, ChatViewEvent},
+    chat_view::{ChatStatus, ChatView, ChatViewEvent},
     diff_view::DiffView,
     editor_view::Editor,
     file_tree::{self, FileTree},
@@ -1897,6 +1897,7 @@ impl Shell {
             })
             .children(chats.into_iter().enumerate().map(|(i, c)| {
                 let on = c.header.chat_id == current;
+                let status = self.chat.read(cx).chat_status(&c.header.chat_id);
                 let path = c.path.clone();
                 div()
                     .id(("chat-row", i))
@@ -1922,9 +1923,18 @@ impl Shell {
                     )
                     .child(
                         div()
+                            .flex()
+                            .gap(px(6.))
                             .text_size(px(10.))
                             .text_color(t.faint)
-                            .child(c.header.provider.to_uppercase()),
+                            .child(c.header.provider.to_uppercase())
+                            .children(status.map(|s| {
+                                let (text, color) = match s {
+                                    ChatStatus::NeedsYou => ("● NEEDS YOU", t.red),
+                                    ChatStatus::Running => ("● RUNNING", t.accent),
+                                };
+                                div().text_color(color).child(text)
+                            })),
                     )
             }))
     }
