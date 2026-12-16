@@ -69,6 +69,38 @@ type PageEvents = async_channel::Sender<PageEvent>;
 #[cfg(not(target_os = "linux"))]
 type PageEvents = ();
 
+/// A stand-in for the platform clipboard, for tests that can't reach it
+/// (headless weston gives synthesized input no serial, so GPUI can't own
+/// the Wayland selection). While set as a global, offscreen pages copy to
+/// and paste from it instead.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[derive(Default)]
+pub struct TestClipboard(pub Option<String>);
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
+impl gpui::Global for TestClipboard {}
+
+/// Put text copied in an offscreen page on the app's clipboard.
+#[cfg(target_os = "linux")]
+fn clipboard_write(text: String, cx: &mut App) {
+    #[cfg(debug_assertions)]
+    if cx.has_global::<TestClipboard>() {
+        cx.global_mut::<TestClipboard>().0 = Some(text);
+        return;
+    }
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+}
+
+/// The app's clipboard text, for a paste into an offscreen page.
+#[cfg(target_os = "linux")]
+fn clipboard_read(cx: &mut App) -> Option<String> {
+    #[cfg(debug_assertions)]
+    if cx.has_global::<TestClipboard>() {
+        return cx.global::<TestClipboard>().0.clone();
+    }
+    cx.read_from_clipboard()?.text()
+}
+
 /// Platform setup. Call once on the main thread, before opening windows.
 ///
 /// Cheap: the GTK/WebKit runtime on Linux starts only when the first webview
@@ -424,6 +456,23 @@ impl WebPane {
                                 .update(cx, |_, cx| cx.emit(WebPaneEvent::OpenUrl(url)))
                                 .is_err()
                             {
+                                break;
+                            }
+                        }
+                        PageEvent::Copied(text) => {
+                            if this.update(cx, |_, cx| clipboard_write(text, cx)).is_err() {
+                                break;
+                            }
+                        }
+                        PageEvent::Paste => {
+                            let pasted = this.update(cx, |pane, cx| {
+                                if let (Some(text), State::Offscreen { view }) =
+                                    (clipboard_read(cx), &pane.state)
+                                {
+                                    view.paste(&text);
+                                }
+                            });
+                            if pasted.is_err() {
                                 break;
                             }
                         }

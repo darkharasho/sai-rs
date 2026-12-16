@@ -153,6 +153,28 @@ pub fn keyval_for(ks: &Keystroke) -> Option<u32> {
     (v != 0).then_some(v)
 }
 
+/// `s` as a JavaScript string literal (double-quoted), safe to splice into
+/// a script: quotes, backslashes, control characters and the line/paragraph
+/// separators are escaped, and `<` too so `</script>` can't appear.
+pub fn js_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '<' | '\u{2028}' | '\u{2029}' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,6 +199,14 @@ mod tests {
         assert_eq!(k("space"), Some(0x020)); assert_eq!(k("ctrl-b"), Some(0x062));
         assert_eq!(k("left"), Some(0xff51)); assert_eq!(k("f5"), Some(0xffc2));
         assert_eq!(k("escape"), Some(0xff1b)); assert_eq!(k("tab"), Some(0xff09));
+    }
+    #[test]
+    fn js_strings() {
+        assert_eq!(js_string("plain"), r#""plain""#);
+        assert_eq!(js_string(r#"a"b\c"#), r#""a\"b\\c""#);
+        assert_eq!(js_string("1\n2\t\r"), r#""1\n2\t\r""#);
+        assert_eq!(js_string("</script>"), r#""\u003c/script>""#);
+        assert_eq!(js_string("\u{2028}\u{0}é"), r#""\u2028\u0000é""#);
     }
     #[test]
     fn control_key_chars_use_the_name_table() {

@@ -5,7 +5,7 @@
 //! Used on native Wayland, where a WebKitGTK view can't be parented to the
 //! GPUI window's surface. Everything here runs on GPUI's main thread, which
 //! also pumps GTK (see `ensure_platform`).
-use super::keys::{HOLD, KeyGate, KeyPairs};
+use super::keys::{ClipboardKey, HOLD, KeyGate, KeyPairs, clipboard_key};
 use super::popup::{MenuAction, OptionMenuState, menu_key};
 use super::{frame, gdk_events, input};
 use crate::WebContent;
@@ -40,6 +40,12 @@ pub enum PageEvent {
     OpenUrl(String),
     /// An alert or confirm for the app to show and answer.
     Dialog(PageDialog),
+    /// ctrl-c / ctrl-x copied this text from the page: put it on the
+    /// app's clipboard.
+    Copied(String),
+    /// ctrl-v in the page: paste the app's clipboard text with
+    /// [`OffscreenView::paste`].
+    Paste,
 }
 
 /// JS dialogs sent to the app and not answered yet. The view closes them
@@ -86,6 +92,42 @@ impl PageDialog {
     }
 }
 
+/// The isolated script world the clipboard scripts run in.
+const SCRIPT_WORLD: &str = "sai-rs";
+
+/// The page's selected text: in the focused text field, else the document
+/// selection (password fields give nothing). With `CUT` true, an editable
+/// selection is deleted too.
+const SELECTION_JS: &str = r#"(() => {
+  try {
+    const a = document.activeElement;
+    let t;
+    if (a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA")
+        && typeof a.selectionStart === "number") {
+      if (a.type === "password") return "";
+      t = a.value.substring(a.selectionStart, a.selectionEnd);
+    } else {
+      t = String(getSelection());
+    }
+    if (CUT && t) document.execCommand("delete");
+    return t;
+  } catch (e) { return ""; }
+})()"#;
+
+/// Paste `TEXT` (a JS string literal) where the caret is.
+const PASTE_JS: &str = r#"(() => {
+  const t = TEXT;
+  const a = document.activeElement || document.body;
+  let insert = true;
+  try {
+    const d = new DataTransfer();
+    d.setData("text/plain", t);
+    insert = a.dispatchEvent(new ClipboardEvent("paste",
+      { clipboardData: d, bubbles: true, cancelable: true }));
+  } catch (e) {}
+  if (insert) document.execCommand("insertText", false, t);
+})()"#;
+
 /// A `<select>`'s option menu while it's open (drawn by `WebPane`).
 struct OpenMenu {
     menu: OptionMenu,
@@ -129,6 +171,8 @@ pub struct OffscreenView {
     menu_changed: Rc<Cell<bool>>,
     /// JS dialogs the app hasn't answered yet.
     dialogs: DialogCell,
+    /// Where copied text and paste requests go (the pane).
+    events: async_channel::Sender<PageEvent>,
 }
 
 impl OffscreenView {
@@ -186,7 +230,7 @@ impl OffscreenView {
         let menu: MenuCell = Rc::new(RefCell::new(None));
         let menu_changed = Rc::new(Cell::new(false));
         let dialogs: DialogCell = Rc::default();
-        connect_popups(&webview, &menu, &menu_changed, &dialogs, events);
+        connect_popups(&webview, &menu, &menu_changed, &dialogs, events.clone());
 
         match content {
             WebContent::Url(u) => webview.load_uri(u),
@@ -212,6 +256,7 @@ impl OffscreenView {
             menu,
             menu_changed,
             dialogs,
+            events,
         })
     }
 
@@ -507,10 +552,16 @@ impl OffscreenView {
     }
 
     /// Send a key press to the page (or to the menu, if one opened while the
-    /// gate held the key).
+    /// gate held the key; clipboard shortcuts are carried out instead).
     fn forward(&mut self, k: Keystroke) {
         if self.menu_open() {
+            self.pairs.skipped(&k.key);
             self.menu_key(&k.key);
+            return;
+        }
+        if let Some(clip) = clipboard_key(&k) {
+            self.pairs.skipped(&k.key);
+            self.clipboard(clip);
             return;
         }
         let Some(win) = self.gdk_window() else {
@@ -528,6 +579,54 @@ impl OffscreenView {
         if self.pairs.pressed(&k.key, keyval) {
             gdk_events::send_key(&win, keyval, state, false);
         }
+    }
+
+    /// Copy, cut or paste for the page through the app's clipboard. GTK's
+    /// clipboard here runs on its own Wayland connection, which never gets
+    /// keyboard focus or an input serial, so the compositor would ignore it.
+    /// Copy/cut read the selection with a script (in an isolated world, so
+    /// the page's own scripts can't interfere) and send it to the pane; cut
+    /// then deletes it. Paste asks the pane for its clipboard text.
+    fn clipboard(&mut self, key: ClipboardKey) {
+        let cut = match key {
+            ClipboardKey::Paste => {
+                let _ = self.events.try_send(PageEvent::Paste);
+                return;
+            }
+            ClipboardKey::Copy => false,
+            ClipboardKey::Cut => true,
+        };
+        let script = SELECTION_JS.replace("CUT", if cut { "true" } else { "false" });
+        let tx = self.events.clone();
+        self.webview.evaluate_javascript(
+            &script,
+            Some(SCRIPT_WORLD),
+            None,
+            None::<&webkit2gtk::gio::Cancellable>,
+            move |res| {
+                if let Ok(v) = res {
+                    let text = v.to_string();
+                    // Nothing selected: the clipboard keeps what it had.
+                    if !text.is_empty() {
+                        let _ = tx.try_send(PageEvent::Copied(text));
+                    }
+                }
+            },
+        );
+    }
+
+    /// Paste `text` at the page's caret, as a paste: the page gets a `paste`
+    /// event with it first, and if it doesn't take it the text is inserted
+    /// (undoable, with `input` events).
+    pub fn paste(&self, text: &str) {
+        let script = PASTE_JS.replace("TEXT", &input::js_string(text));
+        self.webview.evaluate_javascript(
+            &script,
+            Some(SCRIPT_WORLD),
+            None,
+            None::<&webkit2gtk::gio::Cancellable>,
+            |_| {},
+        );
     }
 
     /// Release every key still down (focus or visibility is going away), so

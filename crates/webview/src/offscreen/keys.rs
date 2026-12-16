@@ -76,6 +76,31 @@ pub fn app_keeps(ks: &Keystroke) -> bool {
     })
 }
 
+/// A clipboard shortcut in a focused page, which the app carries out
+/// itself (the page's own GTK clipboard can't reach the compositor's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub enum ClipboardKey {
+    Copy,
+    Cut,
+    Paste,
+}
+
+/// ctrl-c, ctrl-x and ctrl-v (no other modifiers) as clipboard shortcuts.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn clipboard_key(ks: &Keystroke) -> Option<ClipboardKey> {
+    let m = &ks.modifiers;
+    if !m.control || m.shift || m.alt || m.platform || m.function {
+        return None;
+    }
+    match ks.key.as_str() {
+        "c" => Some(ClipboardKey::Copy),
+        "x" => Some(ClipboardKey::Cut),
+        "v" => Some(ClipboardKey::Paste),
+        _ => None,
+    }
+}
+
 /// Holds keys typed right after a click until the click has had `hold` to
 /// reach the page, then lets them through in order.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -165,6 +190,18 @@ impl KeyPairs {
         release
     }
 
+    /// A press of `key` the gate let through was not sent to the page (the
+    /// app handled it). Its release, if it already came, is dropped too.
+    pub fn skipped(&mut self, key: &str) {
+        self.early.retain_mut(|(k, left)| {
+            if k != key {
+                return true;
+            }
+            *left -= 1;
+            *left > 0
+        });
+    }
+
     /// A release of `key`, with `held` presses of it still in the gate.
     /// Returns the keyval to release now, if any.
     pub fn released(&mut self, key: &str, held: usize) -> Option<u32> {
@@ -239,6 +276,25 @@ mod pair_tests {
             }
         }
         (sent, pairs.take_down().len())
+    }
+
+    #[test]
+    fn skipped_press_drops_its_early_release() {
+        // ctrl-v typed and released while held, then handled by the app:
+        // nothing reaches the page, and the next "v" is a normal press.
+        let t0 = Instant::now();
+        let mut gate = KeyGate::new(Duration::from_millis(100));
+        let mut pairs = KeyPairs::default();
+        gate.click(t0);
+        assert!(gate.key(Keystroke::parse("ctrl-v").unwrap(), t0).is_empty());
+        assert_eq!(pairs.released("v", gate.held("v")), None);
+        for k in gate.tick(t0 + Duration::from_millis(101)) {
+            assert_eq!(k.key, "v");
+            pairs.skipped(&k.key);
+        }
+        assert!(!pairs.pressed("v", 1), "a later v must not be cut short");
+        assert_eq!(pairs.released("v", 0), Some(1));
+        assert_eq!(pairs.take_down().len(), 0);
     }
 
     #[test]
@@ -344,6 +400,15 @@ mod tests {
             "shift-tab",
         ] {
             assert!(!app_keeps(&ks(k)), "{k}");
+        }
+    }
+    #[test]
+    fn clipboard_keys() {
+        assert_eq!(clipboard_key(&ks("ctrl-c")), Some(ClipboardKey::Copy));
+        assert_eq!(clipboard_key(&ks("ctrl-x")), Some(ClipboardKey::Cut));
+        assert_eq!(clipboard_key(&ks("ctrl-v")), Some(ClipboardKey::Paste));
+        for k in ["c", "ctrl-shift-v", "ctrl-alt-c", "ctrl-z", "shift-insert"] {
+            assert_eq!(clipboard_key(&ks(k)), None, "{k}");
         }
     }
     #[test]

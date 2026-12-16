@@ -11,11 +11,12 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyWindowHandle, App, AppContext, AsyncApp, Bounds, CursorStyle, Entity, Focusable,
+    AnyWindowHandle, App, AppContext, AsyncApp, Bounds, ClipboardItem, CursorStyle, Entity,
+    Focusable,
     KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, point, px, size,
 };
-use sai_webview::{WebContent, WebPane};
+use sai_webview::{TestClipboard, WebContent, WebPane};
 
 use crate::{
     actions::{CloseTab, PrevTab},
@@ -252,6 +253,37 @@ impl Run {
     }
 }
 
+/// Use the platform clipboard if it works here, else the webview's test
+/// clipboard (headless weston gives synthesized input no serial, so GPUI
+/// can't own the Wayland selection). Returns which one is used.
+fn pick_clipboard(cx: &mut AsyncApp) -> &'static str {
+    let probe = format!("sai-rs selftest {}", std::process::id());
+    let works = cx.update(|cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(probe.clone()));
+        cx.read_from_clipboard().and_then(|c| c.text()) == Some(probe)
+    });
+    if works {
+        "platform"
+    } else {
+        cx.update(|cx| cx.set_global(TestClipboard::default()));
+        "test (platform clipboard unavailable)"
+    }
+}
+
+fn clip_read(cx: &mut AsyncApp) -> Option<String> {
+    cx.update(|cx| match cx.try_global::<TestClipboard>() {
+        Some(c) => c.0.clone(),
+        None => cx.read_from_clipboard().and_then(|c| c.text()),
+    })
+}
+
+fn clip_write(cx: &mut AsyncApp, text: &str) {
+    cx.update(|cx| match cx.try_global::<TestClipboard>() {
+        Some(_) => cx.global_mut::<TestClipboard>().0 = Some(text.into()),
+        None => cx.write_to_clipboard(ClipboardItem::new_string(text.into())),
+    })
+}
+
 /// A `key=value` field of the page title.
 fn field<'a>(title: &'a str, key: &str) -> Option<&'a str> {
     title
@@ -424,6 +456,61 @@ pub fn run(shell: Entity<Shell>, window: AnyWindowHandle, cx: &mut App) {
                 Ok(())
             } else {
                 Err(format!("title {t:?}"))
+            },
+        );
+
+        // clipboard_copy / clipboard_paste / clipboard_cut: ctrl-c, ctrl-v and
+        // ctrl-x in the input go through the app's clipboard (and never
+        // reach the page as keys, or the paste would land twice).
+        let which = pick_clipboard(cx);
+        println!("selftest: clipboard {which}");
+        clip_write(cx, "before");
+        if let Some(p) = r.at(cx, INPUT) {
+            r.click(cx, p, 1);
+        }
+        wait(cx, 200).await;
+        r.key(cx, "ctrl-a");
+        r.key(cx, "ctrl-c");
+        let ok = wait_for(cx, 1500, |cx| clip_read(cx).as_deref() == Some("hello way")).await;
+        let got = clip_read(cx);
+        r.check(
+            "clipboard_copy",
+            if ok {
+                Ok(())
+            } else {
+                Err(format!("clipboard {got:?}, title {:?}", r.title(cx)))
+            },
+        );
+        clip_write(cx, " +pasted");
+        r.key(cx, "end");
+        r.key(cx, "ctrl-v");
+        let ok = wait_for(cx, 1500, |cx| field(&r.title(cx), "v") == Some("hello way +pasted"))
+            .await;
+        wait(cx, 200).await;
+        let t = r.title(cx);
+        r.check(
+            "clipboard_paste",
+            if ok && field(&t, "v") == Some("hello way +pasted") {
+                Ok(())
+            } else {
+                Err(format!("title {t:?}"))
+            },
+        );
+        r.key(cx, "ctrl-a");
+        r.key(cx, "ctrl-x");
+        let ok = wait_for(cx, 1500, |cx| {
+            field(&r.title(cx), "v") == Some("")
+                && clip_read(cx).as_deref() == Some("hello way +pasted")
+        })
+        .await;
+        let got = clip_read(cx);
+        let t = r.title(cx);
+        r.check(
+            "clipboard_cut",
+            if ok {
+                Ok(())
+            } else {
+                Err(format!("clipboard {got:?}, title {t:?}"))
             },
         );
 
