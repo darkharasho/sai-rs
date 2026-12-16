@@ -133,6 +133,21 @@ impl TextInput {
         cx.notify();
     }
 
+    /// Type `text` at the cursor, replacing any selection.
+    pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
+        let range = self
+            .marked_range
+            .take()
+            .unwrap_or(self.selected_range.clone());
+        self.content =
+            (self.content[0..range.start].to_owned() + text + &self.content[range.end..]).into();
+        let end = range.start + text.len();
+        self.selected_range = end..end;
+        self.selection_reversed = false;
+        cx.emit(InputEvent::Changed);
+        cx.notify();
+    }
+
     pub fn set_placeholder(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.placeholder = text.into();
         cx.notify();

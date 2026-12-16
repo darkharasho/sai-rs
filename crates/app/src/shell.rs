@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     AnyView, App, BorrowAppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
-    MouseButton, MouseMoveEvent, PromptLevel, SharedString, Subscription, WeakEntity, Window, div,
-    prelude::*, px, relative, uniform_list,
+    KeyDownEvent, MouseButton, MouseMoveEvent, PromptLevel, SharedString, Subscription, WeakEntity,
+    Window, div, prelude::*, px, relative, uniform_list,
 };
 use sai_theme::{FONT_MONO, Theme};
 use sai_ui::{crosshair, keycap, label, panel_header};
@@ -1286,6 +1286,39 @@ impl Shell {
         cx.notify();
     }
 
+    /// Typing while focus is somewhere that doesn't take text (nothing, the
+    /// workspace, the chat transcript, the git panel) goes to the composer.
+    fn type_to_chat(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let k = &ev.keystroke;
+        if k.modifiers.control || k.modifiers.alt || k.modifiers.platform || k.modifiers.function {
+            return;
+        }
+        let Some(text) = k.key_char.as_deref() else {
+            return;
+        };
+        if text.is_empty() || text.chars().any(char::is_control) {
+            return;
+        }
+        if self.settings_open || crate::onboarding::gate(cx) == crate::onboarding::Gate::Needed {
+            return;
+        }
+        let idle = match window.focused(cx) {
+            None => true,
+            Some(f) => {
+                f == self.focus
+                    || f == self.git.read(cx).focus_handle(cx)
+                    || self.chat.read(cx).pane_focused(window)
+            }
+        };
+        if !idle {
+            return;
+        }
+        let text = text.to_string();
+        self.chat
+            .update(cx, |c, cx| c.type_into_composer(&text, window, cx));
+        cx.stop_propagation();
+    }
+
     fn focus_chat(&mut self, _: &FocusChat, window: &mut Window, cx: &mut Context<Self>) {
         let handle = self.chat.read(cx).composer_focus(cx);
         window.focus(&handle, cx);
@@ -2230,6 +2263,7 @@ impl Render for Shell {
                     window.focus(&h, cx);
                 }
             }))
+            .on_key_down(cx.listener(Self::type_to_chat))
             .on_action(cx.listener(Self::show_terminal))
             .on_action(cx.listener(Self::new_terminal))
             .on_action(cx.listener(Self::focus_chat))

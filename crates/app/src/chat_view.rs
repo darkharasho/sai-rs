@@ -361,6 +361,19 @@ impl ChatView {
         self.composer.focus_handle(cx)
     }
 
+    /// Focus the composer and type `text` into it (typing while focus is
+    /// somewhere that doesn't take text).
+    pub fn type_into_composer(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = self.composer.focus_handle(cx);
+        window.focus(&handle, cx);
+        self.composer.update(cx, |c, cx| c.insert(text, cx));
+    }
+
+    /// The chat pane itself (not the composer) holds focus.
+    pub fn pane_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
+    }
+
     /// The chat has messages saved in the log (worth reopening).
     pub fn has_history(&self) -> bool {
         !self.transcript.items.is_empty() && self.log_path.is_some()
