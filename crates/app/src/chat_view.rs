@@ -54,6 +54,8 @@ pub enum ChatStatus {
     Running,
     /// Waiting on an approval or an answer.
     NeedsYou,
+    /// Finished a turn out of view; cleared when the chat is opened.
+    Complete,
 }
 
 /// A chat moved out of view while its agent was still working. It keeps
@@ -167,6 +169,8 @@ pub struct ChatView {
     last_turn: Option<Duration>,
     /// Chats switched away from mid-turn, by chat id.
     parked: HashMap<String, Parked>,
+    /// Chats whose turn ended while out of view, not opened since.
+    completed: HashSet<String>,
     _subs: Vec<Subscription>,
     /// Live CI cards, by the `watch_github_run` tool call's id.
     watches: HashMap<String, Watch>,
@@ -434,6 +438,7 @@ impl ChatView {
             last_turn: None,
             watches: HashMap::new(),
             parked: HashMap::new(),
+            completed: HashSet::new(),
             _subs: subs,
         }
     }
@@ -503,6 +508,7 @@ impl ChatView {
                 self.park_or_stop();
                 self.provider = ProviderKind::from_id(&header.provider).unwrap_or(self.provider);
                 self.chat_id = header.chat_id;
+                self.completed.remove(&self.chat_id);
                 self.cwd = header.project;
                 self.list.reset(transcript.items.len());
                 self.transcript = transcript;
@@ -574,6 +580,8 @@ impl ChatView {
             Some(ChatStatus::NeedsYou)
         } else if transcript.busy {
             Some(ChatStatus::Running)
+        } else if self.completed.contains(chat_id) {
+            Some(ChatStatus::Complete)
         } else {
             None
         }
@@ -661,6 +669,7 @@ impl ChatView {
         if !p.live() {
             // Turn over: the log has it all; stop the agent.
             self.parked.remove(chat_id);
+            self.completed.insert(chat_id.to_string());
         }
         cx.notify();
     }

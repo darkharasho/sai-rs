@@ -197,6 +197,9 @@ pub struct ClaudeParser {
     model: Option<String>,
     /// `total_cost_usd` is cumulative per process; turn cost is the difference.
     last_total_cost: f64,
+    /// Prompt size of this turn's latest top-level API call. `result.usage`
+    /// sums every call in the turn, so it overstates the context window.
+    context_tokens: Option<u64>,
 }
 
 fn tool_result_text(content: &Value) -> String {
@@ -242,7 +245,7 @@ impl ClaudeParser {
             cache_read_tokens: cache_read,
             cache_write_tokens: cache_write,
             cost_usd: cost,
-            context_tokens: None,
+            context_tokens: self.context_tokens.take(),
             context_window,
         }
     }
@@ -297,6 +300,15 @@ impl LineParser for ClaudeParser {
                 }
             }
             "assistant" if top_level => {
+                if let Some(u) = d["message"].get("usage").filter(|u| u.is_object()) {
+                    let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+                    let prompt = n("input_tokens")
+                        + n("cache_read_input_tokens")
+                        + n("cache_creation_input_tokens");
+                    if prompt > 0 {
+                        self.context_tokens = Some(prompt);
+                    }
+                }
                 let Some(blocks) = d["message"]["content"].as_array() else {
                     return;
                 };
@@ -486,6 +498,30 @@ mod tests {
         };
         assert_eq!(u.context_window, Some(200000));
         assert_eq!(u.cost_usd, Some(0.0044));
+    }
+
+    /// `result.usage` sums every API call in the turn; the meter must show
+    /// the last top-level call's prompt instead, ignoring subagent calls.
+    #[test]
+    fn context_is_last_call_not_turn_sum() {
+        let ev = parse(&[
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{}}],"usage":{"input_tokens":3,"cache_read_input_tokens":30000,"cache_creation_input_tokens":500,"output_tokens":40}},"parent_tool_use_id":null}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"sub"}],"usage":{"input_tokens":9,"cache_read_input_tokens":90000,"cache_creation_input_tokens":0,"output_tokens":5}},"parent_tool_use_id":"t1"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"done"}],"usage":{"input_tokens":2,"cache_read_input_tokens":30500,"cache_creation_input_tokens":700,"output_tokens":12}},"parent_tool_use_id":null}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"usage":{"input_tokens":5,"cache_read_input_tokens":60500,"cache_creation_input_tokens":1200,"output_tokens":52},"modelUsage":{"m":{"contextWindow":200000}}}"#,
+            r#"{"type":"result","subtype":"error_during_execution","is_error":true,"usage":{"input_tokens":0}}"#,
+        ]);
+        let usages: Vec<_> = ev
+            .iter()
+            .filter_map(|e| match e {
+                ChatEvent::TurnDone { usage: Some(u), .. } => Some(u),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(usages[0].context_tokens, Some(2 + 30500 + 700));
+        assert_eq!(usages[0].cache_read_tokens, 60500);
+        // A turn with no assistant call doesn't reuse the previous turn's figure.
+        assert_eq!(usages[1].context_tokens, None);
     }
 
     #[test]

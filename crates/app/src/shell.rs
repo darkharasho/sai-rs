@@ -1,7 +1,12 @@
 //! The workspace window: title bar, rail, sidebar, chat, right pane, status
 //! bar, plus the command palette overlay and pane resizing.
 
-use std::path::{Path, PathBuf};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 use gpui::{
     AnyView, App, BorrowAppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
@@ -194,6 +199,10 @@ pub struct Shell {
     sidebar_visible: bool,
     sidebar_width: f32,
     chat_share: f32,
+    /// Each chat's place in the chat list: its log's modified time as of
+    /// the last time it was idle, so a running chat moves only when its
+    /// turn ends, not on every event it logs.
+    chat_order: RefCell<HashMap<String, SystemTime>>,
     right_visible: bool,
     drag: Option<Drag>,
     chat: Entity<ChatView>,
@@ -311,6 +320,7 @@ impl Shell {
             sidebar_visible: true,
             sidebar_width: 220.,
             chat_share: 0.5,
+            chat_order: RefCell::default(),
             right_visible: true,
             drag: None,
             chat,
@@ -1860,11 +1870,23 @@ impl Shell {
 
     fn chat_list(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.chat.read(cx).chat_id().to_string();
-        let chats: Vec<_> = sai_chat::log::list(&sai_chat::log::chats_dir())
+        let mut chats: Vec<_> = sai_chat::log::list(&sai_chat::log::chats_dir())
             .into_iter()
             .filter(|c| c.header.project == self.root)
-            .take(200)
             .collect();
+        {
+            let chat = self.chat.read(cx);
+            let mut order = self.chat_order.borrow_mut();
+            // Stable sort: `list` is already newest first.
+            chats.sort_by_cached_key(|c| {
+                let busy = matches!(
+                    chat.chat_status(&c.header.chat_id),
+                    Some(ChatStatus::Running | ChatStatus::NeedsYou)
+                );
+                std::cmp::Reverse(list_time(&mut order, &c.header.chat_id, c.modified, busy))
+            });
+        }
+        chats.truncate(200);
         div()
             .flex()
             .flex_col()
@@ -1932,6 +1954,7 @@ impl Shell {
                                 let (text, color) = match s {
                                     ChatStatus::NeedsYou => ("● NEEDS YOU", t.red),
                                     ChatStatus::Running => ("● RUNNING", t.accent),
+                                    ChatStatus::Complete => ("● COMPLETE", t.green),
                                 };
                                 div().text_color(color).child(text)
                             })),
@@ -2231,6 +2254,23 @@ impl Shell {
 /// `CommandPalette` is both an action and a view type; alias the action.
 use crate::actions::CommandPalette as CommandPalette_;
 
+/// Where a chat sorts in the chat list. An idle chat sorts by its log's
+/// modified time; a running one keeps the time it had when it was last
+/// idle, since its log changes with every event.
+fn list_time(
+    held: &mut HashMap<String, SystemTime>,
+    chat_id: &str,
+    modified: SystemTime,
+    busy: bool,
+) -> SystemTime {
+    if busy {
+        *held.entry(chat_id.to_string()).or_insert(modified)
+    } else {
+        held.insert(chat_id.to_string(), modified);
+        modified
+    }
+}
+
 impl Focusable for Shell {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -2456,4 +2496,25 @@ try {{ await mermaid.run({{querySelector:".mermaid"}}); }}
 catch (e) {{ document.querySelector("main").innerHTML = '<div class="err">'+String(e)+'</div>'; }}
 </script></head><body><main><pre class="mermaid">{escaped}</pre></main></body></html>"##
     )
+}
+
+#[cfg(test)]
+mod list_order_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn running_chat_keeps_its_place_until_the_turn_ends() {
+        let t = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+        let mut held = HashMap::new();
+        assert_eq!(list_time(&mut held, "a", t(10), false), t(10));
+        // Every logged event bumps the log's time; the place holds.
+        assert_eq!(list_time(&mut held, "a", t(20), true), t(10));
+        assert_eq!(list_time(&mut held, "a", t(30), true), t(10));
+        // Turn over: it moves to its latest time.
+        assert_eq!(list_time(&mut held, "a", t(40), false), t(40));
+        // A chat first seen mid-turn sorts by its time then.
+        assert_eq!(list_time(&mut held, "b", t(50), true), t(50));
+        assert_eq!(list_time(&mut held, "b", t(60), true), t(50));
+    }
 }
