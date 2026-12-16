@@ -25,8 +25,10 @@ actions!(
         /// Claude Code plugins: installed and on offer.
         ShowPlugins,
         NewTerminal,
-        /// Open settings.toml (created from a commented template the first time).
+        /// Open or close the settings pane.
         OpenSettings,
+        /// Open settings.toml (created from a commented template the first time).
+        OpenSettingsFile,
         ReloadSettings,
         /// Find and open a file in the project.
         QuickOpen,
@@ -139,6 +141,11 @@ fn defaults() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)> {
         ("ctrl-p", Box::new(SelectPrev), Some("CommandPalette")),
         ("ctrl-n", Box::new(SelectNext), Some("CommandPalette")),
         ("escape", Box::new(Dismiss), Some("CommandPalette")),
+        (
+            "escape",
+            Box::new(crate::settings_pane::CloseSettings),
+            Some(crate::settings_pane::CONTEXT),
+        ),
     ];
     for (keys, action) in sai_ui::text_input::key_bindings() {
         v.push((keys, action, Some(sai_ui::text_input::CONTEXT)));
