@@ -97,6 +97,7 @@ pub fn check(manual: bool, cx: &mut App) {
             .background_executor()
             .spawn(async { update::check(env!("CARGO_PKG_VERSION")) })
             .await;
+        let found = matches!(res, Ok(Some(_)));
         cx.update(|cx| {
             set(cx, |s| {
                 s.busy = false;
@@ -111,6 +112,16 @@ pub fn check(manual: bool, cx: &mut App) {
                 }
             })
         });
+        // "Up to date" and errors are answers to a click; let them fade.
+        if manual && !found {
+            let shown = cx.update(|cx| cx.global::<UpdateState>().status.clone());
+            cx.background_executor().timer(Duration::from_secs(6)).await;
+            cx.update(|cx| {
+                if cx.global::<UpdateState>().status == shown {
+                    set(cx, |s| s.status = None);
+                }
+            });
+        }
     })
     .detach();
 }

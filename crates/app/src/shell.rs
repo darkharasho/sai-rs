@@ -2166,7 +2166,22 @@ impl Shell {
             .children(pos.map(seg))
             .children(lang.map(seg))
             .child(seg(self.backend.clone()))
-            .child(seg(SharedString::from(env!("CARGO_PKG_VERSION"))))
+            .child({
+                let version = seg(SharedString::from(env!("CARGO_PKG_VERSION")));
+                // A Flatpak is updated by `flatpak update`, so there's nothing to check.
+                if sai_host::flatpak() {
+                    version.into_any_element()
+                } else {
+                    version
+                        .id("version")
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.raised))
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(crate::updater::CheckForUpdates), cx)
+                        })
+                        .into_any_element()
+                }
+            })
     }
 }
 
