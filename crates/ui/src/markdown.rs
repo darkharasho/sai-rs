@@ -11,11 +11,11 @@ pub type TaskToggle = Rc<dyn Fn(usize, &mut gpui::Window, &mut App)>;
 
 use gpui::{
     AnyElement, App, Div, Font, FontStyle, FontWeight, Hsla, InteractiveText, IntoElement,
-    ParentElement, SharedString, StrikethroughStyle, Styled, StyledText, TextRun, UnderlineStyle,
-    div, font, prelude::*, px,
+    ParentElement, Rgba, SharedString, StrikethroughStyle, Styled, StyledText, TextRun,
+    UnderlineStyle, div, font, prelude::*, px, relative,
 };
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-use sai_theme::{FONT_MONO, FONT_SANS, Theme};
+use sai_theme::{FONT_MONO, FONT_SANS, MONO_CELL_EM, MONO_LINE_EM, Theme, mono_has};
 
 #[derive(Clone, Copy, Default)]
 struct Inline {
@@ -287,53 +287,162 @@ impl<'a> Builder<'a> {
         let t = self.t;
         self.id_counter += 1;
         let code = code.strip_suffix('\n').unwrap_or(&code).to_string();
-        let el =
-            div()
-                .flex()
-                .flex_col()
-                .border_1()
-                .border_color(t.line)
-                .bg(t.bg)
-                .when(!lang.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .px(px(10.))
-                            .h(px(20.))
-                            .flex()
-                            .items_center()
-                            .border_b_1()
-                            .border_color(t.line)
-                            .font_family(FONT_MONO)
-                            .text_size(px(10.))
-                            .text_color(t.faint)
-                            .child(lang.to_uppercase()),
-                    )
-                })
-                .child(
+        // Whole-pixel cells keep columns lined up where text runs meet
+        // drawn box lines and fallback glyphs.
+        let size = (self.base_size * 0.88 * MONO_CELL_EM).round().max(1.) / MONO_CELL_EM;
+        let el = div()
+            .flex()
+            .flex_col()
+            .border_1()
+            .border_color(t.line)
+            .bg(t.bg)
+            .when(!lang.is_empty(), |d| {
+                d.child(
                     div()
-                        .id(SharedString::from(format!(
-                            "{}-code-{}",
-                            self.id_prefix, self.id_counter
-                        )))
-                        .overflow_x_scroll()
                         .px(px(10.))
-                        .py(px(8.))
+                        .h(px(20.))
+                        .flex()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(t.line)
                         .font_family(FONT_MONO)
-                        .text_size(px(self.base_size * 0.88))
-                        .line_height(px(self.base_size * 1.4))
-                        .text_color(t.fg)
-                        .child(div().whitespace_nowrap().flex().flex_col().children(
-                            code.lines().map(|l| {
-                                div().child(if l.is_empty() {
-                                    " ".to_string()
-                                } else {
-                                    l.to_string()
-                                })
-                            }),
-                        )),
-                );
+                        .text_size(px(10.))
+                        .text_color(t.faint)
+                        .child(lang.to_uppercase()),
+                )
+            })
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "{}-code-{}",
+                        self.id_prefix, self.id_counter
+                    )))
+                    .overflow_x_scroll()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .font_family(FONT_MONO)
+                    .text_size(px(size))
+                    .line_height(px(size * MONO_LINE_EM))
+                    .text_color(t.fg)
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .flex()
+                            .flex_col()
+                            .children(code.lines().map(|l| code_line(l, size, t.fg))),
+                    ),
+            );
         self.children().push(el.into_any_element());
     }
+}
+
+/// One line of a code block. Characters the mono font lacks come from
+/// fallback fonts with their own widths, which breaks box drawings and
+/// tables, so each sits in a box one cell wide (two for wide characters).
+/// Light box-drawing characters are drawn as 1px lines, like a terminal
+/// does: the font's thin strokes join badly and pick up colour fringes.
+fn code_line(line: &str, size: f32, fg: Rgba) -> Div {
+    let row = div().flex().flex_row();
+    if line.is_empty() {
+        return row.child(" ");
+    }
+    if line.chars().all(|c| mono_has(c) && box_arms(c).is_none()) {
+        return row.child(line.to_string());
+    }
+    let cell = size * MONO_CELL_EM;
+    let mut row = row;
+    let mut run = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let arms = box_arms(ch);
+        if arms.is_none() && mono_has(ch) {
+            run.push(ch);
+            continue;
+        }
+        if !run.is_empty() {
+            row = row.child(std::mem::take(&mut run));
+        }
+        if let Some(arms) = arms {
+            // A run of horizontal lines is one element.
+            let mut n = 1;
+            if ch == '─' {
+                while chars.peek() == Some(&'─') {
+                    chars.next();
+                    n += 1;
+                }
+            }
+            row = row.child(box_cell(arms, cell * n as f32, size * MONO_LINE_EM, fg));
+            continue;
+        }
+        let cells = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if cells == 0 {
+            // Joiners and combining marks: nothing to place.
+            continue;
+        }
+        row = row.child(
+            div()
+                .flex_none()
+                .w(px(cell * cells as f32))
+                .flex()
+                .justify_center()
+                .overflow_hidden()
+                .child(ch.to_string()),
+        );
+    }
+    if !run.is_empty() {
+        row = row.child(run);
+    }
+    row
+}
+
+/// Which way a light box-drawing character's lines go: up, down, left, right.
+fn box_arms(ch: char) -> Option<[bool; 4]> {
+    let (u, d, l, r) = match ch {
+        '─' => (0, 0, 1, 1),
+        '│' => (1, 1, 0, 0),
+        '┌' | '╭' => (0, 1, 0, 1),
+        '┐' | '╮' => (0, 1, 1, 0),
+        '└' | '╰' => (1, 0, 0, 1),
+        '┘' | '╯' => (1, 0, 1, 0),
+        '├' => (1, 1, 0, 1),
+        '┤' => (1, 1, 1, 0),
+        '┬' => (0, 1, 1, 1),
+        '┴' => (1, 0, 1, 1),
+        '┼' => (1, 1, 1, 1),
+        '╴' => (0, 0, 1, 0),
+        '╵' => (1, 0, 0, 0),
+        '╶' => (0, 0, 0, 1),
+        '╷' => (0, 1, 0, 0),
+        _ => return None,
+    };
+    Some([u == 1, d == 1, l == 1, r == 1])
+}
+
+fn box_cell([up, down, left, right]: [bool; 4], w: f32, h: f32, fg: Rgba) -> Div {
+    let horizontal = left && right && !up && !down;
+    // Centre of the cell, whole pixels so the lines stay sharp.
+    let cx = if horizontal { 0. } else { (w / 2.).floor() };
+    let line = || div().absolute().bg(fg);
+    div()
+        .flex_none()
+        .relative()
+        .w(px(w))
+        .h(px(h))
+        .when(horizontal, |d| {
+            d.child(line().left_0().right_0().top(relative(0.5)).h(px(1.)))
+        })
+        .when(!horizontal && left, |d| {
+            d.child(line().left_0().w(px(cx + 1.)).top(relative(0.5)).h(px(1.)))
+        })
+        .when(!horizontal && right, |d| {
+            d.child(line().left(px(cx)).right_0().top(relative(0.5)).h(px(1.)))
+        })
+        .when(up, |d| {
+            d.child(line().left(px(cx)).w(px(1.)).top_0().bottom(relative(0.5)))
+        })
+        .when(down, |d| {
+            d.child(line().left(px(cx)).w(px(1.)).top(relative(0.5)).bottom_0())
+        })
 }
 
 /// One commentable unit of a message: a top-level block, or one item of a

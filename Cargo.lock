@@ -5277,6 +5277,7 @@ dependencies = [
  "pulldown-cmark",
  "sai-theme",
  "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]
