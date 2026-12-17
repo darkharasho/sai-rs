@@ -41,8 +41,10 @@ fn source<'a>(text: &'a str, block: &Block) -> &'a str {
     text[block.range.clone()].trim()
 }
 
+/// 1-6 `#` followed by whitespace or the end (so `#42` is not a heading).
 fn is_heading(src: &str) -> bool {
-    src.starts_with('#')
+    let hashes = src.chars().take_while(|&c| c == '#').count();
+    (1..=6).contains(&hashes) && src[hashes..].chars().next().is_none_or(char::is_whitespace)
 }
 
 fn is_rule(src: &str) -> bool {
@@ -59,12 +61,14 @@ fn is_plain_paragraph(src: &str, block: &Block) -> bool {
 }
 
 fn label_of(src: &str) -> String {
-    let stripped: String = src
+    let words: Vec<String> = src
         .trim_start_matches('#')
-        .chars()
-        .filter(|c| !matches!(c, '*' | '_' | '`'))
+        .replace(['*', '`'], "")
+        .split_whitespace()
+        .map(|w| w.trim_matches('_').to_string())
+        .filter(|w| !w.is_empty())
         .collect();
-    stripped.split_whitespace().collect::<Vec<_>>().join(" ")
+    words.join(" ")
 }
 
 /// Group `blocks` (from `markdown::blocks(text)`) into lead, body and sections.
@@ -128,6 +132,9 @@ pub fn bold_lead(src: &str) -> String {
                     let end = i + c.len_utf8();
                     let rest = &src[end..];
                     if rest.trim().is_empty() {
+                        return src.to_string();
+                    }
+                    if src[..end].contains("**") {
                         return src.to_string();
                     }
                     return format!("**{}**{}", &src[..end], rest);
@@ -202,6 +209,25 @@ mod tests {
     }
 
     #[test]
+    fn hash_word_is_not_heading() {
+        let t = "#42 is the PR\n\n#hashtag";
+        let l = layout(t, &blocks(t));
+        assert!(l.sections.is_empty());
+        assert_eq!(l.lead, Some(0));
+        assert!(is_heading("##"));
+        assert!(!is_heading("####### seven"));
+    }
+
+    #[test]
+    fn label_keeps_inner_underscores() {
+        let t = "x\n\n## snake_case_fn and _em_";
+        assert_eq!(
+            layout(t, &blocks(t)).sections[0].label,
+            "snake_case_fn and em"
+        );
+    }
+
+    #[test]
     fn tones() {
         assert_eq!(tone("Changed"), Tone::Good);
         assert_eq!(tone("tests:"), Tone::Good);
@@ -218,6 +244,11 @@ mod tests {
         );
         assert_eq!(bold_lead("Only one sentence."), "Only one sentence.");
         assert_eq!(bold_lead("**Already.** Bold."), "**Already.** Bold.");
+    }
+
+    #[test]
+    fn bold_lead_leaves_existing_bold() {
+        assert_eq!(bold_lead("Fixed **it**. More."), "Fixed **it**. More.");
     }
 
     #[test]
