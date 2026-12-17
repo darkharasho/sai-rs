@@ -450,6 +450,10 @@ pub struct ChatView {
     approval_keys: (String, String),
     /// The window is focused (for the notification setting).
     window_active: bool,
+    /// The transcript list, a cached view (see `TranscriptPane`).
+    pane: Entity<TranscriptPane>,
+    live: Entity<LiveLine>,
+    bg_rows: Entity<BackgroundRows>,
 }
 
 /// A live CI card's state; polling stops when the task drops.
@@ -744,6 +748,25 @@ impl ChatView {
         let provider = default_provider(cx);
         let list = ListState::new(0, ListAlignment::Top, px(600.));
         list.set_follow_mode(FollowMode::Tail);
+        let sel = selection::Registry::shared();
+        let me = cx.entity();
+        let pane = cx.new(|cx| TranscriptPane {
+            chat: me.downgrade(),
+            list: list.clone(),
+            sel: sel.clone(),
+            // Every change to the chat view redraws the transcript.
+            _observe: cx.observe(&me, |_, _, cx| cx.notify()),
+        });
+        let live = cx.new(|_| LiveLine {
+            chat: me.downgrade(),
+        });
+        let bg_rows = cx.new(|_| BackgroundRows {
+            chat: me.downgrade(),
+            widths: Default::default(),
+            painted: Default::default(),
+            started: Instant::now(),
+            timer: None,
+        });
         Self {
             focus: cx.focus_handle(),
             chat: ChatState::new(provider, cwd),
@@ -760,7 +783,7 @@ impl ChatView {
             completed: HashSet::new(),
             statuses: Vec::new(),
             title: None,
-            sel: selection::Registry::shared(),
+            sel,
             menu: None,
             _subs: subs,
             work: None,
@@ -768,6 +791,9 @@ impl ChatView {
             opening: None,
             approval_keys: Default::default(),
             window_active: window.is_window_active(),
+            pane,
+            live,
+            bg_rows,
         }
     }
 
@@ -1340,8 +1366,9 @@ impl ChatView {
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
                     .await;
+                // Only the status line moves: redraw it, not the chat.
                 let busy = this.update(cx, |this, cx| {
-                    cx.notify();
+                    this.live.update(cx, |_, cx| cx.notify());
                     this.chat.transcript.busy
                 });
                 if !matches!(busy, Ok(true)) {
@@ -4183,38 +4210,9 @@ impl ChatView {
             .flex_col()
             .children(self.auth_bar(t, cx))
             .children(comments_bar)
-            .children(self.chat.transcript.background.iter().map(|task| {
-                div()
-                    .px(px(12.))
-                    .h(px(24.))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .border_b_1()
-                    .border_color(t.line)
-                    .font_family(FONT_MONO)
-                    .text_size(px(11.))
-                    .child(label("Background", t.accent))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_color(t.muted)
-                            .child(if task.description.is_empty() {
-                                task.id.clone()
-                            } else {
-                                task.description.clone()
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(t.faint)
-                            .child(task.kind_label()),
-                    )
-            }))
+            .when(!self.chat.transcript.background.is_empty(), |d| {
+                d.child(self.bg_rows.clone())
+            })
             .children(self.chat.queued.iter().enumerate().map(|(i, q)| {
                 div()
                     .px(px(12.))
@@ -4449,7 +4447,6 @@ impl Render for ChatView {
             crate::actions::keys_for(window, &DenyPending, cx),
         );
         let empty = self.chat.transcript.items.is_empty();
-        self.sel.borrow_mut().begin_frame();
         if self
             .title
             .as_ref()
@@ -4530,22 +4527,243 @@ impl Render for ChatView {
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::sel_mouse_down))
                     .on_mouse_down(MouseButton::Right, cx.listener(Self::open_menu))
                     .child(
-                        list(
-                            self.list.clone(),
-                            cx.processor(|this, ix: usize, window, cx| {
-                                this.render_item(ix, window, cx)
-                            }),
-                        )
-                        .flex_1()
-                        .pb(px(16.)),
+                        gpui::AnyView::from(self.pane.clone())
+                            .cached(gpui::StyleRefinement::default().flex_1().min_h_0()),
                     )
                     .into_any_element()
             })
-            .children(self.live_line(&t))
+            .child(self.live.clone())
             .child(self.footer(&t, window, cx))
             .child(self.drag_tracker(cx))
             .children(self.context_menu(&t, cx))
             .on_mouse_down(MouseButton::Left, |_, _, _| {})
+    }
+}
+
+// ---- parts that redraw on their own ---------------------------------------
+//
+// GPUI redraws a notified view and its ancestors, but reuses a `cached`
+// child view that wasn't notified. The transcript is such a child, notified
+// whenever the chat view is; the live status line and the background task
+// rows are views of their own that tick without notifying the chat view, so
+// the transcript isn't rebuilt on every tick.
+
+/// The transcript list, drawn from the chat view's items.
+struct TranscriptPane {
+    chat: gpui::WeakEntity<ChatView>,
+    list: ListState,
+    sel: selection::Shared,
+    _observe: Subscription,
+}
+
+impl Render for TranscriptPane {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // Selectable text registers as it's drawn; a frame where the pane
+        // is reused keeps the last frame's registrations.
+        self.sel.borrow_mut().begin_frame();
+        let chat = self.chat.clone();
+        list(self.list.clone(), move |ix, window, cx| {
+            chat.update(cx, |this, cx| this.render_item(ix, window, cx))
+                .unwrap_or_else(|_| div().into_any_element())
+        })
+        .size_full()
+        .pb(px(16.))
+    }
+}
+
+/// The status line above the composer (spinner, elapsed time).
+struct LiveLine {
+    chat: gpui::WeakEntity<ChatView>,
+}
+
+impl Render for LiveLine {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = *cx.global::<Theme>();
+        let line = self.chat.upgrade().and_then(|c| c.read(cx).live_line(&t));
+        div().flex_none().children(line)
+    }
+}
+
+/// Marquee speed (px per second) and the pause at each end.
+const MARQUEE_SPEED: f32 = 25.;
+const MARQUEE_PAUSE: f32 = 1.5;
+/// One marquee step: 1 px at `MARQUEE_SPEED`.
+const MARQUEE_TICK: Duration = Duration::from_millis(40);
+
+/// How far (px) a line `overflow` px too wide is scrolled `t` seconds in:
+/// a pause, a steady scroll to the end, a pause, and back.
+fn marquee_offset(overflow: f32, t: f32) -> f32 {
+    if overflow <= 0. {
+        return 0.;
+    }
+    let travel = overflow / MARQUEE_SPEED;
+    let m = t % (2. * (MARQUEE_PAUSE + travel));
+    let x = if m < MARQUEE_PAUSE {
+        0.
+    } else if m < MARQUEE_PAUSE + travel {
+        (m - MARQUEE_PAUSE) * MARQUEE_SPEED
+    } else if m < 2. * MARQUEE_PAUSE + travel {
+        overflow
+    } else {
+        overflow - (m - 2. * MARQUEE_PAUSE - travel) * MARQUEE_SPEED
+    };
+    x.clamp(0., overflow).round()
+}
+
+/// Widths measured at the last paint, per row: (box, text).
+type Widths = std::rc::Rc<std::cell::RefCell<Vec<(f32, f32)>>>;
+
+/// The background task rows above the composer. With
+/// `chat.marquee_background_tasks` on, a label too long for its row
+/// scrolls, driven by a timer that runs only while such a row is drawn.
+struct BackgroundRows {
+    chat: gpui::WeakEntity<ChatView>,
+    widths: Widths,
+    /// Last paint, so the timer stops when the rows aren't drawn.
+    painted: std::rc::Rc<std::cell::Cell<Option<Instant>>>,
+    started: Instant,
+    timer: Option<Task<()>>,
+}
+
+impl BackgroundRows {
+    fn overflowing(&self) -> bool {
+        self.widths.borrow().iter().any(|(b, t)| t - b > 1.)
+    }
+
+    fn ensure_timer(&mut self, cx: &mut Context<Self>) {
+        if self.timer.is_some() {
+            return;
+        }
+        self.started = Instant::now();
+        self.timer = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(MARQUEE_TICK).await;
+                let go = this.update(cx, |this, cx| {
+                    let drawn = this
+                        .painted
+                        .get()
+                        .is_some_and(|p| p.elapsed() < Duration::from_millis(500));
+                    let on = AppSettings::get(cx).chat.marquee_background_tasks;
+                    if on && drawn && this.overflowing() {
+                        cx.notify();
+                        true
+                    } else {
+                        this.timer = None;
+                        false
+                    }
+                });
+                if !matches!(go, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+}
+
+impl Render for BackgroundRows {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = *cx.global::<Theme>();
+        let tasks = self
+            .chat
+            .upgrade()
+            .map(|c| c.read(cx).chat.transcript.background.clone())
+            .unwrap_or_default();
+        let marquee = AppSettings::get(cx).chat.marquee_background_tasks;
+        {
+            let mut w = self.widths.borrow_mut();
+            w.resize(tasks.len(), (0., 0.));
+        }
+        if marquee && !tasks.is_empty() {
+            // Stops by itself after one tick when nothing overflows.
+            self.ensure_timer(cx);
+        }
+        let elapsed = self.started.elapsed().as_secs_f32();
+        let painted = self.painted.clone();
+        div()
+            .flex()
+            .flex_col()
+            .children(tasks.iter().enumerate().map(|(i, task)| {
+                let text = if task.description.is_empty() {
+                    task.id.clone()
+                } else {
+                    task.description.clone()
+                };
+                let (box_w, text_w) = self.widths.borrow().get(i).copied().unwrap_or_default();
+                let offset = if marquee {
+                    marquee_offset(text_w - box_w, elapsed)
+                } else {
+                    0.
+                };
+                let widths = self.widths.clone();
+                let measure_box = canvas(
+                    {
+                        let widths = widths.clone();
+                        move |b, _, _| {
+                            if let Some(w) = widths.borrow_mut().get_mut(i) {
+                                w.0 = f32::from(b.size.width);
+                            }
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full();
+                let painted = painted.clone();
+                let measure_text = canvas(
+                    move |b, _, _| {
+                        if let Some(w) = widths.borrow_mut().get_mut(i) {
+                            w.1 = f32::from(b.size.width);
+                        }
+                        painted.set(Some(Instant::now()));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full();
+                div()
+                    .px(px(12.))
+                    .h(px(24.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .border_b_1()
+                    .border_color(t.line)
+                    .font_family(FONT_MONO)
+                    .text_size(px(11.))
+                    .child(label("Background", t.accent))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .h_full()
+                            .overflow_hidden()
+                            .child(measure_box)
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left(px(-offset))
+                                    .flex()
+                                    .items_center()
+                                    .whitespace_nowrap()
+                                    .text_color(t.muted)
+                                    .child(text)
+                                    .child(measure_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(t.faint)
+                            .child(task.kind_label()),
+                    )
+            }))
     }
 }
 
@@ -4896,5 +5114,18 @@ mod tests {
             notification_for(&[killed], &t, false),
             Some((Kind::Failed, m)) if m.contains("signal")
         ));
+    }
+
+    #[test]
+    fn marquee_pauses_scrolls_and_comes_back() {
+        assert_eq!(marquee_offset(0., 3.), 0., "fits: never moves");
+        let o = 50.; // 2 s of travel at 25 px/s
+        assert_eq!(marquee_offset(o, 0.), 0.);
+        assert_eq!(marquee_offset(o, 1.4), 0., "pause at the start");
+        assert_eq!(marquee_offset(o, 2.5), 25.);
+        assert_eq!(marquee_offset(o, 3.6), o, "pause at the end");
+        assert_eq!(marquee_offset(o, 4.9), o);
+        assert_eq!(marquee_offset(o, 6.0), 25., "on the way back");
+        assert_eq!(marquee_offset(o, 7.0), 0., "one cycle later");
     }
 }

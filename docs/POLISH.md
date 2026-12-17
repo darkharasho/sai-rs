@@ -60,8 +60,9 @@ These go against the "stable, no lost work" goal. Fix them first.
   `shell.rs:2290` calls `log::list(chats_dir())` from `chat_list()`. That opens every `.jsonl` file for every project and parses up to 200 lines of each. During a turn the 100 ms ticker (`chat_view.rs:1129`) makes this about 10 times a second. Cache the list in `Shell` and refresh it on `StatusChanged` or `TitleChanged`.
 - [ ] **Assistant markdown is re-parsed in full on every render.** M
   `assistant_body` (`chat_view.rs:2257`) runs `markdown::blocks` over the whole message, then a second parse per block (`markdown.rs:1025, 1131`). Total work grows with the square of the reply length. Cache blocks per item, keyed by item and text length, and re-parse only the last block while streaming.
-- [ ] **The ticker redraws the whole window.** S/M
+- [x] **The ticker redraws the whole window.** S/M
   Have the 100 ms tick redraw only the live status line, not every visible message.
+  Done: the transcript is a cached view and the tick notifies only the status line. GPUI still re-renders the notified view's ancestors (the shell), so caching the shell's other panes would cut the rest.
 - [x] **Every turn end re-measures the whole transcript.** S
   `TurnDone` and `BackgroundTasks` set `target = Some(0)` (`chat_view.rs:1950`), which re-measures every item and can make the scroll position jump. Splice only the tool items that changed.
 - [x] **Tool output has no size limit.** S/M
