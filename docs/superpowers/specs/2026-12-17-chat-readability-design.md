@@ -62,8 +62,8 @@ user-message treatments. Picked:
   Changed/Fixed/Done/Tests/Passed → `green`; Left/Risk/Caveat/Todo/Note →
   `accent`; Failed/Broken → `red`. The match is case-insensitive on the
   first word.
-- Labels longer than about 24 characters are cut off with "…", and the full
-  text shows on hover.
+- Labels sit on their own line above the section, so a long label wraps;
+  no truncation or hover tooltip is needed.
 - A reply with no headings gets no spine, only the typography.
 - Per-block comments (`+` button), selection and hooks keep working: each
   section's blocks are still `markdown::blocks` units.
@@ -79,10 +79,10 @@ user-message treatments. Picked:
 - A short line asks for this shape: start with a one-sentence answer, keep
   paragraphs short, and for longer replies use brief `##` headings (one or
   two words) for sections.
-- It is passed per provider: Claude via `--append-system-prompt`, and Codex
-  and Antigravity via their equivalents where they exist. It must combine
-  with an `--append-system-prompt` the user has set in extra args, not
-  replace it.
+- It is passed per provider: Claude via `--append-system-prompt` (merged
+  into one the user set in extra args, not replacing it), Codex via
+  `-c developer_instructions=...` (skipped if the user set their own).
+  Antigravity has no verified flag, so it gets none.
 - A setting turns it off (on by default).
 
 ## Left to the builder
