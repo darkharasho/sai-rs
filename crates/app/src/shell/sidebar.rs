@@ -27,27 +27,6 @@ fn list_time(
     }
 }
 
-#[cfg(test)]
-mod list_order_tests {
-    use super::*;
-    use std::time::Duration;
-
-    #[test]
-    fn running_chat_keeps_its_place_until_the_turn_ends() {
-        let t = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
-        let mut held = HashMap::new();
-        assert_eq!(list_time(&mut held, "a", t(10), false), t(10));
-        // Every logged event bumps the log's time; the place holds.
-        assert_eq!(list_time(&mut held, "a", t(20), true), t(10));
-        assert_eq!(list_time(&mut held, "a", t(30), true), t(10));
-        // Turn over: it moves to its latest time.
-        assert_eq!(list_time(&mut held, "a", t(40), false), t(40));
-        // A chat first seen mid-turn sorts by its time then.
-        assert_eq!(list_time(&mut held, "b", t(50), true), t(50));
-        assert_eq!(list_time(&mut held, "b", t(60), true), t(50));
-    }
-}
-
 impl Shell {
     pub(super) fn rail(
         &self,
@@ -418,5 +397,26 @@ impl Shell {
                             })),
                     )
             }))
+    }
+}
+
+#[cfg(test)]
+mod list_order_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn running_chat_keeps_its_place_until_the_turn_ends() {
+        let t = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+        let mut held = HashMap::new();
+        assert_eq!(list_time(&mut held, "a", t(10), false), t(10));
+        // Every logged event bumps the log's time; the place holds.
+        assert_eq!(list_time(&mut held, "a", t(20), true), t(10));
+        assert_eq!(list_time(&mut held, "a", t(30), true), t(10));
+        // Turn over: it moves to its latest time.
+        assert_eq!(list_time(&mut held, "a", t(40), false), t(40));
+        // A chat first seen mid-turn sorts by its time then.
+        assert_eq!(list_time(&mut held, "b", t(50), true), t(50));
+        assert_eq!(list_time(&mut held, "b", t(60), true), t(50));
     }
 }

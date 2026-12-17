@@ -390,7 +390,7 @@ impl ChatView {
             return div().into_any_element();
         };
         let expanded = self.chat.expanded.contains(&ix);
-        let body = match item {
+        match item {
             Item::User(text) => {
                 let text = text.clone();
                 self.user_body(ix, &text, &t, font_size, cx)
@@ -399,7 +399,7 @@ impl ChatView {
                 let text = text.clone();
                 self.assistant_body(ix, &text, &t, font_size, cx)
             }
-            Item::Thinking(text) if text.trim().is_empty() => return div().into_any_element(),
+            Item::Thinking(text) if text.trim().is_empty() => div().into_any_element(),
             Item::Thinking(text) => {
                 let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
                 let shown: String = if expanded {
@@ -689,7 +689,6 @@ impl ChatView {
                     )
                     .into_any_element()
             }
-        };
-        body
+        }
     }
 }

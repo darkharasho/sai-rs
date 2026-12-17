@@ -213,15 +213,15 @@ pub fn css(c: Rgba) -> String {
     format!("#{:02x}{:02x}{:02x}", b(c.r), b(c.g), b(c.b))
 }
 
+/// Convenience for places that want `Hsla`.
+pub fn hsla(c: Rgba) -> Hsla {
+    c.into()
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
     fn css_hex() {
         assert_eq!(super::css(gpui::rgb(0xc8943e)), "#c8943e");
     }
-}
-
-/// Convenience for places that want `Hsla`.
-pub fn hsla(c: Rgba) -> Hsla {
-    c.into()
 }

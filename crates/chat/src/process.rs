@@ -303,7 +303,7 @@ mod tests {
 
     #[test]
     fn oversized_last_line_without_newline() {
-        let input = vec![b'y'; 200];
+        let input = [b'y'; 200];
         let mut r = BufReader::with_capacity(16, &input[..]);
         let mut buf = Vec::new();
         assert_eq!(

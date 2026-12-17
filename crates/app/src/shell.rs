@@ -229,6 +229,9 @@ enum Drag {
     Split,
 }
 
+/// The last quick-open walk: (folders walked, (path, label) per file).
+type FileIndex = (Vec<PathBuf>, Vec<(PathBuf, String)>);
+
 pub struct Shell {
     focus: FocusHandle,
     tabs: Vec<Tab>,
@@ -253,7 +256,7 @@ pub struct Shell {
     chats: Vec<sai_chat::log::ChatSummary>,
     _chats_task: Option<gpui::Task<()>>,
     /// The last quick-open walk: (folders walked, (path, label) per file).
-    file_index: Option<(Vec<PathBuf>, Vec<(PathBuf, String)>)>,
+    file_index: Option<FileIndex>,
     right_visible: bool,
     drag: Option<Drag>,
     chat: Entity<ChatView>,
@@ -1637,7 +1640,7 @@ impl Render for Shell {
             .text_color(t.fg)
             .child(self.title_bar(&t, window, cx))
             .when(gate == crate::onboarding::Gate::Needed, |d| {
-                d.on_key_down(|ev, window, cx| crate::onboarding::on_key(ev, window, cx))
+                d.on_key_down(crate::onboarding::on_key)
             })
             .child(match gate {
                 crate::onboarding::Gate::Open => div()

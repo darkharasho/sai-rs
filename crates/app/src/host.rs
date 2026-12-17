@@ -159,7 +159,7 @@ fn quit_now(cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
         return;
     };
     let Ok(answer) = target.update(cx, |_, window, cx| {
-        let _ = window.activate_window();
+        window.activate_window();
         ask(&loss, "Quit sai-rs?", "Quit", window, cx)
     }) else {
         return;
