@@ -129,6 +129,10 @@ pub struct Chat {
     /// turn) or `interrupt` (stop the turn and send now). Ctrl/Cmd+Enter does
     /// the other.
     pub send_while_busy: String,
+    /// Desktop notifications when a turn ends, a chat needs you or the
+    /// agent asks for one: `off`, `unfocused` (only while the window isn't
+    /// focused) or `always`.
+    pub notifications: String,
     pub claude_args: Vec<String>,
     pub codex_args: Vec<String>,
     pub antigravity_args: Vec<String>,
@@ -209,6 +213,7 @@ impl Default for Chat {
             auto_title: true,
             worktrees: true,
             send_while_busy: "queue".into(),
+            notifications: "unfocused".into(),
             claude_args: Vec::new(),
             codex_args: Vec::new(),
             antigravity_args: Vec::new(),
@@ -234,6 +239,9 @@ impl Settings {
         self.editor.font_family = self.editor.font_family.trim().to_string();
         if !["queue", "interrupt"].contains(&self.chat.send_while_busy.as_str()) {
             self.chat.send_while_busy = "queue".into();
+        }
+        if !["off", "unfocused", "always"].contains(&self.chat.notifications.as_str()) {
+            self.chat.notifications = "unfocused".into();
         }
         if !["none", "trailing", "all"].contains(&self.editor.show_whitespace.as_str()) {
             self.editor.show_whitespace = "none".into();
@@ -316,6 +324,7 @@ antigravity_model = ""
 auto_title = true     # name chats with a short summary (one Claude Haiku call)
 worktrees = true     # run each chat in its own git worktree
 send_while_busy = "queue"  # queue | interrupt (Enter while the agent works; ctrl/cmd-enter does the other)
+notifications = "unfocused"  # off | unfocused | always: desktop notifications when a turn ends or a chat needs you
 
 [update]
 check = true          # look for new releases on start and every 6 hours
@@ -524,6 +533,15 @@ mod tests {
         assert!(s.chat.worktrees);
         let s = Settings::parse("[chat]\nworktrees = false\n").unwrap();
         assert!(!s.chat.worktrees);
+    }
+
+    #[test]
+    fn notifications_default_to_unfocused() {
+        assert_eq!(Chat::default().notifications, "unfocused");
+        let s = Settings::parse("[chat]\nnotifications = \"always\"\n").unwrap();
+        assert_eq!(s.chat.notifications, "always");
+        let s = Settings::parse("[chat]\nnotifications = \"loud\"\n").unwrap();
+        assert_eq!(s.chat.notifications, "unfocused");
     }
 
     #[test]

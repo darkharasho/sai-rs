@@ -1487,6 +1487,7 @@ impl Shell {
             }
             "notify" => {
                 let msg = arg("message").unwrap_or_default();
+                self.chat.read(cx).agent_notify(&msg, cx);
                 self.set_notice(msg, cx);
                 ToolResult::ok("Shown.")
             }

@@ -33,6 +33,7 @@ use crate::{
     actions::FocusChat,
     app_settings::AppSettings,
     chat_worktree::{self, Plan},
+    notifications,
 };
 
 gpui::actions!(chat, [StopTurn, CycleProvider, AllowPending, DenyPending]);
@@ -287,6 +288,58 @@ impl ChatState {
     }
 }
 
+/// The desktop notification a batch of events calls for, if any: a chat
+/// needs the user, or its turn ended (not when the user stopped it, nor
+/// when a queued message goes out next).
+fn notification_for(
+    events: &[ChatEvent],
+    t: &Transcript,
+    more_queued: bool,
+) -> Option<(notifications::Kind, String)> {
+    use notifications::Kind;
+    let needs = events.iter().rev().find_map(|ev| match ev {
+        ChatEvent::Approval { title, .. } if auto_allowed(ev).is_none() => Some(title.clone()),
+        ChatEvent::Question { questions, .. } => Some(
+            questions
+                .first()
+                .map(|q| q.question.clone())
+                .unwrap_or_default(),
+        ),
+        _ => None,
+    });
+    if let Some(m) = needs {
+        return Some((Kind::NeedsYou, m));
+    }
+    let exited = events.iter().any(|e| matches!(e, ChatEvent::Exited { .. }));
+    let ended = exited
+        || events
+            .iter()
+            .any(|e| matches!(e, ChatEvent::TurnDone { .. }));
+    if !ended || t.busy || t.turn_stopped || more_queued {
+        return None;
+    }
+    let first_line = |m: &str| m.lines().next().unwrap_or("").chars().take(120).collect();
+    let error = events.iter().find_map(|e| match e {
+        ChatEvent::Error { message } => Some(first_line(message)),
+        _ => None,
+    });
+    let crashed = || match t.items.last() {
+        Some(Item::Error(m)) if exited => Some(first_line(m)),
+        _ => None,
+    };
+    Some(match error.or_else(crashed) {
+        Some(m) => (Kind::Failed, m),
+        None => (Kind::Done, String::new()),
+    })
+}
+
+/// A chat's title: its summarized one, else its first message.
+fn title_of(chat_id: &str, transcript: &Transcript) -> String {
+    sai_chat::title::read(&log::chats_dir(), chat_id)
+        .or_else(|| transcript.title())
+        .unwrap_or_default()
+}
+
 /// Messages held per chat while its worktree is being created. A chat in
 /// `pending` has a prepare in flight; there is never more than one. A
 /// prepare that finished while the user was on another chat leaves its
@@ -395,6 +448,8 @@ pub struct ChatView {
     opening: Option<PathBuf>,
     /// Keys for Allow and Deny on the newest approval card.
     approval_keys: (String, String),
+    /// The window is focused (for the notification setting).
+    window_active: bool,
 }
 
 /// A live CI card's state; polling stops when the task drops.
@@ -677,6 +732,15 @@ impl ChatView {
                 }
             }),
         ];
+        let mut subs = subs;
+        subs.push(cx.observe_window_activation(window, |this, window, _| {
+            this.window_active = window.is_window_active();
+        }));
+        notifications::register(
+            cx.entity_id().as_u64(),
+            window.window_handle(),
+            cx.entity().downgrade(),
+        );
         let provider = default_provider(cx);
         let list = ListState::new(0, ListAlignment::Top, px(600.));
         list.set_follow_mode(FollowMode::Tail);
@@ -703,6 +767,7 @@ impl ChatView {
             closing: HashSet::new(),
             opening: None,
             approval_keys: Default::default(),
+            window_active: window.is_window_active(),
         }
     }
 
@@ -1172,14 +1237,28 @@ impl ChatView {
     /// Events from an agent, routed to whichever chat it belongs to.
     fn route_events(&mut self, chat_id: &str, events: Vec<ChatEvent>, cx: &mut Context<Self>) {
         if chat_id == self.chat.chat_id && self.chat.session.is_some() {
-            self.on_events(events, cx);
+            let more = !self.chat.queued.is_empty();
+            self.on_events(events.clone(), cx);
+            if let Some((kind, message)) = notification_for(&events, &self.chat.transcript, more) {
+                let title = title_of(&self.chat.chat_id, &self.chat.transcript);
+                self.post_notification(kind, chat_id, &title, &message, cx);
+            }
             self.announce_statuses(cx);
             return;
         }
         let Some(p) = self.parked.get_mut(chat_id).filter(|p| p.session.is_some()) else {
             return;
         };
-        p.on_events(events);
+        p.on_events(events.clone());
+        if let Some((kind, message)) =
+            notification_for(&events, &p.transcript, !p.queued.is_empty())
+        {
+            let title = title_of(chat_id, &p.transcript);
+            self.post_notification(kind, chat_id, &title, &message, cx);
+        }
+        let Some(p) = self.parked.get_mut(chat_id) else {
+            return;
+        };
         if !p.live() {
             // Turn over: the log has it all; stop the agent.
             p.stop_session();
@@ -1190,6 +1269,69 @@ impl ChatView {
         }
         self.announce_statuses(cx);
         cx.notify();
+    }
+
+    fn post_notification(
+        &self,
+        kind: notifications::Kind,
+        chat_id: &str,
+        title: &str,
+        message: &str,
+        cx: &App,
+    ) {
+        notifications::post(
+            kind,
+            self.window_id,
+            chat_id,
+            title,
+            message,
+            self.window_active,
+            cx,
+        );
+    }
+
+    /// The agent called the `notify` tool: a desktop notification titled
+    /// with its chat (the one running that call, else the shown one).
+    pub fn agent_notify(&self, message: &str, cx: &App) {
+        let calling = |t: &Transcript| {
+            t.items.iter().rev().take(20).any(|i| {
+                matches!(
+                    i,
+                    Item::Tool {
+                        name,
+                        status: ToolStatus::Running,
+                        ..
+                    } if name.ends_with("__notify")
+                )
+            })
+        };
+        let chat = std::iter::once(&self.chat)
+            .chain(self.parked.values())
+            .find(|c| calling(&c.transcript))
+            .unwrap_or(&self.chat);
+        let title = title_of(&chat.chat_id, &chat.transcript);
+        self.post_notification(
+            notifications::Kind::Agent,
+            &chat.chat_id,
+            &title,
+            message,
+            cx,
+        );
+    }
+
+    /// Show the chat with this id (a notification was clicked).
+    pub fn show_chat(&mut self, chat_id: &str, cx: &mut Context<Self>) {
+        if self.chat.chat_id == chat_id {
+            return;
+        }
+        if let Some(p) = self.parked.remove(chat_id) {
+            self.switch_to(p, cx);
+            return;
+        }
+        let path = log::chats_dir().join(format!("{chat_id}.jsonl"));
+        if path.is_file() {
+            self.open_saved(&path, cx);
+        }
     }
 
     fn start_ticker(&mut self, cx: &mut Context<Self>) {
@@ -4698,5 +4840,61 @@ mod tests {
         assert_eq!(auto_allowed(&ev("mcp__sai-rs__notify")), Some("a"));
         assert_eq!(auto_allowed(&ev("Bash")), None);
         assert_eq!(auto_allowed(&ev("mcp__other__sai-rs")), None);
+    }
+
+    #[test]
+    fn notifications_for_turn_ends_and_requests() {
+        use notifications::Kind;
+        let mut t = Transcript::default();
+        t.apply(&ChatEvent::User { text: "go".into() });
+        let ask = ChatEvent::Approval {
+            id: "a".into(),
+            title: "Allow Bash?".into(),
+            detail: String::new(),
+            tool: "Bash".into(),
+        };
+        assert_eq!(
+            notification_for(std::slice::from_ref(&ask), &t, false),
+            Some((Kind::NeedsYou, "Allow Bash?".into()))
+        );
+        let sai = ChatEvent::Approval {
+            id: "b".into(),
+            title: String::new(),
+            detail: String::new(),
+            tool: "mcp__sai-rs__notify".into(),
+        };
+        assert_eq!(notification_for(&[sai], &t, false), None, "auto-allowed");
+        assert_eq!(notification_for(&[], &t, false), None);
+        t.apply(&done());
+        assert_eq!(
+            notification_for(&[done()], &t, false),
+            Some((Kind::Done, String::new()))
+        );
+        assert_eq!(notification_for(&[done()], &t, true), None, "queued next");
+        let err = ChatEvent::Error {
+            message: "Rate limited\nmore".into(),
+        };
+        assert_eq!(
+            notification_for(&[err, done()], &t, false),
+            Some((Kind::Failed, "Rate limited".into()))
+        );
+        // A turn the user stopped stays quiet.
+        let mut t = Transcript::default();
+        t.apply(&ChatEvent::User { text: "go".into() });
+        t.stop_requested = true;
+        t.apply(&done());
+        assert_eq!(notification_for(&[done()], &t, false), None);
+        // A crash reads as a failure.
+        let mut t = Transcript::default();
+        t.apply(&ChatEvent::User { text: "go".into() });
+        let killed = ChatEvent::Exited {
+            code: None,
+            stderr_tail: String::new(),
+        };
+        t.apply(&killed);
+        assert!(matches!(
+            notification_for(&[killed], &t, false),
+            Some((Kind::Failed, m)) if m.contains("signal")
+        ));
     }
 }

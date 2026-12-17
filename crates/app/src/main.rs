@@ -13,6 +13,7 @@ mod git_panel;
 mod host;
 mod http;
 mod image_view;
+mod notifications;
 mod onboarding;
 mod palette;
 mod plugins_panel;
@@ -171,6 +172,7 @@ fn main() {
             updater::init(cx);
             prompt::init(cx);
             provider_auth::init(cx);
+            notifications::init(cx);
             onboarding::init(cx);
             cx.on_action(|_: &actions::Quit, cx| cx.quit());
             cx.on_action(|_: &actions::OpenFolder, cx| {
