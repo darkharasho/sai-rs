@@ -167,9 +167,12 @@ fn main() {
         // Launched from a desktop entry (cwd is home or /): reopen the last project.
         None if launched_from_desktop(&cwd) => {
             restore = true;
+            // cwd is `/` or home here, so fall back to home over the root.
             let last = workspace::recent()
                 .into_iter()
                 .next()
+                .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+                .filter(|p| workspace::usable_root(p))
                 .unwrap_or(cwd.clone());
             (Mode::Project, last)
         }
@@ -196,6 +199,9 @@ fn main() {
                 .add_fonts(FONTS.iter().map(|f| Cow::Borrowed(*f)).collect())
                 .expect("bundled fonts load");
             cx.set_global(Theme::dark());
+            // Must be read before the first window opens: opening one saves
+            // over the file.
+            cx.set_global(host::SavedAtLaunch(host::saved_windows()));
             cx.set_http_client(http::client());
             sai_webview::init(cx);
             app_settings::init(settings, cx);
@@ -314,6 +320,7 @@ fn main() {
                 let host = opening.await?;
                 if restore {
                     host.update(cx, |host, window, cx| host.restore_saved(window, cx))?;
+                    cx.update(workspace::restore_windows);
                 }
                 gpui::Result::<()>::Ok(())
             })

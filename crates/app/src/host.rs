@@ -206,15 +206,15 @@ fn finish_quit(all: &[WindowHandle<Host>], cx: &mut App) {
             }
         });
     }
-    save_open(Vec::new(), None, cx);
+    save_open(None, None, cx);
 }
 
 /// Write the workspaces open in every window for the next launch: `first`,
-/// then those of every other window but `skip` (the active one first). A
-/// window in the middle of an update can't be read; it passes its own
-/// workspaces as `first`.
-fn save_open(first: Vec<PathBuf>, skip: Option<AnyWindowHandle>, cx: &App) {
-    let mut workspaces = first;
+/// then those of every other window but `skip` (the active one first). Each
+/// window is kept separate so it comes back as a window. A window in the
+/// middle of an update can't be read; it passes its own workspaces as `first`.
+fn save_open(first: Option<SavedWindow>, skip: Option<AnyWindowHandle>, cx: &App) {
+    let mut windows: Vec<SavedWindow> = first.into_iter().collect();
     let mut all = hosts(cx);
     if let Some(active) = cx.active_window() {
         all.sort_by_key(|h| AnyWindowHandle::from(*h) != active);
@@ -224,14 +224,14 @@ fn save_open(first: Vec<PathBuf>, skip: Option<AnyWindowHandle>, cx: &App) {
             continue;
         }
         let Ok(host) = h.read(cx) else { continue };
-        for s in &host.shells {
-            let root = s.read(cx).root.clone();
-            if !workspaces.contains(&root) {
-                workspaces.push(root);
-            }
-        }
+        windows.push(host.snapshot(cx));
     }
-    if let Ok(json) = serde_json::to_vec_pretty(&Saved { workspaces }) {
+    windows.retain(|w| !w.workspaces.is_empty());
+    let saved = Saved {
+        windows,
+        workspaces: Vec::new(),
+    };
+    if let Ok(json) = serde_json::to_vec_pretty(&saved) {
         let _ = sai_settings::write_atomic(&saved_path(), &json);
     }
 }
@@ -247,14 +247,55 @@ pub fn close_window(window: &mut Window, cx: &mut App) {
     }
 }
 
-/// Open workspaces saved for the next launch.
+/// One window's workspaces, saved for the next launch.
+#[derive(serde::Serialize, serde::Deserialize, Default, Clone)]
+pub struct SavedWindow {
+    pub workspaces: Vec<PathBuf>,
+    #[serde(default)]
+    pub active: usize,
+}
+
+/// Every window's open workspaces, saved for the next launch.
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct Saved {
+    #[serde(default)]
+    windows: Vec<SavedWindow>,
+    /// The flat, one-window-per-launch format written by builds up to 0.3.1.
+    /// Still read so state from an older build carries over.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     workspaces: Vec<PathBuf>,
 }
 
 fn saved_path() -> PathBuf {
     sai_settings::data_dir().join("open-workspaces.json")
+}
+
+/// Last launch's windows. Read once before the first window opens, because
+/// opening one saves over the file.
+pub struct SavedAtLaunch(pub Vec<SavedWindow>);
+impl gpui::Global for SavedAtLaunch {}
+
+/// Read the saved windows, dropping workspaces that no longer name a project.
+pub fn saved_windows() -> Vec<SavedWindow> {
+    let Some(saved) = std::fs::read(saved_path())
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Saved>(&b).ok())
+    else {
+        return Vec::new();
+    };
+    let mut windows = saved.windows;
+    if windows.is_empty() && !saved.workspaces.is_empty() {
+        windows.push(SavedWindow {
+            workspaces: saved.workspaces,
+            active: 0,
+        });
+    }
+    for w in &mut windows {
+        w.workspaces.retain(|p| crate::workspace::usable_root(p));
+        w.active = w.active.min(w.workspaces.len().saturating_sub(1));
+    }
+    windows.retain(|w| !w.workspaces.is_empty());
+    windows
 }
 
 pub fn name(p: &Path) -> String {
@@ -495,38 +536,64 @@ impl Host {
         self.save_with(None, cx);
     }
 
+    fn snapshot(&self, cx: &App) -> SavedWindow {
+        SavedWindow {
+            workspaces: self
+                .shells
+                .iter()
+                .map(|s| s.read(cx).root.clone())
+                .collect(),
+            active: self.active,
+        }
+    }
+
     /// [`save_open`] from inside this host's update. `skip` set to this
     /// window leaves its workspaces out.
     fn save_with(&self, skip: Option<AnyWindowHandle>, cx: &App) {
-        let own = if skip == Some(self.window) {
-            Vec::new()
-        } else {
-            self.shells
-                .iter()
-                .map(|s| s.read(cx).root.clone())
-                .collect()
-        };
+        let own = (skip != Some(self.window)).then(|| self.snapshot(cx));
         save_open(own, Some(self.window), cx);
     }
 
-    /// Reopen the workspaces that were open last time, behind this one.
+    /// Open `dirs` as this window's workspaces, skipping any already here, and
+    /// show the one at `active`.
+    pub fn fill(
+        &mut self,
+        dirs: &[PathBuf],
+        active: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let show = dirs.get(active).cloned();
+        for dir in dirs {
+            if self.position(dir, cx).is_none() {
+                let ix = self.add(dir.clone(), window, cx);
+                self.shells[ix].update(cx, |s, cx| s.set_shown(false, window, cx));
+            }
+        }
+        let ix = show
+            .and_then(|d| self.position(&d, cx))
+            .unwrap_or(self.active);
+        self.activate(ix, window, cx);
+    }
+
+    /// Reopen the rest of the window this project was last open in, behind it.
+    /// The other saved windows come back via [`crate::workspace::restore_windows`].
     pub fn restore_saved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(saved) = std::fs::read(saved_path())
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Saved>(&b).ok())
+        let current = self.active_shell().read(cx).root.clone();
+        let Some(mine) = cx
+            .try_global::<SavedAtLaunch>()
+            .and_then(|s| s.0.iter().find(|w| w.workspaces.contains(&current)))
+            .cloned()
         else {
             return;
         };
         // The window opened on the last active project; keep it in front.
-        let current = self.active_shell().read(cx).root.clone();
-        for dir in saved.workspaces {
-            if dir.is_dir() && self.position(&dir, cx).is_none() {
-                let ix = self.add(dir, window, cx);
-                self.shells[ix].update(cx, |s, cx| s.set_shown(false, window, cx));
-            }
-        }
-        let ix = self.position(&current, cx).unwrap_or(0);
-        self.activate(ix, window, cx);
+        let ix = mine
+            .workspaces
+            .iter()
+            .position(|p| p == &current)
+            .unwrap_or(mine.active);
+        self.fill(&mine.workspaces, ix, window, cx);
     }
 }
 

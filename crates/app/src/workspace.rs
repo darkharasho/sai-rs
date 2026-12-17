@@ -21,17 +21,27 @@ fn recent_path() -> PathBuf {
     sai_settings::data_dir().join("recent.json")
 }
 
+/// Whether we'll treat `dir` as a project. The filesystem root is excluded: it
+/// is never one, and on macOS a Finder launch leaves the process cwd at `/`, so
+/// it otherwise lands in the recents on first run and sticks there.
+pub fn usable_root(dir: &Path) -> bool {
+    dir.parent().is_some() && dir.is_dir()
+}
+
 pub fn recent() -> Vec<PathBuf> {
     std::fs::read(recent_path())
         .ok()
         .and_then(|b| serde_json::from_slice::<Vec<PathBuf>>(&b).ok())
         .unwrap_or_default()
         .into_iter()
-        .filter(|p| p.is_dir())
+        .filter(|p| usable_root(p))
         .collect()
 }
 
 pub fn remember(root: &Path) {
+    if !usable_root(root) {
+        return;
+    }
     let mut list = recent();
     list.retain(|p| p != root);
     list.insert(0, root.to_path_buf());
@@ -98,6 +108,31 @@ pub fn open(
         cx.update(|cx| cx.default_global::<Windows>().0.push(handle));
         Ok(handle)
     })
+}
+
+/// Reopen last launch's windows that aren't on screen yet. The window holding
+/// the project we launched on is filled in by [`Host::restore_saved`] instead.
+pub fn restore_windows(cx: &mut App) {
+    let Some(saved) = cx.try_global::<crate::host::SavedAtLaunch>() else {
+        return;
+    };
+    for win in saved.0.clone() {
+        if win.workspaces.iter().any(|d| find_open(d, cx).is_some()) {
+            continue;
+        }
+        let Some(first) = win.workspaces.first().cloned() else {
+            continue;
+        };
+        let opening = open(first, |_, _, _| {}, cx);
+        cx.spawn(async move |cx| {
+            let handle = opening.await?;
+            handle.update(cx, |host, window, cx| {
+                host.fill(&win.workspaces, win.active, window, cx)
+            })?;
+            gpui::Result::<()>::Ok(())
+        })
+        .detach();
+    }
 }
 
 /// The window and workspace index where `dir` is open, if anywhere.
