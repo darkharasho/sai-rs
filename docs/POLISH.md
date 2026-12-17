@@ -163,7 +163,7 @@ These go against the "stable, no lost work" goal. Fix them first.
   `bridge/src/lib.rs:139-164`, `main.rs:186`. Add `set_read_timeout`, `take(4096)` on the hello line, and a status-bar notice when it fails.
 
 ### Perf
-- [ ] **Ctrl+P walks the whole project on the UI thread.** M
+- [x] **Ctrl+P walks the whole project on the UI thread.** M
   `shell.rs:589` walks up to 100k files. Open the picker at once and fill it from a background walk or a cached index.
 - [x] **Git subprocesses run on the UI thread.** S
   `repo_root()` runs from `GitPanel::new`, `set_cwd` and `set_folders`, and the branch picker runs `git branch` (`git_panel.rs:92-134`, `shell.rs:771`). Switching chats stalls on this.

@@ -260,6 +260,8 @@ pub struct Shell {
     /// title or status changes (not on every render).
     chats: Vec<sai_chat::log::ChatSummary>,
     _chats_task: Option<gpui::Task<()>>,
+    /// The last quick-open walk: (folders walked, (path, label) per file).
+    file_index: Option<(Vec<PathBuf>, Vec<(PathBuf, String)>)>,
     right_visible: bool,
     drag: Option<Drag>,
     chat: Entity<ChatView>,
@@ -395,6 +397,7 @@ impl Shell {
             chat_order: RefCell::default(),
             chats: Vec::new(),
             _chats_task: None,
+            file_index: None,
             right_visible: true,
             drag: None,
             chat,
@@ -620,21 +623,47 @@ impl Shell {
         );
     }
 
+    /// Open the file picker at once with the last list of files, then fill
+    /// it from a fresh walk of the workspace in the background.
     fn quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
-        let (files, labels): (Vec<PathBuf>, Vec<String>) =
-            file_tree::workspace_files(&self.tree.all_folders())
-                .into_iter()
-                .unzip();
-        let items = labels
-            .into_iter()
-            .map(|label| Command {
-                action: Box::new(QuickOpen),
-                title: label.into(),
-                id: "".into(),
-                keys: None,
-            })
-            .collect();
-        self.open_picker(items, "Open file…", PickerKind::Files(files), window, cx);
+        if self.palette.is_some() {
+            return;
+        }
+        let folders = self.tree.all_folders();
+        let cached = self
+            .file_index
+            .as_ref()
+            .filter(|(f, _)| *f == folders)
+            .map(|(_, files)| files.clone())
+            .unwrap_or_default();
+        let fresh = cached.is_empty();
+        let (paths, items) = file_items(&cached);
+        self.open_picker(
+            items,
+            if fresh { "Open file… (listing files)" } else { "Open file…" },
+            PickerKind::Files(paths),
+            window,
+            cx,
+        );
+        let walk = folders.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { file_tree::workspace_files(&walk) });
+        cx.spawn(async move |this, cx| {
+            let files = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let (paths, items) = file_items(&files);
+                this.file_index = Some((folders, files));
+                if let Some((picker, _, PickerKind::Files(old))) = &mut this.palette {
+                    *old = paths;
+                    picker.update(cx, |p, cx| {
+                        p.set_placeholder("Open file…", cx);
+                        p.set_items(items, cx);
+                    });
+                }
+            });
+        })
+        .detach();
     }
 
     // ---- workspace folders -----------------------------------------------
@@ -2828,6 +2857,24 @@ impl Shell {
                 }
             })
     }
+}
+
+/// Picker items for quick open, and the paths they stand for.
+fn file_items(files: &[(PathBuf, String)]) -> (Vec<PathBuf>, Vec<Command>) {
+    files
+        .iter()
+        .map(|(path, label)| {
+            (
+                path.clone(),
+                Command {
+                    action: Box::new(QuickOpen),
+                    title: label.clone().into(),
+                    id: "".into(),
+                    keys: None,
+                },
+            )
+        })
+        .unzip()
 }
 
 /// `CommandPalette` is both an action and a view type; alias the action.
