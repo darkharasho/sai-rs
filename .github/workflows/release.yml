@@ -69,7 +69,10 @@ jobs:
           install -Dm644 packaging/linux/sai-rs.desktop "$app/sai-rs.desktop"
           install -Dm644 packaging/linux/sai-rs.desktop "$app/usr/share/applications/sai-rs.desktop"
           install -Dm644 assets/icons/icon_512.png "$app/sai-rs.png"
-          install -Dm644 assets/icons/icon_512.png "$app/usr/share/icons/hicolor/512x512/apps/sai-rs.png"
+          for s in 48 64 128 256 512; do
+            install -Dm644 "assets/icons/icon_$s.png" "$app/usr/share/icons/hicolor/${s}x${s}/apps/sai-rs.png"
+          done
+          install -Dm644 assets/logo.svg "$app/usr/share/icons/hicolor/scalable/apps/sai-rs.svg"
           desktop-file-validate "$app/sai-rs.desktop"
           curl -fsSLo appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool

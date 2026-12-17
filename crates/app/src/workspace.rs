@@ -68,15 +68,19 @@ pub fn open(
             } else {
                 WindowDecorations::Server
             }),
-            // A Flatpak's windows must carry its app id to match its desktop entry.
+            // Wayland compositors find the window's icon through the desktop
+            // entry named like its app id: the Flatpak's, else sai-rs.desktop.
             app_id: Some(
                 if sai_host::flatpak() {
                     sai_host::APP_ID
                 } else {
-                    "dev.darkharasho.sai-rs"
+                    "sai-rs"
                 }
                 .into(),
             ),
+            // X11 only (_NET_WM_ICON); GPUI's Wayland backend ignores it.
+            #[cfg(target_os = "linux")]
+            icon: crate::desktop_entry::window_icon(),
             ..Default::default()
         },
         move |window, cx| {

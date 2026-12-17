@@ -5135,6 +5135,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "ignore",
+ "image",
  "sai-bridge",
  "sai-buffer",
  "sai-chat",

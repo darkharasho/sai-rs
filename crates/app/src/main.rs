@@ -10,6 +10,8 @@ mod app_settings;
 mod canvas_view;
 mod chat_worktree;
 mod chat_view;
+#[cfg(target_os = "linux")]
+mod desktop_entry;
 mod diff_view;
 mod editor_view;
 mod file_tree;
@@ -116,6 +118,8 @@ fn main() {
     // environment it was started with, not what it set for its own WebKit.
     sai_host::set_child_env(sai_webview::env_changes());
     titlebar::set_custom(settings.settings.ui.custom_titlebar);
+    #[cfg(target_os = "linux")]
+    desktop_entry::ensure_installed();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cwd = std::env::current_dir().unwrap_or_default();
