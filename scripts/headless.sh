@@ -14,6 +14,8 @@
 #   scripts/headless.sh title | stop
 set -euo pipefail
 D=${SAI_HEADLESS_DISPLAY:-:77}
+# Parallel sessions: give each its own display, config, data and log.
+LOG=${SAI_HEADLESS_LOG:-/tmp/sai-headless.log}
 export DISPLAY=$D
 unset WAYLAND_DISPLAY
 BIN="$(cd "$(dirname "$0")/.." && pwd)/target/debug/sai-rs"
@@ -29,9 +31,9 @@ case "${1:-}" in
     env -u APPIMAGE -u APPDIR -u ARGV0 SAI_RS_SKIP_SIGNIN=1 SAI_RS_X11=1 \
       VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
       XDG_CONFIG_HOME=${SAI_HEADLESS_CONFIG:-/tmp/sai-cfg2} XDG_DATA_HOME=${SAI_HEADLESS_DATA:-/tmp/sai-data2} \
-      setsid "$BIN" "$@" >/tmp/sai-headless.log 2>&1 &
+      setsid "$BIN" "$@" >"$LOG" 2>&1 &
     for _ in $(seq 40); do [ -n "$(win)" ] && break; sleep 0.25; done
-    w=$(win); [ -n "$w" ] || { echo "no window; see /tmp/sai-headless.log"; exit 1; }
+    w=$(win); [ -n "$w" ] || { echo "no window; see $LOG"; exit 1; }
     xdotool windowsize "$w" 1360 820 windowmove "$w" 0 0 windowfocus "$w" 2>/dev/null || true
     echo "started $(xdotool getwindowname "$w")" ;;
   # No window manager here: focus the window, then send real (XTEST) input.

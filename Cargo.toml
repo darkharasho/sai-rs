@@ -26,7 +26,11 @@ sai-github = { path = "crates/github" }
 sai-host = { path = "crates/host" }
 
 [profile.release]
-lto = "thin"
+# Fat LTO: 8% smaller than thin (43.5 vs 47.3 MB on Linux) for about 80 s
+# more per release build. Stripped; the release workflow keeps the Linux
+# debug info as a separate asset so crash reports (module+offset frames)
+# can be symbolicated.
+lto = "fat"
 codegen-units = 1
 strip = true
 panic = "unwind"

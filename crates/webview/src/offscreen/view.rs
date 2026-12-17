@@ -63,7 +63,10 @@ pub struct PageDialog {
 
 impl PageDialog {
     pub fn message(&self) -> String {
-        self.dialog.message().map(|m| m.to_string()).unwrap_or_default()
+        self.dialog
+            .message()
+            .map(|m| m.to_string())
+            .unwrap_or_default()
     }
 
     /// A confirm (OK/Cancel) rather than an alert (OK).
@@ -138,6 +141,9 @@ struct OpenMenu {
 
 type MenuCell = Rc<RefCell<Option<OpenMenu>>>;
 
+/// The shortest time between two frame copies (~60 Hz).
+const MIN_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_micros(16_000);
+
 pub struct OffscreenView {
     win: gtk::OffscreenWindow,
     webview: WebView,
@@ -148,6 +154,8 @@ pub struct OffscreenView {
     frame: Option<Arc<RenderImage>>,
     /// Frames copied so far.
     frames: u64,
+    /// When the last frame was copied (see [`MIN_FRAME_INTERVAL`]).
+    last_grab: Option<Instant>,
     /// Where the page is drawn, in window coordinates: the pane's page area
     /// snapped to device pixels. Input is mapped relative to it.
     bounds: Option<Bounds<Pixels>>,
@@ -244,6 +252,7 @@ impl OffscreenView {
             cursor,
             frame: None,
             frames: 0,
+            last_grab: None,
             bounds: None,
             size: (0, 0),
             scale: gtk_scale(),
@@ -266,8 +275,17 @@ impl OffscreenView {
         if !self.visible || !self.dirty.get() {
             return false;
         }
+        // At most ~60 copies a second; damage in between waits for the next.
+        let now = Instant::now();
+        if self
+            .last_grab
+            .is_some_and(|t| now.duration_since(t) < MIN_FRAME_INTERVAL)
+        {
+            return false;
+        }
         match frame::grab(&self.win, self.size, self.scale) {
             Some(f) => {
+                self.last_grab = Some(now);
                 self.dirty.set(false);
                 self.frame = Some(f);
                 self.frames += 1;

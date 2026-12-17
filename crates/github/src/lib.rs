@@ -24,7 +24,7 @@ pub const SYNC_REPO: &str = "sai-rs-config";
 const SYNC_FILE: &str = "settings.toml";
 pub(crate) const UA: &str = "sai-rs";
 
-pub(crate) fn agent() -> ureq::Agent {
+pub(crate) fn install_tls() {
     static TLS: Once = Once::new();
     TLS.call_once(|| {
         // ring builds everywhere without cmake/NASM; aws-lc (post-quantum)
@@ -32,6 +32,11 @@ pub(crate) fn agent() -> ureq::Agent {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
+}
+
+/// The client for API calls: small responses, so a 30 s deadline.
+pub(crate) fn agent() -> ureq::Agent {
+    install_tls();
     ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(30)))
@@ -210,16 +215,11 @@ pub fn load_account() -> Option<Account> {
 
 pub fn save_account(a: &Account) -> io::Result<()> {
     let path = account_path();
-    sai_settings::write_atomic(
+    // Created 0600: the token is never readable by others, even briefly.
+    sai_settings::write_private(
         &path,
         &serde_json::to_vec_pretty(a).map_err(io::Error::other)?,
-    )?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+    )
 }
 
 pub fn sign_out() -> io::Result<()> {

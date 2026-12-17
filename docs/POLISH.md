@@ -26,9 +26,9 @@ These go against the "stable, no lost work" goal. Fix them first.
   `new_chat` and `open_saved` throw away unsent comments and the comment draft (`chat_view.rs:906, 949`). `canvas_updates` is never parked, so ticks from chat A ride along with the next message in chat B. The composer text follows you between chats. Store this state per chat id (see the `ChatState` item under Code).
 - [x] **Chat log write failures are ignored.** `Stability` S
   `ensure_log` and every `log.record` throw away their errors (`chat_view.rs:1298, 1913, 155`). On a full disk the chat looks fine but is gone after a restart. On the first failure, show an error that stays ("Chat isn't being saved: …").
-- [ ] **Release builds have no panic hook, crash log or log file.** `Stability` `Infra` M
+- [x] **Release builds have no panic hook, crash log or log file.** `Stability` `Infra` M
   `main.rs` installs no hook. `eprintln!` output goes nowhere when the app is launched from Finder or a .desktop file. Write panics (message, backtrace, version, OS) to `<data_dir>/crash/` and offer them on the next launch. Add a small rotating log, and keep split debug info as a release artifact so crash backtraces can be symbolicated.
-- [ ] **Windows opens a console window with the app.** `Platform` S
+- [x] **Windows opens a console window with the app.** `Platform` S
   There is no `windows_subsystem` attribute in `main.rs`, and closing the console kills the editor. Add `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`. Do the `CREATE_NO_WINDOW` item under Platform first, or child processes will start flashing consoles.
 
 ---
@@ -40,11 +40,11 @@ These go against the "stable, no lost work" goal. Fix them first.
   `TurnDone` resolves questions but not approvals, and `Exited` and `log::load` resolve neither (`transcript.rs:233`, `log.rs:160`). Clicking Allow with no session still shows "Allowed". Mark these cards **Expired** when the turn ends, the process exits or the log loads.
 - [x] **A provider killed by a signal looks like a clean finish.** S
   `transcript.rs:237` treats `code == None` as clean, so an OOM kill or segfault just stops the spinner. Count it as unclean unless sai-rs stopped the process itself.
-- [ ] **The child mutex is held during `wait()`.** S
+- [x] **The child mutex is held during `wait()`.** S
   The reader thread locks `Mutex<Child>` and blocks in `wait()` (`process.rs:159`). `kill()` needs the same lock on the UI thread (`:177`), so if a CLI closes stdout but keeps running, Stop freezes the UI. `auth.rs:197/220` does the same. Use `try_wait` polling, or signal by pid. Delete the dead `interrupt_signal`.
-- [ ] **Provider grandchildren (MCP servers, tool shells) outlive a killed chat.** `Platform` M
+- [x] **Provider grandchildren (MCP servers, tool shells) outlive a killed chat.** `Platform` M
   `process.rs:75` doesn't create a process group. On Unix, spawn with `process_group(0)` and use `killpg`. On Windows, use a Job Object with `KILL_ON_JOB_CLOSE`. Also reap killed children so they don't stay as zombies (`host/src/lib.rs:114`).
-- [ ] **Skipping an oversized line has no memory limit.** S
+- [x] **Skipping an oversized line has no memory limit.** S
   `process.rs:137` skips a line over 64 MB by reading the rest of it into a new `Vec` with no cap. Discard in chunks with `fill_buf`/`consume` and emit a notice.
 - [x] **The "needs you" status only looks at the last 50 items.** S
   `waiting_on_user` (`chat_view.rs:978`) uses `.rev().take(50)`, but `pending_question` scans everything, so the two disagree in busy turns. Keep a count of pending items on `Transcript`.
@@ -156,13 +156,13 @@ These go against the "stable, no lost work" goal. Fix them first.
   Every change schedules its own sync, and changes made during a sync never get pushed (`account.rs:59, 161`). Keep one pending flag and run again after the current sync finishes.
 - [x] **Each window overwrites `open-workspaces.json`.** S
   `host.rs:224` writes only that window's shells. Save the union across all windows, and save on close and quit.
-- [ ] **Update downloads fail after 30 s.** S
+- [x] **Update downloads fail after 30 s.** S
   The shared client sets `timeout_global(30s)` (`github/src/lib.rs:37`). Give downloads a client with a connect timeout and a stall timeout instead, and stream to a file while hashing.
-- [ ] **The updater uses a predictable `/tmp` path.** S
+- [x] **The updater uses a predictable `/tmp` path.** S
   `update.rs:267` uses `/tmp/sai-rs-update-{version}`. Use a random private directory or one under the cache dir.
-- [ ] **The token file is briefly world-readable.** S
+- [x] **The token file is briefly world-readable.** S
   `write_atomic` sets 0600 only after the rename (`github/src/lib.rs:211`, `settings/src/lib.rs:467`). Create the file with `mode(0o600)`, and retry the rename once on Windows.
-- [ ] **The bridge has no read timeout or line limit, and a failed `serve()` is silent.** S
+- [x] **The bridge has no read timeout or line limit, and a failed `serve()` is silent.** S
   `bridge/src/lib.rs:139-164`, `main.rs:186`. Add `set_read_timeout`, `take(4096)` on the hello line, and a status-bar notice when it fails.
 
 ### Perf
@@ -204,27 +204,30 @@ These go against the "stable, no lost work" goal. Fix them first.
 
 ## Platform
 
-- [ ] **Set `CREATE_NO_WINDOW` in `sai_host::command` instead of at each call site.** S
+- [x] **Set `CREATE_NO_WINDOW` in `sai_host::command` instead of at each call site.** S
   It's missing for the commit-message `claude` call, `title.rs:73, 87`, `gh auth token` (`runs.rs:108`) and updater `tar` (`update.rs:320`). Routing `gh` through `sai_host` also makes it work inside the Flatpak.
-- [ ] **The Windows updater runs whatever `tar` is first on PATH.** S
+- [x] **The Windows updater runs whatever `tar` is first on PATH.** S
   GNU tar from Git-for-Windows can't read zip. Call `%SystemRoot%\System32\tar.exe`, or use a zip crate.
-- [ ] **WebView2 data probably lands next to the exe.** S (check this)
+- [x] **WebView2 data probably lands next to the exe.** S (check this)
   `webview/src/lib.rs:656` passes no `WebContext`. Use `data_dir()/webview`.
-- [ ] **Flatpak binary lookup runs a login shell on the UI thread and caches misses forever.** S
+- [x] **Flatpak binary lookup runs a login shell on the UI thread and caches misses forever.** S
   `host/src/lib.rs:128`. Look it up in the background with a timeout, and cache only hits.
-- [ ] **The Wayland scale probe blocks startup with no timeout and falls back to scale 2.** S
+- [x] **The Wayland scale probe blocks startup with no timeout and falls back to scale 2.** S
   `wayland_env.rs:100`. Add a deadline, and fall back to 1 or to GPUI's scale.
 - [ ] **Every Linux launch links GTK and WebKitGTK.** L (measure first)
   This costs startup time and memory, and the AppImage won't start without WebKitGTK 4.1. If `LD_DEBUG=statistics` shows real cost, move webviews into a helper process or behind a cargo feature.
-- [ ] **Opening files from the OS.** S/M
+  Measured (release build, warm cache, Fedora 44): an empty C program linked against WebKitGTK 4.1 and GTK 3 takes 42.8 ms to start and exit and peaks at 43 MB RSS, against 0.7 ms and 1.3 MB unlinked. The dynamic loader alone is about 16M cycles (55k relocations, 165 libraries); the rest is library constructors and page faults. `sai-rs mcp-bridge`, which exits at once, takes 50 ms and 47 MB, so these libraries are most of the app's load cost, and every provider's bridge process pays it too. Not restructured: moving webviews into a helper process or loading WebKitGTK with `dlopen` touches every webview path. The cheapest next step is a tiny separate bridge binary, but the updater and all five package formats would have to ship and update it.
+- [x] **Opening files from the OS.** S/M
   `Exec=sai-rs %F` passes several files, but only the first is read (`main.rs:118`). There's no single-instance handoff, so each open starts a new process. `Info.plist` has no `CFBundleDocumentTypes`.
+  Done: every file argument opens, and macOS gets `CFBundleDocumentTypes` plus the open-documents event. Not done: single-instance handoff on Linux and Windows (each open still starts a new process).
 
 ## Webview perf
 
-- [ ] **The GLib pump and the per-pane frame timers wake every 8 ms forever.** M
+- [x] **The GLib pump and the per-pane frame timers wake every 8 ms forever.** M
   `webview/src/lib.rs:122, 721`. Stop the pump when no panes are left, and pause timers for hidden panes.
-- [ ] **Offscreen frames are copied twice and reallocated on every damage.** M
+- [x] **Offscreen frames are copied twice and reallocated on every damage.** M
   `offscreen/frame.rs:82`. Reuse the surface and buffer, cap the copy rate at 60 Hz, and use the damage rect.
+  Done: one allocation and one copy per frame (cairo paints into the frame's own buffer), at most 60 a second. Not done: reusing a buffer or copying only the damage rect, since GPUI images are immutable and every frame needs a new buffer anyway.
 
 ---
 
@@ -232,13 +235,16 @@ These go against the "stable, no lost work" goal. Fix them first.
 
 - [ ] **CI has no fmt or clippy gate.** S
   Add `cargo fmt --check` and `cargo clippy --workspace --all-targets -- -D warnings` (`ci.yml:41`).
-- [ ] **CI never runs the web selftest, never tests macOS arm64, and has no size limit.** M
+- [x] **CI never runs the web selftest, never tests macOS arm64, and has no size limit.** M
   Add a weston job that runs `scripts/headless-wayland.sh`, an arm64 test job, and a binary-size threshold that fails the build.
-- [ ] **Release profile and dependencies.** S
+- [x] **Release profile and dependencies.** S
   Try `lto = "fat"`. Remove duplicate crate versions (`sha2` 0.10/0.11, `base64` 0.22/0.23, `dirs` 6/7). Add a `rust-toolchain.toml`, and test the declared `rust-version` in CI.
-- [ ] **Release supply chain.** S
+- [x] **Release supply chain.** S
   Scope `contents: write` to the publish job only and pin actions to commit SHAs (`release.yml:15`). Pin and checksum `appimagetool` (`:80`). Consider signing `SHA256SUMS` with minisign and having the updater verify it.
-- [ ] **RELEASING.md is missing the Flatpak asset from its table.** S
+- [x] **RELEASING.md is missing the Flatpak asset from its table.** S
+  Done, but not run in CI yet: the weston selftest step and the arm64 job (pushes to main only, since arm64 runners queue) are unverified until the first run. Size limits: Linux 48 MiB; macOS and Windows a loose 64 MiB until measured.
+  Done: fat LTO (43.5 vs 47.3 MB, about 80 s more per warm release build); sha2 0.10 dropped. base64 0.22 (alacritty_terminal) and dirs 6 (zed-font-kit) stay, since our crates aren't their only users. `rust-toolchain.toml` pins 1.100, and CI checks it equals `rust-version`, so every CI build tests the MSRV.
+  Done: `contents: write` only on the publish job, actions pinned to commits, appimagetool 1.9.1 and the type2 runtime pinned and checksummed. Not done: minisign. It needs a signing key kept as a secret, the public key built into the app, and verification in the updater; worth doing, but it's a design change, not a quick fix.
 
 ---
 

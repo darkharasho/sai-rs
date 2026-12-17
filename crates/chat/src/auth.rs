@@ -8,9 +8,12 @@
 
 use std::{
     io::{self, BufRead, BufReader, Write},
-    process::{Child, ChildStdin, Command, Stdio},
-    sync::{Arc, Mutex},
+    process::{ChildStdin, Command, Stdio},
+    sync::Arc,
+    time::Duration,
 };
+
+use sai_host::Tree;
 
 use async_channel::Sender;
 
@@ -46,11 +49,6 @@ pub(crate) fn command(kind: ProviderKind) -> io::Result<Command> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
     Ok(cmd)
 }
 
@@ -138,7 +136,7 @@ pub enum LoginEvent {
 
 /// A running `<cli> login`. Dropping it cancels the login.
 pub struct Login {
-    child: Arc<Mutex<Child>>,
+    child: Arc<Tree>,
     stdin: Option<ChildStdin>,
 }
 
@@ -156,11 +154,16 @@ impl Login {
         // Claude and agy read a pasted code from stdin when the browser can't
         // redirect back to it.
         cmd.stdin(Stdio::piped());
-        let mut child = cmd.spawn()?;
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take().expect("piped stdout");
-        let stderr = child.stderr.take().expect("piped stderr");
-        let child = Arc::new(Mutex::new(child));
+        // Not as a group: the CLI may cold-start the user's browser, which
+        // must outlive the login.
+        let child = Arc::new(Tree::spawn(&mut cmd, false)?);
+        let (stdin, stdout, stderr) = child.with_child(|c| {
+            (
+                c.stdin.take(),
+                c.stdout.take().expect("piped stdout"),
+                c.stderr.take().expect("piped stderr"),
+            )
+        });
 
         // Both streams feed one scanner; the URL can come on either.
         let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
@@ -196,9 +199,10 @@ impl Login {
                 }
             }
             // Streams closed: the CLI is exiting.
-            let code = waiter.lock().ok().and_then(|mut c| c.wait().ok());
+            // Polls, so cancel() on the UI thread never waits for this.
+            let code = waiter.wait(Duration::from_millis(100));
             let result = match code {
-                Some(s) if s.success() => Ok(()),
+                s if s.success() => Ok(()),
                 _ if last.is_empty() => Err("sign-in didn't finish".into()),
                 _ => Err(notable(&last).unwrap_or(last)),
             };
@@ -218,9 +222,7 @@ impl Login {
     }
 
     pub fn cancel(&self) {
-        if let Ok(mut c) = self.child.lock() {
-            sai_host::terminate(&mut c);
-        }
+        self.child.kill();
     }
 }
 

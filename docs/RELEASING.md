@@ -14,11 +14,42 @@ doesn't publish. Use it to try the pipeline.
 
 | Platform | Assets | Signing |
 | --- | --- | --- |
-| Linux x86_64 | `sai-rs-<v>-x86_64.AppImage`, `sai-rs-<v>-linux-x86_64.tar.gz` | none |
+| Linux x86_64 | `sai-rs-<v>-x86_64.AppImage`, `sai-rs-<v>-linux-x86_64.tar.gz`, debug info `sai-rs-<v>-linux-x86_64-debug.tar.gz` | none |
+| Linux x86_64 (Flatpak) | `sai-rs-<v>-x86_64.flatpak` (single-file bundle, `io.github.darkharasho.SaiRs`; updated by `flatpak update`, not the in-app updater) | none |
 | Windows x86_64 | `sai-rs-<v>-windows-x86_64.zip` | Azure Artifact Signing (`darkharasho-signing` / `public-trust`) |
 | macOS universal | `sai-rs-<v>-macos-universal.dmg`, `.zip` | Developer ID, notarized and stapled |
 
 The Linux builds use the system's GTK 3 and WebKitGTK 4.1, which most desktop distros have.
+The Flatpak uses the `org.gnome.Platform//50` runtime instead.
+
+The AppImage is built with a pinned `appimagetool` and type2 runtime, both
+checked against their published SHA-256s in `release.yml`. GitHub Actions are
+pinned to commits too; bump them on purpose, with the tag in the comment.
+
+## Toolchain
+
+`rust-toolchain.toml` pins the Rust version for local builds and CI. Its
+`channel` must equal `rust-version` in `Cargo.toml` (CI fails otherwise), so
+CI also proves the declared minimum version builds. Bump both together.
+
+## Crash reports
+
+A panic writes a report to `<data dir>/sai-rs/crash/` and the next launch
+points at it; stderr also goes to `<data dir>/sai-rs/logs/sai-rs.log`. Users
+can attach either to an issue: reports show the home directory as `~` and hold
+nothing from the environment.
+
+Release binaries are stripped, so a report's symbolic backtrace is mostly
+`<unknown>`. Its `frames (module+offset)` list (Linux and macOS) resolves
+against the Linux debug info, published as
+`sai-rs-<v>-linux-x86_64-debug.tar.gz`:
+
+```sh
+tar -xzf sai-rs-<v>-linux-x86_64-debug.tar.gz
+addr2line -f -C -e sai-rs.debug 0x1b4c317 0x3e4bf22 …   # the sai-rs+0x… offsets
+```
+
+macOS dSYMs and Windows PDBs aren't kept yet.
 
 ## Auto-update
 

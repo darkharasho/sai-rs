@@ -10,8 +10,8 @@
 # exit code (0 when every selftest check passed).
 set -uo pipefail
 SCALE=${1:-2}
-SOCK=sai-rs-wl
-OUT=/tmp/sai-wl
+SOCK=${SAI_WL_SOCK:-sai-rs-wl}
+OUT=${SAI_WL_OUT:-/tmp/sai-wl}
 BIN="$(cd "$(dirname "$0")/.." && pwd)/target/debug/sai-rs"
 [ -x "$BIN" ] || { echo "no $BIN; run cargo build first"; exit 2; }
 : "${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR must be set}"
