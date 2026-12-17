@@ -74,6 +74,34 @@ impl BackgroundTask {
     }
 }
 
+/// What a subagent is doing. Only follow mode uses these: the transcript,
+/// the log and the meters ignore them (the parent's tool card stands for
+/// the subagent there).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "what", rename_all = "snake_case")]
+pub enum SubagentActivity {
+    Started {
+        /// Provider's agent type (`Explore`, `general-purpose`…), if any.
+        #[serde(default)]
+        kind: String,
+        #[serde(default)]
+        description: String,
+        #[serde(default)]
+        background: bool,
+    },
+    ToolStart {
+        id: String,
+        name: String,
+        input: serde_json::Value,
+    },
+    ToolEnd {
+        id: String,
+        is_error: bool,
+    },
+    /// Finished, failed or stopped.
+    Done,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ChatEvent {
@@ -170,6 +198,12 @@ pub enum ChatEvent {
     Worktree {
         path: PathBuf,
         branch: String,
+    },
+    /// Subagent tool activity, tagged with the agent: Claude's parent tool
+    /// call id, or Codex's agent thread id. Not logged.
+    Subagent {
+        agent: String,
+        activity: SubagentActivity,
     },
     /// The provider process ended.
     Exited {

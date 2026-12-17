@@ -398,6 +398,15 @@ fn words(seg: &str) -> Vec<String> {
     out
 }
 
+/// The chip on a subagent's pane: its type, or just "agent" when that says
+/// nothing (`general-purpose`, none given).
+pub fn agent_chip(kind: &str) -> String {
+    match kind.trim() {
+        "" | "general-purpose" => "agent".into(),
+        k => k.split(':').next_back().unwrap_or(k).to_string(),
+    }
+}
+
 // ---- timing ---------------------------------------------------------------
 
 /// How long sweeping `lines` lines takes at normal speed.
@@ -584,6 +593,17 @@ mod tests {
         assert_eq!(at, 9);
         assert!(before_edit("x", "y", "").is_none());
         assert!(before_edit("x", "y", "z").is_none());
+    }
+
+    #[test]
+    fn agent_chips() {
+        assert_eq!(agent_chip("general-purpose"), "agent");
+        assert_eq!(agent_chip(""), "agent");
+        assert_eq!(agent_chip("Explore"), "Explore");
+        assert_eq!(
+            agent_chip("code-simplifier:code-simplifier"),
+            "code-simplifier"
+        );
     }
 
     #[test]

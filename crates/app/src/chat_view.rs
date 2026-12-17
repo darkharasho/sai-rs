@@ -2281,22 +2281,8 @@ impl ChatView {
                 continue;
             }
             self.chat.log_event(ev);
-            match ev {
-                ChatEvent::ToolStart { id, name, input } => cx.emit(ChatViewEvent::Tool(
-                    crate::follow_view::ToolActivity::Start {
-                        id: id.clone(),
-                        name: name.clone(),
-                        input: input.clone(),
-                        cwd: self.chat.cwd.clone(),
-                    },
-                )),
-                ChatEvent::ToolEnd { id, is_error, .. } => {
-                    cx.emit(ChatViewEvent::Tool(crate::follow_view::ToolActivity::End {
-                        id: id.clone(),
-                        is_error: *is_error,
-                    }))
-                }
-                _ => {}
+            if let Some(activity) = crate::follow_view::ToolActivity::from_event(ev, &self.chat.cwd) {
+                cx.emit(ChatViewEvent::Tool(activity));
             }
             let items = &self.chat.transcript.items;
             let find = |pred: &dyn Fn(&Item) -> bool| items.iter().rposition(pred);
