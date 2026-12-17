@@ -1,3 +1,9 @@
+// Release builds on Windows are GUI programs: no console window comes up
+// with the app (and closing one can't kill it). Child processes get
+// CREATE_NO_WINDOW from `sai_host::command`. Debug builds keep the console
+// for eprintln! output.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod account;
 mod actions;
 mod app_settings;
