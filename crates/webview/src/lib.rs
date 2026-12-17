@@ -35,9 +35,9 @@ use gpui::{
     prelude::*, px,
 };
 #[cfg(target_os = "linux")]
-pub use offscreen::{frame::snap_to_device, gtk_scale};
-#[cfg(target_os = "linux")]
 use offscreen::{OffscreenView, PageEvent};
+#[cfg(target_os = "linux")]
+pub use offscreen::{frame::snap_to_device, gtk_scale};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use sai_theme::{FONT_MONO, Theme};
 use sai_ui::{InputEvent, TextInput};
@@ -107,19 +107,36 @@ fn clipboard_read(cx: &mut App) -> Option<String> {
 /// actually embeds, so native-Wayland sessions never load it.
 pub fn init(_cx: &mut App) {}
 
-/// Start GTK and pump its main context from GPUI's loop. Idempotent.
+#[cfg(target_os = "linux")]
+thread_local! {
+    /// Panes with a live (native or offscreen) page; the GLib pump runs
+    /// while there are any.
+    static LIVE_PANES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Whether the GLib pump task is running.
+    static PUMPING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Start GTK and pump its main context from GPUI's loop. Idempotent; also
+/// restarts the pump after it stopped for lack of panes.
 #[cfg(target_os = "linux")]
 fn ensure_platform(cx: &mut App) -> Result<(), String> {
     use std::cell::Cell;
     thread_local!(static STARTED: Cell<bool> = const { Cell::new(false) });
-    if STARTED.get() {
+    if !STARTED.get() {
+        gtk::init().map_err(|e| format!("gtk init failed: {e}"))?;
+        STARTED.set(true);
+    }
+    if PUMPING.get() {
         return Ok(());
     }
-    gtk::init().map_err(|e| format!("gtk init failed: {e}"))?;
-    STARTED.set(true);
+    PUMPING.set(true);
     // GPUI owns the event loop; WebKitGTK needs the GLib main context
-    // pumped. ~120 Hz keeps page input and painting responsive.
+    // pumped. ~120 Hz keeps page input and painting responsive. With no
+    // panes left it keeps going a couple of seconds (WebKit tears its
+    // processes down through the main loop), then stops waking the app.
     cx.spawn(async move |cx| {
+        const LINGER: u32 = 250; // ticks of 8 ms
+        let mut idle = 0;
         loop {
             cx.background_executor()
                 .timer(Duration::from_millis(8))
@@ -127,7 +144,16 @@ fn ensure_platform(cx: &mut App) -> Result<(), String> {
             while gtk::events_pending() {
                 gtk::main_iteration_do(false);
             }
+            if LIVE_PANES.get() > 0 {
+                idle = 0;
+            } else {
+                idle += 1;
+                if idle >= LINGER {
+                    break;
+                }
+            }
         }
+        PUMPING.set(false);
     })
     .detach();
     Ok(())
@@ -252,6 +278,11 @@ pub struct WebPane {
     /// Copies offscreen frames (Offscreen only).
     #[cfg(target_os = "linux")]
     _pump: Option<Task<()>>,
+    /// Wakes the frame pump when a hidden pane is shown again.
+    #[cfg(target_os = "linux")]
+    shown_tx: async_channel::Sender<()>,
+    #[cfg(target_os = "linux")]
+    shown_rx: async_channel::Receiver<()>,
     /// The cursor the last render asked for (Offscreen only).
     #[cfg(target_os = "linux")]
     drawn_cursor: CursorStyle,
@@ -272,6 +303,8 @@ impl WebPane {
         let (nav_tx, nav_rx) = async_channel::unbounded();
         #[cfg(target_os = "linux")]
         let (events_tx, events_rx) = async_channel::unbounded();
+        #[cfg(target_os = "linux")]
+        let (shown_tx, shown_rx) = async_channel::bounded(1);
         Self {
             content,
             state: State::Pending,
@@ -285,6 +318,10 @@ impl WebPane {
             focus: None,
             #[cfg(target_os = "linux")]
             _pump: None,
+            #[cfg(target_os = "linux")]
+            shown_tx,
+            #[cfg(target_os = "linux")]
+            shown_rx,
             #[cfg(target_os = "linux")]
             drawn_cursor: CursorStyle::Arrow,
             #[cfg(target_os = "linux")]
@@ -569,6 +606,10 @@ impl WebPane {
             return;
         }
         self.visible = visible;
+        #[cfg(target_os = "linux")]
+        if visible {
+            let _ = self.shown_tx.try_send(());
+        }
         match &mut self.state {
             State::Live { webview, last } => {
                 let _ = webview.set_visible(visible);
@@ -605,6 +646,10 @@ impl WebPane {
                     window,
                     cx,
                 );
+                #[cfg(target_os = "linux")]
+                if self.is_live() {
+                    LIVE_PANES.set(LIVE_PANES.get() + 1);
+                }
                 match &mut self.state {
                     State::Live { .. } => eprintln!("sai-webview: live at {bounds:?}"),
                     #[cfg(target_os = "linux")]
@@ -654,13 +699,14 @@ impl WebPane {
             return State::Unsupported(e.into());
         }
         let built = with_builder(|builder| {
-            let builder = builder
-                .with_bounds(rect(bounds))
-                .with_on_page_load_handler(move |event, url| {
-                    if let wry::PageLoadEvent::Started = event {
-                        let _ = nav.try_send(url);
-                    }
-                });
+            let builder =
+                builder
+                    .with_bounds(rect(bounds))
+                    .with_on_page_load_handler(move |event, url| {
+                        if let wry::PageLoadEvent::Started = event {
+                            let _ = nav.try_send(url);
+                        }
+                    });
             let builder = match content {
                 WebContent::Url(u) => builder.with_url(u),
                 WebContent::Html(h) => builder.with_html(h),
@@ -721,11 +767,23 @@ impl WebPane {
         if self._pump.is_some() {
             return;
         }
+        let shown = self.shown_rx.clone();
         self._pump = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(8))
                     .await;
+                // Hidden: sleep until `set_visible(true)` instead of ticking.
+                match this.update(cx, |pane, _| pane.visible) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if shown.recv().await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(_) => break,
+                }
                 let alive = this.update(cx, |pane, cx| {
                     let State::Offscreen { view } = &mut pane.state else {
                         return;
@@ -827,6 +885,15 @@ fn with_builder<R>(f: impl FnOnce(WebViewBuilder<'_>) -> R) -> R {
     }
     #[cfg(not(windows))]
     f(WebViewBuilder::new())
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for WebPane {
+    fn drop(&mut self) {
+        if self.is_live() {
+            LIVE_PANES.set(LIVE_PANES.get().saturating_sub(1));
+        }
+    }
 }
 
 /// The GPUI window's handle as wry wants it. GPUI's X11 backend reports an XCB

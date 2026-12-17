@@ -219,10 +219,11 @@ These go against the "stable, no lost work" goal. Fix them first.
 
 ## Webview perf
 
-- [ ] **The GLib pump and the per-pane frame timers wake every 8 ms forever.** M
+- [x] **The GLib pump and the per-pane frame timers wake every 8 ms forever.** M
   `webview/src/lib.rs:122, 721`. Stop the pump when no panes are left, and pause timers for hidden panes.
-- [ ] **Offscreen frames are copied twice and reallocated on every damage.** M
+- [x] **Offscreen frames are copied twice and reallocated on every damage.** M
   `offscreen/frame.rs:82`. Reuse the surface and buffer, cap the copy rate at 60 Hz, and use the damage rect.
+  Done: one allocation and one copy per frame (cairo paints into the frame's own buffer), at most 60 a second. Not done: reusing a buffer or copying only the damage rect, since GPUI images are immutable and every frame needs a new buffer anyway.
 
 ---
 
