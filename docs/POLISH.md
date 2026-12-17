@@ -131,11 +131,11 @@ These go against the "stable, no lost work" goal. Fix them first.
 
 ## Terminal
 
-- [ ] **Alt+F and Ctrl+Alt combos are sent without the ESC prefix.** `UX` S
+- [x] **Alt+F and Ctrl+Alt combos are sent without the ESC prefix.** `UX` S
   `!key.starts_with('f')` (`terminal/src/lib.rs:625`) also excludes the letter `f`. Exclude only `f1`-`f12`. Alt-screen wheel scrolling should also send SS3 when `APP_CURSOR` is set (`terminal_view.rs:530`).
-- [ ] **No IME or dead-key input.** `UX` M
+- [x] **No IME or dead-key input.** `UX` M
   `terminal_view.rs:240` reads only `key_char`. Register a minimal `EntityInputHandler` that writes committed text to the PTY.
-- [ ] **Exit or Title events can be dropped under heavy output.** `Stability` S (medium confidence)
+- [x] **Exit or Title events can be dropped under heavy output.** `Stability` S (medium confidence)
   A bounded channel of 256 with `try_send` (`terminal/src/lib.rs:68, 218`). Merge wakeups into one dirty flag and send Exit, Title and Copy on their own unbounded channel.
 
 ---

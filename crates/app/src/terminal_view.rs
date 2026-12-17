@@ -3,9 +3,10 @@
 use std::{cell::Cell, path::PathBuf, rc::Rc};
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Pixels, Rgba, ScrollEvent, SharedString, StyledText, Task,
-    TextRun, UnderlineStyle, Window, actions, canvas, div, font, prelude::*, px, rgb,
+    App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
+    Focusable, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Rgba,
+    ScrollEvent, SharedString, StyledText, Task, TextRun, UTF16Selection, UnderlineStyle, Window,
+    actions, canvas, div, font, point, prelude::*, px, rgb, size,
 };
 use sai_terminal::{
     MouseEvent, Palette, Snapshot, TermEvent, TermMode, Terminal, mouse_report, wants_mouse,
@@ -72,6 +73,10 @@ pub struct TerminalView {
     /// The shell has printed its prompt: startup output went quiet.
     ready: bool,
     last_output: Option<std::time::Instant>,
+    /// Text an input method is composing (shown at the cursor, not yet
+    /// sent), and the cursor cell from the last frame for its popup.
+    preedit: Option<String>,
+    cursor_cell: Cell<Option<(usize, usize)>>,
     _events: Option<Task<()>>,
     _ready: Option<Task<()>>,
 }
@@ -130,6 +135,8 @@ impl TerminalView {
             pending: Vec::new(),
             ready: false,
             last_output: None,
+            preedit: None,
+            cursor_cell: Cell::new(None),
             _events: None,
             _ready: None,
         };
@@ -145,6 +152,9 @@ impl TerminalView {
                             batch.push(more);
                         }
                         let alive = this.update(cx, |this, cx| {
+                            if let Some(term) = this.term.as_ref() {
+                                term.clear_wakeup();
+                            }
                             this.last_output = Some(std::time::Instant::now());
                             for ev in batch {
                                 match ev {
@@ -529,7 +539,7 @@ impl TerminalView {
         }
         if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) {
             // Full-screen apps (less, vim) get arrow keys instead.
-            let key: &[u8] = if lines > 0 { b"\x1b[A" } else { b"\x1b[B" };
+            let key = sai_terminal::wheel_arrow(lines > 0, mode.contains(TermMode::APP_CURSOR));
             let bytes: Vec<u8> = key.repeat(lines.unsigned_abs() as usize);
             term.write(bytes);
         } else {
@@ -644,6 +654,106 @@ impl TerminalView {
     }
 }
 
+/// Input methods (IBus, Fcitx, the macOS and Windows IMEs) deliver
+/// composed text here; plain keys go through `key_down`.
+impl EntityInputHandler for TerminalView {
+    fn text_for_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        actual: &mut Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let text: Vec<u16> = self.preedit.as_deref().unwrap_or("").encode_utf16().collect();
+        let r = range.start.min(text.len())..range.end.min(text.len());
+        *actual = Some(r.clone());
+        Some(String::from_utf16_lossy(&text[r]))
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let end = self.preedit.as_deref().map_or(0, |p| p.encode_utf16().count());
+        Some(UTF16Selection {
+            range: end..end,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        self.preedit
+            .as_deref()
+            .map(|p| 0..p.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.preedit = None;
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.preedit = None;
+        if let Some(term) = self.term.as_ref()
+            && !text.is_empty()
+        {
+            term.clear_selection();
+            term.scroll_to_bottom();
+            term.write(text.as_bytes().to_vec());
+        }
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        text: &str,
+        _: Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.preedit = (!text.is_empty()).then(|| text.to_string());
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        _: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let b = self.bounds.get()?;
+        let (row, col) = self.cursor_cell.get().unwrap_or((0, 0));
+        let (cw, ch) = self.cell;
+        Some(Bounds::new(
+            point(b.left() + px(col as f32 * cw), b.top() + px(row as f32 * ch)),
+            size(px(cw), px(ch)),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: gpui::Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
 impl Focusable for TerminalView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -670,6 +780,8 @@ impl Render for TerminalView {
             term.resize(cols, rows, cw, ch);
         }
         let bounds_cell = self.bounds.clone();
+        let focus = self.focus.clone();
+        let entity = cx.entity();
         // Clicks in the find bar shouldn't reach the grid's handlers.
         let find_bar = self.find_bar(&t, cx).map(|bar| {
             div()
@@ -678,9 +790,30 @@ impl Render for TerminalView {
                 .into_any_element()
         });
         let body = match (&self.term, &self.error) {
-            (Some(term), _) => self
-                .render_grid(&term.snapshot(&palette(&t)), &t, font_size)
-                .into_any_element(),
+            (Some(term), _) => {
+                let snap = term.snapshot(&palette(&t));
+                self.cursor_cell.set(snap.cursor);
+                let preedit = self.preedit.clone().zip(snap.cursor).map(|(text, (r, c))| {
+                    div()
+                        .absolute()
+                        .top(px(r as f32 * ch))
+                        .left(px(c as f32 * cw))
+                        .h(px(ch))
+                        .px(px(1.))
+                        .bg(t.surface)
+                        .text_color(t.fg)
+                        .text_size(px(font_size))
+                        .line_height(px(ch))
+                        .whitespace_nowrap()
+                        .underline()
+                        .child(text)
+                });
+                div()
+                    .relative()
+                    .child(self.render_grid(&snap, &t, font_size))
+                    .children(preedit)
+                    .into_any_element()
+            }
             (None, Some(e)) => div()
                 .p(px(12.))
                 .text_color(t.red)
@@ -727,11 +860,23 @@ impl Render for TerminalView {
                     .overflow_hidden()
                     .child(body)
                     .child(
-                        canvas(move |b, _, _| bounds_cell.set(Some(b)), |_, _, _, _| {})
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .size_full(),
+                        canvas(
+                            move |b, _, _| {
+                                bounds_cell.set(Some(b));
+                                b
+                            },
+                            move |b, _, window, cx| {
+                                window.handle_input(
+                                    &focus,
+                                    ElementInputHandler::new(b, entity),
+                                    cx,
+                                );
+                            },
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
                     ),
             )
     }
