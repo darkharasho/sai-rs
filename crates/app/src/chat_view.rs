@@ -2667,10 +2667,11 @@ impl ChatView {
             text.get(..end).hash(&mut h);
             h.finish()
         };
-        if let Some(c) = self.md_blocks.get(&ix) {
-            if c.len == text.len() && c.hash == prefix_hash(c.len) {
-                return c.blocks.clone();
-            }
+        if let Some(c) = self.md_blocks.get(&ix)
+            && c.len == text.len()
+            && c.hash == prefix_hash(c.len)
+        {
+            return c.blocks.clone();
         }
         let blocks = match self.md_blocks.get(&ix) {
             // Grew without changing what came before its last block.
