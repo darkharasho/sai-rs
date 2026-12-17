@@ -104,7 +104,7 @@ These go against the "stable, no lost work" goal. Fix them first.
   Enter between `{|}` doesn't split the pair, and the `:` indent rule fires in every language (`editor_view.rs:790`). Add a per-language pairs table with skip-over, split on Enter, and a bounded matching-bracket highlight.
 - [ ] **Lines over 1024 chars are cut off, and the caret falls back to column 0.** M/L
   `display_line` truncates the line (`buffer/src/lib.rs:172`), and a missing map entry falls back to column 0 (`editor_view.rs:1276`). Render the visible horizontal window instead of a fixed prefix, and clamp the fallback to `map.last()`.
-- [ ] **Wide and combined characters misalign the cursor and clicks.** M
+- [x] **Wide and combined characters misalign the cursor and clicks.** M
   `expand_tabs` counts every char as one column (`editor_view.rs:249`). Use `unicode-width` and move by grapheme, as `TextInput` already does.
 - [x] **The IME candidate window shows in the wrong place.** S
   `bounds_for_range` ignores the range and soft wrap (`editor_view.rs:1556`), `new_selected` is ignored, and every composition step goes into undo.

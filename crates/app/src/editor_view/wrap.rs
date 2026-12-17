@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use sai_buffer::Buffer;
 
-use super::{Editor, dirty::DirtyLines, expand_tabs};
+use super::{Editor, char_cols, dirty::DirtyLines, expand_tabs};
 use crate::app_settings::AppSettings;
 
 /// Files with more lines than this don't wrap.
@@ -39,7 +39,7 @@ pub struct WrapMap {
 fn line_rows(buffer: &Buffer, line: usize, cols: usize, tab: usize) -> impl Iterator<Item = Row> {
     let raw = buffer.display_line(line);
     let (disp, _) = expand_tabs(&raw, tab);
-    let spans = wrap_line(&disp, cols);
+    let spans = wrap_columns(&disp, cols);
     let last = spans.len() - 1;
     spans.into_iter().enumerate().map(move |(i, r)| Row {
         line,
@@ -51,6 +51,37 @@ fn line_rows(buffer: &Buffer, line: usize, cols: usize, tab: usize) -> impl Iter
 
 /// Break one display line into spans of at most `cols`, preferring to break
 /// after a space in the second half of a span.
+/// [`wrap_line`] in display columns (wide chars take two, combining marks
+/// none); a wide char never straddles two rows.
+pub fn wrap_columns(disp: &str, cols: usize) -> Vec<Range<usize>> {
+    let total: usize = disp.chars().map(char_cols).sum();
+    if total <= cols || cols == 0 {
+        return vec![0..total];
+    }
+    let mut out = Vec::new();
+    let (mut start, mut col) = (0, 0);
+    // Column just after the last space, a preferred place to break.
+    let mut after_space = None;
+    for c in disp.chars() {
+        let w = char_cols(c);
+        if col + w > start + cols && col > start {
+            let end = match after_space {
+                Some(s) if s > start + cols / 2 => s,
+                _ => col,
+            };
+            out.push(start..end);
+            start = end;
+            after_space = None;
+        }
+        col += w;
+        if c == ' ' {
+            after_space = Some(col);
+        }
+    }
+    out.push(start..col);
+    out
+}
+
 impl WrapMap {
     fn build(buffer: &Buffer, cols: usize, tab: usize, version: u64) -> Self {
         let mut rows = Vec::with_capacity(buffer.line_count());
@@ -259,6 +290,21 @@ mod tests {
             assert_eq!(map.rows, full.rows, "after {r:?} {t:?}");
             assert_eq!(map.first_row, full.first_row);
         }
+    }
+
+    #[test]
+    fn column_wrapping_matches_char_wrapping_for_ascii() {
+        for (s, cols) in [
+            ("short", 10),
+            ("hello world again", 10),
+            ("abcdefghijklmnop", 6),
+            ("", 10),
+            ("a b c d e f g h i j k l m n o p", 8),
+        ] {
+            assert_eq!(wrap_columns(s, cols), wrap_line(s, cols), "{s:?}");
+        }
+        // Wide chars count two columns and don't straddle rows.
+        assert_eq!(wrap_columns("ab中文字", 5), vec![0..4, 4..8]);
     }
 
     #[test]

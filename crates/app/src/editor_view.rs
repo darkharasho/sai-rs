@@ -279,7 +279,18 @@ pub struct Editor {
     _watch: Option<Task<()>>,
 }
 
+/// Columns a char takes: 2 for wide (CJK, most emoji), 0 for combining
+/// marks and other zero-width chars, else 1.
+pub(crate) fn char_cols(c: char) -> usize {
+    if c.is_control() {
+        return 1; // Drawn as a placeholder glyph.
+    }
+    unicode_width::UnicodeWidthChar::width(c).unwrap_or(1)
+}
+
 /// Expand tabs: display string plus char col → display col (len chars+1).
+/// Columns follow [`char_cols`]; the display string holds one char per
+/// raw char except tabs, which become spaces.
 pub(crate) fn expand_tabs(line: &str, tab: usize) -> (String, Vec<usize>) {
     let mut out = String::with_capacity(line.len());
     let mut map = Vec::with_capacity(line.len() + 1);
@@ -292,7 +303,7 @@ pub(crate) fn expand_tabs(line: &str, tab: usize) -> (String, Vec<usize>) {
             col += n;
         } else {
             out.push(c);
-            col += 1;
+            col += char_cols(c);
         }
     }
     map.push(col);
@@ -301,7 +312,7 @@ pub(crate) fn expand_tabs(line: &str, tab: usize) -> (String, Vec<usize>) {
 
 /// `disp` (from [`expand_tabs`]) with the whitespace of `raw` from char
 /// `from` on drawn: `·` for a space, `→` then spaces for a tab. Each
-/// display column stays one char, so `map` still holds.
+/// replacement is one char for one, so `map` still holds.
 fn show_whitespace(raw: &str, disp: &str, map: &[usize], from: usize) -> String {
     let dot = if sai_theme::mono_has('·') { '·' } else { ' ' };
     let arrow = if sai_theme::mono_has('→') {
@@ -309,15 +320,67 @@ fn show_whitespace(raw: &str, disp: &str, map: &[usize], from: usize) -> String 
     } else {
         ' '
     };
-    let mut cols: Vec<char> = disp.chars().collect();
-    for (ci, ch) in raw.chars().enumerate().skip(from) {
-        match ch {
-            ' ' => cols[map[ci]] = dot,
-            '\t' => cols[map[ci]] = arrow,
-            _ => {}
+    let mut chars: Vec<char> = disp.chars().collect();
+    // Index into `disp`: tabs take one char per column, others one.
+    let mut di = 0;
+    for (ci, ch) in raw.chars().enumerate() {
+        if ci >= from {
+            match ch {
+                ' ' => chars[di] = dot,
+                '\t' => chars[di] = arrow,
+                _ => {}
+            }
         }
+        di += if ch == '\t' { map[ci + 1] - map[ci] } else { 1 };
     }
-    cols.into_iter().collect()
+    chars.into_iter().collect()
+}
+
+/// Split a display line into pieces drawn at fixed columns: runs of
+/// narrow chars, and each wide char on its own. `runs` cover `disp`'s
+/// bytes. Lines without wide chars come back whole.
+fn text_pieces(disp: &str, runs: Vec<TextRun>) -> Vec<(usize, String, Vec<TextRun>)> {
+    if !disp.chars().any(|c| char_cols(c) == 2) {
+        return vec![(0, disp.to_string(), runs)];
+    }
+    // (start col, byte range) of each piece.
+    let mut cuts: Vec<(usize, Range<usize>)> = Vec::new();
+    let mut col = 0;
+    let mut start = (0, 0); // (col, byte)
+    for (b, c) in disp.char_indices() {
+        let w = char_cols(c);
+        if w == 2 {
+            if b > start.1 {
+                cuts.push((start.0, start.1..b));
+            }
+            cuts.push((col, b..b + c.len_utf8()));
+            start = (col + 2, b + c.len_utf8());
+        }
+        col += w;
+    }
+    if start.1 < disp.len() {
+        cuts.push((start.0, start.1..disp.len()));
+    }
+    cuts.into_iter()
+        .map(|(col, r)| (col, disp[r.clone()].to_string(), slice_runs(&runs, r)))
+        .collect()
+}
+
+/// The parts of `runs` (over a string's bytes) covering `range`.
+fn slice_runs(runs: &[TextRun], range: Range<usize>) -> Vec<TextRun> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    for run in runs {
+        let (s, e) = (at.max(range.start), (at + run.len).min(range.end));
+        if s < e {
+            out.push(TextRun {
+                len: e - s,
+                ..run.clone()
+            });
+        }
+        at += run.len;
+    }
+    out
 }
 
 pub(crate) fn disk_stamp(path: &Path) -> Option<DiskStamp> {
@@ -1590,7 +1653,19 @@ impl Editor {
         // The guide sits at a screen column, so wrapped rows share it.
         let ruler =
             (self.cfg.ruler > 0).then_some(PAD_LEFT + self.cfg.ruler as f32 * cw - self.scroll_x);
-        let text = StyledText::new(SharedString::from(disp)).with_runs(runs);
+        // Wide chars sit in their own two-column cells so the font's own
+        // CJK/emoji advance can't push later text off the column grid.
+        let pieces: Vec<_> = text_pieces(&disp, runs)
+            .into_iter()
+            .map(|(col, text, runs)| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px(col as f32 * cw))
+                    .whitespace_nowrap()
+                    .child(StyledText::new(SharedString::from(text)).with_runs(runs))
+            })
+            .collect();
         div()
             .id(r)
             .h(px(row_h))
@@ -1713,10 +1788,10 @@ impl Editor {
                                     .absolute()
                                     .top_0()
                                     .left(px(if clip_w.is_some() { -sx } else { PAD_LEFT - sx }))
-                                    .whitespace_nowrap()
+                                    .size_full()
                                     .text_size(px(font_size))
                                     .line_height(px(row_h))
-                                    .child(text),
+                                    .children(pieces),
                             ),
                     )
                     .children(blame.map(|(end_col, text)| {
@@ -2312,6 +2387,40 @@ mod tests {
         let (disp, map) = expand_tabs(raw, 4);
         assert_eq!(show_whitespace(raw, &disp, &map, 0), "a→  b··");
         assert_eq!(show_whitespace(raw, &disp, &map, 3), "a   b··");
+    }
+
+    #[test]
+    fn wide_and_combining_chars_take_their_columns() {
+        // 'e' + combining acute (0 cols), a wide CJK char (2), then a tab.
+        let raw = "e\u{301}中\tx";
+        let (disp, map) = expand_tabs(raw, 4);
+        assert_eq!(map, vec![0, 1, 1, 3, 4, 5]);
+        assert_eq!(disp, "e\u{301}中 x");
+        assert_eq!(show_whitespace(raw, &disp, &map, 0), "e\u{301}中→x");
+    }
+
+    #[test]
+    fn wide_chars_get_their_own_pieces() {
+        use gpui::{TextRun, font};
+        let run = |len| TextRun {
+            len,
+            font: font("x"),
+            color: gpui::black(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let disp = "ab中cd";
+        // A colour change after "a" and another after "中".
+        let pieces = super::text_pieces(disp, vec![run(1), run(4), run(2)]);
+        let shape: Vec<(usize, &str, Vec<usize>)> = pieces
+            .iter()
+            .map(|(c, t, r)| (*c, t.as_str(), r.iter().map(|r| r.len).collect()))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![(0, "ab", vec![1, 1]), (2, "中", vec![3]), (4, "cd", vec![2])]
+        );
     }
 
     #[test]

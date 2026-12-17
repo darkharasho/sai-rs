@@ -5150,6 +5150,7 @@ dependencies = [
  "sai-webview",
  "serde",
  "serde_json",
+ "unicode-width",
  "uuid",
  "winresource",
 ]
