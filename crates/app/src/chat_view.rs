@@ -12,7 +12,7 @@ use gpui::{
     Subscription, Task, Window, anchored, canvas, deferred, div, list, prelude::*, px,
 };
 use sai_chat::{
-    ApprovalMode, ApprovalState, ChatEvent, Item, ProviderKind, StartOptions, ToolStatus,
+    ApprovalMode, ApprovalState, ChatEvent, Injected, Item, ProviderKind, StartOptions, ToolStatus,
     Transcript,
     auth::AuthStatus,
     log::{self, ChatLog, Header},
@@ -35,7 +35,7 @@ use crate::{
 use cards::{is_activity, run_start};
 use footer::{BackgroundRows, LiveLine};
 use messages::BlockCache;
-use state::{ChatState, Held, auto_allowed, notification_for};
+use state::{BusySend, ChatState, Held, WITH_INJECTED, auto_allowed, notification_for};
 use watch::{Watch, is_watch};
 pub use worktree::WorktreeAction;
 
@@ -757,10 +757,13 @@ impl ChatView {
         }));
     }
 
-    /// Stop the shown chat's agent. Queued messages stay queued (shown
-    /// above the composer) and go out after the next turn.
+    /// Stop the shown chat's agent. Queued messages, and injected ones it
+    /// hadn't taken in, stay queued (shown above the composer) and go out
+    /// after the next turn.
     fn stop_session(&mut self) {
-        let queued = std::mem::take(&mut self.chat.queued);
+        let injected = std::mem::take(&mut self.chat.transcript.injected);
+        let mut queued: Vec<String> = injected.iter().map(|t| self.chat.uninject(t)).collect();
+        queued.append(&mut self.chat.queued);
         self.chat.stop_session();
         self.chat.queued = queued;
         self._ticker = None;
@@ -924,9 +927,9 @@ impl ChatView {
         }
     }
 
-    /// Send the composer's text. While the agent is working it queues or
-    /// interrupts, per `chat.send_while_busy`; `alt` (ctrl/cmd-enter) does
-    /// the other.
+    /// Send the composer's text. While the agent is working it queues,
+    /// injects or interrupts, per `chat.send_while_busy`; `alt`
+    /// (ctrl/cmd-enter) interrupts, or injects when Enter interrupts.
     fn submit(&mut self, alt: bool, cx: &mut Context<Self>) {
         if self.closing.contains(&self.chat.chat_id) {
             return; // The text stays in the composer until it's done.
@@ -945,10 +948,10 @@ impl ChatView {
             return;
         }
         if self.chat.transcript.busy {
-            let interrupt = (AppSettings::get(cx).chat.send_while_busy == "interrupt") != alt;
-            match self.chat.session.as_mut().filter(|_| interrupt) {
+            let how = BusySend::for_setting(&AppSettings::get(cx).chat.send_while_busy, alt);
+            match (how, self.chat.session.as_mut()) {
                 // Stop the turn; the message goes first once it ends.
-                Some(s) => {
+                (BusySend::Interrupt, Some(s)) => {
                     s.interrupt();
                     self.chat.transcript.stop_requested = true;
                     self.chat.queued.insert(0, text);
@@ -959,12 +962,60 @@ impl ChatView {
                         cx,
                     );
                 }
-                None => self.chat.queued.push(text),
+                (BusySend::Inject, Some(_)) => self.inject(text, cx),
+                _ => self.chat.queued.push(text),
             }
             cx.notify();
             return;
         }
         self.send_text(text, cx);
+    }
+
+    /// Add a message to the running turn: the agent reads it at its next
+    /// step without stopping. It waits under the transcript until then.
+    /// Where the provider can't take it, it's queued.
+    fn inject(&mut self, text: String, cx: &mut Context<Self>) {
+        let provider = self.chat.provider;
+        if !provider.can_inject() {
+            if !std::mem::replace(&mut self.chat.inject_noticed, true) {
+                self.push_local(
+                    ChatEvent::Notice {
+                        text: format!(
+                            "{} can't read messages mid-turn: queued for after this one",
+                            provider.label()
+                        ),
+                    },
+                    cx,
+                );
+            }
+            self.chat.queued.push(text);
+            return;
+        }
+        // Comments travel with it, as with any message.
+        let text = self.attach_comments_at(text, WITH_INJECTED, cx);
+        if text.trim().is_empty() {
+            return;
+        }
+        let Some(s) = self.chat.session.as_mut() else {
+            return self.restore_to_composer(text, cx);
+        };
+        match s.inject(&text) {
+            Ok(Injected::Sent) => self.push_local(ChatEvent::Injected { text }, cx),
+            // No turn to steer just now (Codex): after this one, as typed.
+            Ok(Injected::Queue) => {
+                let text = self.chat.uninject(&text);
+                self.chat.queued.push(text);
+            }
+            Err(e) => {
+                self.push_local(
+                    ChatEvent::Error {
+                        message: format!("Couldn't send: {e}"),
+                    },
+                    cx,
+                );
+                self.restore_to_composer(text, cx);
+            }
+        }
     }
 
     fn send_text(&mut self, text: String, cx: &mut Context<Self>) {
@@ -1076,8 +1127,12 @@ impl ChatView {
     /// Put a message that couldn't be sent back in the composer, ahead of
     /// anything typed since.
     fn restore_to_composer(&mut self, text: String, cx: &mut Context<Self>) {
+        self.restore_all_to_composer(vec![text], cx);
+    }
+
+    fn restore_all_to_composer(&mut self, texts: Vec<String>, cx: &mut Context<Self>) {
         self.chat.composer = self.composer.read(cx).text().to_string();
-        self.chat.restore_unsent(vec![text]);
+        self.chat.restore_unsent(texts);
         let text = std::mem::take(&mut self.chat.composer);
         self.composer.update(cx, |c, cx| c.set_text(&text, cx));
     }
@@ -1531,6 +1586,7 @@ impl ChatView {
             if auto_allowed(ev).is_some() {
                 continue;
             }
+            self.chat.before_apply(ev);
             self.chat.log_event(ev);
             if let Some(activity) = crate::follow_view::ToolActivity::from_event(ev, &self.chat.cwd)
             {
@@ -1629,6 +1685,13 @@ impl ChatView {
         {
             self.refresh_work(cx);
         }
+        // Refused by the turn (it ended first): next in line, as typed.
+        self.chat.requeue_refused(&events);
+        let lost = if self.chat.session.is_none() {
+            std::mem::take(&mut self.chat.transcript.injected)
+        } else {
+            Vec::new()
+        };
         let send_next = !self.chat.transcript.busy && !self.chat.queued.is_empty();
         for id in events.iter().filter_map(auto_allowed) {
             let id = id.to_string();
@@ -1663,6 +1726,21 @@ impl ChatView {
         }
         self.list.splice(from..old_len, new_len - from);
         cx.notify();
+        if !lost.is_empty() {
+            // The agent ended before it read them: nothing is lost.
+            let n = lost.len();
+            self.restore_all_to_composer(lost, cx);
+            self.push_local(
+                ChatEvent::Notice {
+                    text: if n == 1 {
+                        "The agent stopped before it read your injected message; it's back in the message box.".into()
+                    } else {
+                        format!("The agent stopped before it read {n} injected messages; they're back in the message box.")
+                    },
+                },
+                cx,
+            );
+        }
         if send_next {
             let next = self.chat.queued.remove(0);
             self.send_text(next, cx);
@@ -1776,6 +1854,7 @@ impl Render for ChatView {
                     )
                     .into_any_element()
             })
+            .children(self.injected_rows(&t, cx))
             .child(self.live.clone())
             .child(self.footer(&t, window, cx))
             .child(self.drag_tracker(cx))

@@ -142,8 +142,10 @@ pub struct Chat {
     /// Run each chat in its own git worktree.
     pub worktrees: bool,
     /// What Enter does while the agent is working: `queue` (send after the
-    /// turn) or `interrupt` (stop the turn and send now). Ctrl/Cmd+Enter does
-    /// the other.
+    /// turn), `inject` (the agent takes it in at its next step, without
+    /// stopping; queues where the provider can't) or `interrupt` (stop the
+    /// turn and send now). Ctrl/Cmd+Enter interrupts, or injects when this
+    /// is `interrupt`.
     pub send_while_busy: String,
     /// Desktop notifications when a turn ends, a chat needs you or the
     /// agent asks for one: `off`, `unfocused` (only while the window isn't
@@ -230,7 +232,7 @@ impl Default for Chat {
             antigravity_model: String::new(),
             auto_title: true,
             worktrees: true,
-            send_while_busy: "queue".into(),
+            send_while_busy: "inject".into(),
             notifications: "unfocused".into(),
             marquee_background_tasks: false,
             claude_args: Vec::new(),
@@ -256,8 +258,8 @@ impl Settings {
         self.editor.tab_size = self.editor.tab_size.clamp(1, 16);
         self.editor.ruler = self.editor.ruler.min(400);
         self.editor.font_family = self.editor.font_family.trim().to_string();
-        if !["queue", "interrupt"].contains(&self.chat.send_while_busy.as_str()) {
-            self.chat.send_while_busy = "queue".into();
+        if !["queue", "inject", "interrupt"].contains(&self.chat.send_while_busy.as_str()) {
+            self.chat.send_while_busy = "inject".into();
         }
         if !["off", "unfocused", "always"].contains(&self.chat.notifications.as_str()) {
             self.chat.notifications = "unfocused".into();
@@ -346,7 +348,7 @@ codex_model = ""
 antigravity_model = ""
 auto_title = true     # name chats with a short summary (one Claude Haiku call)
 worktrees = true     # run each chat in its own git worktree
-send_while_busy = "queue"  # queue | interrupt (Enter while the agent works; ctrl/cmd-enter does the other)
+send_while_busy = "inject"  # queue | inject | interrupt: Enter while the agent works (inject = it reads the message at its next step without stopping; queues where the provider can't). ctrl/cmd-enter interrupts, or injects when this is interrupt
 notifications = "unfocused"  # off | unfocused | always: desktop notifications when a turn ends or a chat needs you
 marquee_background_tasks = false  # scroll background task labels too long for their row
 
@@ -658,12 +660,14 @@ mod tests {
     }
 
     #[test]
-    fn send_while_busy_is_queue_or_interrupt() {
-        assert_eq!(Chat::default().send_while_busy, "queue");
-        let s = Settings::parse("[chat]\nsend_while_busy = \"interrupt\"\n").unwrap();
-        assert_eq!(s.chat.send_while_busy, "interrupt");
+    fn send_while_busy_is_queue_inject_or_interrupt() {
+        assert_eq!(Chat::default().send_while_busy, "inject");
+        for v in ["queue", "inject", "interrupt"] {
+            let s = Settings::parse(&format!("[chat]\nsend_while_busy = \"{v}\"\n")).unwrap();
+            assert_eq!(s.chat.send_while_busy, v);
+        }
         let s = Settings::parse("[chat]\nsend_while_busy = \"steer\"\n").unwrap();
-        assert_eq!(s.chat.send_while_busy, "queue");
+        assert_eq!(s.chat.send_while_busy, "inject");
     }
 
     #[test]

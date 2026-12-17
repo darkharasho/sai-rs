@@ -19,6 +19,45 @@ use super::comments::{Comment, Draft};
 /// (canvas, task, state before, state now).
 type CanvasUpdate = (String, String, bool, bool);
 
+/// `Comment::sent_in` for comments that went with an injected message the
+/// agent hasn't taken in yet (it isn't an item until then).
+pub(super) const WITH_INJECTED: usize = usize::MAX;
+
+/// What sending does while the agent works.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BusySend {
+    /// Send it after the turn.
+    Queue,
+    /// Into the running turn, read at the agent's next step (queues where
+    /// the provider can't).
+    Inject,
+    /// Stop the turn and send it first.
+    Interrupt,
+}
+
+impl BusySend {
+    /// Per `chat.send_while_busy`; `alt` (ctrl/cmd-enter) is the most
+    /// useful other one: interrupt, or inject when Enter interrupts.
+    pub(super) fn for_setting(setting: &str, alt: bool) -> Self {
+        match (setting, alt) {
+            ("queue", false) => Self::Queue,
+            ("interrupt", false) => Self::Interrupt,
+            ("interrupt", true) => Self::Inject,
+            (_, true) => Self::Interrupt,
+            _ => Self::Inject,
+        }
+    }
+
+    /// For the key hints: "queues", "injects", "interrupts".
+    pub(super) fn verb(self, provider: ProviderKind) -> &'static str {
+        match self {
+            Self::Inject if provider.can_inject() => "injects",
+            Self::Queue | Self::Inject => "queues",
+            Self::Interrupt => "interrupts",
+        }
+    }
+}
+
 /// The approval id of a sai-rs tool call, which is allowed without asking:
 /// those tools only draw tabs and write canvases.
 pub(super) fn auto_allowed(ev: &ChatEvent) -> Option<&str> {
@@ -78,6 +117,8 @@ pub(super) struct ChatState {
     /// Background work just ended between turns; Claude reports on it in a
     /// turn of its own, so a parked agent must live until that turn is done.
     report_due: bool,
+    /// Said once that this provider can't take messages mid-turn.
+    pub(super) inject_noticed: bool,
 }
 
 impl ChatState {
@@ -107,6 +148,7 @@ impl ChatState {
             open_runs: HashSet::new(),
             picks: HashMap::new(),
             report_due: false,
+            inject_noticed: false,
         }
     }
 
@@ -124,11 +166,12 @@ impl ChatState {
             || self.draft.is_some()
     }
 
-    /// End the agent process (the transcript and unsent work stay; queued
-    /// messages go back to the composer).
+    /// End the agent process (the transcript and unsent work stay; injected
+    /// and queued messages go back to the composer).
     pub(super) fn stop_session(&mut self) {
-        let queued = std::mem::take(&mut self.queued);
-        self.restore_unsent(queued);
+        let mut unsent = std::mem::take(&mut self.transcript.injected);
+        unsent.append(&mut self.queued);
+        self.restore_unsent(unsent);
         self.session = None;
         self.events = None;
         self.turn_started = None;
@@ -136,12 +179,61 @@ impl ChatState {
         self.report_due = false;
     }
 
+    /// An injected message the agent didn't take, as typed: its comments
+    /// are pending again (they go with the next message).
+    pub(super) fn uninject(&mut self, text: &str) -> String {
+        let (sent, rest) = sai_chat::comments::split(text);
+        if sent.is_empty() {
+            return text.to_string();
+        }
+        for c in &mut self.comments {
+            if c.sent_in == Some(WITH_INJECTED) {
+                c.sent_in = None;
+            }
+        }
+        rest.trim_start().to_string()
+    }
+
+    /// Ahead of applying `ev`: comments sent with an injected message point
+    /// at it once it becomes an item.
+    pub(super) fn before_apply(&mut self, ev: &ChatEvent) {
+        let landing = match ev {
+            ChatEvent::InjectDelivered { text } => self.transcript.injected.contains(text),
+            ChatEvent::User { .. } => true,
+            _ => false,
+        };
+        if landing {
+            let at = self.transcript.items.len();
+            for c in &mut self.comments {
+                if c.sent_in == Some(WITH_INJECTED) {
+                    c.sent_in = Some(at);
+                }
+            }
+        }
+    }
+
+    /// Messages the running turn refused, first in the queue, as typed.
+    pub(super) fn requeue_refused(&mut self, events: &[ChatEvent]) {
+        let refused: Vec<String> = events
+            .iter()
+            .filter_map(|e| match e {
+                ChatEvent::InjectFailed { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        for (i, text) in refused.iter().enumerate() {
+            let text = self.uninject(text);
+            self.queued.insert(i, text);
+        }
+    }
+
     /// Put messages that couldn't be sent back ahead of the composer text.
     pub(super) fn restore_unsent(&mut self, texts: Vec<String>) {
-        // Attachment lines go back to being chips.
+        // Attachment lines go back to being chips, sent comments to cards.
         let texts: Vec<String> = texts
             .into_iter()
             .map(|t| {
+                let t = self.uninject(&t);
                 let (text, atts) = sai_chat::attachments::split(&t);
                 for a in atts {
                     if !self.attachments.iter().any(|b| b.path == a.path) {
@@ -197,6 +289,11 @@ impl ChatState {
             }
             self.record(ev);
         }
+        self.requeue_refused(&events);
+        if self.session.is_none() && !self.transcript.injected.is_empty() {
+            let lost = std::mem::take(&mut self.transcript.injected);
+            self.unsent_notice(lost, "injected");
+        }
         if self.transcript.busy && self.turn_started.is_none() {
             // A turn the agent started by itself.
             self.turn_started = Some(Instant::now());
@@ -212,23 +309,26 @@ impl ChatState {
                 } else {
                     let mut unsent = vec![next];
                     unsent.append(&mut self.queued);
-                    self.unsent_notice(unsent);
+                    self.unsent_notice(unsent, "queued");
                 }
             }
         }
     }
 
-    /// Queued messages the agent will never get: back to the composer, with
-    /// a line in the chat saying so.
-    fn unsent_notice(&mut self, unsent: Vec<String>) {
+    /// Queued or injected (`kind`) messages the agent will never get: back
+    /// to the composer, with a line in the chat saying so.
+    fn unsent_notice(&mut self, unsent: Vec<String>, kind: &str) {
         let n = unsent.iter().filter(|t| !t.trim().is_empty()).count();
         if n == 0 {
             return;
         }
         let what = if n == 1 {
-            "A queued message wasn't sent".to_string()
+            format!(
+                "{} {kind} message wasn't sent",
+                if kind == "injected" { "An" } else { "A" }
+            )
         } else {
-            format!("{n} queued messages weren't sent")
+            format!("{n} {kind} messages weren't sent")
         };
         let back = if n == 1 { "it's" } else { "they're" };
         self.record(&ChatEvent::Notice {
@@ -238,6 +338,7 @@ impl ChatState {
     }
 
     fn record(&mut self, ev: &ChatEvent) {
+        self.before_apply(ev);
         self.log_event(ev);
         self.transcript.apply(ev);
     }
@@ -631,6 +732,113 @@ mod tests {
             notification_for(&[killed], &t, false),
             Some((Kind::Failed, m)) if m.contains("signal")
         ));
+    }
+
+    #[test]
+    fn enter_and_ctrl_enter_while_busy() {
+        use BusySend::*;
+        let f = BusySend::for_setting;
+        assert_eq!((f("queue", false), f("queue", true)), (Queue, Interrupt));
+        assert_eq!((f("inject", false), f("inject", true)), (Inject, Interrupt));
+        assert_eq!(
+            (f("interrupt", false), f("interrupt", true)),
+            (Interrupt, Inject)
+        );
+        assert_eq!(Inject.verb(ProviderKind::Claude), "injects");
+        assert_eq!(Inject.verb(ProviderKind::Codex), "injects");
+        assert_eq!(Inject.verb(ProviderKind::Antigravity), "queues");
+    }
+
+    /// Codex refused a steer out of view: it goes out next, as typed, and
+    /// its comments are pending again.
+    #[test]
+    fn background_chat_sends_a_refused_inject_next() {
+        let fake = Fake::default();
+        let mut p = parked(&fake);
+        let text = sai_chat::comments::compose(
+            &[sai_chat::comments::Sent {
+                quote: "q".into(),
+                text: "c".into(),
+            }],
+            "also this",
+        );
+        p.comments
+            .push(Comment::sent("q", "c", Some(WITH_INJECTED)));
+        p.queued = vec!["later".into()];
+        p.on_events(vec![ChatEvent::Injected { text: text.clone() }]);
+        p.on_events(vec![ChatEvent::InjectFailed { text }, done()]);
+        assert_eq!(*fake.0.lock().unwrap(), ["send also this"]);
+        assert_eq!(p.queued, ["later"]);
+        assert_eq!(p.comments[0].sent_in, None);
+        assert!(p.live());
+    }
+
+    /// Claude ends its turn before reading the injected message, then
+    /// answers it in a turn of its own: the queue waits for that one.
+    #[test]
+    fn background_chat_waits_for_an_injected_message_before_its_queue() {
+        let fake = Fake::default();
+        let mut p = parked(&fake);
+        p.queued = vec!["later".into()];
+        p.on_events(vec![ChatEvent::Injected {
+            text: "more".into(),
+        }]);
+        p.on_events(vec![done()]);
+        assert!(fake.0.lock().unwrap().is_empty(), "the turn isn't over");
+        assert!(p.live());
+        p.on_events(vec![
+            ChatEvent::TurnStarted,
+            ChatEvent::InjectDelivered {
+                text: "more".into(),
+            },
+        ]);
+        p.on_events(vec![done()]);
+        assert_eq!(*fake.0.lock().unwrap(), ["send later"]);
+    }
+
+    #[test]
+    fn background_chat_keeps_injected_messages_when_the_agent_exits() {
+        let fake = Fake::default();
+        let mut p = parked(&fake);
+        p.on_events(vec![ChatEvent::Injected {
+            text: "more".into(),
+        }]);
+        p.on_events(vec![ChatEvent::Exited {
+            code: Some(1),
+            stderr_tail: String::new(),
+        }]);
+        assert!(p.transcript.injected.is_empty());
+        assert_eq!(p.composer, "more");
+        assert!(matches!(
+            p.transcript.items.last(),
+            Some(Item::Notice(n)) if n.starts_with("An injected message")
+        ));
+    }
+
+    /// Comments sent with an injected message point at it once it lands.
+    #[test]
+    fn injected_comments_follow_their_message() {
+        let fake = Fake::default();
+        let mut p = parked(&fake);
+        p.comments
+            .push(Comment::sent("q", "c", Some(WITH_INJECTED)));
+        p.on_events(vec![ChatEvent::Injected { text: "x".into() }]);
+        p.on_events(vec![ChatEvent::TextDelta { text: "hi".into() }]);
+        let at = p.transcript.items.len();
+        p.on_events(vec![ChatEvent::InjectDelivered { text: "x".into() }]);
+        assert_eq!(p.comments[0].sent_in, Some(at));
+        assert_eq!(p.transcript.items[at], Item::User("x".into()));
+    }
+
+    #[test]
+    fn stopping_a_chat_returns_injected_messages_first() {
+        let fake = Fake::default();
+        let mut p = parked(&fake);
+        p.transcript
+            .apply(&ChatEvent::Injected { text: "now".into() });
+        p.queued = vec!["later".into()];
+        p.stop_session();
+        assert_eq!(p.composer, "now\n\nlater");
     }
 
     #[test]

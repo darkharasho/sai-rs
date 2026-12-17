@@ -17,6 +17,19 @@ pub(super) struct Comment {
     pub(super) sent_in: Option<usize>,
 }
 
+#[cfg(test)]
+impl Comment {
+    pub(super) fn sent(quote: &str, text: &str, sent_in: Option<usize>) -> Self {
+        Self {
+            item: 0,
+            block: 0,
+            quote: quote.into(),
+            text: text.into(),
+            sent_in,
+        }
+    }
+}
+
 pub(super) struct Draft {
     pub(super) item: usize,
     pub(super) block: usize,
@@ -60,6 +73,16 @@ impl ChatView {
     /// user message about to be added.
     pub(super) fn attach_comments(&mut self, text: String, cx: &mut Context<Self>) -> String {
         let at = self.chat.transcript.items.len();
+        self.attach_comments_at(text, at, cx)
+    }
+
+    /// [`Self::attach_comments`] for a message that becomes item `at`.
+    pub(super) fn attach_comments_at(
+        &mut self,
+        text: String,
+        at: usize,
+        cx: &mut Context<Self>,
+    ) -> String {
         let mut sent = Vec::new();
         let mut touched = Vec::new();
         for c in self

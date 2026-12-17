@@ -279,7 +279,11 @@ pub const SECTIONS: &[Section] = &[
                 "chat",
                 "send_while_busy",
                 "Enter while the agent works",
-                &[("queue", "QUEUE"), ("interrupt", "INTERRUPT")],
+                &[
+                    ("queue", "QUEUE"),
+                    ("inject", "INJECT"),
+                    ("interrupt", "INTERRUPT"),
+                ],
                 |s| s.chat.send_while_busy.clone(),
             ),
             choice(

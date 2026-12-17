@@ -1,7 +1,7 @@
 //! Transcript items: activity runs, tool calls, approvals, questions,
 //! errors and notices.
 
-use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, FontWeight, SharedString, Window, div, prelude::*, px};
 use sai_chat::{ApprovalState, Item, Question, ToolStatus, providers};
 use sai_theme::{FONT_MONO, FONT_SANS, Theme};
 use sai_ui::{keycap, label};
@@ -39,6 +39,108 @@ fn run_end(items: &[Item], head: usize) -> usize {
         i += 1;
     }
     i
+}
+
+/// Lines of an injected message shown while it waits.
+const INJECTED_LINES: usize = 6;
+
+impl ChatView {
+    /// Messages injected into the running turn that the agent hasn't read
+    /// yet, under the transcript: dimmed, marked, in the order sent. Each
+    /// moves into the transcript as a normal message where it's read.
+    pub(super) fn injected_rows(&self, t: &Theme, cx: &App) -> Option<AnyElement> {
+        let injected = &self.chat.transcript.injected;
+        if injected.is_empty() {
+            return None;
+        }
+        let font_size = AppSettings::get(cx).ui.font_size;
+        Some(
+            div()
+                .flex_none()
+                .pb(px(8.))
+                .children(injected.iter().map(|text| {
+                    let (sent, rest) = sai_chat::comments::split(text);
+                    let (rest, attached) = sai_chat::attachments::split(rest);
+                    let lines: Vec<&str> = rest.trim().lines().collect();
+                    let mut shown = lines
+                        .iter()
+                        .take(INJECTED_LINES)
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if lines.len() > INJECTED_LINES {
+                        shown.push_str(" …");
+                    }
+                    let mut extras = Vec::new();
+                    if !sent.is_empty() {
+                        extras.push(plural(sent.len(), "comment"));
+                    }
+                    if !attached.is_empty() {
+                        extras.push(plural(attached.len(), "file"));
+                    }
+                    let mut note = "read at the agent's next step".to_string();
+                    for e in extras {
+                        note.push_str(" · ");
+                        note.push_str(&e);
+                    }
+                    div()
+                        .w_full()
+                        .px(px(22.))
+                        .pt(px(12.))
+                        .flex()
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(GUTTER))
+                                .pt(px(2.))
+                                .child(label("You", t.faint)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .pl(px(10.))
+                                .border_l_2()
+                                .border_color(t.line)
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(label("Injected", t.accent))
+                                        .child(
+                                            div()
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(10.5))
+                                                .text_color(t.faint)
+                                                .child(note),
+                                        ),
+                                )
+                                .when(!shown.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .font_family(FONT_SANS)
+                                            .text_size(px(font_size))
+                                            .text_color(t.muted)
+                                            .child(shown),
+                                    )
+                                }),
+                        )
+                }))
+                .into_any_element(),
+        )
+    }
+}
+
+fn plural(n: usize, what: &str) -> String {
+    if n == 1 {
+        format!("1 {what}")
+    } else {
+        format!("{n} {what}s")
+    }
 }
 
 /// Output hanging off its item by delta's ⎿ connector, with a "+N lines"

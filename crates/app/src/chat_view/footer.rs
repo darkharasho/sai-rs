@@ -18,7 +18,7 @@ use sai_ui::{
 
 use crate::app_settings::AppSettings;
 
-use super::{ChatView, CycleProvider, StopTurn, approval_mode};
+use super::{BusySend, ChatView, CycleProvider, StopTurn, approval_mode};
 
 fn fmt_tokens(n: u64) -> String {
     if n >= 1_000_000 {
@@ -715,7 +715,8 @@ impl ChatView {
             )
     }
 
-    /// The empty chat's line of keys: send, queue or interrupt, switch
+    /// The empty chat's line of keys: send, and what Enter and ctrl-Enter
+    /// do while the agent works (queue, inject or interrupt), switch
     /// provider, stop.
     pub(super) fn key_hints(&self, t: &Theme, window: &Window, cx: &App) -> impl IntoElement {
         // Written the way `keys_for` writes keys.
@@ -724,12 +725,10 @@ impl ChatView {
         } else {
             "ctrl-ENTER"
         };
-        let interrupt = AppSettings::get(cx).chat.send_while_busy == "interrupt";
-        let (enter_busy, alt_busy) = if interrupt {
-            ("interrupts", "queues")
-        } else {
-            ("queues", "interrupts")
-        };
+        let setting = &AppSettings::get(cx).chat.send_while_busy;
+        let provider = self.chat.provider;
+        let enter_busy = BusySend::for_setting(setting, false).verb(provider);
+        let alt_busy = BusySend::for_setting(setting, true).verb(provider);
         let hint = |keys: String, what: String| {
             div()
                 .flex()
@@ -755,7 +754,7 @@ impl ChatView {
                 "ENTER".into(),
                 format!("send ({enter_busy} while working)"),
             ))
-            .child(hint(alt.into(), alt_busy.into()))
+            .child(hint(alt.into(), format!("{alt_busy} while working")))
             .child(hint(
                 crate::actions::keys_for(window, &CycleProvider, cx),
                 "switch provider".into(),
