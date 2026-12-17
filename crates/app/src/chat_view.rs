@@ -454,6 +454,18 @@ pub struct ChatView {
     pane: Entity<TranscriptPane>,
     live: Entity<LiveLine>,
     bg_rows: Entity<BackgroundRows>,
+    /// Parsed markdown blocks per assistant item of the shown chat.
+    md_blocks: HashMap<usize, BlockCache>,
+}
+
+/// An assistant message's parsed blocks (see `ChatView::blocks_for`).
+struct BlockCache {
+    /// Length and hash of the text they were parsed from.
+    len: usize,
+    hash: u64,
+    /// Hash of the text before the last block.
+    stem: u64,
+    blocks: std::rc::Rc<Vec<markdown::Block>>,
 }
 
 /// A live CI card's state; polling stops when the task drops.
@@ -794,6 +806,7 @@ impl ChatView {
             pane,
             live,
             bg_rows,
+            md_blocks: HashMap::new(),
         }
     }
 
@@ -1172,6 +1185,7 @@ impl ChatView {
         self.list.reset(self.chat.transcript.items.len());
         self.list.scroll_to_end();
         self.sel.borrow_mut().reset();
+        self.md_blocks.clear();
         self.menu = None;
         self.watches.clear();
         self.start_watches(cx);
@@ -2638,6 +2652,46 @@ impl ChatView {
             .into_any_element()
     }
 
+    /// The commentable blocks of assistant item `ix`, parsed once per text:
+    /// while a reply streams, only its last block is parsed again.
+    fn blocks_for(&mut self, ix: usize, text: &str) -> std::rc::Rc<Vec<markdown::Block>> {
+        use std::hash::{Hash, Hasher};
+        let prefix_hash = |end: usize| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            text.get(..end).hash(&mut h);
+            h.finish()
+        };
+        if let Some(c) = self.md_blocks.get(&ix) {
+            if c.len == text.len() && c.hash == prefix_hash(c.len) {
+                return c.blocks.clone();
+            }
+        }
+        let blocks = match self.md_blocks.get(&ix) {
+            // Grew without changing what came before its last block.
+            Some(c)
+                if c.len < text.len()
+                    && c.blocks
+                        .last()
+                        .is_some_and(|b| c.stem == prefix_hash(b.range.start)) =>
+            {
+                markdown::blocks_extend(text, &c.blocks)
+            }
+            _ => markdown::blocks(text),
+        };
+        let stem = prefix_hash(blocks.last().map_or(0, |b| b.range.start));
+        let blocks = std::rc::Rc::new(blocks);
+        self.md_blocks.insert(
+            ix,
+            BlockCache {
+                len: text.len(),
+                hash: prefix_hash(text.len()),
+                stem,
+                blocks: blocks.clone(),
+            },
+        );
+        blocks
+    }
+
     fn assistant_body(
         &mut self,
         ix: usize,
@@ -2646,7 +2700,7 @@ impl ChatView {
         font_size: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let blocks = markdown::blocks(text);
+        let blocks = self.blocks_for(ix, text);
         let me = cx.entity().downgrade();
         let on_link: markdown::LinkHandler = {
             let me = me.clone();

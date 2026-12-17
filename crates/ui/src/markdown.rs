@@ -1075,6 +1075,24 @@ pub fn blocks(text: &str) -> Vec<Block> {
     out
 }
 
+/// [`blocks`] of `text`, which grew from a text whose blocks were `old`:
+/// everything before the last old block is kept, and only the text from
+/// there on is parsed again (a streaming reply appends to its last block,
+/// or starts new ones after it). The caller makes sure the start of `text`
+/// up to that block didn't change.
+pub fn blocks_extend(text: &str, old: &[Block]) -> Vec<Block> {
+    let Some(last) = old.last().filter(|b| b.range.start <= text.len()) else {
+        return blocks(text);
+    };
+    let from = last.range.start;
+    let mut out = old[..old.len() - 1].to_vec();
+    out.extend(blocks(&text[from..]).into_iter().map(|b| Block {
+        range: b.range.start + from..b.range.end + from,
+        list_item: b.list_item,
+    }));
+    out
+}
+
 /// Render `text` as markdown. `id_prefix` must be unique among siblings
 /// (it scopes element ids for scroll state and link hit-testing).
 pub fn render(text: &str, id_prefix: impl Into<SharedString>, base_size: f32, t: &Theme) -> Div {
@@ -1386,5 +1404,27 @@ mod tests {
         assert!(image_source("https://x.io/a.png", None).is_some());
         assert!(image_source("a.png", Some(base)).is_some());
         assert!(image_source("a.png", None).is_none());
+    }
+
+    #[test]
+    fn growing_blocks_match_a_full_parse() {
+        let texts = [
+            "Intro paragraph.\n\n- one\n- two\n\n```rust\nfn main() {}\n```\n\n## Done\n\nThe end.",
+            "1. first\n2. second\n\n   more of second\n3. third\n\n---\n\nTitle\n=====\n\ntext",
+            "> quote\n> more\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nafter",
+        ];
+        for text in texts {
+            let mut old: Vec<Block> = Vec::new();
+            let mut cut = 0;
+            while cut < text.len() {
+                cut = (cut + 7).min(text.len());
+                while !text.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                let part = &text[..cut];
+                old = blocks_extend(part, &old);
+                assert_eq!(old, blocks(part), "at {cut}: {part:?}");
+            }
+        }
     }
 }
