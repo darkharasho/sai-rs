@@ -175,19 +175,8 @@ fn link_dir(src: &Path, dst: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let out = sai_host::command("cmd", &[])
-            .args(["/C", "mklink", "/J"])
-            .arg(dst)
-            .arg(src)
-            .stdin(std::process::Stdio::null())
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .output()?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(io::Error::other("mklink failed"))
-        }
+        // A junction: unlike a symlink, it needs no admin or developer mode.
+        junction::create(src, dst)
     }
 }
 
@@ -931,9 +920,10 @@ mod tests {
         );
         let m = std::fs::symlink_metadata(wt.join("node_modules")).unwrap();
         assert!(m.file_type().is_symlink());
+        // Windows reads a junction back as a `\\?\` path.
         assert_eq!(
-            std::fs::read_link(wt.join("node_modules")).unwrap(),
-            r.join("node_modules")
+            dunce::simplified(&std::fs::read_link(wt.join("node_modules")).unwrap()),
+            dunce::simplified(&r.join("node_modules"))
         );
         assert!(!wt.join("target").exists());
         assert!(!wt.join("big.bin").exists());

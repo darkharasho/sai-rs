@@ -101,15 +101,21 @@ jobs:
         run: cargo test --workspace --locked
 
       # Web panes on native Wayland: drives the offscreen WebKitGTK pane on a
-      # private headless weston (see the script's header).
+      # private headless weston (see the script's header). Runs in Fedora:
+      # Ubuntu 24.04's weston 13 has no --fake-seat, and GPUI needs a wl_seat.
       - name: Web pane selftest
         if: runner.os == 'Linux'
-        timeout-minutes: 10
+        timeout-minutes: 15
         run: |
-          XDG_RUNTIME_DIR="$(mktemp -d)"
-          export XDG_RUNTIME_DIR
-          chmod 700 "$XDG_RUNTIME_DIR"
-          scripts/headless-wayland.sh 2
+          docker run --rm --security-opt seccomp=unconfined \
+            -v "$PWD":/w -v /tmp:/tmp fedora:44 bash -c '
+              set -e
+              dnf install -y -q weston webkit2gtk4.1 gtk3 mesa-vulkan-drivers \
+                vulkan-loader libxkbcommon-x11 dejavu-sans-fonts dejavu-sans-mono-fonts
+              if ldd /w/target/debug/sai-rs | grep "not found"; then exit 1; fi
+              export XDG_RUNTIME_DIR="$(mktemp -d)"
+              chmod 700 "$XDG_RUNTIME_DIR"
+              cd /w && scripts/headless-wayland.sh 2'
 
       - name: Upload selftest output
         if: failure() && runner.os == 'Linux'
