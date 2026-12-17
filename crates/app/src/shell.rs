@@ -348,7 +348,7 @@ impl Shell {
                 ChatViewEvent::OpenImage { src } => this.open_image(src, window, cx),
                 ChatViewEvent::Preview { lang, code } => {
                     let html = match lang.to_ascii_lowercase().as_str() {
-                        "mermaid" => mermaid_page(code),
+                        "mermaid" => mermaid_page(code, cx.global::<Theme>()),
                         "svg" => format!(
                             "<!doctype html><html><body style=\"margin:0;display:grid;\
                              place-items:center;min-height:100vh\">{code}</body></html>"
@@ -1512,7 +1512,7 @@ impl Shell {
                     return ToolResult::err("missing `code`");
                 };
                 let title = arg("title").unwrap_or_else(|| "Diagram".into());
-                self.open_web(WebContent::Html(mermaid_page(&code)), &title, window, cx);
+                self.open_web(WebContent::Html(mermaid_page(&code, cx.global::<Theme>())), &title, window, cx);
                 ToolResult::ok(shown(&format!("The diagram \"{title}\"")))
             }
             "open_url" => {
@@ -3123,23 +3123,46 @@ fn url_label(url: &str) -> String {
     format!("{host}{path}").chars().take(40).collect()
 }
 
-/// A self-contained page that renders Mermaid in the app's colours.
-fn mermaid_page(code: &str) -> String {
+/// A page that renders Mermaid in the theme's colours. Mermaid itself
+/// comes from a CDN (bundling it would add megabytes to the binary); with
+/// no network the page says so and shows the diagram's source.
+fn mermaid_page(code: &str, t: &Theme) -> String {
+    use sai_theme::css;
     let escaped = code
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
+    let (bg, fg, muted, accent, red) = (css(t.bg), css(t.fg), css(t.muted), css(t.accent), css(t.red));
+    let (raised, highlight, surface, line) = (css(t.raised), css(t.highlight), css(t.surface), css(t.line));
     format!(
         r##"<!doctype html><html><head><meta charset="utf-8">
-<style>html,body{{margin:0;background:#070a0c;color:#dcdee0;font-family:"IBM Plex Sans",sans-serif}}
-main{{padding:24px;display:flex;justify-content:center}} .err{{color:#e8605b;font-family:monospace;white-space:pre-wrap}}</style>
+<style>html,body{{margin:0;background:{bg};color:{fg};font-family:"IBM Plex Sans",sans-serif}}
+main{{padding:24px;display:flex;flex-direction:column;align-items:center;gap:12px}}
+.note{{color:{muted};font:12px "Lilex",monospace}} .err{{color:{red};font:12px "Lilex",monospace;white-space:pre-wrap}}
+pre.src{{align-self:stretch;margin:0;padding:12px;border:1px solid {line};background:{surface};color:{fg};font:12px "Lilex",monospace;white-space:pre-wrap}}</style>
 <script type="module">
-import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
-mermaid.initialize({{startOnLoad:false,theme:"base",themeVariables:{{
-  background:"#070a0c",primaryColor:"#101316",primaryTextColor:"#dcdee0",primaryBorderColor:"#c8943e",
-  lineColor:"#898d8f",secondaryColor:"#181b1e",tertiaryColor:"#0c0f11",fontFamily:"IBM Plex Sans, sans-serif"}}}});
-try {{ await mermaid.run({{querySelector:".mermaid"}}); }}
-catch (e) {{ document.querySelector("main").innerHTML = '<div class="err">'+String(e)+'</div>'; }}
+const main = document.querySelector("main");
+const pre = document.querySelector("pre.mermaid");
+function fallback(note, cls) {{
+  pre.className = "src";
+  const div = document.createElement("div");
+  div.className = cls;
+  div.textContent = note;
+  main.insertBefore(div, pre);
+}}
+let mermaid;
+try {{
+  mermaid = (await import("https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs")).default;
+}} catch (e) {{
+  fallback("Mermaid couldn't load (it comes from cdn.jsdelivr.net; are you offline?). The diagram's source:", "note");
+}}
+if (mermaid) {{
+  mermaid.initialize({{startOnLoad:false,theme:"base",themeVariables:{{
+    background:"{bg}",primaryColor:"{raised}",primaryTextColor:"{fg}",primaryBorderColor:"{accent}",
+    lineColor:"{muted}",secondaryColor:"{highlight}",tertiaryColor:"{surface}",fontFamily:"IBM Plex Sans, sans-serif"}}}});
+  try {{ await mermaid.run({{nodes:[pre]}}); }}
+  catch (e) {{ fallback(String(e), "err"); }}
+}}
 </script></head><body><main><pre class="mermaid">{escaped}</pre></main></body></html>"##
     )
 }
@@ -3147,6 +3170,14 @@ catch (e) {{ document.querySelector("main").innerHTML = '<div class="err">'+Stri
 #[cfg(test)]
 mod tests {
     use super::{url_label, url_title};
+
+    #[test]
+    fn mermaid_page_takes_theme_colours() {
+        let t = sai_theme::Theme::dark();
+        let page = super::mermaid_page("graph TD; a-->b", &t);
+        assert!(page.contains(&sai_theme::css(t.accent)));
+        assert!(page.contains("a--&gt;b"));
+    }
 
     #[test]
     fn url_title_is_the_host() {

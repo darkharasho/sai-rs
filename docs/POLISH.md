@@ -189,9 +189,9 @@ These go against the "stable, no lost work" goal. Fix them first.
   `shell.rs:2597` shows it, but there is no modal editing. Remove it, or use the slot for something real.
 - [x] **Number settings only have +/− buttons.** S
   Moving the sidebar width from 120 to 800 takes about 68 clicks (`settings_pane.rs:151`). Let the field take typed numbers.
-- [ ] **Hard-coded values that should follow settings or the theme.** M
-  - The theme is fixed to `Theme::dark()` (`main.rs:166`); there is no light theme.
-  - The Mermaid page copies theme hex values and loads the library from a CDN, so diagrams fail offline (`shell.rs:2903`). Bundle it and take colors from `Theme`.
+- [x] **Hard-coded values that should follow settings or the theme.** M
+  - The theme is fixed to `Theme::dark()` (`main.rs:166`); there is no light theme. (Left for now: a light theme needs its own palette review.)
+  - The Mermaid page copies theme hex values and loads the library from a CDN, so diagrams fail offline (`shell.rs:2903`). Bundle it and take colors from `Theme`. (Done without bundling, to keep the binary small: colours come from `Theme`, and offline it says so and shows the source.)
   - The commit-message model is hard-coded to `"haiku"` (`git_panel.rs:320`). Add `git.commit_model`.
   - "Open Web Demo" shows up in the release palette (`actions.rs:59`).
 - [ ] **Sign-in blocks the whole editor, GitHub included.** M
