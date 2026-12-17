@@ -546,7 +546,7 @@ fn bridge_args(provider: ProviderKind, window: u64, cx: &App) -> Vec<String> {
             let path = sai_settings::data_dir()
                 .join(format!("mcp-bridge-{}-{window}.json", std::process::id()));
             let json = sai_bridge::claude_mcp_config(&exe, &exe_args, info, window).to_string();
-            if sai_settings::write_atomic(&path, json.as_bytes()).is_err() {
+            if sai_settings::write_private(&path, json.as_bytes()).is_err() {
                 return Vec::new();
             }
             vec!["--mcp-config".into(), path.to_string_lossy().into_owned()]

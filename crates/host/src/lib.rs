@@ -331,6 +331,21 @@ const MISS_TTL: Duration = Duration::from_secs(30);
 type LookupCache = HashMap<String, (Option<PathBuf>, std::time::Instant)>;
 static LOOKUPS: LazyLock<Mutex<LookupCache>> = LazyLock::new(Default::default);
 
+/// Stop a plain child started with [`command`] (no process tree; see
+/// [`Tree`] for providers). SIGKILL can't be forwarded by flatpak-spawn and
+/// would orphan the host process, so sandboxed children get SIGTERM.
+pub fn terminate(child: &mut Child) {
+    #[cfg(unix)]
+    if flatpak() {
+        // SAFETY: kill(2) with a pid we own; a stale pid only fails.
+        unsafe {
+            libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+        }
+        return;
+    }
+    let _ = child.kill();
+}
+
 /// Find `name` on the host's PATH (a login shell's, so ~/.profile counts).
 /// `None` outside a sandbox: use `which` there. Hits are cached for good,
 /// misses for a short while; a lookup gives up after a few seconds. Call
