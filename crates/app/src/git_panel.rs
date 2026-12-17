@@ -70,7 +70,7 @@ impl GitPanel {
         let message =
             cx.new(|cx| TextInput::new("Commit message (Enter to commit)", cx).multiline());
         let subs = vec![cx.subscribe_in(&message, window, |this, _, ev, _, cx| {
-            if let InputEvent::Submit = ev {
+            if let InputEvent::Submit | InputEvent::SubmitAlt = ev {
                 this.commit(cx);
             }
         })];

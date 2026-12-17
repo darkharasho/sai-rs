@@ -34,6 +34,8 @@ actions!(
         Cut,
         Copy,
         Submit,
+        /// Submit the other way (ctrl/cmd-enter).
+        SubmitAlt,
         /// Insert a line break (multi-line fields only).
         InsertNewline,
         Up,
@@ -66,6 +68,7 @@ pub fn key_bindings() -> Vec<(&'static str, Box<dyn gpui::Action>)> {
         ("home", Box::new(Home)),
         ("end", Box::new(End)),
         ("enter", Box::new(Submit)),
+        ("secondary-enter", Box::new(SubmitAlt)),
         ("shift-enter", Box::new(InsertNewline)),
         ("up", Box::new(Up)),
         ("down", Box::new(Down)),
@@ -75,6 +78,9 @@ pub fn key_bindings() -> Vec<(&'static str, Box<dyn gpui::Action>)> {
 pub enum InputEvent {
     Changed,
     Submit,
+    /// Ctrl/Cmd+Enter: submit the other way (the chat composer queues
+    /// instead of interrupting, or the reverse).
+    SubmitAlt,
 }
 
 pub struct TextInput {
@@ -226,6 +232,10 @@ impl TextInput {
 
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
         cx.emit(InputEvent::Submit);
+    }
+
+    fn submit_alt(&mut self, _: &SubmitAlt, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(InputEvent::SubmitAlt);
     }
 
     fn insert_newline(&mut self, _: &InsertNewline, window: &mut Window, cx: &mut Context<Self>) {
@@ -829,6 +839,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::submit_alt))
             .on_action(cx.listener(Self::insert_newline))
             .on_action(cx.listener(Self::up))
             .on_action(cx.listener(Self::down))

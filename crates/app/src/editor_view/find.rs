@@ -55,10 +55,10 @@ impl Editor {
                         let origin = this.find.as_ref().map(|f| f.origin).unwrap_or(0);
                         this.jump_from(origin, true, false, cx);
                     }
-                    InputEvent::Submit => this.step(true, cx),
+                    InputEvent::Submit | InputEvent::SubmitAlt => this.step(true, cx),
                 }),
                 cx.subscribe(&replace, |this, _, ev: &InputEvent, cx| {
-                    if let InputEvent::Submit = ev {
+                    if let InputEvent::Submit | InputEvent::SubmitAlt = ev {
                         this.replace_current(cx);
                     }
                 }),

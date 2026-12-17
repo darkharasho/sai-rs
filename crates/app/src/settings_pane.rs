@@ -60,7 +60,7 @@ impl SettingsPane {
             let ix = inputs.len();
             subs.push(
                 cx.subscribe_in(&input, window, move |this, _, ev: &InputEvent, _, cx| {
-                    if matches!(ev, InputEvent::Submit) {
+                    if matches!(ev, InputEvent::Submit | InputEvent::SubmitAlt) {
                         this.commit(ix, cx);
                     }
                 }),

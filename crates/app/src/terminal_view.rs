@@ -340,7 +340,9 @@ impl TerminalView {
         if self.find.is_none() {
             let input = cx.new(|cx| sai_ui::TextInput::new("Find in scrollback", cx));
             let sub = cx.subscribe(&input, |this, _, ev: &sai_ui::InputEvent, cx| match ev {
-                sai_ui::InputEvent::Submit => this.find_step(true, cx),
+                sai_ui::InputEvent::Submit | sai_ui::InputEvent::SubmitAlt => {
+                    this.find_step(true, cx)
+                }
                 sai_ui::InputEvent::Changed => {
                     // A new query starts again from the bottom.
                     if let Some(t) = this.term.as_ref() {

@@ -125,6 +125,10 @@ pub struct Chat {
     pub auto_title: bool,
     /// Run each chat in its own git worktree.
     pub worktrees: bool,
+    /// What Enter does while the agent is working: `queue` (send after the
+    /// turn) or `interrupt` (stop the turn and send now). Ctrl/Cmd+Enter does
+    /// the other.
+    pub send_while_busy: String,
     pub claude_args: Vec<String>,
     pub codex_args: Vec<String>,
     pub antigravity_args: Vec<String>,
@@ -204,6 +208,7 @@ impl Default for Chat {
             antigravity_model: String::new(),
             auto_title: true,
             worktrees: true,
+            send_while_busy: "queue".into(),
             claude_args: Vec::new(),
             codex_args: Vec::new(),
             antigravity_args: Vec::new(),
@@ -227,6 +232,9 @@ impl Settings {
         self.editor.tab_size = self.editor.tab_size.clamp(1, 16);
         self.editor.ruler = self.editor.ruler.min(400);
         self.editor.font_family = self.editor.font_family.trim().to_string();
+        if !["queue", "interrupt"].contains(&self.chat.send_while_busy.as_str()) {
+            self.chat.send_while_busy = "queue".into();
+        }
         if !["none", "trailing", "all"].contains(&self.editor.show_whitespace.as_str()) {
             self.editor.show_whitespace = "none".into();
         }
@@ -307,6 +315,7 @@ codex_model = ""
 antigravity_model = ""
 auto_title = true     # name chats with a short summary (one Claude Haiku call)
 worktrees = true     # run each chat in its own git worktree
+send_while_busy = "queue"  # queue | interrupt (Enter while the agent works; ctrl/cmd-enter does the other)
 
 [update]
 check = true          # look for new releases on start and every 6 hours
@@ -515,6 +524,15 @@ mod tests {
         assert!(s.chat.worktrees);
         let s = Settings::parse("[chat]\nworktrees = false\n").unwrap();
         assert!(!s.chat.worktrees);
+    }
+
+    #[test]
+    fn send_while_busy_is_queue_or_interrupt() {
+        assert_eq!(Chat::default().send_while_busy, "queue");
+        let s = Settings::parse("[chat]\nsend_while_busy = \"interrupt\"\n").unwrap();
+        assert_eq!(s.chat.send_while_busy, "interrupt");
+        let s = Settings::parse("[chat]\nsend_while_busy = \"steer\"\n").unwrap();
+        assert_eq!(s.chat.send_while_busy, "queue");
     }
 
     #[test]

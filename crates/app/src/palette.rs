@@ -92,7 +92,7 @@ impl CommandPalette {
         let input = cx.new(|cx| TextInput::new(placeholder.to_string(), cx));
         let sub = cx.subscribe_in(&input, window, |this, _, ev, window, cx| match ev {
             InputEvent::Changed => this.refilter(cx),
-            InputEvent::Submit => this.confirm(window, cx),
+            InputEvent::Submit | InputEvent::SubmitAlt => this.confirm(window, cx),
         });
         let mut this = Self {
             input,

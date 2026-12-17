@@ -52,7 +52,7 @@ impl SearchPanel {
         let subs = vec![
             cx.subscribe_in(&query, window, |this, _, ev, _, cx| match ev {
                 InputEvent::Changed => this.schedule(cx, 250),
-                InputEvent::Submit => this.schedule(cx, 0),
+                InputEvent::Submit | InputEvent::SubmitAlt => this.schedule(cx, 0),
             }),
         ];
         Self {

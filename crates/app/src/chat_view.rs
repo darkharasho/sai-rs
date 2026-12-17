@@ -550,10 +550,10 @@ impl ChatView {
             .multiline()
         });
         let subs = vec![
-            cx.subscribe_in(&composer, window, |this, _, ev, _, cx| {
-                if let InputEvent::Submit = ev {
-                    this.submit(cx);
-                }
+            cx.subscribe_in(&composer, window, |this, _, ev, _, cx| match ev {
+                InputEvent::Submit => this.submit(false, cx),
+                InputEvent::SubmitAlt => this.submit(true, cx),
+                InputEvent::Changed => {}
             }),
             // Sign-in state arrives after start-up; move a fresh chat off a
             // signed-out provider unless the user picked it.
@@ -1301,7 +1301,10 @@ impl ChatView {
         }
     }
 
-    fn submit(&mut self, cx: &mut Context<Self>) {
+    /// Send the composer's text. While the agent is working it queues or
+    /// interrupts, per `chat.send_while_busy`; `alt` (ctrl/cmd-enter) does
+    /// the other.
+    fn submit(&mut self, alt: bool, cx: &mut Context<Self>) {
         if self.closing.contains(&self.chat_id) {
             return; // The text stays in the composer until it's done.
         }
@@ -1318,7 +1321,21 @@ impl ChatView {
             return;
         }
         if self.transcript.busy {
-            self.queued.push(text);
+            let interrupt = (AppSettings::get(cx).chat.send_while_busy == "interrupt") != alt;
+            match self.session.as_mut().filter(|_| interrupt) {
+                // Stop the turn; the message goes first once it ends.
+                Some(s) => {
+                    s.interrupt();
+                    self.queued.insert(0, text);
+                    self.push_local(
+                        ChatEvent::Notice {
+                            text: "Interrupted".into(),
+                        },
+                        cx,
+                    );
+                }
+                None => self.queued.push(text),
+            }
             cx.notify();
             return;
         }
@@ -2073,7 +2090,7 @@ impl ChatView {
         let input =
             cx.new(|cx| TextInput::new("Comment…  (Enter to add, Esc to cancel)", cx).multiline());
         let sub = cx.subscribe_in(&input, window, |this, _, ev, window, cx| {
-            if let InputEvent::Submit = ev {
+            if let InputEvent::Submit | InputEvent::SubmitAlt = ev {
                 this.save_draft(window, cx);
             }
         });
@@ -3868,7 +3885,7 @@ impl ChatView {
                             .items_center()
                             .bg(t.accent)
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| this.submit(cx)))
+                            .on_click(cx.listener(|this, _, _, cx| this.submit(false, cx)))
                             .child(label("Send", t.accent_ink))
                     }),
             )
