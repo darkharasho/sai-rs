@@ -26,7 +26,7 @@ use sai_ui::{
     InputEvent, TextInput,
     card::{self, Tone},
     keycap, label, markdown, panel_header, selection,
-    text_input::{Copy, SelectAll},
+    text_input::{Backspace, Copy, Paste, SelectAll},
 };
 
 use crate::{
@@ -258,6 +258,8 @@ pub struct ChatView {
     queued: Vec<String>,
     /// Comments on the agent's output, pending or already sent.
     comments: Vec<Comment>,
+    /// Files and images to send with the next message.
+    attachments: Vec<sai_chat::attachments::Attachment>,
     /// Canvas tasks the user ticked since the last message:
     /// (canvas, task, state before, state now).
     canvas_updates: Vec<(String, String, bool, bool)>,
@@ -597,6 +599,7 @@ impl ChatView {
             window_id: cx.entity_id().as_u64(),
             queued: Vec::new(),
             comments: Vec::new(),
+            attachments: Vec::new(),
             canvas_updates: Vec::new(),
             provider_pinned: false,
             draft: None,
@@ -1310,10 +1313,11 @@ impl ChatView {
             return; // The text stays in the composer until it's done.
         }
         let text = self.composer.read(cx).text().trim().to_string();
-        if text.is_empty() && !self.has_pending_comments() {
+        if text.is_empty() && self.attachments.is_empty() && !self.has_pending_comments() {
             return;
         }
         self.composer.update(cx, |c, cx| c.set_text("", cx));
+        let text = self.take_attachments(text, cx);
         // A typed reply answers the question the agent is waiting on.
         if let Some(id) = self.pending_question()
             && !text.is_empty()
@@ -2178,8 +2182,16 @@ impl ChatView {
             .filter(|i| *i != usize::MAX)
     }
 
-    fn user_body(&self, ix: usize, text: &str, t: &Theme, font_size: f32) -> AnyElement {
+    fn user_body(
+        &self,
+        ix: usize,
+        text: &str,
+        t: &Theme,
+        font_size: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let (sent, rest) = sai_chat::comments::split(text);
+        let (rest, attached) = sai_chat::attachments::split(rest);
         div()
             .pl(px(10.))
             .border_l_2()
@@ -2247,6 +2259,9 @@ impl ChatView {
                     .borrow_mut()
                     .register(key, text, Some(layout), "\n\n");
                 d.child(selection::track(&self.sel, key, styled))
+            })
+            .when(!attached.is_empty(), |d| {
+                d.child(self.sent_attachments(ix, attached, t, cx))
             })
             .into_any_element()
     }
@@ -3341,7 +3356,10 @@ impl ChatView {
         };
         let expanded = self.expanded.contains(&ix);
         let body = match item {
-            Item::User(text) => self.user_body(ix, text, &t, font_size),
+            Item::User(text) => {
+                let text = text.clone();
+                self.user_body(ix, &text, &t, font_size, cx)
+            }
             Item::Assistant(text) => {
                 let text = text.clone();
                 self.assistant_body(ix, &text, &t, font_size, cx)
@@ -3669,6 +3687,7 @@ impl ChatView {
     fn footer(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let comments_bar = self.comments_bar(t, cx);
         let worktree_card = self.worktree_card(t, cx);
+        let attachment_chips = self.attachment_chips(t, cx);
         let s = AppSettings::get(cx);
         let ui = &s.ui;
         let approvals = approval_mode(&s.chat.approvals);
@@ -3769,6 +3788,7 @@ impl ChatView {
                     )
             }))
             .children(worktree_card)
+            .children(attachment_chips)
             .child(
                 div()
                     .px(px(12.))
@@ -3777,6 +3797,18 @@ impl ChatView {
                     .text_size(px(ui.font_size))
                     .line_height(px(ui.font_size + 7.))
                     .text_color(t.fg)
+                    // Ahead of the field: images and files paste as
+                    // attachments, and Backspace when empty drops the last.
+                    .capture_action(cx.listener(|this, _: &Paste, _, cx| {
+                        if this.paste_attachments(cx) {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &Backspace, _, cx| {
+                        if this.pop_attachment(cx) {
+                            cx.stop_propagation();
+                        }
+                    }))
                     .child(self.composer.clone()),
             )
             .child(
@@ -3835,6 +3867,22 @@ impl ChatView {
                                     t.muted
                                 },
                             )),
+                    )
+                    .child(
+                        div()
+                            .id("attach")
+                            .h_full()
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .border_r_1()
+                            .border_color(t.line)
+                            .cursor_pointer()
+                            .hover(|d| d.bg(t.highlight))
+                            .on_click(cx.listener(|this, _, _, cx| this.pick_attachments(cx)))
+                            .child(div().text_color(t.faint).child("+"))
+                            .child(label("Attach", t.muted)),
                     )
                     .children(meter.map(|(used, window)| {
                         let pct = (used as f64 / window as f64 * 100.).min(100.);
@@ -3931,6 +3979,10 @@ impl Render for ChatView {
             .on_action(cx.listener(Self::cycle_provider))
             .on_action(cx.listener(Self::copy_selection))
             .on_action(cx.listener(Self::select_all_text))
+            .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
+                this.on_drop_paths(paths, window, cx)
+            }))
+            .drag_over::<gpui::ExternalPaths>(move |s, _, _, _| s.bg(t.highlight))
             .size_full()
             .flex()
             .flex_col()
@@ -4056,6 +4108,8 @@ fn connector(t: &Theme, body: gpui::Div, more: Option<usize>) -> gpui::Div {
                 }),
         )
 }
+
+mod attach;
 
 #[cfg(test)]
 mod tests {
