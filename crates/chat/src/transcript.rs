@@ -274,15 +274,8 @@ impl Transcript {
                     Some(_) => false,
                 };
                 if !clean {
-                    let mut msg = format!(
-                        "Provider exited ({})",
-                        code.map_or("signal".into(), |c| c.to_string())
-                    );
-                    if !stderr_tail.trim().is_empty() {
-                        msg.push_str(":\n");
-                        msg.push_str(stderr_tail.trim());
-                    }
-                    self.items.push(Item::Error(msg));
+                    self.items
+                        .push(Item::Error(crate::event::exit_message(*code, stderr_tail)));
                 }
             }
         }

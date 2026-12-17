@@ -35,6 +35,30 @@ enum Pending {
 enum ApprovalKind {
     Decision,
     Permissions(Value),
+    /// A `requestUserInput` call, shown as a question: its question ids.
+    Input(Vec<String>),
+}
+
+/// The reply to a `requestUserInput` call: per question id, its answer
+/// (a typed reply answers the first question).
+fn input_answers(ids: &[String], answers: &[String], reply: Option<&str>) -> Value {
+    let map: serde_json::Map<String, Value> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, qid)| {
+            let a = match reply {
+                Some(r) if i == 0 => vec![r.to_string()],
+                Some(_) => Vec::new(),
+                None => answers
+                    .get(i)
+                    .filter(|a| !a.is_empty())
+                    .map(|a| a.split(", ").map(str::to_string).collect())
+                    .unwrap_or_default(),
+            };
+            (qid.clone(), json!({ "answers": a }))
+        })
+        .collect();
+    json!({ "answers": map })
 }
 
 struct State {
@@ -172,9 +196,13 @@ impl Session for CodexSession {
 
     fn respond(&mut self, approval_id: &str, allow: bool) -> io::Result<()> {
         let Some((raw_id, kind)) = self.state.lock().unwrap().approvals.remove(approval_id) else {
-            return Ok(());
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Codex isn't waiting on that request any more",
+            ));
         };
         let result = match kind {
+            ApprovalKind::Input(ids) => input_answers(&ids, &[], None),
             ApprovalKind::Decision => {
                 json!({ "decision": if allow { "accept" } else { "decline" } })
             }
@@ -182,6 +210,26 @@ impl Session for CodexSession {
                 json!({ "permissions": if allow { requested } else { json!([]) } })
             }
         };
+        self.process
+            .writer
+            .write_json(&json!({ "id": raw_id, "result": result }))
+    }
+
+    fn answer_questions(
+        &mut self,
+        id: &str,
+        answers: &[String],
+        reply: Option<&str>,
+    ) -> io::Result<()> {
+        let mut st = self.state.lock().unwrap();
+        let Some((raw_id, ApprovalKind::Input(ids))) = st.approvals.remove(id) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Codex isn't waiting on that question any more",
+            ));
+        };
+        drop(st);
+        let result = input_answers(&ids, answers, reply);
         self.process
             .writer
             .write_json(&json!({ "id": raw_id, "result": result }))
@@ -363,7 +411,38 @@ impl CodexParser {
                     tool,
                 });
             }
-            "item/tool/requestUserInput" => reply(json!({ "answers": {} })),
+            "item/tool/requestUserInput" => {
+                let key = id.to_string();
+                let mut ids = Vec::new();
+                let questions: Vec<crate::event::Question> = p["questions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|q| {
+                        ids.push(s(q, "id").unwrap_or_default());
+                        crate::event::Question {
+                            question: s(q, "question").unwrap_or_default(),
+                            header: s(q, "header").unwrap_or_default(),
+                            options: q["options"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .map(|o| crate::event::QuestionOption {
+                                    label: s(o, "label").unwrap_or_default(),
+                                    description: s(o, "description").unwrap_or_default(),
+                                })
+                                .collect(),
+                            multi_select: false,
+                        }
+                    })
+                    .collect();
+                self.state
+                    .lock()
+                    .unwrap()
+                    .approvals
+                    .insert(key.clone(), (id.clone(), ApprovalKind::Input(ids)));
+                out.push(ChatEvent::Question { id: key, questions });
+            }
             "mcpServer/elicitation/request" => reply(json!({ "action": "decline" })),
             "item/tool/call" => reply(json!({
                 "success": false,
@@ -618,5 +697,35 @@ mod tests {
             matches!(&out[0], ChatEvent::Approval { id, detail, .. } if id == "7" && detail == "rm -rf build")
         );
         assert!(p.state.lock().unwrap().approvals.contains_key("7"));
+    }
+
+    #[test]
+    fn request_user_input_becomes_a_question() {
+        let mut p = CodexParser::default();
+        let mut out = Vec::new();
+        p.line(
+            r#"{"id":9,"method":"item/tool/requestUserInput","params":{"threadId":"t","turnId":"u","itemId":"i","isBlocking":true,"questions":[{"id":"q1","header":"Pick","question":"Which?","options":[{"label":"A","description":"first"},{"label":"B","description":""}]},{"id":"q2","header":"","question":"Why?","options":null}]}}"#,
+            &mut out,
+            &Writer::closed(),
+        );
+        let ChatEvent::Question { id, questions } = &out[0] else {
+            panic!("{out:?}")
+        };
+        assert_eq!(id, "9");
+        assert_eq!(questions.len(), 2);
+        assert_eq!(questions[0].options[1].label, "B");
+        assert!(questions[1].options.is_empty());
+        assert_eq!(
+            input_answers(
+                &["q1".into(), "q2".into()],
+                &["A".into(), String::new()],
+                None
+            ),
+            json!({ "answers": { "q1": { "answers": ["A"] }, "q2": { "answers": [] } } })
+        );
+        assert_eq!(
+            input_answers(&["q1".into()], &[], Some("because")),
+            json!({ "answers": { "q1": { "answers": ["because"] } } })
+        );
     }
 }

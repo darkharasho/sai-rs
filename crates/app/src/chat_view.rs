@@ -1879,6 +1879,29 @@ impl ChatView {
         self.push_local(ChatEvent::ApprovalAnswered { id, allow }, cx);
     }
 
+    /// Send the last message again (after an error ended its turn).
+    fn retry(&mut self, cx: &mut Context<Self>) {
+        if self.chat.transcript.busy || self.closing.contains(&self.chat.chat_id) {
+            return;
+        }
+        let Some(text) = self
+            .chat
+            .transcript
+            .items
+            .iter()
+            .rev()
+            .find_map(|i| match i {
+                Item::User(t) => Some(sai_chat::comments::split(t).1.trim().to_string()),
+                _ => None,
+            })
+        else {
+            return;
+        };
+        if !text.is_empty() {
+            self.send_text(text, cx);
+        }
+    }
+
     /// Send answers (one per question, empty = skipped) or a typed reply.
     fn answer_question(
         &mut self,
@@ -3783,15 +3806,60 @@ impl ChatView {
                 .text_color(t.faint)
                 .child(format!("— {text}"))
                 .into_any_element(),
-            Item::Error(text) => div()
-                .p(px(10.))
-                .border_1()
-                .border_color(t.red)
-                .text_color(t.red)
-                .font_family(FONT_MONO)
-                .text_size(px(11.5))
-                .child(text.clone())
-                .into_any_element(),
+            Item::Error(text) => {
+                // Retry resends the last message, for an error in the
+                // latest turn.
+                let last_user = self
+                    .chat
+                    .transcript
+                    .items
+                    .iter()
+                    .rposition(|i| matches!(i, Item::User(_)));
+                let retry = !self.chat.transcript.busy && last_user.is_some_and(|u| u < ix);
+                let copy = text.clone();
+                let button = |id: &'static str, text: &'static str| {
+                    div()
+                        .id((id, ix))
+                        .h(px(20.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .border_1()
+                        .border_color(t.line_strong)
+                        .cursor_pointer()
+                        .hover(|d| d.bg(t.highlight))
+                        .child(label(text, t.muted))
+                };
+                div()
+                    .p(px(10.))
+                    .border_1()
+                    .border_color(t.red)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_color(t.red)
+                            .font_family(FONT_MONO)
+                            .text_size(px(11.5))
+                            .child(text.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.))
+                            .when(retry, |d| {
+                                d.child(
+                                    button("err-retry", "Retry")
+                                        .on_click(cx.listener(|this, _, _, cx| this.retry(cx))),
+                                )
+                            })
+                            .child(button("err-copy", "Copy").on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()))
+                            })),
+                    )
+                    .into_any_element()
+            }
         };
         body
     }

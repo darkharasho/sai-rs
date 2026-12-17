@@ -48,9 +48,9 @@ These go against the "stable, no lost work" goal. Fix them first.
   `process.rs:137` skips a line over 64 MB by reading the rest of it into a new `Vec` with no cap. Discard in chunks with `fill_buf`/`consume` and emit a notice.
 - [x] **The "needs you" status only looks at the last 50 items.** S
   `waiting_on_user` (`chat_view.rs:978`) uses `.rev().take(50)`, but `pending_question` scans everything, so the two disagree in busy turns. Keep a count of pending items on `Transcript`.
-- [ ] **Codex and Antigravity can report a fake "Allowed".** `UX` S
+- [x] **Codex and Antigravity can report a fake "Allowed".** `UX` S
   Codex `respond` returns `Ok` for unknown ids, and Antigravity's `respond` does nothing (`codex.rs:173`, `antigravity.rs:107`). Codex `requestUserInput` is answered with empty answers and never shown (`codex.rs:366`). Return errors for unknown ids and turn `requestUserInput` into a `ChatEvent::Question`.
-- [ ] **Antigravity prompts can go over the OS command-line limit.** M (medium confidence)
+- [x] **Antigravity prompts can go over the OS command-line limit.** M (medium confidence)
   The whole prompt is passed as `--print` (`antigravity.rs:65`), and Windows caps a command line at about 32K. Check the length first and show a clear error, or use stdin if agy supports it.
 - [ ] **The follow view's `pending` map only grows.** S
   Entries are removed only on `End` (`follow_view.rs:368, 412`). Clear it when a turn ends and on `RootChanged`.
@@ -72,9 +72,9 @@ These go against the "stable, no lost work" goal. Fix them first.
 ### UX
 - [ ] **Approvals have no keyboard controls.** S
   Allow and Deny are mouse-only (`chat_view.rs:3495`). Add `AllowPending` and `DenyPending` actions for the newest card and show their keycaps.
-- [ ] **Pressing Stop on Antigravity shows a red error.** S
+- [x] **Pressing Stop on Antigravity shows a red error.** S
   `interrupt` kills the process, then `finish` emits `Error "agy exited (signal)"` (`antigravity.rs:101, 269`). Set a `stopped` flag so `finish` emits only `TurnDone`.
-- [ ] **Error cards don't help the user recover.** S
+- [x] **Error cards don't help the user recover.** S
   The wording varies ("Provider exited" vs "agy exited"), and auth errors say to run `agy` in a terminal even though the app has its own Sign in bar. Write all error messages in one helper, point auth failures at the in-app sign-in, and add Retry and Copy buttons.
 - [ ] **The empty state shows a fake clock and no key hints.** S
   Replace the hard-coded `[00:00.0] READY` (`chat_view.rs:3947`) with a dense row of keycaps: send, queue or interrupt (per `send_while_busy`), cycle provider, stop.

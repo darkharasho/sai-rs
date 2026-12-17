@@ -178,6 +178,26 @@ pub enum ChatEvent {
     },
 }
 
+/// The error shown when a provider process ends badly: `code` is None
+/// when a signal ended it (a crash, or the system ran out of memory).
+pub fn exit_message(code: Option<i32>, stderr_tail: &str) -> String {
+    let mut msg = match code {
+        Some(c) => format!("The agent stopped unexpectedly (exit code {c})"),
+        None => "The agent was killed by a signal (it crashed or ran out of memory)".to_string(),
+    };
+    let tail = stderr_tail.trim();
+    if !tail.is_empty() {
+        msg.push_str(":\n");
+        msg.push_str(tail);
+    }
+    msg
+}
+
+/// The error shown when a provider needs the user to sign in again.
+pub fn signed_out_message(provider: &str) -> String {
+    format!("{provider} isn't signed in. Use Sign in above the message box.")
+}
+
 impl ChatEvent {
     /// Deltas are high-volume; the log stores the final text instead.
     pub fn is_delta(&self) -> bool {
