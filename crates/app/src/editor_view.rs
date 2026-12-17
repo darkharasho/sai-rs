@@ -15,8 +15,9 @@ use std::{
 };
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
-    Focusable, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, ScrollEvent,
+    App, Bounds, ClipboardItem, Context, DispatchPhase, ElementInputHandler, EntityInputHandler,
+    FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, ScrollEvent,
     ScrollStrategy, SharedString, StyledText, Task, TextRun, UTF16Selection,
     UniformListScrollHandle, Window, actions, canvas, div, font, point, prelude::*, px, size,
     uniform_list,
@@ -221,10 +222,19 @@ pub struct Editor {
     /// Display column to keep when moving vertically.
     goal_col: Option<usize>,
     marked: Option<Range<usize>>,
+    /// An IME composition holds a buffer batch open (one undo step).
+    composing: bool,
     scroll: UniformListScrollHandle,
     scroll_x: f32,
     autoscroll: bool,
     selecting: bool,
+    /// Where a drag-select pointer is, and the timer that keeps scrolling
+    /// while it's held past the edge.
+    drag_pos: Option<gpui::Point<Pixels>>,
+    drag_scrolling: bool,
+    /// Display width of the widest line drawn last frame, for the
+    /// horizontal scroll limit.
+    widest_visible: Rc<Cell<usize>>,
     /// Text area bounds from the last paint, for hit-testing.
     text_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     char_w: f32,
@@ -418,10 +428,14 @@ impl Editor {
             anchor: 0,
             goal_col: None,
             marked: None,
+            composing: false,
             scroll: UniformListScrollHandle::new(),
             scroll_x: 0.,
             autoscroll: false,
             selecting: false,
+            drag_pos: None,
+            drag_scrolling: false,
+            widest_visible: Rc::new(Cell::new(0)),
             text_bounds: Rc::new(Cell::new(None)),
             char_w: 7.6,
             uses_tabs: false,
@@ -740,6 +754,12 @@ impl Editor {
         }
     }
 
+    fn end_composition(&mut self) {
+        if std::mem::take(&mut self.composing) {
+            self.buffer.end_batch();
+        }
+    }
+
     fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
         let sel = self.selection();
         self.replace(sel, text, cx);
@@ -1037,6 +1057,8 @@ impl Editor {
     }
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked = None;
+        self.end_composition();
         self.extra.clear();
         if let Some((cur, infos)) = self.buffer.undo() {
             for i in &infos {
@@ -1248,6 +1270,8 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus, cx);
+        self.marked = None;
+        self.end_composition();
         let pos = self.hit(line, ev.position.x);
         self.goal_col = None;
         if ev.modifiers.alt && ev.click_count == 1 {
@@ -1286,24 +1310,94 @@ impl Editor {
         cx.notify();
     }
 
-    fn mouse_move(&mut self, line: usize, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
-        if !self.selecting || ev.pressed_button != Some(MouseButton::Left) {
-            self.selecting = false;
+    /// Drag-select to window point `p`, wherever it is: rows above or
+    /// below the viewport scroll into view (and keep scrolling while the
+    /// button is held there), as does text past the right edge.
+    fn drag_to(&mut self, p: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(b) = self.text_bounds.get() else {
             return;
+        };
+        let list = self.scroll.0.borrow().base_handle.bounds();
+        let offset_y = f32::from(self.scroll.0.borrow().base_handle.offset().y);
+        let row_h = AppSettings::line_height_or(20.);
+        let last = self.row_count().saturating_sub(1);
+        let rel = f32::from(p.y - list.top()) - offset_y;
+        let r = ((rel / row_h).floor().max(0.) as usize).min(last);
+        let outside_y = p.y < list.top() || p.y > list.bottom();
+        let outside = self.outside(p);
+        if !self.wrapping() {
+            // Past the edges sideways: nudge the view a few columns.
+            let step = 3. * self.char_w;
+            if p.x > b.right() {
+                self.scroll_x = (self.scroll_x + step).min(self.max_scroll_x().max(self.scroll_x));
+            } else if p.x < b.left() + px(PAD_LEFT) {
+                self.scroll_x = (self.scroll_x - step).max(0.);
+            }
         }
-        let pos = self.hit(line, ev.position.x);
+        let x = p.x.clamp(b.left(), b.right());
+        let pos = self.hit(r, x);
         if pos != self.cursor {
             self.cursor = pos;
-            cx.notify();
         }
+        if outside_y {
+            self.scroll.scroll_to_item(r, ScrollStrategy::Nearest);
+        }
+        self.drag_pos = Some(p);
+        if outside && !self.drag_scrolling {
+            self.drag_scrolling = true;
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                    let go = this.update(cx, |this, cx| {
+                        let held = this.drag_pos.filter(|p| this.selecting && this.outside(*p));
+                        match held {
+                            Some(p) => this.drag_to(p, cx),
+                            None => this.drag_scrolling = false,
+                        }
+                        this.drag_scrolling
+                    });
+                    if !go.unwrap_or(false) {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    /// `p` is past the text area's edges (where dragging scrolls).
+    fn outside(&self, p: gpui::Point<Pixels>) -> bool {
+        let list = self.scroll.0.borrow().base_handle.bounds();
+        let side = !self.wrapping()
+            && self
+                .text_bounds
+                .get()
+                .is_some_and(|b| p.x > b.right() || p.x < b.left() + px(PAD_LEFT));
+        p.y < list.top() || p.y > list.bottom() || side
+    }
+
+    fn end_drag(&mut self) {
+        self.selecting = false;
+        self.drag_pos = None;
+    }
+
+    /// How far right the view can scroll: the widest visible line, plus a
+    /// little room.
+    fn max_scroll_x(&self) -> f32 {
+        let w = self.text_bounds.get().map_or(0., |b| f32::from(b.size.width));
+        let content = PAD_LEFT + (self.widest_visible.get() as f32 + 6.) * self.char_w;
+        (content - w).max(0.)
     }
 
     fn scroll_wheel(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let delta = ev.delta.pixel_delta(window.line_height());
         let dx = f32::from(delta.x);
         let dy = f32::from(delta.y);
-        if dx.abs() > dy.abs() && dx != 0. {
-            self.scroll_x = (self.scroll_x - dx).max(0.);
+        if dx.abs() > dy.abs() && dx != 0. && !self.wrapping() {
+            self.scroll_x = (self.scroll_x - dx).clamp(0., self.max_scroll_x().max(self.scroll_x));
             cx.stop_propagation();
             cx.notify();
         }
@@ -1548,9 +1642,6 @@ impl Editor {
                             this.mouse_down(r, ev, window, cx)
                         }),
                     )
-                    .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-                        this.mouse_move(r, ev, cx)
-                    }))
                     .children(ruler.filter(|x| *x >= 0.).map(|x| {
                         div()
                             .absolute()
@@ -1697,6 +1788,7 @@ impl EntityInputHandler for Editor {
 
     fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
         self.marked = None;
+        self.end_composition();
     }
 
     fn replace_text_in_range(
@@ -1719,16 +1811,22 @@ impl EntityInputHandler for Editor {
             .or(self.marked.clone())
             .unwrap_or_else(|| self.selection());
         self.replace(r, text, cx);
+        self.end_composition();
     }
 
     fn replace_and_mark_text_in_range(
         &mut self,
         range: Option<Range<usize>>,
         text: &str,
-        _new_selected: Option<Range<usize>>,
+        new_selected: Option<Range<usize>>,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The whole composition, through to the commit, is one undo step.
+        if !self.composing && !self.buffer.in_batch() {
+            self.buffer.begin_batch();
+            self.composing = true;
+        }
         let rope = self.buffer.rope();
         let r = range
             .map(|r| rope.utf16_cu_to_char(r.start)..rope.utf16_cu_to_char(r.end))
@@ -1737,22 +1835,43 @@ impl EntityInputHandler for Editor {
         let start = r.start;
         self.replace(r, text, cx);
         self.marked = (!text.is_empty()).then(|| start..start + text.chars().count());
+        // The IME's caret (or selection) inside the composing text.
+        if let Some(sel) = new_selected.filter(|_| !text.is_empty()) {
+            let to_char = |u: usize| {
+                let mut units = 0;
+                text.chars()
+                    .take_while(|c| {
+                        units += c.len_utf16();
+                        units <= u
+                    })
+                    .count()
+            };
+            self.anchor = start + to_char(sel.start);
+            self.cursor = start + to_char(sel.end);
+        }
+        if text.is_empty() {
+            self.end_composition();
+        }
     }
 
     fn bounds_for_range(
         &mut self,
-        _: Range<usize>,
+        range: Range<usize>,
         _: Bounds<Pixels>,
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let b = self.text_bounds.get()?;
-        let line = self.buffer.char_to_line(self.cursor);
+        let rope = self.buffer.rope();
+        let pos = rope.utf16_cu_to_char(range.start.min(rope.len_utf16_cu()));
+        let r = self.row_of(pos);
+        let row = self.row(r);
         let row_h = AppSettings::line_height_or(20.);
+        let list = self.scroll.0.borrow().base_handle.bounds();
         let offset_y = f32::from(self.scroll.0.borrow().base_handle.offset().y);
-        let y = b.top() + px(line as f32 * row_h + offset_y);
-        let x = b.left()
-            + px(PAD_LEFT + self.display_col(self.cursor) as f32 * self.char_w - self.scroll_x);
+        let y = list.top() + px(r as f32 * row_h + offset_y);
+        let col = self.display_col(pos).saturating_sub(row.start);
+        let x = b.left() + px(PAD_LEFT + col as f32 * self.char_w - self.scroll_x);
         Some(Bounds::new(point(x, y), size(px(self.char_w), px(row_h))))
     }
 
@@ -1983,10 +2102,7 @@ impl Render for Editor {
                 cx.notify();
             }))
             .on_scroll(cx.listener(Self::scroll_wheel))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| this.selecting = false),
-            )
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.end_drag()))
             .size_full()
             .relative()
             .flex()
@@ -2015,6 +2131,17 @@ impl Render for Editor {
                             Some(s) => s.highlight_lines(this.buffer.rope(), lines.clone()),
                             None => vec![Vec::new(); lines.len()],
                         };
+                        // An upper bound on display width (tabs at full size).
+                        let tab = AppSettings::tab_size_or(4);
+                        let widest = lines
+                            .clone()
+                            .map(|l| {
+                                let t = this.buffer.display_line(l);
+                                t.chars().count() + t.matches('\t').count() * (tab - 1)
+                            })
+                            .max()
+                            .unwrap_or(0);
+                        this.widest_visible.set(widest);
                         range
                             .map(|r| {
                                 let line = this.row(r).line;
@@ -2040,6 +2167,30 @@ impl Render for Editor {
                             size(bounds.size.width - px(gw), bounds.size.height),
                         );
                         bounds_cell.set(Some(text_area));
+                        // Drags are followed anywhere in the window, so a
+                        // selection can run past the editor's edges.
+                        let drag = entity.downgrade();
+                        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                            if phase != DispatchPhase::Bubble {
+                                return;
+                            }
+                            let _ = drag.update(cx, |this, cx| {
+                                if !this.selecting {
+                                    return;
+                                }
+                                if ev.pressed_button == Some(MouseButton::Left) {
+                                    this.drag_to(ev.position, cx);
+                                } else {
+                                    this.end_drag();
+                                }
+                            });
+                        });
+                        let up = entity.downgrade();
+                        window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Bubble {
+                                let _ = up.update(cx, |this, _| this.end_drag());
+                            }
+                        });
                         window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx);
                     },
                 )

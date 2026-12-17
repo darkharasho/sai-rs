@@ -106,9 +106,9 @@ These go against the "stable, no lost work" goal. Fix them first.
   `display_line` truncates the line (`buffer/src/lib.rs:172`), and a missing map entry falls back to column 0 (`editor_view.rs:1276`). Render the visible horizontal window instead of a fixed prefix, and clamp the fallback to `map.last()`.
 - [ ] **Wide and combined characters misalign the cursor and clicks.** M
   `expand_tabs` counts every char as one column (`editor_view.rs:249`). Use `unicode-width` and move by grapheme, as `TextInput` already does.
-- [ ] **The IME candidate window shows in the wrong place.** S
+- [x] **The IME candidate window shows in the wrong place.** S
   `bounds_for_range` ignores the range and soft wrap (`editor_view.rs:1556`), `new_selected` is ignored, and every composition step goes into undo.
-- [ ] **Drag-select stops at the viewport edge, and horizontal scroll has no right limit.** S/M
+- [x] **Drag-select stops at the viewport edge, and horizontal scroll has no right limit.** S/M
   `editor_view.rs:1103`. Track the drag on the root element with autoscroll, and clamp `scroll_x`.
 - [ ] **`TextInput` has no undo or redo.** M
   The composer, commit message and comments can't recover from select-all-and-type (`ui/src/text_input.rs:50`). Add a snapshot stack, shift-home/end, shift-word selection, and double-click to select a word.
