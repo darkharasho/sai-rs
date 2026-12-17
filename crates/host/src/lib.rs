@@ -5,9 +5,11 @@
 use std::{
     collections::HashMap,
     ffi::{OsStr, OsString},
+    io,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{LazyLock, Mutex},
+    time::Duration,
 };
 
 /// The Flatpak app id; also how the host starts `sai-rs mcp-bridge`.
@@ -124,19 +126,201 @@ fn env_prefix(changes: &[EnvChange]) -> Vec<OsString> {
     args
 }
 
-/// Stop a child started with [`command`]. SIGKILL can't be forwarded by
-/// flatpak-spawn and would orphan the host process, so sandboxed children
-/// get SIGTERM, which it passes on.
-pub fn terminate(child: &mut Child) {
-    #[cfg(unix)]
-    if flatpak() {
-        // SAFETY: kill(2) with a pid we own; a stale pid only fails.
-        unsafe {
-            libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+/// A running child process, and optionally everything it starts.
+///
+/// With `group`, the child leads a process group of its own on Unix and
+/// runs in a Job Object on Windows, so [`Tree::kill`] also stops the MCP
+/// servers and tool shells it started, and those are cleaned up when it
+/// exits by itself. Without `group` only the child is signalled (a login
+/// CLI may cold-start the user's browser, which must survive it).
+///
+/// The [`Child`] is only locked briefly: [`Tree::wait`] polls instead of
+/// blocking in `wait()`, so [`Tree::kill`] never waits on a reader thread.
+/// The child is reaped by `wait`, or by `kill` once it has exited.
+pub struct Tree {
+    child: Mutex<Child>,
+    exited: Mutex<Option<ExitStatus>>,
+    group: bool,
+    #[cfg(windows)]
+    job: Option<std::os::windows::io::OwnedHandle>,
+}
+
+impl Tree {
+    /// Start `cmd` (made with [`command`]).
+    pub fn spawn(cmd: &mut Command, group: bool) -> io::Result<Self> {
+        // In a Flatpak the child is flatpak-spawn; it forwards SIGTERM to
+        // the host process and can't be grouped with it.
+        let group = group && !flatpak();
+        #[cfg(unix)]
+        if group {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
         }
-        return;
+        let child = cmd.spawn()?;
+        #[cfg(windows)]
+        let job = if group { job::attach(&child) } else { None };
+        Ok(Self {
+            child: Mutex::new(child),
+            exited: Mutex::new(None),
+            group,
+            #[cfg(windows)]
+            job,
+        })
     }
-    let _ = child.kill();
+
+    /// The child's id.
+    pub fn id(&self) -> u32 {
+        self.lock().id()
+    }
+
+    /// Use the [`Child`] briefly, e.g. to take its pipes. Don't block in it.
+    pub fn with_child<R>(&self, f: impl FnOnce(&mut Child) -> R) -> R {
+        f(&mut self.lock())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Child> {
+        self.child.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Reap the child if it has exited. Holds the lock only for `try_wait`.
+    pub fn try_wait(&self) -> Option<ExitStatus> {
+        let mut exited = self.exited.lock().unwrap_or_else(|e| e.into_inner());
+        if exited.is_none() {
+            let mut child = self.lock();
+            if let Ok(Some(status)) = child.try_wait() {
+                *exited = Some(status);
+                // What it left running goes with it. Its group id can't be
+                // reused while any member is alive, so this can't hit others.
+                self.kill_group(child.id());
+            }
+        }
+        *exited
+    }
+
+    /// Wait for the child to exit, checking every `poll`.
+    pub fn wait(&self, poll: Duration) -> ExitStatus {
+        loop {
+            if let Some(status) = self.try_wait() {
+                return status;
+            }
+            std::thread::sleep(poll);
+        }
+    }
+
+    /// Stop the child (and its group). SIGKILL can't be forwarded by
+    /// flatpak-spawn and would orphan the host process, so sandboxed
+    /// children get SIGTERM, which it passes on. Does nothing once the
+    /// child has been reaped.
+    pub fn kill(&self) {
+        let exited = self.exited.lock().unwrap_or_else(|e| e.into_inner());
+        if exited.is_some() {
+            return;
+        }
+        let mut child = self.lock();
+        // Not reaped yet, so its pid (and group id) is still ours.
+        if self.group {
+            self.kill_group(child.id());
+            #[cfg(windows)]
+            if self.job.is_none() {
+                let _ = child.kill();
+            }
+            return;
+        }
+        #[cfg(unix)]
+        if flatpak() {
+            // SAFETY: kill(2) on our unreaped child's pid.
+            unsafe {
+                libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+            }
+            return;
+        }
+        let _ = child.kill();
+    }
+
+    /// Kill the group led by `pid` (the child's id). Callers hold the
+    /// child lock.
+    fn kill_group(&self, pid: u32) {
+        if !self.group {
+            return;
+        }
+        #[cfg(unix)]
+        // SAFETY: killpg(2) on the group this child leads.
+        unsafe {
+            libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+        }
+        #[cfg(not(unix))]
+        let _ = pid;
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job::terminate(job);
+        }
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        self.kill();
+        // Reap it so it doesn't linger as a zombie: a killed child exits
+        // almost at once, so wait briefly. Closing the Job handle
+        // (Windows) kills what's left in it.
+        for _ in 0..50 {
+            if self.try_wait().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[cfg(windows)]
+mod job {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::process::Child;
+
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject,
+    };
+
+    /// Put `child` in a new Job Object that kills everything in it when
+    /// the last handle closes (also when sai-rs itself dies). Processes the
+    /// child starts join the job. None if Windows refuses.
+    pub(super) fn attach(child: &Child) -> Option<OwnedHandle> {
+        // SAFETY: plain Win32 calls; the job handle is owned right away
+        // and closed on every path, the process handle is borrowed from
+        // the live `Child`.
+        unsafe {
+            let raw = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if raw.is_null() {
+                return None;
+            }
+            let job = OwnedHandle::from_raw_handle(raw as _);
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job.as_raw_handle() as _,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const _,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok == 0 {
+                return None;
+            }
+            if AssignProcessToJobObject(job.as_raw_handle() as _, child.as_raw_handle() as _) == 0
+            {
+                return None;
+            }
+            Some(job)
+        }
+    }
+
+    pub(super) fn terminate(job: &OwnedHandle) {
+        // SAFETY: a job handle we own.
+        unsafe {
+            TerminateJobObject(job.as_raw_handle() as _, 1);
+        }
+    }
 }
 
 /// Find `name` on the host's PATH (a login shell's, so ~/.profile counts).
@@ -242,5 +426,90 @@ mod tests {
         assert!(a.is_empty());
         assert!(find_on_host("git").is_none());
         assert_eq!(bridge_command(Path::new("/x/sai-rs")).0, "/x/sai-rs");
+    }
+
+    /// Whether `pid` is gone (or a zombie waiting for init to reap it).
+    #[cfg(unix)]
+    fn gone(pid: u32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(_) => true,
+            // "pid (comm) S ...": the state follows the last ')'.
+            Ok(stat) => stat
+                .rsplit(')')
+                .next()
+                .is_some_and(|rest| rest.trim_start().starts_with('Z')),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kill_takes_the_grandchildren() {
+        use std::io::BufRead;
+        if flatpak() {
+            return;
+        }
+        let mut cmd = command("sh", &[]);
+        cmd.args(["-c", "sleep 300 & echo $!; sleep 300"])
+            .stdout(Stdio::piped());
+        let tree = Tree::spawn(&mut cmd, true).unwrap();
+        let child_pid = tree.id();
+        let out = tree.with_child(|c| c.stdout.take().unwrap());
+        let mut line = String::new();
+        std::io::BufReader::new(out).read_line(&mut line).unwrap();
+        let grandchild: u32 = line.trim().parse().unwrap();
+        assert!(!gone(grandchild));
+        tree.kill();
+        let status = tree.wait(Duration::from_millis(10));
+        assert!(!status.success());
+        // The child is reaped by wait(); the grandchild dies with the group.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !(gone(child_pid) && gone(grandchild)) {
+            assert!(std::time::Instant::now() < deadline, "grandchild survived");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exit_cleans_up_the_group() {
+        if flatpak() {
+            return;
+        }
+        // The child leaves a grandchild behind and exits.
+        let dir = std::env::temp_dir().join(format!("sai-host-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let pidfile = dir.join("pid");
+        let mut cmd = command("sh", &[]);
+        cmd.arg("-c")
+            .arg(format!("sleep 300 & echo $! > {}", pidfile.display()));
+        let tree = Tree::spawn(&mut cmd, true).unwrap();
+        assert!(tree.wait(Duration::from_millis(10)).success());
+        let grandchild: u32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !gone(grandchild) {
+            assert!(std::time::Instant::now() < deadline, "grandchild survived");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_without_group_leaves_grandchildren_and_reaps() {
+        if flatpak() {
+            return;
+        }
+        let mut cmd = command("sh", &[]);
+        cmd.args(["-c", "sleep 300"]);
+        let tree = Tree::spawn(&mut cmd, false).unwrap();
+        let pid = tree.id();
+        tree.kill();
+        tree.wait(Duration::from_millis(10));
+        tree.kill(); // No-op once reaped.
+        assert!(gone(pid));
     }
 }

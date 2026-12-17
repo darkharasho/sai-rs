@@ -40,11 +40,11 @@ These go against the "stable, no lost work" goal. Fix them first.
   `TurnDone` resolves questions but not approvals, and `Exited` and `log::load` resolve neither (`transcript.rs:233`, `log.rs:160`). Clicking Allow with no session still shows "Allowed". Mark these cards **Expired** when the turn ends, the process exits or the log loads.
 - [ ] **A provider killed by a signal looks like a clean finish.** S
   `transcript.rs:237` treats `code == None` as clean, so an OOM kill or segfault just stops the spinner. Count it as unclean unless sai-rs stopped the process itself.
-- [ ] **The child mutex is held during `wait()`.** S
+- [x] **The child mutex is held during `wait()`.** S
   The reader thread locks `Mutex<Child>` and blocks in `wait()` (`process.rs:159`). `kill()` needs the same lock on the UI thread (`:177`), so if a CLI closes stdout but keeps running, Stop freezes the UI. `auth.rs:197/220` does the same. Use `try_wait` polling, or signal by pid. Delete the dead `interrupt_signal`.
-- [ ] **Provider grandchildren (MCP servers, tool shells) outlive a killed chat.** `Platform` M
+- [x] **Provider grandchildren (MCP servers, tool shells) outlive a killed chat.** `Platform` M
   `process.rs:75` doesn't create a process group. On Unix, spawn with `process_group(0)` and use `killpg`. On Windows, use a Job Object with `KILL_ON_JOB_CLOSE`. Also reap killed children so they don't stay as zombies (`host/src/lib.rs:114`).
-- [ ] **Skipping an oversized line has no memory limit.** S
+- [x] **Skipping an oversized line has no memory limit.** S
   `process.rs:137` skips a line over 64 MB by reading the rest of it into a new `Vec` with no cap. Discard in chunks with `fill_buf`/`consume` and emit a notice.
 - [ ] **The "needs you" status only looks at the last 50 items.** S
   `waiting_on_user` (`chat_view.rs:978`) uses `.rev().take(50)`, but `pending_question` scans everything, so the two disagree in busy turns. Keep a count of pending items on `Transcript`.
