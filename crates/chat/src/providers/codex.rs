@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 
 use super::{ApprovalMode, Session, StartOptions};
 use crate::{
+    attachments,
     event::{ChatEvent, Usage},
     process::{LineParser, Process, Writer},
 };
@@ -82,7 +83,7 @@ impl State {
         };
         let mut p = json!({
             "threadId": self.thread_id,
-            "input": [{ "type": "text", "text": text }],
+            "input": input_items(text),
             "cwd": cwd,
             "summary": "concise",
             "approvalPolicy": approval,
@@ -98,6 +99,19 @@ impl State {
         let params = self.turn_params(text);
         self.request(w, "turn/start", params, Pending::Turn)
     }
+}
+
+/// A turn's `input`: the text, then each attached image as a
+/// `localImage` (codex reads and sizes it; the text keeps the paths too).
+fn input_items(text: &str) -> Value {
+    let mut items = vec![json!({ "type": "text", "text": text })];
+    items.extend(
+        attachments::images(text)
+            .into_iter()
+            .filter(|p| p.is_file())
+            .map(|p| json!({ "type": "localImage", "path": p })),
+    );
+    Value::Array(items)
 }
 
 pub struct CodexSession {
@@ -556,6 +570,33 @@ impl LineParser for CodexParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attached_images_become_local_images() {
+        assert_eq!(
+            input_items("hi"),
+            json!([{ "type": "text", "text": "hi" }])
+        );
+        let dir = std::env::temp_dir().join(format!("sai-codex-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("a.jpg");
+        std::fs::write(&img, b"x").unwrap();
+        let text = attachments::compose(
+            "see",
+            &[
+                attachments::Attachment::new(img.clone()),
+                attachments::Attachment::new(dir.join("b.rs")),
+            ],
+        );
+        assert_eq!(
+            input_items(&text),
+            json!([
+                { "type": "text", "text": text },
+                { "type": "localImage", "path": img },
+            ])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Notification shapes captured from codex-cli 0.172.
     #[test]

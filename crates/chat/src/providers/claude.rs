@@ -20,11 +20,39 @@ use serde_json::{Value, json};
 
 use super::{ApprovalMode, Session, StartOptions, summarize_input};
 use crate::{
+    attachments,
     event::{BackgroundTask, ChatEvent, Question, Usage},
     process::{LineParser, Process, Writer},
 };
 
 type PendingInputs = Arc<Mutex<HashMap<String, Value>>>;
+
+/// The stream-json line for a user turn. Attached images also go as
+/// base64 image blocks (the text keeps their paths too); an image that
+/// can't be read is left to its path.
+fn user_message(text: &str) -> Value {
+    let images: Vec<Value> = attachments::images(text)
+        .iter()
+        .filter_map(|p| attachments::read_base64(p).ok())
+        .map(|(media, data)| {
+            json!({
+                "type": "image",
+                "source": { "type": "base64", "media_type": media, "data": data },
+            })
+        })
+        .collect();
+    let content = if images.is_empty() {
+        json!(text)
+    } else {
+        let mut blocks = vec![json!({ "type": "text", "text": text })];
+        blocks.extend(images);
+        Value::Array(blocks)
+    };
+    json!({
+        "type": "user",
+        "message": { "role": "user", "content": content },
+    })
+}
 
 pub struct ClaudeSession {
     process: Process,
@@ -103,10 +131,7 @@ impl ClaudeSession {
 
 impl Session for ClaudeSession {
     fn send(&mut self, text: &str) -> io::Result<()> {
-        self.process.writer.write_json(&json!({
-            "type": "user",
-            "message": { "role": "user", "content": text },
-        }))
+        self.process.writer.write_json(&user_message(text))
     }
 
     fn interrupt(&mut self) {
@@ -487,6 +512,39 @@ impl LineParser for ClaudeParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_messages_stay_a_string() {
+        let m = user_message("hello");
+        assert_eq!(m["type"], "user");
+        assert_eq!(m["message"]["content"], "hello");
+    }
+
+    #[test]
+    fn attached_images_become_image_blocks() {
+        let dir = std::env::temp_dir().join(format!("sai-claude-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("shot.png");
+        std::fs::write(&img, [0x89, b'P', b'N', b'G']).unwrap();
+        let text = attachments::compose(
+            "what is this?",
+            &[
+                attachments::Attachment::new(img.clone()),
+                attachments::Attachment::new(dir.join("notes.md")),
+                attachments::Attachment::new(dir.join("missing.png")),
+            ],
+        );
+        let m = user_message(&text);
+        let blocks = m["message"]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2, "text + the one readable image");
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[0]["text"], text.as_str());
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["source"]["type"], "base64");
+        assert_eq!(blocks[1]["source"]["media_type"], "image/png");
+        assert_eq!(blocks[1]["source"]["data"], "iVBORw==");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn parse(lines: &[&str]) -> Vec<ChatEvent> {
         let mut p = ClaudeParser::default();
