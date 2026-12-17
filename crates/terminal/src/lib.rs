@@ -916,7 +916,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn passes_extra_env() {
-        let t = Terminal::spawn(std::env::temp_dir(), Some("/bin/sh".into()), 80, 24, &[("SAI_T".into(), "42".into())]).unwrap();
+        let t = Terminal::spawn(
+            std::env::temp_dir(),
+            Some("/bin/sh".into()),
+            80,
+            24,
+            &[("SAI_T".into(), "42".into())],
+        )
+        .unwrap();
         t.write(b"echo sai-env-$SAI_T\r".to_vec());
         let p = Palette {
             ansi: [0; 16],

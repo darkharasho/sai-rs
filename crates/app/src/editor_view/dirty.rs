@@ -63,7 +63,10 @@ mod tests {
             DirtyLines::add(&mut dirty, &info);
         }
         let d = dirty.unwrap();
-        assert_eq!(d.chars, b.len_chars() as isize - text.chars().count() as isize);
+        assert_eq!(
+            d.chars,
+            b.len_chars() as isize - text.chars().count() as isize
+        );
         assert_eq!(
             b.line_count() as isize - old.len() as isize,
             d.lines,
@@ -73,7 +76,11 @@ mod tests {
             if i < d.start {
                 assert_eq!(b.display_line(i), old[i], "line {i} {d:?}");
             } else if i >= d.end {
-                assert_eq!(b.display_line(i), old[(i as isize - d.lines) as usize], "{d:?}");
+                assert_eq!(
+                    b.display_line(i),
+                    old[(i as isize - d.lines) as usize],
+                    "{d:?}"
+                );
             }
         }
     }

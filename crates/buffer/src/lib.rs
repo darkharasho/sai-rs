@@ -721,7 +721,10 @@ impl Buffer {
         let dir = target.parent().unwrap_or(Path::new("."));
         let tmp = dir.join(format!(
             ".{}.sai-rs-save-{}",
-            target.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+            target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file"),
             std::process::id()
         ));
         let file = match File::create(&tmp) {
@@ -819,7 +822,12 @@ impl Buffer {
                 .map_or(new.len(), |(b, _)| b);
             let was_read_only = std::mem::replace(&mut self.read_only, false);
             self.break_group = true;
-            let info = self.edit(prefix..old_len - suffix, &new[start_b..end_b], prefix, prefix);
+            let info = self.edit(
+                prefix..old_len - suffix,
+                &new[start_b..end_b],
+                prefix,
+                prefix,
+            );
             self.break_group = true;
             self.read_only = was_read_only;
             info
@@ -1146,7 +1154,12 @@ mod polish_tests {
         let mut b = Buffer::open(&link).unwrap();
         b.edit(0..0, "b", 0, 1);
         b.save().unwrap();
-        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         assert_eq!(std::fs::read_to_string(&real).unwrap(), "ba\n");
 
         let hard = dir.join("hard.txt");

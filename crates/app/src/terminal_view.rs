@@ -668,7 +668,12 @@ impl EntityInputHandler for TerminalView {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let text: Vec<u16> = self.preedit.as_deref().unwrap_or("").encode_utf16().collect();
+        let text: Vec<u16> = self
+            .preedit
+            .as_deref()
+            .unwrap_or("")
+            .encode_utf16()
+            .collect();
         let r = range.start.min(text.len())..range.end.min(text.len());
         *actual = Some(r.clone());
         Some(String::from_utf16_lossy(&text[r]))
@@ -680,7 +685,10 @@ impl EntityInputHandler for TerminalView {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let end = self.preedit.as_deref().map_or(0, |p| p.encode_utf16().count());
+        let end = self
+            .preedit
+            .as_deref()
+            .map_or(0, |p| p.encode_utf16().count());
         Some(UTF16Selection {
             range: end..end,
             reversed: false,
@@ -692,9 +700,7 @@ impl EntityInputHandler for TerminalView {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<std::ops::Range<usize>> {
-        self.preedit
-            .as_deref()
-            .map(|p| 0..p.encode_utf16().count())
+        self.preedit.as_deref().map(|p| 0..p.encode_utf16().count())
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -743,7 +749,10 @@ impl EntityInputHandler for TerminalView {
         let (row, col) = self.cursor_cell.get().unwrap_or((0, 0));
         let (cw, ch) = self.cell;
         Some(Bounds::new(
-            point(b.left() + px(col as f32 * cw), b.top() + px(row as f32 * ch)),
+            point(
+                b.left() + px(col as f32 * cw),
+                b.top() + px(row as f32 * ch),
+            ),
             size(px(cw), px(ch)),
         ))
     }

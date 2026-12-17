@@ -70,7 +70,12 @@ pub fn matching_bracket(buffer: &Buffer, pos: usize) -> Option<(usize, usize)> {
     let mut depth = 0usize;
     if forward {
         let end = (at + MATCH_SCAN).min(buffer.len_chars());
-        for (i, ch) in buffer.rope().chars_at(at + 1).take(end - at - 1).enumerate() {
+        for (i, ch) in buffer
+            .rope()
+            .chars_at(at + 1)
+            .take(end - at - 1)
+            .enumerate()
+        {
             if ch == c {
                 depth += 1;
             } else if ch == other {
@@ -144,10 +149,11 @@ impl Editor {
         }
         let next = self.buffer.char(self.cursor);
         let prev = self.cursor.checked_sub(1).and_then(|p| self.buffer.char(p));
-        let next_ok = next.is_none_or(|n| n.is_whitespace() || matches!(n, ')' | ']' | '}' | ',' | ';' | ':'));
+        let next_ok = next
+            .is_none_or(|n| n.is_whitespace() || matches!(n, ')' | ']' | '}' | ',' | ';' | ':'));
         // A quote right after a word char is an apostrophe or a closer.
-        let quote_ok = open != close
-            || prev.is_none_or(|p| !(p.is_alphanumeric() || p == '_' || p == open));
+        let quote_ok =
+            open != close || prev.is_none_or(|p| !(p.is_alphanumeric() || p == '_' || p == open));
         if !(next_ok && quote_ok) {
             return self.insert(text, cx);
         }
@@ -218,7 +224,6 @@ impl Editor {
         }
         self.bracket_cache.1
     }
-
 }
 
 #[cfg(test)]

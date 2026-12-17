@@ -123,8 +123,12 @@ impl DiffView {
             .unwrap_or(&self.path)
             .to_string_lossy()
             .into_owned();
-        let (root, base, staged, untracked) =
-            (self.root.clone(), self.base.clone(), self.staged, self.untracked);
+        let (root, base, staged, untracked) = (
+            self.root.clone(),
+            self.base.clone(),
+            self.staged,
+            self.untracked,
+        );
         self.reloading = true;
         self._load = Some(cx.spawn(async move |this, cx| {
             let parsed = cx

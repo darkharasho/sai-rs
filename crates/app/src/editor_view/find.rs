@@ -154,7 +154,13 @@ impl Editor {
             && f.matches.len() < LIMIT
             && let Some(d) = f.dirty
         {
-            patch_matches(&self.buffer, &mut f.matches, d, &f.query_text, f.case_sensitive);
+            patch_matches(
+                &self.buffer,
+                &mut f.matches,
+                d,
+                &f.query_text,
+                f.case_sensitive,
+            );
         } else {
             if big && !force {
                 return;

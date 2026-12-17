@@ -171,7 +171,9 @@ impl SearchPanel {
         let answer = window.prompt(
             PromptLevel::Warning,
             &format!("Replace {} matches in {} files?", self.total, files.len()),
-            Some("Closed files change on disk. Open files change in their editor, as one undo step."),
+            Some(
+                "Closed files change on disk. Open files change in their editor, as one undo step.",
+            ),
             &["Replace", "Cancel"],
             cx,
         );

@@ -145,21 +145,20 @@ impl Editor {
                 .font_family(FONT_MONO)
                 .text_size(px(11.5))
                 .child(label("Changed on disk", t.red))
-                .child(label(
-                    "Unsaved edits here. Auto save is paused.",
-                    t.muted,
-                ))
+                .child(label("Unsaved edits here. Auto save is paused.", t.muted))
                 .child(div().flex_1())
                 .child(
                     button("conflict-reload", "Reload")
                         .on_click(cx.listener(|this, _, _, cx| this.reload_from_disk(cx))),
                 )
-                .child(button("conflict-overwrite", "Overwrite").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.clean_up_for_save();
-                        this.write_to_disk(true, true, cx);
-                    },
-                )))
+                .child(
+                    button("conflict-overwrite", "Overwrite").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.clean_up_for_save();
+                            this.write_to_disk(true, true, cx);
+                        },
+                    )),
+                )
                 .into_any_element(),
         )
     }

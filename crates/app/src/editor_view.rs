@@ -17,8 +17,7 @@ use std::{
 use gpui::{
     App, Bounds, ClipboardItem, Context, DispatchPhase, ElementInputHandler, EntityInputHandler,
     FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, ScrollEvent,
-    ScrollStrategy, SharedString, StyledText, Task, TextRun, UTF16Selection,
+    Pixels, ScrollEvent, ScrollStrategy, SharedString, StyledText, Task, TextRun, UTF16Selection,
     UniformListScrollHandle, Window, actions, canvas, div, font, point, prelude::*, px, size,
     uniform_list,
 };
@@ -486,9 +485,7 @@ impl Editor {
                         this.buffer.finish_load(loaded);
                         this.loaded(stamp, cx);
                     }
-                    Err(e) => {
-                        this.load_error = Some(format!("Can't open {}: {e}", path.display()))
-                    }
+                    Err(e) => this.load_error = Some(format!("Can't open {}: {e}", path.display())),
                 }
                 cx.notify();
             });
@@ -818,7 +815,11 @@ impl Editor {
             }
             if i > 0 && self.buffer.char(i - 1) == Some('\n') {
                 // At a line start, step over the whole line break (CRLF too).
-                return if i == from { self.buffer.prev_pos(i) } else { i };
+                return if i == from {
+                    self.buffer.prev_pos(i)
+                } else {
+                    i
+                };
             }
             let Some(c0) = (i > 0).then(|| self.buffer.char(i - 1)).flatten() else {
                 return 0;
@@ -957,7 +958,10 @@ impl Editor {
             return;
         };
         self.parse_task = Some(cx.spawn(async move |this, cx| {
-            let parsed = cx.background_executor().spawn(async move { job.run() }).await;
+            let parsed = cx
+                .background_executor()
+                .spawn(async move { job.run() })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 if let Some(s) = this.syntax.as_mut() {
                     s.finish_parse(parsed);
@@ -1571,7 +1575,10 @@ impl Editor {
     /// How far right the view can scroll: the widest visible line, plus a
     /// little room.
     fn max_scroll_x(&self) -> f32 {
-        let w = self.text_bounds.get().map_or(0., |b| f32::from(b.size.width));
+        let w = self
+            .text_bounds
+            .get()
+            .map_or(0., |b| f32::from(b.size.width));
         let content = PAD_LEFT + (self.widest_visible.get() as f32 + 6.) * self.char_w;
         (content - w).max(0.)
     }
@@ -1791,12 +1798,19 @@ impl Editor {
             let (from, to) = if row.end != usize::MAX {
                 (row.start, row.end + 1)
             } else {
-                let w = self.text_bounds.get().map_or(2000., |b| f32::from(b.size.width));
+                let w = self
+                    .text_bounds
+                    .get()
+                    .map_or(2000., |b| f32::from(b.size.width));
                 let from = (self.scroll_x / cw) as usize;
                 (from.saturating_sub(64), from + (w / cw) as usize + 64)
             };
             let (c0, bytes) = visible_slice(&disp, from, to);
-            (c0, disp[bytes.clone()].to_string(), slice_runs(&runs, bytes))
+            (
+                c0,
+                disp[bytes.clone()].to_string(),
+                slice_runs(&runs, bytes),
+            )
         } else {
             (0, disp, runs)
         };
@@ -2350,7 +2364,10 @@ impl Render for Editor {
                 cx.notify();
             }))
             .on_scroll(cx.listener(Self::scroll_wheel))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.end_drag()))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.end_drag()),
+            )
             .size_full()
             .relative()
             .flex()
@@ -2485,9 +2502,10 @@ pub fn open_editor_for(path: &Path, cx: &App) -> Option<gpui::Entity<Editor>> {
         o.borrow().iter().filter_map(|e| e.upgrade()).find(|e| {
             let ed = e.read(cx);
             !ed.loading
-                && ed.buffer.path().is_some_and(|p| {
-                    p == path || std::fs::canonicalize(p).is_ok_and(|p| p == real)
-                })
+                && ed
+                    .buffer
+                    .path()
+                    .is_some_and(|p| p == path || std::fs::canonicalize(p).is_ok_and(|p| p == real))
         })
     })
 }
@@ -2524,7 +2542,9 @@ impl Editor {
                 let why = if self.conflict {
                     "it changed on disk".to_string()
                 } else {
-                    self.status.as_ref().map_or("unknown".into(), |s| s.to_string())
+                    self.status
+                        .as_ref()
+                        .map_or("unknown".into(), |s| s.to_string())
                 };
                 cx.notify();
                 return Err(format!(
@@ -2602,7 +2622,11 @@ mod tests {
             .collect();
         assert_eq!(
             shape,
-            vec![(0, "ab", vec![1, 1]), (2, "中", vec![3]), (4, "cd", vec![2])]
+            vec![
+                (0, "ab", vec![1, 1]),
+                (2, "中", vec![3]),
+                (4, "cd", vec![2])
+            ]
         );
     }
 
