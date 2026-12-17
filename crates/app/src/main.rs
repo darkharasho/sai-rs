@@ -32,10 +32,29 @@ mod workspace;
 
 use std::{borrow::Cow, path::PathBuf};
 
-use gpui::{App, AppContext, QuitMode};
+use gpui::{App, AppContext, AssetSource, QuitMode, SharedString};
 use gpui_platform::application;
 use sai_theme::{FONTS, Theme};
 use sai_webview::WebContent;
+
+/// Serves the bundled fonts to GPUI's SVG renderer, which looks them up by
+/// these paths so SVG `<text>` (the collapsed pane's sideways label) draws in
+/// Lilex instead of a system fallback.
+struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        Ok(match path {
+            "fonts/lilex/Lilex-Regular.ttf" => Some(Cow::Borrowed(FONTS[0])),
+            "fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf" => Some(Cow::Borrowed(FONTS[3])),
+            _ => None,
+        })
+    }
+
+    fn list(&self, _path: &str) -> gpui::Result<Vec<SharedString>> {
+        Ok(Vec::new())
+    }
+}
 
 pub const WEB_SPIKE_HTML: &str = include_str!("../assets/web-spike.html");
 
@@ -138,6 +157,7 @@ fn main() {
     let process_start = std::time::Instant::now();
 
     application()
+        .with_assets(Assets)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
             cx.text_system()

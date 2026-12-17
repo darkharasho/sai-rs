@@ -11,7 +11,7 @@ use std::{
 use gpui::{
     AnyView, App, BorrowAppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
     KeyDownEvent, MouseButton, MouseMoveEvent, PromptLevel, SharedString, Subscription, WeakEntity,
-    Window, div, prelude::*, px, relative, uniform_list,
+    Window, div, prelude::*, px, relative, svg, uniform_list,
 };
 use sai_theme::{FONT_MONO, Theme};
 use sai_ui::{crosshair, keycap, label, panel_header};
@@ -2416,7 +2416,8 @@ impl Shell {
             }))
     }
 
-    /// The thin strip left when the right pane is collapsed.
+    /// The thin strip left when the right pane is collapsed. Its "EDIT" label
+    /// runs sideways (top to bottom); GPUI can only rotate SVGs, so it is SVG text.
     fn collapsed_right(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.tabs.len();
         div()
@@ -2448,7 +2449,14 @@ impl Shell {
                     .child("«"),
             )
             .child(div().text_color(t.accent).child("07"))
-            .children(["E", "D", "I", "T"].map(|c| div().line_height(px(11.)).child(c)))
+            .child(
+                svg()
+                    .data(EDIT_LABEL)
+                    .flex_none()
+                    .w(px(11.))
+                    .h(px(30.))
+                    .text_color(t.muted),
+            )
             .when(count > 0, |d| {
                 d.child(div().mt(px(6.)).text_color(t.fg).child(count.to_string()))
             })
@@ -2937,3 +2945,7 @@ mod list_order_tests {
         assert_eq!(list_time(&mut held, "b", t(60), true), t(50));
     }
 }
+
+/// "EDIT" turned 90° clockwise, for the collapsed right pane. Drawn as a mask
+/// in the element's text colour; Lilex comes from the app's asset source.
+const EDIT_LABEL: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="11" height="30" viewBox="0 0 11 30"><text transform="translate(2.5 1.5) rotate(90)" font-family="Lilex" font-size="10" letter-spacing="1">EDIT</text></svg>"#;
