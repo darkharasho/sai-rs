@@ -180,7 +180,9 @@ fn handle_connection(
     if hello.next() != Some(token) {
         return Ok(()); // Wrong or missing token: drop the connection.
     }
-    // A provider keeps its bridge open and idle between tool calls.
+    // A provider keeps its bridge open and idle between tool calls. Clear
+    // the reader's own handle: on Windows a cloned socket keeps its timeout.
+    reader.get_ref().set_read_timeout(None)?;
     writer.set_read_timeout(None)?;
     let window = hello.next().and_then(|w| w.parse::<u64>().ok());
     let mut line = Vec::new();
