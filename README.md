@@ -124,7 +124,7 @@ The Plugins sidebar (`ctrl-shift-x`) lists the Claude Code plugins that apply to
 
 ### Agent tools
 
-Chats with Claude and Codex get sai-rs tools over MCP: `render_html`, `render_mermaid`, `open_url`, `watch_github_run`, `canvas_write` / `canvas_read` / `canvas_list` and `notify`. The app listens on a random localhost port with a per-run token; the provider CLI starts `sai-rs mcp-bridge`, which relays to it. Canvases are Markdown files in `<project>/.sai/canvas/` and open as live tabs with clickable checkboxes.
+Chats with Claude and Codex get sai-rs tools over MCP: `render_html`, `render_mermaid`, `open_url`, `watch_github_run`, `canvas_write` / `canvas_read` / `canvas_list` and `notify`. The app serves MCP over streamable HTTP on a random 127.0.0.1 port, with a per-run bearer token, and the provider CLI connects to it directly: no helper process starts per chat. Canvases are Markdown files in `<project>/.sai/canvas/` and open as live tabs with clickable checkboxes.
 
 </details>
 

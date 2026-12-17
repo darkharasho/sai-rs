@@ -102,13 +102,6 @@ pub struct Bridge(pub sai_bridge::BridgeInfo);
 impl gpui::Global for Bridge {}
 
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("mcp-bridge") {
-        if let Err(e) = sai_bridge::run_client() {
-            eprintln!("sai-rs mcp-bridge: {e}");
-            std::process::exit(1);
-        }
-        return;
-    }
     crash::init();
     let settings = sai_settings::SettingsFile::load_default();
 
