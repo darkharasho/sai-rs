@@ -29,6 +29,7 @@ mod palette;
 mod plugins_panel;
 mod prompt;
 mod provider_auth;
+mod reply_layout;
 mod search_panel;
 mod session;
 mod settings_pane;
