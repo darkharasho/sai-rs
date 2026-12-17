@@ -147,7 +147,7 @@ These go against the "stable, no lost work" goal. Fix them first.
   `Command::output()` has no timeout (`git_panel.rs:188`, `git/src/lib.rs:209, 347`), and SSH prompts can still block. Add a timeout and a Cancel button, and set `GIT_SSH_COMMAND="ssh -o BatchMode=yes"`.
 - [x] **Git operations can overlap.** S
   `GitPanel::run` doesn't check `busy`, so double-clicking Push races on `index.lock`. Return early when busy and draw the buttons disabled. `PluginsPanel::run` already does this.
-- [ ] **The close-tab prompt uses a tab index that can go stale.** S
+- [x] **The close-tab prompt uses a tab index that can go stale.** S
   `close_tab_at` (`shell.rs:1546`) uses the index after the async prompt returns. Look the tab up again by entity id.
 - [ ] **Settings sync isn't debounced and can drop edits.** S
   Every change schedules its own sync, and changes made during a sync never get pushed (`account.rs:59, 161`). Keep one pending flag and run again after the current sync finishes.
@@ -171,11 +171,11 @@ These go against the "stable, no lost work" goal. Fix them first.
   Only `show()` updates `visible` (`shell.rs:1677`). `toggle_sidebar` and `set_shown` don't, so hidden workspaces keep running `git status` every 3 s. Work out visibility in one helper.
 - [x] **Git file rows aren't virtualized.** M
   `git_panel.rs:478, 624` builds every row on each render. Use `uniform_list`, as the file tree does.
-- [ ] **Startup restores every tab synchronously and shows a blank screen while checking sign-ins.** M
+- [x] **Startup restores every tab synchronously and shows a blank screen while checking sign-ins.** M
   `restore_session` (`shell.rs:441`) and `Gate::Checking` (`:2822`). Load tabs when first activated, and show a "checking sign-ins…" line.
 
 ### UX
-- [ ] **File-open errors overwrite the backend label in the status bar.** S
+- [x] **File-open errors overwrite the backend label in the status bar.** S
   `shell.rs:955, 1011, 1772` write into `self.backend`. Use `set_notice()` instead.
 - [ ] **One rule for errors.** M
   Today the panels show errors in at least four ways, and a git error is never cleared by a later successful refresh (`git_panel.rs:177`). Proposed rule: errors stay inline in their panel until fixed, and confirmations use the timed status-bar message. Also check how `editor.status` ranks against other status messages (`shell.rs:2613`).
@@ -183,9 +183,9 @@ These go against the "stable, no lost work" goal. Fix them first.
   `Commit`, `Push`, `Pull`, `Refresh` and `GenerateCommitMessage` (`git_panel.rs:17`) have no handlers or bindings, so they don't appear in the palette. Wire them up and add keycaps.
 - [x] **Hiding the sidebar leaves focus inside it.** S
   `toggle_sidebar` (`shell.rs:1659`). Move focus to the composer, as `toggle_right_pane` already does.
-- [ ] **The rail has no tooltips, and its numbers suggest keys that don't exist.** S
+- [x] **The rail has no tooltips, and its numbers suggest keys that don't exist.** S
   "01 CHT … 04 SRC" (`shell.rs:2061`) looks like Ctrl+1…6, but the real keys are secondary-shift-letter. Add tooltips with keycaps from `keys_for`, or bind secondary-1…6.
-- [ ] **The status bar always shows a "Normal" mode pill.** S
+- [x] **The status bar always shows a "Normal" mode pill.** S
   `shell.rs:2597` shows it, but there is no modal editing. Remove it, or use the slot for something real.
 - [x] **Number settings only have +/− buttons.** S
   Moving the sidebar width from 120 to 800 takes about 68 clicks (`settings_pane.rs:151`). Let the field take typed numbers.

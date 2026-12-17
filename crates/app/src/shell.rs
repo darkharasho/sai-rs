@@ -46,11 +46,24 @@ pub enum Tab {
     Diff(Entity<DiffView>),
     Image(Entity<ImageView>),
     Follow(Entity<FollowView>),
+    /// A file tab restored from the last session, read from disk the first
+    /// time it's shown.
+    Unloaded(PathBuf),
 }
 
 impl Tab {
     fn title(&self, cx: &App) -> SharedString {
         match self {
+            Tab::Unloaded(p) => {
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                match crate::chat_worktree::tab_tag(p) {
+                    Some(tag) => format!("{tag} · {name}").into(),
+                    None => name.into(),
+                }
+            }
             Tab::Editor(e) => {
                 let e = e.read(cx);
                 match e.path().and_then(crate::chat_worktree::tab_tag) {
@@ -71,8 +84,8 @@ impl Tab {
         matches!(self, Tab::Editor(e) if e.read(cx).is_dirty())
     }
 
-    fn view(&self) -> AnyView {
-        match self {
+    fn view(&self) -> Option<AnyView> {
+        Some(match self {
             Tab::Editor(e) => e.clone().into(),
             Tab::Web { view, .. } => view.clone().into(),
             Tab::Canvas(c) => c.clone().into(),
@@ -80,13 +93,15 @@ impl Tab {
             Tab::Diff(d) => d.clone().into(),
             Tab::Image(i) => i.clone().into(),
             Tab::Follow(f) => f.clone().into(),
-        }
+            Tab::Unloaded(_) => return None,
+        })
     }
 
     fn path(&self, cx: &App) -> Option<PathBuf> {
         match self {
             Tab::Editor(e) => e.read(cx).path().map(Path::to_path_buf),
             Tab::Canvas(c) => Some(c.read(cx).path().to_path_buf()),
+            Tab::Unloaded(p) => Some(p.clone()),
             Tab::Web { .. } | Tab::Terminal(_) | Tab::Diff(_) | Tab::Image(_) | Tab::Follow(_) => {
                 None
             }
@@ -163,8 +178,12 @@ impl SidebarView {
         }
     }
 
+    /// The sidebar view saved as `id`. (Old sessions may say "terminal",
+    /// which isn't a sidebar.)
     fn from_id(id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|v| v.id() == id)
+        Self::ALL
+            .into_iter()
+            .find(|v| v.id() == id && *v != Self::Terminal)
     }
 
     fn number(self) -> &'static str {
@@ -443,10 +462,20 @@ impl Shell {
             if !folders.is_empty() {
                 self.set_folders(folders, cx);
             }
+            // Only the tab in front is read now; the rest load when shown.
+            let front = s.active.and_then(|i| s.files.get(i));
             for f in s.files.iter().filter(|f| f.is_file()) {
-                self.open_file(f, window, cx);
+                let canvas = f.extension().is_some_and(|e| e == "md")
+                    && f
+                        .parent()
+                        .is_some_and(|d| d.ends_with(Path::new(".sai").join("canvas")));
+                if Some(f) == front || canvas {
+                    self.open_file(f, window, cx);
+                } else if !self.tabs.iter().any(|t| t.path(cx).as_deref() == Some(f)) {
+                    self.tabs.push(Tab::Unloaded(f.clone()));
+                }
             }
-            if let Some(f) = s.active.and_then(|i| s.files.get(i))
+            if let Some(f) = front
                 && let Some(ix) = self
                     .tabs
                     .iter()
@@ -1005,10 +1034,7 @@ impl Shell {
                 let editor = cx.new(|cx| Editor::new(buffer, false, cx));
                 self.add_editor(editor, window, cx);
             }
-            Err(e) => {
-                self.backend = format!("can't open {}: {e}", path.display()).into();
-                cx.notify();
-            }
+            Err(e) => self.set_notice(format!("Can't open {}: {e}", path.display()), cx),
         }
     }
 
@@ -1061,10 +1087,7 @@ impl Shell {
                 let ix = self.tabs.len() - 1;
                 self.activate(ix, window, cx);
             }
-            None => {
-                self.backend = format!("can't open {src}").into();
-                cx.notify();
-            }
+            None => self.set_notice(format!("Can't open {src}"), cx),
         }
     }
 
@@ -1584,6 +1607,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.active = ix.min(self.tabs.len().saturating_sub(1));
+        self.load_active(cx);
         self.right_visible = true; // Opening anything brings the pane back.
         self.settings_open = false;
         self.sync_webviews(cx);
@@ -1597,9 +1621,36 @@ impl Shell {
         cx.notify();
     }
 
+    /// Read the active tab's file if it was restored unloaded. A file that
+    /// can't be read any more closes its tab.
+    fn load_active(&mut self, cx: &mut Context<Self>) {
+        let Some(Tab::Unloaded(path)) = self.tabs.get(self.active) else {
+            return;
+        };
+        let path = path.clone();
+        match sai_buffer::Buffer::open(&path) {
+            Ok(buffer) => {
+                let editor = cx.new(|cx| Editor::new(buffer, false, cx));
+                cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+                self.tabs[self.active] = Tab::Editor(editor);
+            }
+            Err(e) => {
+                self.tabs.remove(self.active);
+                self.active = self.active.min(self.tabs.len().saturating_sub(1));
+                self.set_notice(format!("Can't open {}: {e}", path.display()), cx);
+                // The tab now in front may be unloaded too.
+                if !self.tabs.is_empty() {
+                    self.load_active(cx);
+                }
+            }
+        }
+    }
+
     fn close_tab_at(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(ix) else { return };
-        if tab.dirty(cx) {
+        if let Tab::Editor(editor) = tab
+            && editor.read(cx).is_dirty()
+        {
             let name = tab.title(cx);
             let answer = window.prompt(
                 PromptLevel::Warning,
@@ -1608,19 +1659,30 @@ impl Shell {
                 &["Save", "Don't Save", "Cancel"],
                 cx,
             );
+            // Tabs can open or close while the prompt is up: find this one
+            // again by its editor, not by `ix`.
+            let editor = editor.downgrade();
             cx.spawn_in(window, async move |this, cx| {
                 let Ok(choice) = answer.await else { return };
-                let _ = this.update_in(cx, |this, window, cx| match choice {
-                    0 => {
-                        if let Some(Tab::Editor(e)) = this.tabs.get(ix) {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    let Some(e) = editor.upgrade() else { return };
+                    let Some(ix) = this
+                        .tabs
+                        .iter()
+                        .position(|t| matches!(t, Tab::Editor(x) if *x == e))
+                    else {
+                        return;
+                    };
+                    match choice {
+                        0 => {
                             e.update(cx, |e, cx| e.save_now(cx));
                             if !e.read(cx).is_dirty() {
                                 this.remove_tab(ix, window, cx);
                             }
                         }
+                        1 => this.remove_tab(ix, window, cx),
+                        _ => {}
                     }
-                    1 => this.remove_tab(ix, window, cx),
-                    _ => {}
                 });
             })
             .detach();
@@ -1851,7 +1913,7 @@ impl Shell {
         let path = file.path.clone();
         match file.ensure_exists() {
             Ok(()) => self.open_file(&path, window, cx),
-            Err(e) => self.backend = format!("can't create settings: {e}").into(),
+            Err(e) => self.set_notice(format!("Can't create settings.toml: {e}"), cx),
         }
         cx.notify();
     }
@@ -2115,7 +2177,7 @@ impl Shell {
         titlebar::draggable(bar)
     }
 
-    fn rail(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn rail(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex_none()
             .w(px(RAIL_W))
@@ -2140,8 +2202,10 @@ impl Shell {
                 } else {
                     (t.surface, t.faint)
                 };
+                let keys = crate::actions::keys_for(window, v.action().as_ref(), cx);
                 div()
                     .id(v.short())
+                    .tooltip(sai_ui::Tooltip::text(v.title(), Some(keys.into())))
                     .w(px(36.))
                     .h(px(34.))
                     .flex()
@@ -2188,8 +2252,10 @@ impl Shell {
                 } else {
                     (t.surface, t.faint)
                 };
+                let keys = crate::actions::keys_for(window, &OpenSettings, cx);
                 div()
                     .id("rail-settings")
+                    .tooltip(sai_ui::Tooltip::text("Settings", Some(keys.into())))
                     .mb(px(8.))
                     .w(px(36.))
                     .h(px(34.))
@@ -2215,7 +2281,8 @@ impl Shell {
         let mono = AppSettings::get(cx).ui.mono_size;
         let body = match self.sidebar {
             SidebarView::Files => self.file_list(t, cx).into_any_element(),
-            SidebarView::Chats => self.chat_list(t, cx).into_any_element(),
+            // Terminal is a rail button for terminal tabs, never a sidebar.
+            SidebarView::Chats | SidebarView::Terminal => self.chat_list(t, cx).into_any_element(),
             SidebarView::Git => div()
                 .flex_1()
                 .min_h(px(0.))
@@ -2230,14 +2297,6 @@ impl Shell {
                 .flex_1()
                 .min_h(px(0.))
                 .child(self.plugins.clone())
-                .into_any_element(),
-            v => div()
-                .p(px(12.))
-                .text_color(t.faint)
-                .child(match v {
-                    SidebarView::Terminal => "Terminals open as tabs (ctrl-`).",
-                    _ => "",
-                })
                 .into_any_element(),
         };
         div()
@@ -2578,7 +2637,7 @@ impl Shell {
 
     fn right_pane(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let quick = crate::actions::keys_for(window, &QuickOpen, cx);
-        let active = self.tabs.get(self.active).map(Tab::view);
+        let active = self.tabs.get(self.active).and_then(Tab::view);
         div()
             .flex_1()
             .min_w(px(0.))
@@ -2686,15 +2745,6 @@ impl Shell {
             .font_family(FONT_MONO)
             .text_size(px(10.5))
             .text_color(t.muted)
-            .child(
-                div()
-                    .h_full()
-                    .px(px(10.))
-                    .flex()
-                    .items_center()
-                    .bg(t.accent)
-                    .child(label("Normal", t.accent_ink).font_weight(FontWeight::BOLD)),
-            )
             .children(problem.map(|p| {
                 div()
                     .id("settings-problem")
@@ -2709,7 +2759,11 @@ impl Shell {
             }))
             .children(branch.map(seg))
             .children(
-                note.or_else(|| self.notice.clone())
+                // The newest message wins: a notice lasts a few seconds, the
+                // editor's status until the next keystroke.
+                self.notice
+                    .clone()
+                    .or(note)
                     .or_else(|| {
                         cx.try_global::<crate::account::GithubState>()
                             .and_then(|g| g.status.clone())
@@ -2859,7 +2913,10 @@ impl Render for Shell {
             .on_action(cx.listener(Self::open_settings_file))
             .on_action(cx.listener(Self::reload_settings))
             .on_action(cx.listener(Self::reveal_config))
-            .on_action(cx.listener(Self::open_web_demo))
+            // A developer demo; release builds leave it out of the palette.
+            .when(cfg!(debug_assertions), |d| {
+                d.on_action(cx.listener(Self::open_web_demo))
+            })
             .on_action(cx.listener(|this, _: &crate::git_panel::Commit, _, cx| {
                 this.git.update(cx, |g, cx| g.commit(cx))
             }))
@@ -2904,7 +2961,7 @@ impl Render for Shell {
                     .min_h(px(0.))
                     .flex()
                     .overflow_hidden()
-                    .child(self.rail(&t, cx))
+                    .child(self.rail(&t, window, cx))
                     .when(self.settings_open, |d| {
                         d.child(
                             div()
@@ -2940,14 +2997,20 @@ impl Render for Shell {
                     })
                     .into_any_element(),
                 crate::onboarding::Gate::Needed => crate::onboarding::render(&t, window, cx),
-                crate::onboarding::Gate::Checking => div().flex_1().into_any_element(),
+                crate::onboarding::Gate::Checking => div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(label("checking sign-ins…", t.faint))
+                    .into_any_element(),
             })
             .child(self.status_bar(&t, cx))
             // Grid crosshairs where the title bar meets the vertical hairlines.
             .child(
                 crosshair(&t)
                     .left(titlebar::leading_inset() + px(RAIL_W - 4.5))
-                    .top(px(32. - 4.5)),
+                    .top(px(titlebar::HEIGHT - 4.5)),
             )
             .when(
                 self.sidebar_visible
@@ -2957,7 +3020,7 @@ impl Render for Shell {
                     d.child(
                         crosshair(&t)
                             .left(px(sidebar_x + HANDLE_W / 2. - 4.5))
-                            .top(px(32. - 4.5)),
+                            .top(px(titlebar::HEIGHT - 4.5)),
                     )
                 },
             )

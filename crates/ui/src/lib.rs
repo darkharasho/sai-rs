@@ -7,9 +7,11 @@ pub mod fuzzy;
 pub mod markdown;
 pub mod selection;
 pub mod text_input;
+pub mod tooltip;
 
 pub use button::{Tone, button, segment, small_button};
 pub use text_input::{InputEvent, TextInput};
+pub use tooltip::Tooltip;
 
 use gpui::{Div, FontWeight, IntoElement, ParentElement, Rgba, SharedString, Styled, div, px};
 use sai_theme::{FONT_MONO, Theme};
