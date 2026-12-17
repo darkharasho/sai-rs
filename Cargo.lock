@@ -5150,6 +5150,7 @@ dependencies = [
  "sai-webview",
  "serde",
  "serde_json",
+ "unicode-width",
  "uuid",
  "winresource",
 ]
@@ -5168,6 +5169,7 @@ name = "sai-buffer"
 version = "0.2.2"
 dependencies = [
  "ropey",
+ "unicode-segmentation",
 ]
 
 [[package]]

@@ -12,11 +12,11 @@ These go against the "stable, no lost work" goal. Fix them first.
 
 - [x] **Quit and window close skip the unsaved-changes prompt.** `Stability` M
   `main.rs:175` calls `cx.quit()` directly. The title bar ✕ (`titlebar.rs:155`) and restart-to-update (`updater.rs:186`) skip the check too. Only `Host::close` (`host.rs:162`) prompts, and auto save is off by default. Send all four through one check for dirty buffers and running chats, then save the session.
-- [ ] **Auto save overwrites changes made on disk.** `Stability` S
+- [x] **Auto save overwrites changes made on disk.** `Stability` S
   When a dirty file changes on disk, `editor_view.rs:428` only sets a status line. `schedule_auto_save` (`editor_view/save.rs:84`) then writes over the change, which is often the agent's edit. Set a `conflict` flag that stops auto save until the user picks reload, overwrite or diff.
-- [ ] **The external-change warning goes away and Save never checks the disk.** `Stability` M
+- [x] **The external-change warning goes away and Save never checks the disk.** `Stability` M
   The next keystroke clears the status (`editor_view.rs:589`). `disk_mtime` has already been updated, so the conflict never comes back, and `write_to_disk` doesn't stat the file before writing. Show a badge that stays until resolved, and compare mtimes before every save.
-- [ ] **CRLF files get corrupted.** `Stability` M
+- [x] **CRLF files get corrupted.** `Stability` M
   Right, Delete and Backspace move one char, so the cursor can land between `\r` and `\n` (`editor_view.rs:642-770`). Typing there writes `\rX\n`, and deleting leaves a lone CR. Treat `\r\n` as one unit in every motion and delete, using a `next_pos`/`prev_pos` helper on `Buffer`.
 - [x] **A failed send loses the typed message.** `Stability` S
   `submit` clears the composer (`chat_view.rs:1315`) before `send_now` checks `ensure_session` (`:1507`). If the CLI is missing or won't start, the text is gone. Clear the composer only after the session starts, or put the text back on failure.
@@ -87,58 +87,58 @@ These go against the "stable, no lost work" goal. Fix them first.
 ## Editor
 
 ### Stability
-- [ ] **Atomic save replaces symlinks and drops owner and xattrs.** S/M
+- [x] **Atomic save replaces symlinks and drops owner and xattrs.** S/M
   `rename(tmp, path)` (`buffer/src/lib.rs:403`) turns a symlinked dotfile into a regular file, breaks hard links, and fails when the directory isn't writable. Canonicalize the path first, and write in place when the file has several links or the directory isn't writable.
-- [ ] **Opening files blocks the UI and fails on non-UTF-8 or binary files.** M
+- [x] **Opening files blocks the UI and fails on non-UTF-8 or binary files.** M
   `Rope::from_reader` and a full tree-sitter parse run on the UI thread (`buffer/src/lib.rs:100`, `shell.rs:949`). Load in the background behind a placeholder tab, sniff for NUL bytes and BOMs, and fall back to lossy, read-only text for invalid UTF-8.
-- [ ] **ropey's line breaks may not match git, ripgrep or tree-sitter.** S (check this)
+- [x] **ropey's line breaks may not match git, ripgrep or tree-sitter.** S (check this)
   If ropey's default features treat FF, VT, NEL, U+2028 and U+2029 as line breaks, search hits and gutter marks land on the wrong line. Consider `default-features = false, features = ["simd"]`.
-- [ ] **Replace All stops at 10,000 matches without saying so.** S
+- [x] **Replace All stops at 10,000 matches without saying so.** S
   `find.rs:16, 199` acts on the capped match list. Run it uncapped inside `begin_batch`/`end_batch`.
-- [ ] **Project-wide Replace edits files under dirty editors and hides errors.** M
+- [x] **Project-wide Replace edits files under dirty editors and hides errors.** M
   `search/src/lib.rs:138` writes to disk directly. The next save of an open editor undoes the replacement, per-file errors are `.ok()`'d away, and the temp file drops the extension and isn't fsynced. Send open files through their `Buffer` as one undo step and report failures.
 
 ### Feel
-- [ ] **Undo groups never break during steady typing.** S
+- [x] **Undo groups never break during steady typing.** S
   `group_until` moves forward on every edit (`buffer/src/lib.rs:328`), so a minute of typing becomes one undo step. Also break groups on word and line boundaries, when switching between insert and delete, and after 2-3 s.
-- [ ] **Reloading from disk wipes undo history.** M
+- [x] **Reloading from disk wipes undo history.** M
   `reload` (`buffer/src/lib.rs:436`) replaces the whole rope. Apply it as one recorded edit, ideally a minimal diff, so you can undo back to your version.
-- [ ] **No bracket or quote auto-close, no matching-bracket highlight, and naive indenting.** M
+- [x] **No bracket or quote auto-close, no matching-bracket highlight, and naive indenting.** M
   Enter between `{|}` doesn't split the pair, and the `:` indent rule fires in every language (`editor_view.rs:790`). Add a per-language pairs table with skip-over, split on Enter, and a bounded matching-bracket highlight.
-- [ ] **Lines over 1024 chars are cut off, and the caret falls back to column 0.** M/L
+- [x] **Lines over 1024 chars are cut off, and the caret falls back to column 0.** M/L
   `display_line` truncates the line (`buffer/src/lib.rs:172`), and a missing map entry falls back to column 0 (`editor_view.rs:1276`). Render the visible horizontal window instead of a fixed prefix, and clamp the fallback to `map.last()`.
-- [ ] **Wide and combined characters misalign the cursor and clicks.** M
+- [x] **Wide and combined characters misalign the cursor and clicks.** M
   `expand_tabs` counts every char as one column (`editor_view.rs:249`). Use `unicode-width` and move by grapheme, as `TextInput` already does.
-- [ ] **The IME candidate window shows in the wrong place.** S
+- [x] **The IME candidate window shows in the wrong place.** S
   `bounds_for_range` ignores the range and soft wrap (`editor_view.rs:1556`), `new_selected` is ignored, and every composition step goes into undo.
-- [ ] **Drag-select stops at the viewport edge, and horizontal scroll has no right limit.** S/M
+- [x] **Drag-select stops at the viewport edge, and horizontal scroll has no right limit.** S/M
   `editor_view.rs:1103`. Track the drag on the root element with autoscroll, and clamp `scroll_x`.
 - [x] **`TextInput` has no undo or redo.** M
   The composer, commit message and comments can't recover from select-all-and-type (`ui/src/text_input.rs:50`). Add a snapshot stack, shift-home/end, shift-word selection, and double-click to select a word.
 
 ### Perf
-- [ ] **The status bar compiles a tree-sitter query on every shell render.** S
+- [x] **The status bar compiles a tree-sitter query on every shell render.** S
   `Editor::language()` → `language_name` → `language_for` → `Query::new` (`syntax/src/lib.rs:84, 195`). It runs on every keystroke and is worst for JS/TS. Store the name on the editor and cache compiled `LanguageConfig`s in a `OnceLock`.
-- [ ] **The wrap map is rebuilt on every keystroke.** M
+- [x] **The wrap map is rebuilt on every keystroke.** M
   The cache key includes the buffer version (`editor_view/wrap.rs:63`). Rebuild only the lines that changed, and do a full rebuild only when the width or tab size changes.
-- [ ] **The find bar rescans the whole file on every edit.** S/M
+- [x] **The find bar rescans the whole file on every edit.** S/M
   `find.rs:107` also clones the query each frame and folds case for ASCII only. Debounce the search, rescan only the touched lines, and compare the key without cloning.
-- [ ] **Git marks and blame copy the whole buffer on the UI thread.** S
+- [x] **Git marks and blame copy the whole buffer on the UI thread.** S
   `rope().to_string()` (`editor_view/marks.rs:58, 108`). Send `rope().clone()`, which shares structure, to the background task and convert it there.
-- [ ] **Syntax reparse runs inside `render`.** M
+- [x] **Syntax reparse runs inside `render`.** M
   `editor_view.rs:622`. Parse on a background thread (a tree-sitter `Tree` is `Send`) and show the last highlights until it finishes. Also check whether `set_match_limit(256)` drops highlights.
-- [ ] **The diff view runs git on the UI thread and clones every hunk each frame.** S/M
+- [x] **The diff view runs git on the UI thread and clones every hunk each frame.** S/M
   `diff_view.rs:94, 159`. Load in the background and cache the rows. Later, add word-level change highlighting, delta style.
 
 ---
 
 ## Terminal
 
-- [ ] **Alt+F and Ctrl+Alt combos are sent without the ESC prefix.** `UX` S
+- [x] **Alt+F and Ctrl+Alt combos are sent without the ESC prefix.** `UX` S
   `!key.starts_with('f')` (`terminal/src/lib.rs:625`) also excludes the letter `f`. Exclude only `f1`-`f12`. Alt-screen wheel scrolling should also send SS3 when `APP_CURSOR` is set (`terminal_view.rs:530`).
-- [ ] **No IME or dead-key input.** `UX` M
+- [x] **No IME or dead-key input.** `UX` M
   `terminal_view.rs:240` reads only `key_char`. Register a minimal `EntityInputHandler` that writes committed text to the PTY.
-- [ ] **Exit or Title events can be dropped under heavy output.** `Stability` S (medium confidence)
+- [x] **Exit or Title events can be dropped under heavy output.** `Stability` S (medium confidence)
   A bounded channel of 256 with `try_send` (`terminal/src/lib.rs:68, 218`). Merge wakeups into one dirty flag and send Exit, Title and Copy on their own unbounded channel.
 
 ---

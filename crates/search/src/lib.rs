@@ -134,31 +134,59 @@ pub fn search(
     Ok(total.load(Ordering::Relaxed))
 }
 
-/// Replace every match in `path`. Returns how many were replaced.
-pub fn replace_in_file(path: &Path, q: &Query, replacement: &str) -> io::Result<usize> {
-    let m = matcher(q).map_err(io::Error::other)?;
-    let text = std::fs::read_to_string(path)?;
-    let mut out = String::with_capacity(text.len());
-    let mut last = 0;
-    let mut n = 0;
-    let _ = m.find_iter(text.as_bytes(), |r| {
-        out.push_str(&text[last..r.start()]);
-        out.push_str(replacement);
-        last = r.end();
-        n += 1;
+/// Byte ranges of every match of `q` in `text`.
+pub fn match_ranges(text: &str, q: &Query) -> Result<Vec<Range<usize>>, String> {
+    let m = matcher(q)?;
+    let mut out = Vec::new();
+    m.find_iter(text.as_bytes(), |r| {
+        // Zero-width regex matches (e.g. `^`) would insert, not replace.
+        if !r.is_empty() {
+            out.push(r.start()..r.end());
+        }
         true
-    });
-    if n == 0 {
+    })
+    .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// Replace every match in `path`. Returns how many were replaced. The
+/// new text goes to a synced temp file beside the original (keeping its
+/// name and extension recognisable), then renames over it; symlinks are
+/// followed.
+pub fn replace_in_file(path: &Path, q: &Query, replacement: &str) -> io::Result<usize> {
+    let target = std::fs::canonicalize(path)?;
+    let text = std::fs::read_to_string(&target)?;
+    let ranges = match_ranges(&text, q).map_err(io::Error::other)?;
+    if ranges.is_empty() {
         return Ok(0);
     }
-    out.push_str(&text[last..]);
-    let tmp = path.with_extension("sai-rs-replace");
-    std::fs::write(&tmp, out)?;
-    if let Ok(meta) = std::fs::metadata(path) {
-        let _ = std::fs::set_permissions(&tmp, meta.permissions());
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for r in &ranges {
+        out.push_str(&text[last..r.start]);
+        out.push_str(replacement);
+        last = r.end;
     }
-    std::fs::rename(&tmp, path)?;
-    Ok(n)
+    out.push_str(&text[last..]);
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let tmp = target.with_file_name(format!(".{name}.sai-rs-replace-{}", std::process::id()));
+    let write = || -> io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(out.as_bytes())?;
+        if let Ok(meta) = std::fs::metadata(&target) {
+            f.set_permissions(meta.permissions())?;
+        }
+        f.sync_all()?;
+        std::fs::rename(&tmp, &target)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
+    Ok(ranges.len())
 }
 
 #[cfg(test)]
@@ -245,6 +273,14 @@ mod tests {
             std::fs::read_to_string(dir.join("a.txt")).unwrap(),
             "bye world\nbye there\nnothing\n"
         );
+        // No temp files left behind.
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("sai-rs-replace"))
+            .collect();
+        assert!(left.is_empty());
+        assert!(replace_in_file(&dir.join("missing.txt"), &q, "x").is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

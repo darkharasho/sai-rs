@@ -10,12 +10,20 @@ use gpui::{
 use sai_theme::{FONT_MONO, Theme};
 use sai_ui::{InputEvent, TextInput, keycap, label};
 
-use super::Editor;
+use super::{Editor, dirty::DirtyLines};
 
 /// Stop counting after this many matches.
 const LIMIT: usize = 10_000;
-/// Above this size, matches refresh on navigation instead of every edit.
+/// Above this size, a full rescan (new query, or edits it can't patch in)
+/// waits for navigation instead of running on every frame.
 const LIVE_REFRESH_MAX_CHARS: usize = 5_000_000;
+
+/// What the match list was computed for.
+struct Computed {
+    version: u64,
+    query: String,
+    case_sensitive: bool,
+}
 
 pub struct Find {
     query: Entity<TextInput>,
@@ -28,9 +36,33 @@ pub struct Find {
     query_text: String,
     /// Where the search started, for incremental matching while typing.
     origin: usize,
-    /// (buffer version, query, case) the matches belong to.
-    computed: Option<(u64, String, bool)>,
+    computed: Option<Computed>,
+    /// Lines edited since the matches were computed.
+    pub dirty: Option<DirtyLines>,
     _subs: Vec<Subscription>,
+}
+
+/// Update `matches` (sorted, from before the edits `d` describes) for the
+/// edited lines only.
+fn patch_matches(
+    buffer: &sai_buffer::Buffer,
+    matches: &mut Vec<Range<usize>>,
+    d: DirtyLines,
+    query: &str,
+    case_sensitive: bool,
+) {
+    let ca = buffer.line_to_char(d.start);
+    let cb_new = buffer.line_to_char(d.end);
+    let cb_old = (cb_new as isize - d.chars).max(ca as isize) as usize;
+    let i0 = matches.partition_point(|m| m.start < ca);
+    let i1 = matches.partition_point(|m| m.start < cb_old);
+    for m in &mut matches[i1..] {
+        m.start = (m.start as isize + d.chars) as usize;
+        m.end = (m.end as isize + d.chars) as usize;
+    }
+    let fresh = buffer.find_in_lines(query, case_sensitive, d.start..d.end, LIMIT);
+    matches.splice(i0..i1, fresh);
+    matches.truncate(LIMIT);
 }
 
 impl Editor {
@@ -73,6 +105,7 @@ impl Editor {
                 query_text: String::new(),
                 origin: sel.start,
                 computed: None,
+                dirty: None,
                 _subs: subs,
             });
         }
@@ -108,13 +141,39 @@ impl Editor {
         let version = self.buffer.version();
         let big = self.buffer.len_chars() > LIVE_REFRESH_MAX_CHARS;
         let Some(f) = self.find.as_mut() else { return };
-        let key = (version, f.query_text.clone(), f.case_sensitive);
-        if f.computed.as_ref() == Some(&key) || (big && !force) {
+        let same_query = f
+            .computed
+            .as_ref()
+            .is_some_and(|c| c.query == f.query_text && c.case_sensitive == f.case_sensitive);
+        if same_query && f.computed.as_ref().is_some_and(|c| c.version == version) {
             return;
         }
-        f.matches = self.buffer.find_all(&key.1, key.2, LIMIT);
+        // Edits only: patch in the edited lines' matches. A capped list
+        // isn't patched (it's a prefix of all matches).
+        if same_query
+            && f.matches.len() < LIMIT
+            && let Some(d) = f.dirty
+        {
+            patch_matches(
+                &self.buffer,
+                &mut f.matches,
+                d,
+                &f.query_text,
+                f.case_sensitive,
+            );
+        } else {
+            if big && !force {
+                return;
+            }
+            f.matches = self.buffer.find_all(&f.query_text, f.case_sensitive, LIMIT);
+        }
+        f.dirty = None;
         f.current = f.current.filter(|i| *i < f.matches.len());
-        f.computed = Some(key);
+        f.computed = Some(Computed {
+            version,
+            query: f.query_text.clone(),
+            case_sensitive: f.case_sensitive,
+        });
     }
 
     /// Select the first match at/after `pos` (or before, going back).
@@ -183,7 +242,7 @@ impl Editor {
         let Some(f) = self.find.as_ref() else { return };
         let with = f.replace.read(cx).text().to_string();
         let sel = self.selection();
-        let on_match = f.matches.iter().any(|m| *m == sel);
+        let on_match = f.matches.contains(&sel);
         if !on_match {
             // First press just moves to the next match.
             self.jump_from(sel.start, true, false, cx);
@@ -201,24 +260,37 @@ impl Editor {
         self.refresh_matches(true);
         let Some(f) = self.find.as_ref() else { return };
         let with = f.replace.read(cx).text().to_string();
-        let matches = f.matches.clone();
+        // The bar's list stops at LIMIT; replace every match regardless.
+        let matches = if f.matches.len() >= LIMIT {
+            self.buffer
+                .find_all(&f.query_text, f.case_sensitive, usize::MAX)
+        } else {
+            f.matches.clone()
+        };
         if matches.is_empty() {
             return;
         }
-        // One undo step: same cursor before and after every edit.
-        self.buffer.break_undo_group();
-        let keep = self.cursor;
-        for m in matches.iter().rev() {
-            let info = self.buffer.edit(m.clone(), &with, keep, keep);
-            self.note_edit(&info);
-        }
-        let first = matches[0].start;
-        self.cursor = first;
-        self.anchor = first;
-        self.autoscroll = true;
+        self.replace_ranges(&matches, &with);
         self.refresh_matches(true);
         self.status = Some(format!("Replaced {}", matches.len()).into());
         cx.notify();
+    }
+
+    /// Replace each of `ranges` (sorted, not overlapping) with `with` as
+    /// one undo step. Cursors move to the first replacement.
+    pub(crate) fn replace_ranges(&mut self, ranges: &[Range<usize>], with: &str) {
+        let keep = self.cursor;
+        self.buffer.begin_batch();
+        for m in ranges.iter().rev() {
+            let info = self.buffer.edit(m.clone(), with, keep, keep);
+            self.note_edit(&info);
+        }
+        self.buffer.end_batch();
+        self.extra.clear();
+        let first = ranges.first().map_or(keep, |m| m.start);
+        self.cursor = first.min(self.buffer.len_chars());
+        self.anchor = self.cursor;
+        self.autoscroll = true;
     }
 
     pub(super) fn toggle_case(&mut self, cx: &mut Context<Self>) {
@@ -373,16 +445,51 @@ impl Editor {
             .enumerate()
             .take_while(|(_, m)| m.start < line_end)
             .map(|(k, m)| {
-                let a = map
-                    .get(m.start.saturating_sub(line_start))
-                    .copied()
-                    .unwrap_or(0) as f32;
-                let b = map
-                    .get(m.end.min(line_end) - line_start)
-                    .copied()
-                    .unwrap_or(0) as f32;
+                let a = super::col_at(map, m.start.saturating_sub(line_start)) as f32;
+                let b = super::col_at(map, m.end.min(line_end) - line_start) as f32;
                 (a, b, f.current == Some(first + k))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sai_buffer::Buffer;
+
+    #[test]
+    fn patched_matches_equal_a_rescan() {
+        let mut b = Buffer::from_text("foo word0\nfoo word1\nfoo word2 foo\n");
+        let mut m = b.find_all("foo", false, LIMIT);
+        let steps: &[&[(Range<usize>, &str)]] = &[
+            &[(0..0, "f"), (1..1, "o"), (2..2, "o")],
+            &[(3..3, "foo "), (7..7, "\n")],
+            &[(30..32, "")],
+            &[(0..12, "")],
+        ];
+        for step in steps {
+            let mut d = None;
+            for (r, t) in step.iter() {
+                let info = b.edit(r.clone(), t, 0, 0);
+                DirtyLines::add(&mut d, &info);
+            }
+            patch_matches(&b, &mut m, d.unwrap(), "foo", false);
+            assert_eq!(m, b.find_all("foo", false, LIMIT), "{step:?}");
+        }
+    }
+
+    #[test]
+    fn patching_after_every_keystroke() {
+        let text: String = (0..6).map(|i| format!("foo word{i}\n")).collect();
+        let mut b = Buffer::from_text(&text);
+        let mut m = b.find_all("foo", false, LIMIT);
+        for (at, c) in "foofoo \n".chars().enumerate() {
+            let info = b.edit(at..at, &c.to_string(), at, at + 1);
+            let mut d = None;
+            DirtyLines::add(&mut d, &info);
+            patch_matches(&b, &mut m, d.unwrap(), "foo", false);
+            assert_eq!(m, b.find_all("foo", false, LIMIT), "after {c:?}");
+        }
     }
 }

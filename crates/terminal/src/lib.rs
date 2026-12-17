@@ -6,7 +6,10 @@ use std::{
     collections::HashMap,
     io,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 pub use alacritty_terminal::term::TermMode;
@@ -40,7 +43,11 @@ pub enum TermEvent {
 
 #[derive(Clone)]
 struct Listener {
+    /// Unbounded, so Exit, Title and Copy are never dropped; wakeups are
+    /// coalesced through `wake_pending` instead of filling it.
     tx: async_channel::Sender<TermEvent>,
+    /// A `Wakeup` is queued and not yet handled.
+    wake_pending: Arc<AtomicBool>,
     /// Set once the event loop exists, for replies the terminal writes back.
     pty: Arc<Mutex<Option<EventLoopSender>>>,
 }
@@ -49,6 +56,9 @@ impl EventListener for Listener {
     fn send_event(&self, event: Event) {
         let ev = match event {
             Event::Wakeup | Event::MouseCursorDirty | Event::CursorBlinkingChange => {
+                if self.wake_pending.swap(true, Ordering::AcqRel) {
+                    return; // One is already on its way.
+                }
                 TermEvent::Wakeup
             }
             Event::Title(t) => TermEvent::Title(t),
@@ -127,6 +137,7 @@ pub struct Terminal {
     sender: EventLoopSender,
     size: Size,
     pub events: async_channel::Receiver<TermEvent>,
+    wake_pending: Arc<AtomicBool>,
     /// Scrollback search: the query, its compiled form, and the last match.
     search: Mutex<Option<(String, RegexSearch, Option<Match>)>>,
 }
@@ -215,10 +226,12 @@ impl Terminal {
             cols: cols.max(2),
             rows: rows.max(2),
         };
-        let (tx, rx) = async_channel::bounded(256);
+        let (tx, rx) = async_channel::unbounded();
         let pty_slot = Arc::new(Mutex::new(None));
+        let wake_pending = Arc::new(AtomicBool::new(false));
         let listener = Listener {
             tx,
+            wake_pending: wake_pending.clone(),
             pty: pty_slot.clone(),
         };
         let mut env = HashMap::new();
@@ -268,8 +281,15 @@ impl Terminal {
             sender,
             size,
             events: rx,
+            wake_pending,
             search: Mutex::new(None),
         })
+    }
+
+    /// Call when handling a batch of events: output after this sends a
+    /// fresh `Wakeup`.
+    pub fn clear_wakeup(&self) {
+        self.wake_pending.store(false, Ordering::Release);
     }
 
     pub fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
@@ -617,16 +637,52 @@ pub fn key_bytes(
                 _ => return None,
             }
         }
+        // Alt often comes without text (Linux); use the key itself.
+        _ if alt && key.chars().count() == 1 => match text.filter(|t| !t.is_empty()) {
+            Some(t) => t.as_bytes().to_vec(),
+            None if shift => key.to_uppercase().into_bytes(),
+            None => key.as_bytes().to_vec(),
+        },
         _ => text.filter(|t| !t.is_empty())?.as_bytes().to_vec(),
     };
-    if alt
-        && !ctrl
-        && !matches!(key, "up" | "down" | "left" | "right" | "home" | "end")
-        && !key.starts_with('f')
-    {
+    // Keys whose sequence already carries the modifiers (CSI 1;m X,
+    // CSI n;m ~) and function keys don't take the ESC prefix; everything
+    // else does, Ctrl+Alt combos included (ESC then the control byte).
+    let encodes_mods = matches!(
+        key,
+        "up" | "down"
+            | "left"
+            | "right"
+            | "home"
+            | "end"
+            | "insert"
+            | "delete"
+            | "pageup"
+            | "pagedown"
+    ) || is_function_key(key);
+    if alt && !encodes_mods {
         out.insert(0, 0x1b);
     }
     Some(out)
+}
+
+/// `f1`..`f12` (not the letter `f`).
+fn is_function_key(key: &str) -> bool {
+    key.strip_prefix('f')
+        .and_then(|n| n.parse::<u8>().ok())
+        .is_some_and(|n| (1..=24).contains(&n))
+}
+
+/// What a wheel step sends to a full-screen app that takes arrows for
+/// scrolling (alternate scroll mode): SS3 arrows in application cursor
+/// mode, CSI otherwise.
+pub fn wheel_arrow(up: bool, app_cursor: bool) -> &'static [u8] {
+    match (up, app_cursor) {
+        (true, true) => b"\x1bOA",
+        (false, true) => b"\x1bOB",
+        (true, false) => b"\x1b[A",
+        (false, false) => b"\x1b[B",
+    }
 }
 
 /// A mouse event for an app that asked for mouse reports.
@@ -791,6 +847,29 @@ mod tests {
             key_bytes("a", false, false, false, false, Some("A")).unwrap(),
             b"A"
         );
+        // Alt+F is a letter, not a function key.
+        assert_eq!(
+            key_bytes("f", false, true, false, false, Some("f")).unwrap(),
+            b"\x1bf"
+        );
+        assert_eq!(
+            key_bytes("f", false, true, false, false, None).unwrap(),
+            b"\x1bf"
+        );
+        assert_eq!(
+            key_bytes("f5", false, true, false, false, None).unwrap(),
+            b"\x1b[15;3~"
+        );
+        // Ctrl+Alt+B: ESC then ^B.
+        assert_eq!(
+            key_bytes("b", true, true, false, false, Some("b")).unwrap(),
+            b"\x1b\x02"
+        );
+        assert_eq!(
+            key_bytes("delete", false, true, false, false, None).unwrap(),
+            b"\x1b[3;3~"
+        );
+        assert_eq!(wheel_arrow(true, true), b"\x1bOA");
     }
 
     #[test]
@@ -837,7 +916,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn passes_extra_env() {
-        let t = Terminal::spawn(std::env::temp_dir(), Some("/bin/sh".into()), 80, 24, &[("SAI_T".into(), "42".into())]).unwrap();
+        let t = Terminal::spawn(
+            std::env::temp_dir(),
+            Some("/bin/sh".into()),
+            80,
+            24,
+            &[("SAI_T".into(), "42".into())],
+        )
+        .unwrap();
         t.write(b"echo sai-env-$SAI_T\r".to_vec());
         let p = Palette {
             ansi: [0; 16],
