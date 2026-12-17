@@ -233,8 +233,9 @@ These go against the "stable, no lost work" goal. Fix them first.
 
 ## Infra and release
 
-- [ ] **CI has no fmt or clippy gate.** S
+- [x] **CI has no fmt or clippy gate.** S
   Add `cargo fmt --check` and `cargo clippy --workspace --all-targets -- -D warnings` (`ci.yml:41`).
+  Done: a `lint` job on Linux runs both alongside the build matrix. The tree was formatted and clippy-clean when it landed; clippy only sees Linux code, so macOS- and Windows-only code isn't linted.
 - [x] **CI never runs the web selftest, never tests macOS arm64, and has no size limit.** M
   Add a weston job that runs `scripts/headless-wayland.sh`, an arm64 test job, and a binary-size threshold that fails the build.
 - [x] **Release profile and dependencies.** S
@@ -252,10 +253,12 @@ These go against the "stable, no lost work" goal. Fix them first.
 
 - [x] **Extract a `ChatState` struct.** M
   `Parked` copies `ChatView`'s fields one by one in four places and has already missed some (`chat_view.rs:74, 897, 933, 1046`). Swap the struct with `mem::replace`. This fixes the per-chat state item in P0.
-- [ ] **Split `chat_view.rs` (4,250 lines).** M/L
+- [x] **Split `chat_view.rs` (4,250 lines).** M/L
   Move cards, footer, watch, comments and worktree code into `chat_view/*`. `watch_card` calls `ensure_watch` during render (`:2732`), which starts polling tasks from inside render. Start watches from `on_events` and on load instead. (Done in polish/chat: watches start from events and when a chat is shown.)
-- [ ] **Split `shell.rs` (2,966 lines).** L
+  Done: `chat_view/` has state, cards, messages, comments, watch, worktree and footer (with attach from before).
+- [x] **Split `shell.rs` (2,966 lines).** L
   Move out `handle_tool` → `bridge_tools.rs`, the pickers → `pickers.rs`, worktree tabs, the region renderers → `shell/`, and the Mermaid and URL helpers.
+  Done: `shell/` has bridge_tools, pickers, worktree_tabs, title_bar, sidebar (rail, file and chat lists), panes, status_bar and web.
 - [x] **One auto-allow helper for sai-rs tools.** S
   The `mcp__sai-rs__` check appears three times, each slightly different (`chat_view.rs:106, 1907, 1990`).
 - [x] **Shared widgets in `sai_ui`.** M
