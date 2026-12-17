@@ -53,6 +53,13 @@ pub enum ToolActivity {
     End {
         id: String,
         is_error: bool,
+        /// The call's result text (empty when the provider doesn't say).
+        output: String,
+    },
+    /// Output a running call streamed so far (Codex's shell commands).
+    Output {
+        id: String,
+        text: String,
     },
     /// A subagent started: what its pane is called.
     AgentStarted {
@@ -83,9 +90,18 @@ impl ToolActivity {
                 cwd: cwd.to_path_buf(),
                 agent: None,
             },
-            ChatEvent::ToolEnd { id, is_error, .. } => ToolActivity::End {
+            ChatEvent::ToolEnd {
+                id,
+                is_error,
+                output,
+            } => ToolActivity::End {
                 id: id.clone(),
                 is_error: *is_error,
+                output: output.clone(),
+            },
+            ChatEvent::ToolOutputDelta { id, text } => ToolActivity::Output {
+                id: id.clone(),
+                text: text.clone(),
             },
             ChatEvent::Subagent { agent, activity } => match activity {
                 SubagentActivity::Started {
@@ -108,6 +124,7 @@ impl ToolActivity {
                 SubagentActivity::ToolEnd { id, is_error } => ToolActivity::End {
                     id: id.clone(),
                     is_error: *is_error,
+                    output: String::new(),
                 },
                 SubagentActivity::Done => ToolActivity::AgentDone {
                     agent: agent.clone(),
@@ -141,6 +158,41 @@ enum Kind {
         total: usize,
         dur: Duration,
     },
+    /// A shell command: typed after a prompt, then its output scrolls in.
+    Term(Term),
+}
+
+struct Term {
+    /// The tool call, to match the output that arrives for it.
+    id: String,
+    cmd: Vec<char>,
+    typed: usize,
+    dur: Duration,
+    /// Lines of the command once typed (output starts below them).
+    cmd_lines: usize,
+    /// Output received but not shown yet.
+    pending: String,
+    /// Output lines shown, and ones cut for length.
+    shown: usize,
+    cut: usize,
+    /// Fractional lines owed to the reveal.
+    owed: f32,
+    /// The call ended (`Some(failed)`), and the playback time it caught up.
+    ended: Option<bool>,
+    caught_up: Option<Duration>,
+    started: Instant,
+}
+
+impl Term {
+    fn typing(&self) -> bool {
+        self.typed < self.cmd.len()
+    }
+
+    /// Lines ready to show: complete ones, or all once the call ended.
+    fn ready_lines(&self) -> usize {
+        let n = self.pending.matches('\n').count();
+        n + usize::from(self.ended.is_some() && !self.pending.is_empty())
+    }
 }
 
 struct Scene {
@@ -172,7 +224,147 @@ fn line_count(text: &str) -> usize {
 }
 
 impl Scene {
+    /// A terminal for a shell call (no file behind it).
+    fn shell(path: PathBuf, id: String, command: &str) -> Self {
+        let first = command.lines().next().unwrap_or("").trim();
+        let mut label: String = first.chars().take(80).collect();
+        if label.len() < first.len() || command.trim_end().contains('\n') {
+            label.push('…');
+        }
+        let cmd: Vec<char> = command.trim_end().chars().collect();
+        let buffer = Buffer::from_text("");
+        Self {
+            path,
+            label,
+            wrap: WrapRows::default(),
+            syntax_version: buffer.version(),
+            buffer,
+            syntax: None,
+            kind: Kind::Term(Term {
+                id,
+                dur: follow::type_duration(cmd.len()),
+                cmd_lines: cmd.iter().filter(|c| **c == '\n').count() + 1,
+                cmd,
+                typed: 0,
+                pending: String::new(),
+                shown: 0,
+                cut: 0,
+                owed: 0.,
+                ended: None,
+                caught_up: None,
+                started: Instant::now(),
+            }),
+            elapsed: Duration::ZERO,
+        }
+    }
+
+    /// Output for a shell scene, queued to scroll in. A burst longer than
+    /// the view keeps ([`follow::MAX_OUTPUT_LINES`]) loses its head.
+    fn feed(&mut self, text: &str) {
+        let Kind::Term(term) = &mut self.kind else {
+            return;
+        };
+        term.pending.push_str(&follow::clean_output(text));
+        let over = term
+            .pending
+            .matches('\n')
+            .count()
+            .saturating_sub(follow::MAX_OUTPUT_LINES);
+        if over > 0
+            && let Some((i, _)) = term.pending.match_indices('\n').nth(over - 1)
+        {
+            term.pending.drain(..=i);
+            term.cut += over;
+        }
+    }
+
+    /// The shell call ended.
+    fn end(&mut self, failed: bool) {
+        if let Kind::Term(term) = &mut self.kind
+            && term.ended.is_none()
+        {
+            term.ended = Some(failed);
+        }
+    }
+
+    /// A shell scene with nothing to animate until more output (or the
+    /// end) arrives: no need to draw frames.
+    fn waiting(&self) -> bool {
+        matches!(&self.kind, Kind::Term(t) if !t.typing() && t.ended.is_none() && t.ready_lines() == 0)
+    }
+
+    /// Where the focus line sits, as a share of the view's height: a
+    /// terminal keeps its newest line near the bottom.
+    fn focus_at(&self) -> f32 {
+        match self.kind {
+            Kind::Term(_) => 0.85,
+            _ => FOCUS_AT,
+        }
+    }
+
+    fn is_term(&self) -> bool {
+        matches!(self.kind, Kind::Term(_))
+    }
+
+    fn advance_term(&mut self, dt: Duration) {
+        let Kind::Term(term) = &mut self.kind else {
+            return;
+        };
+        self.elapsed += dt;
+        let end = self.buffer.len_chars();
+        if term.typing() {
+            let p = (self.elapsed.as_secs_f32() / term.dur.as_secs_f32()).min(1.);
+            let target = ((term.cmd.len() as f32 * p).ceil() as usize).min(term.cmd.len());
+            if target > term.typed {
+                let chunk: String = term.cmd[term.typed..target].iter().collect();
+                let n = chunk.chars().count();
+                self.buffer.edit(end..end, &chunk, end, end + n);
+                term.typed = target;
+            }
+            return;
+        }
+        let ready = term.ready_lines();
+        if ready > 0 {
+            term.owed += follow::output_rate(ready) * dt.as_secs_f32();
+            let n = (term.owed.floor() as usize).min(ready);
+            if n > 0 {
+                term.owed -= n as f32;
+                let mut chunk = String::new();
+                for _ in 0..n {
+                    let cut = term
+                        .pending
+                        .find('\n')
+                        .map_or(term.pending.len(), |i| i + 1);
+                    let line: String = term.pending.drain(..cut).collect();
+                    chunk.push('\n');
+                    chunk.push_str(line.trim_end_matches('\n'));
+                }
+                let end = self.buffer.len_chars();
+                let len = chunk.chars().count();
+                self.buffer.edit(end..end, &chunk, end, end + len);
+                term.shown += n;
+                // Scrolled off the top: drop the oldest output lines.
+                let over = term.shown.saturating_sub(follow::MAX_OUTPUT_LINES);
+                if over > 0 {
+                    let a = self.buffer.line_to_char(term.cmd_lines);
+                    let b = self.buffer.line_to_char(term.cmd_lines + over);
+                    self.buffer.edit(a..b, "", a, a);
+                    term.shown -= over;
+                    term.cut += over;
+                }
+            }
+        } else {
+            term.owed = 0.;
+        }
+        if term.ended.is_some() && term.ready_lines() == 0 && term.caught_up.is_none() {
+            term.caught_up = Some(self.elapsed);
+        }
+    }
+
     fn build(step: Step, text: String, label: String) -> Self {
+        if let Action::Shell { id, command } = &step.action {
+            return Self::shell(step.path.clone(), id.clone(), command);
+        }
         let read = |text: String, lines: &follow::Lines, touched: bool| {
             let r = lines.resolve(line_count(&text));
             let kind = Kind::Read {
@@ -225,6 +417,7 @@ impl Scene {
                 let dur = follow::write_duration(total);
                 (text, Kind::Write { total, dur })
             }
+            Action::Shell { .. } => unreachable!("built by Scene::shell"),
         };
         let buffer = Buffer::from_text(&text);
         let syntax =
@@ -245,6 +438,7 @@ impl Scene {
         match &self.kind {
             Kind::Read { dur, .. } | Kind::Write { dur, .. } => *dur + follow::HOLD,
             Kind::Edit { dur, .. } => follow::EDIT_LEAD + *dur + follow::HOLD,
+            Kind::Term(t) => t.caught_up.map_or(Duration::MAX, |at| at + follow::HOLD),
         }
     }
 
@@ -254,6 +448,9 @@ impl Scene {
 
     /// Move playback on by `dt` and apply what that changes to the text.
     fn advance(&mut self, dt: Duration) {
+        if self.is_term() {
+            return self.advance_term(dt);
+        }
         self.elapsed = (self.elapsed + dt).min(self.total());
         if let Kind::Edit {
             at,
@@ -309,6 +506,7 @@ impl Scene {
                 let p = self.progress(*dur, Duration::ZERO);
                 (*total as f32 * p).max(1.) - 1.
             }
+            Kind::Term(_) => self.buffer.line_count().saturating_sub(1) as f32,
         }
     }
 
@@ -418,6 +616,8 @@ impl Scene {
             Kind::Edit {
                 at, typed, removed, ..
             } if *removed => Some(*at + *typed),
+            // The prompt's cursor, until output starts.
+            Kind::Term(t) if t.ended.is_none() && t.shown == 0 => Some(self.buffer.len_chars()),
             _ => None,
         }
     }
@@ -428,6 +628,11 @@ impl Scene {
             Kind::Read { touched: true, .. } => "Changed",
             Kind::Edit { .. } => "Editing",
             Kind::Write { .. } => "Writing",
+            Kind::Term(t) => match t.ended {
+                None => "Running",
+                Some(false) => "Ran",
+                Some(true) => "Failed",
+            },
         }
     }
 
@@ -442,6 +647,11 @@ impl Scene {
                 None => String::new(),
             },
             Kind::Write { total, .. } => format!("{total} lines"),
+            Kind::Term(t) if t.cut > 0 => format!("{} lines, last shown", t.shown + t.cut),
+            Kind::Term(t) if t.ended.is_some() || t.shown > 0 => {
+                format!("{} line{}", t.shown, if t.shown == 1 { "" } else { "s" })
+            }
+            Kind::Term(t) => format!("{}s", t.started.elapsed().as_secs()),
         }
     }
 }
@@ -478,6 +688,8 @@ struct Pane {
     /// The agent finished and playback caught up: collapse after [`LINGER`].
     finished_at: Option<Instant>,
     linger: Option<Task<()>>,
+    /// Redraws a terminal waiting on its command now and then.
+    beat: Option<Task<()>>,
 }
 
 impl Pane {
@@ -493,6 +705,7 @@ impl Pane {
             manual: false,
             finished_at: None,
             linger: None,
+            beat: None,
         }
     }
 
@@ -553,6 +766,15 @@ fn snapshot_steps(snapshot: Vec<(PathBuf, Option<String>)>) -> Vec<Step> {
     out
 }
 
+/// A shell call's output so far.
+#[derive(Default)]
+struct Feed {
+    text: String,
+    /// Output came in pieces (so the end's full copy is a repeat).
+    streamed: bool,
+    ended: Option<bool>,
+}
+
 pub struct FollowView {
     /// Main agent first, then subagents in the order they began file work.
     panes: Vec<Pane>,
@@ -560,6 +782,8 @@ pub struct FollowView {
     agents: HashMap<String, AgentInfo>,
     /// Tool calls that started, kept until they end (edits play then).
     pending: HashMap<String, Pending>,
+    /// Output of shell calls shown as terminals, until their scene takes it.
+    feeds: HashMap<String, Feed>,
     /// The chat's turn is running.
     main_running: bool,
     /// The project folder, for short paths in the header.
@@ -575,6 +799,7 @@ impl FollowView {
             next_serial: 1,
             agents: HashMap::new(),
             pending: HashMap::new(),
+            feeds: HashMap::new(),
             main_running: false,
             root,
             last_frame: None,
@@ -591,6 +816,7 @@ impl FollowView {
         self.panes = vec![Pane::new(None, 0)];
         self.agents.clear();
         self.pending.clear();
+        self.feeds.clear();
         self.main_running = false;
         cx.notify();
     }
@@ -622,9 +848,42 @@ impl FollowView {
                         snapshot,
                     },
                 );
-                (agent.clone(), follow::on_start(name, input, cwd))
+                let mut steps = follow::on_start(name, input, cwd);
+                // A command that isn't just reading files: show it running.
+                if steps.is_empty()
+                    && let Some(command) = follow::shell_command(name, input)
+                {
+                    self.feeds.insert(id.clone(), Feed::default());
+                    steps.push(Step {
+                        path: cwd.clone(),
+                        action: Action::Shell {
+                            id: id.clone(),
+                            command: command.to_string(),
+                        },
+                    });
+                }
+                (agent.clone(), steps)
             }
-            ToolActivity::End { id, is_error } => {
+            ToolActivity::Output { id, text } => {
+                if let Some(f) = self.feeds.get_mut(id) {
+                    f.text.push_str(text);
+                    f.streamed = true;
+                    cx.notify();
+                }
+                return;
+            }
+            ToolActivity::End {
+                id,
+                is_error,
+                output,
+            } => {
+                if let Some(f) = self.feeds.get_mut(id) {
+                    if !f.streamed {
+                        f.text.push_str(output);
+                    }
+                    f.ended = Some(*is_error);
+                    cx.notify();
+                }
                 let Some(p) = self.pending.remove(id) else {
                     return;
                 };
@@ -695,6 +954,7 @@ impl FollowView {
                             .as_ref()
                             .is_some_and(|a| agents.get(a).is_some_and(|a| !a.done))
                     });
+                    self.end_orphan_feeds();
                 }
                 cx.notify();
                 return;
@@ -706,11 +966,38 @@ impl FollowView {
                     self.agent_done(a);
                 }
                 self.pending.clear();
+                self.end_orphan_feeds();
                 cx.notify();
                 return;
             }
         };
         self.enqueue(agent, steps, cx);
+    }
+
+    /// Shell calls that will never report an end (the turn or the provider
+    /// stopped): finish their terminals.
+    fn end_orphan_feeds(&mut self) {
+        for (id, f) in self.feeds.iter_mut() {
+            if f.ended.is_none() && !self.pending.contains_key(id) {
+                f.ended = Some(false);
+            }
+        }
+    }
+
+    /// Forget output for terminals that will never play (dropped from a
+    /// queue, or cleared with a stale tab).
+    fn gc_feeds(&mut self) {
+        let panes = &self.panes;
+        let wanted = |id: &str| {
+            panes.iter().any(|p| {
+                p.queue
+                    .iter()
+                    .any(|s| matches!(&s.action, Action::Shell { id: i, .. } if i == id))
+                    || p.loading.is_some()
+                    || matches!(p.scene.as_ref().map(|s| &s.kind), Some(Kind::Term(t)) if t.id == id)
+            })
+        };
+        self.feeds.retain(|id, f| f.ended.is_none() || wanted(id));
     }
 
     /// Queue `steps` on `agent`'s pane (made when it first does file work).
@@ -739,6 +1026,7 @@ impl FollowView {
         pane.queue.extend(steps);
         follow::trim_queue(&mut pane.queue);
         self.next(ix, cx);
+        self.gc_feeds();
         cx.notify();
     }
 
@@ -787,6 +1075,7 @@ impl FollowView {
                     // A patch carries the text it lands in.
                     let text = match &step.action {
                         Action::Patch { before, .. } => before.to_string(),
+                        Action::Shell { .. } => String::new(),
                         _ => read_text(&step.path)?,
                     };
                     let label = short_path(&root, &step.path);
@@ -801,7 +1090,11 @@ impl FollowView {
                 pane.loading = None;
                 match scene {
                     Some(scene) => {
-                        let same_file = pane.scene.as_ref().is_some_and(|s| s.path == scene.path);
+                        let same_file = !scene.is_term()
+                            && pane
+                                .scene
+                                .as_ref()
+                                .is_some_and(|s| !s.is_term() && s.path == scene.path);
                         pane.scene = Some(scene);
                         pane.manual = false;
                         if !same_file {
@@ -834,10 +1127,41 @@ impl FollowView {
         let pane = &mut self.panes[ix];
         let speed = follow::speed(pane.queue.len());
         let mut animating = false;
+        // A terminal takes the output that came in for it.
+        if let Some(scene) = pane.scene.as_mut()
+            && let Kind::Term(term) = &scene.kind
+            && let Some(feed) = self.feeds.get_mut(&term.id)
+        {
+            let text = std::mem::take(&mut feed.text);
+            let ended = feed.ended;
+            if ended.is_some() {
+                let id = term.id.clone();
+                self.feeds.remove(&id);
+            }
+            scene.feed(&text);
+            if let Some(failed) = ended {
+                scene.end(failed);
+            }
+        }
         if let Some(scene) = pane.scene.as_mut() {
             if !scene.done() {
                 scene.advance(dt.mul_f32(speed));
-                animating = true;
+                // Waiting on a command: no frames until something arrives,
+                // just a slow beat for its clock.
+                animating = !scene.waiting();
+                if scene.waiting() && pane.beat.is_none() {
+                    pane.beat = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(500))
+                            .await;
+                        let _ = this.update(cx, |this, cx| {
+                            for p in &mut this.panes {
+                                p.beat = None;
+                            }
+                            cx.notify();
+                        });
+                    }));
+                }
             }
             if scene.syntax_version != scene.buffer.version() {
                 if let Some(s) = scene.syntax.as_mut() {
@@ -864,7 +1188,7 @@ impl FollowView {
             let view_h = f32::from(handle.bounds().size.height).max(row_h);
             let max = (scene.display_rows() as f32 * row_h - view_h).max(0.);
             let focus = scene.line_to_row(scene.focus_line());
-            let target = (focus * row_h - view_h * FOCUS_AT).clamp(0., max);
+            let target = (focus * row_h - view_h * scene.focus_at()).clamp(0., max);
             let y = if pane.scroll_y.is_nan() {
                 target
             } else {
@@ -962,6 +1286,10 @@ struct RowLook {
     head: bool,
     /// Caret column (chars into the line).
     caret: Option<usize>,
+    /// Text colour where the syntax gives none (terminal output is dimmer).
+    fg: Option<Rgba>,
+    /// Gutter text in place of the line number (a terminal's prompt).
+    gutter: Option<&'static str>,
 }
 
 /// What every pane draws with this frame.
@@ -1177,12 +1505,25 @@ impl FollowView {
             Kind::Read { lines, touched, .. } => Some((lines.clone(), *touched)),
             _ => None,
         };
+        // A terminal: the command after a prompt, its output dimmer.
+        let term = match &scene.kind {
+            Kind::Term(term) => Some(term.cmd_lines),
+            _ => None,
+        };
         let row_look = move |ix: usize| -> RowLook {
             let mut l = RowLook {
                 bg: None,
                 head: false,
                 caret: None,
+                fg: None,
+                gutter: None,
             };
+            if let Some(cmd_lines) = term {
+                l.gutter = Some(if ix == 0 { "$" } else { "" });
+                if ix >= cmd_lines {
+                    l.fg = Some(t.muted);
+                }
+            }
             if let Some((lines, touched)) = &read
                 && lines.contains(&ix)
             {
@@ -1380,7 +1721,7 @@ fn render_row(
     gutter_w: f32,
 ) -> gpui::AnyElement {
     let (disp, map) = expand_tabs(raw, tab.max(1));
-    let fg: Hsla = t.fg.into();
+    let fg: Hsla = look.fg.unwrap_or(t.fg).into();
     let mut runs: Vec<TextRun> = Vec::new();
     let mut span_i = 0;
     let mut disp_iter = disp.char_indices().peekable();
@@ -1444,7 +1785,11 @@ fn render_row(
                 .justify_end()
                 .border_r_1()
                 .border_color(t.line)
-                .text_color(if look.head { t.accent } else { t.faint })
+                .text_color(if look.head || look.gutter.is_some() {
+                    t.accent
+                } else {
+                    t.faint
+                })
                 .when(look.head, |d| {
                     d.child(
                         div()
@@ -1457,7 +1802,10 @@ fn render_row(
                     )
                 })
                 .when(first_piece, |d| {
-                    d.child(SharedString::from((row.line + 1).to_string()))
+                    d.child(match look.gutter {
+                        Some(g) => SharedString::from(g),
+                        None => SharedString::from((row.line + 1).to_string()),
+                    })
                 }),
         )
         .child(
@@ -1500,9 +1848,59 @@ fn slice_row(disp: &str, runs: Vec<TextRun>, cols: Range<usize>) -> (String, Vec
 
 #[cfg(test)]
 mod tests {
-    use super::{short_path, slice_row};
+    use super::{Kind, Scene, short_path, slice_row};
     use gpui::{TextRun, font, hsla};
-    use std::path::Path;
+    use std::{path::Path, time::Duration};
+
+    /// Play a scene for `secs` in 16ms frames.
+    fn play(scene: &mut Scene, secs: f32) {
+        for _ in 0..(secs / 0.016) as usize {
+            scene.advance(Duration::from_millis(16));
+        }
+    }
+
+    #[test]
+    fn terminal_types_the_command_then_scrolls_output_in() {
+        let mut s = Scene::shell("/r".into(), "t1".into(), "cargo test\n");
+        assert_eq!(s.verb(), "Running");
+        play(&mut s, 1.);
+        assert_eq!(s.buffer.rope().to_string(), "cargo test");
+        assert!(s.waiting(), "nothing to do until output comes");
+        assert!(!s.done());
+        // Partial lines wait for the rest, then the end flushes them.
+        s.feed("\x1b[32mok\x1b[0m 1\nok 2\npart");
+        assert!(!s.waiting());
+        play(&mut s, 1.);
+        assert_eq!(s.buffer.rope().to_string(), "cargo test\nok 1\nok 2");
+        assert!(s.waiting());
+        s.feed("ial");
+        s.end(true);
+        play(&mut s, 1.);
+        assert_eq!(
+            s.buffer.rope().to_string(),
+            "cargo test\nok 1\nok 2\npartial"
+        );
+        assert_eq!(s.verb(), "Failed");
+        assert_eq!(s.detail(), "3 lines");
+        assert!(s.done());
+        assert!(matches!(&s.kind, Kind::Term(t) if t.cmd_lines == 1));
+    }
+
+    #[test]
+    fn terminal_keeps_only_the_newest_output() {
+        let mut s = Scene::shell("/r".into(), "t2".into(), "yes");
+        let lines: String = (0..crate::follow::MAX_OUTPUT_LINES + 50)
+            .map(|i| format!("{i}\n"))
+            .collect();
+        s.feed(&lines);
+        s.end(false);
+        play(&mut s, 5.);
+        assert!(s.done());
+        let text = s.buffer.rope().to_string();
+        assert!(text.starts_with("yes\n50\n"), "{}", &text[..20]);
+        assert_eq!(s.buffer.line_count(), crate::follow::MAX_OUTPUT_LINES + 1);
+        assert!(s.detail().contains("last shown"));
+    }
 
     #[test]
     fn slice_row_cuts_text_and_runs() {

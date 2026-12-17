@@ -53,6 +53,12 @@ pub enum Action {
     },
     /// The whole file was written.
     Write,
+    /// A shell command ran: shown as a read-only terminal (`path` is its
+    /// working folder). Its output arrives separately, keyed by `id`.
+    Shell {
+        id: String,
+        command: String,
+    },
     /// Lines changed, known from a diff (or not at all).
     Touched(Lines),
 }
@@ -151,6 +157,64 @@ pub fn on_start(name: &str, input: &Value, cwd: &Path) -> Vec<Step> {
         }
     }
 }
+
+/// The command of a shell tool call.
+pub fn shell_command<'a>(name: &str, input: &'a Value) -> Option<&'a str> {
+    matches!(name, "Bash" | "bash" | "shell")
+        .then(|| str_of(input, &["command"]))
+        .flatten()
+}
+
+/// Tool output made fit for a plain-text view: colour and cursor escapes
+/// dropped, and a carriage-returned line (a progress bar) kept at its last
+/// state.
+pub fn clean_output(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.peek() {
+                // CSI: parameters up to a final byte in @..~.
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // OSC: up to BEL or ESC \.
+                Some(']') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' || (c == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
+                            break;
+                        }
+                    }
+                }
+                _ => {
+                    chars.next();
+                }
+            },
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\r' => {
+                let start = out.rfind('\n').map_or(0, |i| i + 1);
+                out.truncate(start);
+            }
+            c if c.is_control() && c != '\n' && c != '\t' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// How fast a shell's output scrolls in, in lines a second, with `pending`
+/// lines still to show: a burst drains in about a second.
+pub fn output_rate(pending: usize) -> f32 {
+    (pending as f32 * 1.5).max(40.)
+}
+
+/// Most output lines a shell view keeps; older ones are cut.
+pub const MAX_OUTPUT_LINES: usize = 2000;
 
 fn is_read_name(n: &str) -> bool {
     (n.contains("read") || n.contains("view")) && !n.starts_with("mcp__")
@@ -878,6 +942,16 @@ mod tests {
         let x = write_candidates("Edit", &json!([{"path": "b.rs", "diff": ""}]), &cwd());
         assert_eq!(x, vec![PathBuf::from("/repo/b.rs")]);
         assert!(write_candidates("Read", &json!({"file_path": "a.rs"}), &cwd()).is_empty());
+    }
+
+    #[test]
+    fn shell_output_is_cleaned_for_display() {
+        assert_eq!(
+            clean_output("\x1b[1;32mok\x1b[0m\r\nbar 10%\rbar 100%\n\x1b]0;title\x07done"),
+            "ok\nbar 100%\ndone"
+        );
+        assert_eq!(shell_command("Bash", &json!({"command": "ls"})), Some("ls"));
+        assert_eq!(shell_command("Read", &json!({"command": "ls"})), None);
     }
 
     #[test]

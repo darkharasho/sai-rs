@@ -981,7 +981,7 @@ impl Shell {
                     }
                 }
                 // `SAI_RS_FOLLOW_BASH=cmd` runs a shell command as an agent's
-                // Bash call would, so edits it makes play.
+                // Bash call would: it plays in a terminal, then its edits.
                 #[cfg(debug_assertions)]
                 if let Some(cmd) = std::env::var_os("SAI_RS_FOLLOW_BASH") {
                     use crate::follow_view::ToolActivity;
@@ -999,14 +999,25 @@ impl Shell {
                         cx.background_executor()
                             .timer(std::time::Duration::from_millis(1500))
                             .await;
-                        let ok = std::process::Command::new("sh")
+                        let out = std::process::Command::new("sh")
                             .args(["-c", &cmd])
                             .current_dir(dir)
-                            .status()
-                            .is_ok_and(|s| s.success());
+                            .output();
+                        let (ok, output) = match out {
+                            Ok(o) => (
+                                o.status.success(),
+                                format!(
+                                    "{}{}",
+                                    String::from_utf8_lossy(&o.stdout),
+                                    String::from_utf8_lossy(&o.stderr)
+                                ),
+                            ),
+                            Err(e) => (false, e.to_string()),
+                        };
                         let end = ToolActivity::End {
                             id: "debug-bash".into(),
                             is_error: !ok,
+                            output,
                         };
                         view.update(cx, |v, cx| v.on_tool(&end, cx));
                     })
