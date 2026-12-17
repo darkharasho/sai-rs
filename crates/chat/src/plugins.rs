@@ -144,7 +144,7 @@ pub fn parse(json: &str, project: &Path) -> serde_json::Result<Catalog> {
             }
         })
         .collect();
-    installed.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    installed.sort_by_key(|a| a.name.to_lowercase());
     let mut available: Vec<Available> = raw
         .available
         .into_iter()
@@ -187,8 +187,7 @@ pub fn run(project: &Path, args: &[&str]) -> io::Result<String> {
     let msg = err
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .last()
+        .rfind(|l| !l.is_empty())
         .unwrap_or("the claude CLI failed");
     Err(io::Error::other(msg.to_string()))
 }

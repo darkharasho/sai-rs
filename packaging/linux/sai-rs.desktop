@@ -7,5 +7,5 @@ Exec=sai-rs %F
 Icon=sai-rs
 Terminal=false
 Categories=Development;IDE;TextEditor;
-StartupWMClass=dev.darkharasho.sai-rs
+StartupWMClass=sai-rs
 MimeType=inode/directory;text/plain;

@@ -15,6 +15,7 @@ use gpui::{
     div, font, point, prelude::*, px, uniform_list,
 };
 use sai_buffer::Buffer;
+use sai_chat::{ChatEvent, SubagentActivity};
 use sai_syntax::{Span, Syntax};
 use sai_theme::{FONT_MONO, Theme};
 use sai_ui::label;
@@ -38,7 +39,7 @@ const STALE: Duration = Duration::from_secs(1);
 /// Where the line being read sits, as a share of the view's height.
 const FOCUS_AT: f32 = 0.35;
 
-/// A tool call reported by the active chat.
+/// A tool call or agent change reported by the active chat.
 #[derive(Clone, Debug)]
 pub enum ToolActivity {
     Start {
@@ -46,11 +47,78 @@ pub enum ToolActivity {
         name: String,
         input: Value,
         cwd: PathBuf,
+        /// The subagent making the call; `None` for the main agent.
+        agent: Option<String>,
     },
     End {
         id: String,
         is_error: bool,
     },
+    /// A subagent started: what its pane is called.
+    AgentStarted {
+        agent: String,
+        kind: String,
+        description: String,
+        background: bool,
+    },
+    AgentDone {
+        agent: String,
+    },
+    /// The chat's turn began or ended.
+    Turn {
+        running: bool,
+    },
+    /// The provider process ended: nothing runs any more.
+    Exited,
+}
+
+impl ToolActivity {
+    /// What follow mode needs from a chat event, if anything.
+    pub fn from_event(ev: &ChatEvent, cwd: &Path) -> Option<Self> {
+        Some(match ev {
+            ChatEvent::ToolStart { id, name, input } => ToolActivity::Start {
+                id: id.clone(),
+                name: name.clone(),
+                input: input.clone(),
+                cwd: cwd.to_path_buf(),
+                agent: None,
+            },
+            ChatEvent::ToolEnd { id, is_error, .. } => ToolActivity::End {
+                id: id.clone(),
+                is_error: *is_error,
+            },
+            ChatEvent::Subagent { agent, activity } => match activity {
+                SubagentActivity::Started {
+                    kind,
+                    description,
+                    background,
+                } => ToolActivity::AgentStarted {
+                    agent: agent.clone(),
+                    kind: kind.clone(),
+                    description: description.clone(),
+                    background: *background,
+                },
+                SubagentActivity::ToolStart { id, name, input } => ToolActivity::Start {
+                    id: id.clone(),
+                    name: name.clone(),
+                    input: input.clone(),
+                    cwd: cwd.to_path_buf(),
+                    agent: Some(agent.clone()),
+                },
+                SubagentActivity::ToolEnd { id, is_error } => ToolActivity::End {
+                    id: id.clone(),
+                    is_error: *is_error,
+                },
+                SubagentActivity::Done => ToolActivity::AgentDone {
+                    agent: agent.clone(),
+                },
+            },
+            ChatEvent::TurnStarted => ToolActivity::Turn { running: true },
+            ChatEvent::TurnDone { .. } => ToolActivity::Turn { running: false },
+            ChatEvent::Exited { .. } => ToolActivity::Exited,
+            _ => return None,
+        })
+    }
 }
 
 enum Kind {
@@ -361,19 +429,78 @@ impl Scene {
     }
 }
 
-pub struct FollowView {
+/// Most panes shown at once; the rest wait behind a "+N more" note.
+const MAX_PANES: usize = 4;
+/// How long a finished agent's pane stays before it collapses.
+const LINGER: Duration = Duration::from_secs(3);
+
+/// A subagent, as announced when it started.
+struct AgentInfo {
+    /// Short type label for the chip (`explore`, `agent`…).
+    chip: String,
+    /// What it was asked to do.
+    title: String,
+    background: bool,
+    done: bool,
+}
+
+/// One agent's playback: its own queue, scene and scroll.
+struct Pane {
+    /// `None` for the main agent.
+    agent: Option<String>,
+    /// Stable id for the pane's list element.
+    serial: usize,
     queue: VecDeque<Step>,
     scene: Option<Scene>,
-    /// Tool calls that started, kept until they end (edits play then).
-    pending: HashMap<String, (String, Value, PathBuf)>,
     loading: Option<Task<()>>,
-    /// The project folder, for short paths in the header.
-    root: PathBuf,
     scroll: UniformListScrollHandle,
     /// Where auto-follow last put the view (px from the top).
     scroll_y: f32,
     /// The user scrolled: stop following until the next step.
     manual: bool,
+    /// The agent finished and playback caught up: collapse after [`LINGER`].
+    finished_at: Option<Instant>,
+    linger: Option<Task<()>>,
+}
+
+impl Pane {
+    fn new(agent: Option<String>, serial: usize) -> Self {
+        Self {
+            agent,
+            serial,
+            queue: VecDeque::new(),
+            scene: None,
+            loading: None,
+            scroll: UniformListScrollHandle::new(),
+            scroll_y: 0.,
+            manual: false,
+            finished_at: None,
+            linger: None,
+        }
+    }
+
+    fn playing(&self) -> bool {
+        self.scene.as_ref().is_some_and(|s| !s.done())
+    }
+
+    /// Nothing playing, loading or queued.
+    fn idle(&self) -> bool {
+        !self.playing() && self.loading.is_none() && self.queue.is_empty()
+    }
+}
+
+pub struct FollowView {
+    /// Main agent first, then subagents in the order they began file work.
+    panes: Vec<Pane>,
+    next_serial: usize,
+    agents: HashMap<String, AgentInfo>,
+    /// Tool calls that started, kept until they end (edits play then):
+    /// (agent, name, input, cwd).
+    pending: HashMap<String, (Option<String>, String, Value, PathBuf)>,
+    /// The chat's turn is running.
+    main_running: bool,
+    /// The project folder, for short paths in the header.
+    root: PathBuf,
     last_frame: Option<Instant>,
     last_render: Option<Instant>,
 }
@@ -381,14 +508,12 @@ pub struct FollowView {
 impl FollowView {
     pub fn new(root: PathBuf) -> Self {
         Self {
-            queue: VecDeque::new(),
-            scene: None,
+            panes: vec![Pane::new(None, 0)],
+            next_serial: 1,
+            agents: HashMap::new(),
             pending: HashMap::new(),
-            loading: None,
+            main_running: false,
             root,
-            scroll: UniformListScrollHandle::new(),
-            scroll_y: 0.,
-            manual: false,
             last_frame: None,
             last_render: None,
         }
@@ -398,72 +523,196 @@ impl FollowView {
         self.root = root;
     }
 
+    /// Another chat (or folder) is shown: start over.
+    pub fn reset(&mut self, cx: &mut Context<Self>) {
+        self.panes = vec![Pane::new(None, 0)];
+        self.agents.clear();
+        self.pending.clear();
+        self.main_running = false;
+        cx.notify();
+    }
+
     pub fn on_tool(&mut self, ev: &ToolActivity, cx: &mut Context<Self>) {
-        let steps = match ev {
+        let (agent, steps) = match ev {
             ToolActivity::Start {
                 id,
                 name,
                 input,
                 cwd,
+                agent,
             } => {
                 // Some providers resend a call as it updates: play it once.
                 let seen = self
                     .pending
-                    .insert(id.clone(), (name.clone(), input.clone(), cwd.clone()))
+                    .insert(
+                        id.clone(),
+                        (agent.clone(), name.clone(), input.clone(), cwd.clone()),
+                    )
                     .is_some();
+                if agent.is_none() {
+                    self.main_running = true;
+                }
                 if seen {
                     return;
                 }
-                follow::on_start(name, input, cwd)
+                (agent.clone(), follow::on_start(name, input, cwd))
             }
             ToolActivity::End { id, is_error } => match self.pending.remove(id) {
-                Some((name, input, cwd)) if !is_error => follow::on_end(&name, &input, &cwd),
-                _ => Vec::new(),
+                Some((agent, name, input, cwd)) if !is_error => {
+                    (agent, follow::on_end(&name, &input, &cwd))
+                }
+                _ => return,
             },
+            ToolActivity::AgentStarted {
+                agent,
+                kind,
+                description,
+                background,
+            } => {
+                self.agents.insert(
+                    agent.clone(),
+                    AgentInfo {
+                        chip: follow::agent_chip(kind),
+                        title: description.clone(),
+                        background: *background,
+                        done: false,
+                    },
+                );
+                cx.notify();
+                return;
+            }
+            ToolActivity::AgentDone { agent } => {
+                self.agent_done(agent);
+                cx.notify();
+                return;
+            }
+            ToolActivity::Turn { running } => {
+                self.main_running = *running;
+                if !running {
+                    // Foreground agents end with the turn; background ones
+                    // carry on (their calls stay pending).
+                    let ended: Vec<String> = self
+                        .agents
+                        .iter()
+                        .filter(|(_, a)| !a.background)
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    for a in &ended {
+                        self.agent_done(a);
+                    }
+                    let agents = &self.agents;
+                    self.pending.retain(|_, (agent, ..)| {
+                        agent
+                            .as_ref()
+                            .is_some_and(|a| agents.get(a).is_some_and(|a| !a.done))
+                    });
+                }
+                cx.notify();
+                return;
+            }
+            ToolActivity::Exited => {
+                self.main_running = false;
+                let all: Vec<String> = self.agents.keys().cloned().collect();
+                for a in &all {
+                    self.agent_done(a);
+                }
+                self.pending.clear();
+                cx.notify();
+                return;
+            }
         };
         if steps.is_empty() {
             return;
         }
         // Hidden tab: only the latest steps matter when it's shown again.
-        if self.last_render.is_none_or(|t| t.elapsed() > STALE) {
-            self.queue.clear();
-            self.scene = None;
+        let stale = self.last_render.is_none_or(|t| t.elapsed() > STALE);
+        let ix = match self.panes.iter().position(|p| p.agent == agent) {
+            Some(ix) => ix,
+            None => {
+                // A pane appears when an agent starts doing file work.
+                self.panes.push(Pane::new(agent, self.next_serial));
+                self.next_serial += 1;
+                self.panes.len() - 1
+            }
+        };
+        let pane = &mut self.panes[ix];
+        if stale {
+            pane.queue.clear();
+            pane.scene = None;
         }
-        self.queue.extend(steps);
-        follow::trim_queue(&mut self.queue);
-        self.next(cx);
+        pane.finished_at = None;
+        pane.linger = None;
+        pane.queue.extend(steps);
+        follow::trim_queue(&mut pane.queue);
+        self.next(ix, cx);
         cx.notify();
     }
 
-    /// Start the next step once the current one is done.
-    fn next(&mut self, cx: &mut Context<Self>) {
-        if self.loading.is_some() || self.scene.as_ref().is_some_and(|s| !s.done()) {
-            return;
+    fn agent_done(&mut self, agent: &str) {
+        if let Some(a) = self.agents.get_mut(agent) {
+            a.done = true;
+        } else {
+            // Unannounced (or already gone): remember it ended.
+            self.agents.insert(
+                agent.to_string(),
+                AgentInfo {
+                    chip: follow::agent_chip(""),
+                    title: String::new(),
+                    background: false,
+                    done: true,
+                },
+            );
         }
-        let Some(step) = self.queue.pop_front() else {
+    }
+
+    fn agent_running(&self, pane: &Pane) -> bool {
+        match &pane.agent {
+            None => self.main_running,
+            Some(a) => self.agents.get(a).is_none_or(|a| !a.done),
+        }
+    }
+
+    /// Start pane `ix`'s next step once its current one is done. The file
+    /// is read and the scene (buffer, syntax tree) built off the UI thread.
+    fn next(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(pane) = self.panes.get_mut(ix) else {
             return;
         };
-        let path = step.path.clone();
+        if pane.loading.is_some() || pane.playing() {
+            return;
+        }
+        let Some(step) = pane.queue.pop_front() else {
+            return;
+        };
+        let serial = pane.serial;
         let root = self.root.clone();
-        self.loading = Some(cx.spawn(async move |this, cx| {
-            let text = cx
+        pane.loading = Some(cx.spawn(async move |this, cx| {
+            let scene = cx
                 .background_executor()
-                .spawn(async move { read_text(&path).map(|t| (t, short_path(&root, &path))) })
+                .spawn(async move {
+                    let text = read_text(&step.path)?;
+                    let label = short_path(&root, &step.path);
+                    Some(Scene::build(step, text, label))
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.loading = None;
-                match text {
-                    Some((text, label)) => {
-                        let scene = Scene::build(step, text, label);
-                        let same_file = this.scene.as_ref().is_some_and(|s| s.path == scene.path);
-                        this.scene = Some(scene);
-                        this.manual = false;
+                let Some(ix) = this.panes.iter().position(|p| p.serial == serial) else {
+                    return;
+                };
+                let pane = &mut this.panes[ix];
+                pane.loading = None;
+                match scene {
+                    Some(scene) => {
+                        let same_file = pane.scene.as_ref().is_some_and(|s| s.path == scene.path);
+                        pane.scene = Some(scene);
+                        pane.manual = false;
                         if !same_file {
-                            this.snap_scroll();
+                            // Jump straight to the new file's focus line.
+                            pane.scroll_y = f32::NAN;
                         }
                     }
                     // Missing, binary or huge: skip it.
-                    None => this.next(cx),
+                    None => this.next(ix, cx),
                 }
                 cx.notify();
             });
@@ -474,30 +723,20 @@ impl FollowView {
         AppSettings::get(cx).editor.line_height
     }
 
-    /// Jump straight to the new file's focus line (no slide across files).
-    fn snap_scroll(&mut self) {
-        self.last_frame = None;
-        self.scroll_y = f32::NAN;
-    }
-
-    /// Advance playback and slide the view toward the focus line.
+    /// Advance pane `ix`'s playback by `dt` and slide its view toward the
+    /// focus line. True while it still animates.
     fn tick(
         &mut self,
+        ix: usize,
+        dt: Duration,
         row_h: f32,
         wrap: (Option<usize>, usize),
-        window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let now = Instant::now();
-        let dt = self
-            .last_frame
-            .map(|t| now - t)
-            .unwrap_or_default()
-            .min(Duration::from_millis(50));
-        self.last_frame = Some(now);
-        let speed = follow::speed(self.queue.len());
+    ) -> bool {
+        let pane = &mut self.panes[ix];
+        let speed = follow::speed(pane.queue.len());
         let mut animating = false;
-        if let Some(scene) = self.scene.as_mut() {
+        if let Some(scene) = pane.scene.as_mut() {
             if !scene.done() {
                 scene.advance(dt.mul_f32(speed));
                 animating = true;
@@ -509,41 +748,78 @@ impl FollowView {
                 scene.syntax_version = scene.buffer.version();
             }
         }
-        if self.scene.as_ref().is_some_and(Scene::done) && !self.queue.is_empty() {
-            self.next(cx);
+        if pane.scene.as_ref().is_some_and(Scene::done) && !pane.queue.is_empty() {
+            self.next(ix, cx);
         }
-        if let Some(scene) = self.scene.as_mut() {
+        let pane = &mut self.panes[ix];
+        if let Some(scene) = pane.scene.as_mut() {
             scene.layout(wrap.0, wrap.1);
         }
 
         // Follow: the user scrolling (offset moved off ours) pauses it.
-        let handle = self.scroll.0.borrow().base_handle.clone();
+        let handle = pane.scroll.0.borrow().base_handle.clone();
         let actual = -f32::from(handle.offset().y);
-        if !self.scroll_y.is_nan() && (actual - self.scroll_y).abs() > 1. {
-            self.manual = true;
+        if !pane.scroll_y.is_nan() && (actual - pane.scroll_y).abs() > 1. {
+            pane.manual = true;
         }
-        if let (Some(scene), false) = (self.scene.as_ref(), self.manual) {
+        if let (Some(scene), false) = (pane.scene.as_ref(), pane.manual) {
             let view_h = f32::from(handle.bounds().size.height).max(row_h);
             let max = (scene.display_rows() as f32 * row_h - view_h).max(0.);
             let focus = scene.line_to_row(scene.focus_line());
             let target = (focus * row_h - view_h * FOCUS_AT).clamp(0., max);
-            let y = if self.scroll_y.is_nan() {
+            let y = if pane.scroll_y.is_nan() {
                 target
             } else {
                 let k = 1. - (-dt.as_secs_f32() * 12.).exp();
-                self.scroll_y + (target - self.scroll_y) * k
+                pane.scroll_y + (target - pane.scroll_y) * k
             };
             let y = if (target - y).abs() < 0.5 { target } else { y };
             animating |= y != target;
             handle.set_offset(point(px(0.), px(-y)));
-            self.scroll_y = y;
+            pane.scroll_y = y;
         } else {
-            self.scroll_y = actual;
+            pane.scroll_y = actual;
         }
-        if animating || self.loading.is_some() {
-            window.request_animation_frame();
-        } else {
-            self.last_frame = None;
+        animating || pane.loading.is_some()
+    }
+
+    /// Drop subagent panes whose agent finished a while ago; start the
+    /// clock on ones that just went quiet.
+    fn collapse_finished(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let done: Vec<bool> = self.panes.iter().map(|p| !self.agent_running(p)).collect();
+        let mut keep = done.iter();
+        self.panes.retain(|p| {
+            let done = *keep.next().unwrap_or(&false);
+            p.agent.is_none()
+                || !(done && p.idle() && p.finished_at.is_some_and(|t| now - t >= LINGER))
+        });
+        let gone: Vec<String> = self
+            .agents
+            .iter()
+            .filter(|(id, a)| {
+                a.done
+                    && !self
+                        .panes
+                        .iter()
+                        .any(|p| p.agent.as_deref() == Some(id.as_str()))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in gone {
+            self.agents.remove(&id);
+        }
+        for ix in 1..self.panes.len() {
+            let running = self.agent_running(&self.panes[ix]);
+            let pane = &mut self.panes[ix];
+            if running || !pane.idle() || pane.finished_at.is_some() {
+                continue;
+            }
+            pane.finished_at = Some(now);
+            pane.linger = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(LINGER).await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            }));
         }
     }
 }
@@ -590,36 +866,56 @@ struct RowLook {
     caret: Option<usize>,
 }
 
-impl Render for FollowView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = *cx.global::<Theme>();
-        let cfg = AppSettings::get(cx).editor.clone();
-        let (font_size, row_h) = (cfg.font_size, Self::row_h(cx));
-        let font_name: SharedString = if cfg.font_family.is_empty() {
-            FONT_MONO.into()
-        } else {
-            cfg.font_family.clone().into()
-        };
-        self.last_render = Some(Instant::now());
-        let mono = font(font_name.clone());
-        let tab = (cfg.tab_size as usize).max(1);
-        let char_w = window
-            .text_system()
-            .advance(window.text_system().resolve_font(&mono), px(font_size), 'm')
-            .map(|s| f32::from(s.width))
-            .unwrap_or(font_size * 0.6);
-        let gutter_w = self.scene.as_ref().map_or(0., |s| {
-            (s.buffer.line_count().to_string().len().max(3) as f32) * font_size * 0.62 + 22.
-        });
-        // Soft wrap: fit rows to the text area (one frame behind a resize).
-        let cols = cfg.soft_wrap.then(|| {
-            let w = f32::from(self.scroll.0.borrow().base_handle.bounds().size.width);
-            let w = if w > 0. { w } else { 600. };
-            ((w - gutter_w - TEXT_PAD - 2. * char_w) / char_w).max(8.) as usize
-        });
-        self.tick(row_h, (cols, tab), window, cx);
+/// What every pane draws with this frame.
+struct Look {
+    t: Theme,
+    mono: gpui::Font,
+    font_size: f32,
+    row_h: f32,
+    char_w: f32,
+    tab: usize,
+    soft_wrap: bool,
+}
 
-        let header = div()
+impl FollowView {
+    fn gutter_w(scene: Option<&Scene>, font_size: f32) -> f32 {
+        scene.map_or(0., |s| {
+            (s.buffer.line_count().to_string().len().max(3) as f32) * font_size * 0.62 + 22.
+        })
+    }
+
+    /// Soft wrap: fit rows to the pane's text area (one frame behind a resize).
+    fn wrap_cols(pane: &Pane, look: &Look) -> Option<usize> {
+        look.soft_wrap.then(|| {
+            let gutter_w = Self::gutter_w(pane.scene.as_ref(), look.font_size);
+            let w = f32::from(pane.scroll.0.borrow().base_handle.bounds().size.width);
+            let w = if w > 0. { w } else { 600. };
+            ((w - gutter_w - TEXT_PAD - 2. * look.char_w) / look.char_w).max(8.) as usize
+        })
+    }
+
+    fn resume_button(&self, serial: usize, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id(("follow-resume", serial))
+            .px(px(6.))
+            .border_1()
+            .border_color(t.line)
+            .cursor_pointer()
+            .hover(|d| d.bg(t.highlight))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(p) = this.panes.iter_mut().find(|p| p.serial == serial) {
+                    p.manual = false;
+                    p.scroll_y = -f32::from(p.scroll.0.borrow().base_handle.offset().y);
+                }
+                cx.notify();
+            }))
+            .child(label("Resume", t.muted))
+    }
+
+    /// The one-agent header: what's playing, the file, its lines.
+    fn single_header(&self, pane: &Pane, t: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+        let playing = pane.playing();
+        div()
             .flex_none()
             .h(px(28.))
             .px(px(12.))
@@ -634,21 +930,13 @@ impl Render for FollowView {
                 div()
                     .px(px(6.))
                     .py(px(1.))
-                    .bg(if self.scene.as_ref().is_some_and(|s| !s.done()) {
-                        t.accent
-                    } else {
-                        t.raised
-                    })
+                    .bg(if playing { t.accent } else { t.raised })
                     .child(label(
-                        self.scene.as_ref().map_or("Follow", Scene::verb),
-                        if self.scene.as_ref().is_some_and(|s| !s.done()) {
-                            t.accent_ink
-                        } else {
-                            t.muted
-                        },
+                        pane.scene.as_ref().map_or("Follow", Scene::verb),
+                        if playing { t.accent_ink } else { t.muted },
                     )),
             )
-            .children(self.scene.as_ref().map(|s| {
+            .children(pane.scene.as_ref().map(|s| {
                 div()
                     .flex_1()
                     .min_w(px(0.))
@@ -658,61 +946,124 @@ impl Render for FollowView {
                     .child(s.label.clone())
             }))
             .children(
-                self.scene
+                pane.scene
                     .as_ref()
                     .map(|s| div().text_color(t.faint).child(s.detail())),
             )
-            .when(self.scene.is_none(), |d| d.child(div().flex_1()))
-            .when(!self.queue.is_empty(), |d| {
+            .when(pane.scene.is_none(), |d| d.child(div().flex_1()))
+            .when(!pane.queue.is_empty(), |d| {
                 d.child(
                     div()
                         .text_color(t.faint)
-                        .child(format!("+{}", self.queue.len())),
+                        .child(format!("+{}", pane.queue.len())),
                 )
             })
-            .when(self.manual, |d| {
+            .when(pane.manual, |d| {
+                d.child(self.resume_button(pane.serial, t, cx))
+            })
+    }
+
+    /// A stacked pane's header: which agent, what it's on, running or done.
+    fn pane_header(&self, pane: &Pane, t: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+        let playing = pane.playing();
+        let running = self.agent_running(pane);
+        let (chip, title) = match &pane.agent {
+            None => ("main".to_string(), String::new()),
+            Some(a) => self
+                .agents
+                .get(a)
+                .map(|a| (a.chip.clone(), a.title.clone()))
+                .unwrap_or_else(|| (follow::agent_chip(""), String::new())),
+        };
+        let status = match (&pane.agent, running) {
+            (_, true) => "running",
+            (None, false) => "idle",
+            (Some(_), false) => "done",
+        };
+        div()
+            .flex_none()
+            .h(px(24.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .border_b_1()
+            .border_color(t.line)
+            .font_family(FONT_MONO)
+            .text_size(px(11.5))
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(5.))
+                    .bg(if playing { t.accent } else { t.raised })
+                    .child(label(chip, if playing { t.accent_ink } else { t.muted })),
+            )
+            .when(!title.is_empty(), |d| {
                 d.child(
                     div()
-                        .id("follow-resume")
-                        .px(px(6.))
-                        .border_1()
-                        .border_color(t.line)
-                        .cursor_pointer()
-                        .hover(|d| d.bg(t.highlight))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.manual = false;
-                            this.scroll_y =
-                                -f32::from(this.scroll.0.borrow().base_handle.offset().y);
-                            cx.notify();
-                        }))
-                        .child(label("Resume", t.muted)),
+                        .max_w(px(260.))
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_color(t.muted)
+                        .child(title),
                 )
-            });
-
-        let root = div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(t.bg)
-            .font_family(font_name.clone())
-            .text_size(px(font_size))
-            .line_height(px(row_h))
-            .child(header);
-
-        let Some(scene) = self.scene.as_mut() else {
-            return root.child(
+            })
+            .child(
                 div()
                     .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_color(t.fg)
+                    .children(pane.scene.as_ref().map(|s| s.label.clone())),
+            )
+            .children(pane.scene.as_ref().map(|s| {
+                div()
+                    .flex_none()
                     .text_color(t.faint)
-                    .font_family(FONT_MONO)
-                    .text_size(px(12.))
-                    .child("Waiting for the agent to open a file…"),
-            );
-        };
+                    .child(format!("{} {}", s.verb(), s.detail()))
+            }))
+            .when(!pane.queue.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_color(t.faint)
+                        .child(format!("+{}", pane.queue.len())),
+                )
+            })
+            .when(pane.manual, |d| {
+                d.child(self.resume_button(pane.serial, t, cx))
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .child(label(status, if running { t.fg } else { t.faint })),
+            )
+    }
 
+    /// Pane `ix`'s text, or a waiting note.
+    fn pane_body(&mut self, ix: usize, look: &Look, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = look.t;
+        let pane = &mut self.panes[ix];
+        let serial = pane.serial;
+        let Some(scene) = pane.scene.as_mut() else {
+            let note = match &pane.agent {
+                None => "Waiting for the agent to open a file…",
+                Some(_) => "Waiting…",
+            };
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(t.faint)
+                .font_family(FONT_MONO)
+                .text_size(px(12.))
+                .child(note)
+                .into_any_element();
+        };
+        let gutter_w = Self::gutter_w(Some(scene), look.font_size);
         let rows = scene.display_rows();
         let playing = !scene.done();
         let focus = scene.focus_line().round() as usize;
@@ -726,7 +1077,7 @@ impl Render for FollowView {
             Kind::Read { lines, touched, .. } => Some((lines.clone(), *touched)),
             _ => None,
         };
-        let look = move |ix: usize| -> RowLook {
+        let row_look = move |ix: usize| -> RowLook {
             let mut l = RowLook {
                 bg: None,
                 head: false,
@@ -756,49 +1107,161 @@ impl Render for FollowView {
             }
             l
         };
-        root.child(
-            uniform_list(
-                "follow-lines",
-                rows,
-                cx.processor(move |this, range: Range<usize>, _, _| {
-                    let Some(scene) = this.scene.as_mut() else {
-                        return Vec::new();
-                    };
-                    if range.is_empty() {
-                        return Vec::new();
-                    }
-                    // Highlight the lines these rows show.
-                    let lo = scene.row(range.start).line;
-                    let hi = scene.row(range.end - 1).line + 1;
-                    let spans = match scene.syntax.as_mut() {
-                        Some(s) => s.highlight_lines(scene.buffer.rope(), lo..hi),
-                        None => vec![Vec::new(); hi - lo],
-                    };
-                    range
-                        .map(|r| {
-                            let row = scene.row(r);
-                            let raw = scene.buffer.display_line(row.line).into_owned();
-                            let sp = spans.get(row.line - lo).map(Vec::as_slice).unwrap_or(&[]);
-                            render_row(
-                                r,
-                                row,
-                                &raw,
-                                sp,
-                                &look(row.line),
-                                &t,
-                                &mono,
-                                tab,
-                                char_w,
-                                row_h,
-                                gutter_w,
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                }),
-            )
-            .track_scroll(&self.scroll)
-            .flex_1(),
+        let (mono, tab, char_w, row_h) = (look.mono.clone(), look.tab, look.char_w, look.row_h);
+        uniform_list(
+            ("follow-lines", serial),
+            rows,
+            cx.processor(move |this, range: Range<usize>, _, _| {
+                let Some(scene) = this
+                    .panes
+                    .iter_mut()
+                    .find(|p| p.serial == serial)
+                    .and_then(|p| p.scene.as_mut())
+                else {
+                    return Vec::new();
+                };
+                if range.is_empty() {
+                    return Vec::new();
+                }
+                // Highlight the lines these rows show.
+                let lo = scene.row(range.start).line;
+                let hi = scene.row(range.end - 1).line + 1;
+                let spans = match scene.syntax.as_mut() {
+                    Some(s) => s.highlight_lines(scene.buffer.rope(), lo..hi),
+                    None => vec![Vec::new(); hi - lo],
+                };
+                range
+                    .map(|r| {
+                        let row = scene.row(r);
+                        let raw = scene.buffer.display_line(row.line).into_owned();
+                        let sp = spans.get(row.line - lo).map(Vec::as_slice).unwrap_or(&[]);
+                        render_row(
+                            r,
+                            row,
+                            &raw,
+                            sp,
+                            &row_look(row.line),
+                            &t,
+                            &mono,
+                            tab,
+                            char_w,
+                            row_h,
+                            gutter_w,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }),
         )
+        .track_scroll(&pane.scroll)
+        .flex_1()
+        .into_any_element()
+    }
+}
+
+impl Render for FollowView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = *cx.global::<Theme>();
+        let cfg = AppSettings::get(cx).editor.clone();
+        let (font_size, row_h) = (cfg.font_size, Self::row_h(cx));
+        let font_name: SharedString = if cfg.font_family.is_empty() {
+            FONT_MONO.into()
+        } else {
+            cfg.font_family.clone().into()
+        };
+        self.last_render = Some(Instant::now());
+        let mono = font(font_name.clone());
+        let char_w = window
+            .text_system()
+            .advance(window.text_system().resolve_font(&mono), px(font_size), 'm')
+            .map(|s| f32::from(s.width))
+            .unwrap_or(font_size * 0.6);
+        let look = Look {
+            t,
+            mono,
+            font_size,
+            row_h,
+            char_w,
+            tab: (cfg.tab_size as usize).max(1),
+            soft_wrap: cfg.soft_wrap,
+        };
+
+        let now = Instant::now();
+        let dt = self
+            .last_frame
+            .map(|t| now - t)
+            .unwrap_or_default()
+            .min(Duration::from_millis(50));
+        self.last_frame = Some(now);
+        self.collapse_finished(cx);
+        let shown = self.panes.len().min(MAX_PANES);
+        let mut animating = false;
+        for ix in 0..shown {
+            let cols = Self::wrap_cols(&self.panes[ix], &look);
+            animating |= self.tick(ix, dt, row_h, (cols, look.tab), cx);
+        }
+        if animating {
+            window.request_animation_frame();
+        } else {
+            self.last_frame = None;
+        }
+
+        let root = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(t.bg)
+            .font_family(font_name)
+            .text_size(px(font_size))
+            .line_height(px(row_h));
+
+        // One agent: a single view, as it always was.
+        if self.panes.len() == 1 {
+            let header = self.single_header(&self.panes[0], &t, cx);
+            let body = self.pane_body(0, &look, cx);
+            return root.child(header).child(body);
+        }
+
+        // Several: stacked panes, main on top, a hairline between them.
+        let mut root = root;
+        for ix in 0..shown {
+            let header = self.pane_header(&self.panes[ix], &t, cx);
+            // Nothing opened yet (the main agent only delegating): just the
+            // header line, leaving the room to the agents that are.
+            let empty = self.panes[ix].scene.is_none();
+            let body = (!empty).then(|| self.pane_body(ix, &look, cx));
+            root = root.child(
+                div()
+                    .map(|d| {
+                        if empty {
+                            d.flex_none()
+                        } else {
+                            d.flex_1().min_h(px(0.))
+                        }
+                    })
+                    .flex()
+                    .flex_col()
+                    .when(ix > 0, |d| d.border_t_1().border_color(t.line))
+                    .child(header)
+                    .children(body),
+            );
+        }
+        let more = self.panes.len() - shown;
+        root.when(more > 0, |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .h(px(22.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .border_t_1()
+                    .border_color(t.line)
+                    .child(label(
+                        format!("+{more} more agent{}", if more == 1 { "" } else { "s" }),
+                        t.faint,
+                    )),
+            )
+        })
     }
 }
 

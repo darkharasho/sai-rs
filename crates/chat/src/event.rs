@@ -74,6 +74,34 @@ impl BackgroundTask {
     }
 }
 
+/// What a subagent is doing. Only follow mode uses these: the transcript,
+/// the log and the meters ignore them (the parent's tool card stands for
+/// the subagent there).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "what", rename_all = "snake_case")]
+pub enum SubagentActivity {
+    Started {
+        /// Provider's agent type (`Explore`, `general-purpose`…), if any.
+        #[serde(default)]
+        kind: String,
+        #[serde(default)]
+        description: String,
+        #[serde(default)]
+        background: bool,
+    },
+    ToolStart {
+        id: String,
+        name: String,
+        input: serde_json::Value,
+    },
+    ToolEnd {
+        id: String,
+        is_error: bool,
+    },
+    /// Finished, failed or stopped.
+    Done,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ChatEvent {
@@ -85,6 +113,21 @@ pub enum ChatEvent {
     },
     /// What the user sent (logged so a transcript can be rebuilt from the log).
     User {
+        text: String,
+    },
+    /// The user added a message to the running turn (logged). It waits in
+    /// [`crate::Transcript::injected`] until the agent takes it in.
+    Injected {
+        text: String,
+    },
+    /// The agent took in an injected message (Claude's replay of it, Codex's
+    /// user message item for the steer). From here on it's a user message.
+    InjectDelivered {
+        text: String,
+    },
+    /// The running turn won't take an injected message (it ended first).
+    /// The app sends it as a normal message instead.
+    InjectFailed {
         text: String,
     },
     /// Streamed assistant text. Appends to the current assistant block.
@@ -171,11 +214,37 @@ pub enum ChatEvent {
         path: PathBuf,
         branch: String,
     },
+    /// Subagent tool activity, tagged with the agent: Claude's parent tool
+    /// call id, or Codex's agent thread id. Not logged.
+    Subagent {
+        agent: String,
+        activity: SubagentActivity,
+    },
     /// The provider process ended.
     Exited {
         code: Option<i32>,
         stderr_tail: String,
     },
+}
+
+/// The error shown when a provider process ends badly: `code` is None
+/// when a signal ended it (a crash, or the system ran out of memory).
+pub fn exit_message(code: Option<i32>, stderr_tail: &str) -> String {
+    let mut msg = match code {
+        Some(c) => format!("The agent stopped unexpectedly (exit code {c})"),
+        None => "The agent was killed by a signal (it crashed or ran out of memory)".to_string(),
+    };
+    let tail = stderr_tail.trim();
+    if !tail.is_empty() {
+        msg.push_str(":\n");
+        msg.push_str(tail);
+    }
+    msg
+}
+
+/// The error shown when a provider needs the user to sign in again.
+pub fn signed_out_message(provider: &str) -> String {
+    format!("{provider} isn't signed in. Use Sign in above the message box.")
 }
 
 impl ChatEvent {

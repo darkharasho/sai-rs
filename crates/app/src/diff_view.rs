@@ -1,9 +1,12 @@
 //! Diff tab: one file's changes, unified or side by side.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use gpui::{
-    Context, EventEmitter, MouseButton, SharedString, UniformListScrollHandle, Window, div,
+    Context, EventEmitter, MouseButton, SharedString, Task, UniformListScrollHandle, Window, div,
     prelude::*, px, uniform_list,
 };
 use sai_git::{DiffLine, Hunk, LineKind};
@@ -39,16 +42,31 @@ pub struct DiffView {
     error: Option<String>,
     split: bool,
     scroll: UniformListScrollHandle,
+    /// Rows for the current hunks and layout, built once per change.
+    rows: Option<(bool, Rc<Vec<Row>>)>,
+    /// (added, removed) line counts.
+    counts: (usize, usize),
+    /// The first load hasn't finished.
+    loading: bool,
+    /// A reload is running; the hunks on screen may be stale.
+    reloading: bool,
+    _load: Option<Task<()>>,
 }
 
 impl DiffView {
-    pub fn new(root: PathBuf, path: PathBuf, staged: bool, untracked: bool) -> Self {
+    pub fn new(
+        root: PathBuf,
+        path: PathBuf,
+        staged: bool,
+        untracked: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut this = Self {
             staged,
             untracked,
             ..Self::new_unloaded(root, path)
         };
-        this.reload();
+        this.reload(cx);
         this
     }
 
@@ -58,10 +76,10 @@ impl DiffView {
     }
 
     /// A chat worktree's file against `base` (its merge base with main).
-    pub fn against(root: PathBuf, path: PathBuf, base: String) -> Self {
+    pub fn against(root: PathBuf, path: PathBuf, base: String, cx: &mut Context<Self>) -> Self {
         let mut this = Self::new_unloaded(root, path);
         this.base = Some(base);
-        this.reload();
+        this.reload(cx);
         this
     }
 
@@ -77,6 +95,11 @@ impl DiffView {
             error: None,
             split: false,
             scroll: UniformListScrollHandle::new(),
+            rows: None,
+            counts: (0, 0),
+            loading: true,
+            reloading: false,
+            _load: None,
         }
     }
 
@@ -86,30 +109,62 @@ impl DiffView {
     }
 
     /// Compare against another base (a chat diff reopened later).
-    pub fn set_base(&mut self, base: String) {
+    pub fn set_base(&mut self, base: String, cx: &mut Context<Self>) {
         self.base = Some(base);
-        self.reload();
+        self.reload(cx);
     }
 
-    pub fn reload(&mut self) {
+    /// Run git diff in the background and show the result when it lands;
+    /// the old diff stays up meanwhile.
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
         let rel = self
             .path
             .strip_prefix(&self.root)
             .unwrap_or(&self.path)
             .to_string_lossy()
             .into_owned();
-        let text = match &self.base {
-            Some(base) => sai_git::diff_against(&self.root, base, &rel),
-            None => sai_git::diff_text(&self.root, &rel, self.staged, self.untracked),
-        };
-        match text {
-            Ok(text) => {
-                self.hunks = sai_git::parse_diff(&text);
-                self.patch = sai_git::split_patch(&text);
-                self.error = None;
-            }
-            Err(e) => self.error = Some(e.to_string()),
-        }
+        let (root, base, staged, untracked) = (
+            self.root.clone(),
+            self.base.clone(),
+            self.staged,
+            self.untracked,
+        );
+        self.reloading = true;
+        self._load = Some(cx.spawn(async move |this, cx| {
+            let parsed = cx
+                .background_executor()
+                .spawn(async move {
+                    let text = match &base {
+                        Some(base) => sai_git::diff_against(&root, base, &rel),
+                        None => sai_git::diff_text(&root, &rel, staged, untracked),
+                    };
+                    text.map(|t| (sai_git::parse_diff(&t), sai_git::split_patch(&t)))
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.loading = false;
+                this.reloading = false;
+                match parsed {
+                    Ok((hunks, patch)) => {
+                        let count = |k| {
+                            hunks
+                                .iter()
+                                .flat_map(|h| &h.lines)
+                                .filter(|l| l.kind == k)
+                                .count()
+                        };
+                        this.counts = (count(LineKind::Added), count(LineKind::Removed));
+                        this.hunks = hunks;
+                        this.patch = patch;
+                        this.rows = None;
+                        this.error = None;
+                    }
+                    Err(e) => this.error = Some(e),
+                }
+                cx.notify();
+            });
+        }));
     }
 
     pub fn title(&self) -> String {
@@ -130,9 +185,13 @@ impl DiffView {
 
     /// Stage hunk `i` (or unstage it in a staged diff).
     fn apply_hunk(&mut self, i: usize, cx: &mut Context<Self>) {
+        if self.reloading {
+            return; // The hunk list is about to change.
+        }
         let Some(hunk) = self.patch.1.get(i) else {
             return;
         };
+        self.reloading = true;
         let patch = format!("{}{}", self.patch.0, hunk);
         let (root, reverse) = (self.root.clone(), self.staged);
         cx.spawn(async move |this, cx| {
@@ -142,12 +201,13 @@ impl DiffView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if let Err(e) = r {
+                    this.reloading = false;
                     this.error = Some(format!(
                         "Couldn't {} the hunk: {e}",
                         if reverse { "unstage" } else { "stage" }
                     ));
                 } else {
-                    this.reload();
+                    this.reload(cx);
                 }
                 cx.emit(DiffEvent::IndexChanged);
                 cx.notify();
@@ -156,7 +216,19 @@ impl DiffView {
         .detach();
     }
 
-    fn rows(&self) -> Vec<Row> {
+    /// The rows to draw, rebuilt only when the hunks or layout change.
+    fn rows(&mut self) -> Rc<Vec<Row>> {
+        if let Some((split, rows)) = &self.rows
+            && *split == self.split
+        {
+            return rows.clone();
+        }
+        let rows = Rc::new(self.build_rows());
+        self.rows = Some((self.split, rows.clone()));
+        rows
+    }
+
+    fn build_rows(&self) -> Vec<Row> {
         let mut rows = Vec::new();
         for (i, h) in self.hunks.iter().enumerate() {
             rows.push(Row::Header(i, h.header.clone().into()));
@@ -218,18 +290,7 @@ impl Render for DiffView {
         let (size, row_h) = (ed.font_size, ed.line_height);
         let rows = self.rows();
         let count = rows.len();
-        let added: usize = self
-            .hunks
-            .iter()
-            .flat_map(|h| &h.lines)
-            .filter(|l| l.kind == LineKind::Added)
-            .count();
-        let removed: usize = self
-            .hunks
-            .iter()
-            .flat_map(|h| &h.lines)
-            .filter(|l| l.kind == LineKind::Removed)
-            .count();
+        let (added, removed) = self.counts;
         let rel = self
             .path
             .strip_prefix(&self.root)
@@ -297,10 +358,7 @@ impl Render for DiffView {
                             .cursor_pointer()
                             .text_color(t.faint)
                             .hover(|d| d.text_color(t.fg))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.reload();
-                                cx.notify();
-                            }))
+                            .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
                             .child("↻"),
                     ),
             )
@@ -310,7 +368,11 @@ impl Render for DiffView {
                     .map(|e| div().p(px(12.)).text_color(t.red).child(e)),
             )
             .when(count == 0 && self.error.is_none(), |d| {
-                d.child(div().p(px(12.)).text_color(t.faint).child("No changes."))
+                d.child(div().p(px(12.)).text_color(t.faint).child(if self.loading {
+                    "Loading…"
+                } else {
+                    "No changes."
+                }))
             })
             .child(
                 uniform_list(

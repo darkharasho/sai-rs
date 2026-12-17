@@ -6,9 +6,15 @@
 //! with subtype `can_use_tool`, we answer with a `control_response`.
 //! Interrupts are a `control_request` with subtype `interrupt`, so the
 //! process (and its context) survives a stop.
+//!
+//! A user line written while a turn runs is taken into that same turn at
+//! its next tool result; if the turn ends first, Claude answers it in a
+//! turn of its own (even after an interrupt). `--replay-user-messages`
+//! echoes each user line (`isReplay: true`) when Claude takes it in, which
+//! is how an injected message is seen to land.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     ffi::OsString,
     io,
     path::Path,
@@ -18,17 +24,82 @@ use std::{
 use async_channel::Sender;
 use serde_json::{Value, json};
 
-use super::{ApprovalMode, Session, StartOptions, summarize_input};
+use super::{ApprovalMode, Injected, Session, StartOptions, summarize_input};
 use crate::{
-    event::{BackgroundTask, ChatEvent, Question, Usage},
+    attachments,
+    event::{BackgroundTask, ChatEvent, Question, SubagentActivity, Usage},
     process::{LineParser, Process, Writer},
 };
 
 type PendingInputs = Arc<Mutex<HashMap<String, Value>>>;
 
+/// User lines written and not replayed yet, oldest first: the text, and
+/// whether it was injected into a running turn.
+type Written = Arc<Mutex<VecDeque<(String, bool)>>>;
+/// Replays that never come (a slash command, say) mustn't grow it forever.
+const WRITTEN_MAX: usize = 64;
+
+/// Write a user line and remember it until Claude replays it.
+fn write_user(writer: &Writer, written: &Written, text: &str, injected: bool) -> io::Result<()> {
+    {
+        let mut w = written.lock().unwrap();
+        if w.len() == WRITTEN_MAX {
+            w.pop_front();
+        }
+        w.push_back((text.to_string(), injected));
+    }
+    let res = writer.write_json(&user_message(text));
+    if res.is_err() {
+        written.lock().unwrap().pop_back();
+    }
+    res
+}
+
+/// The text of a replayed user line: a string, or its text blocks.
+fn replay_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// The stream-json line for a user turn. Attached images also go as
+/// base64 image blocks (the text keeps their paths too); an image that
+/// can't be read is left to its path.
+fn user_message(text: &str) -> Value {
+    let images: Vec<Value> = attachments::images(text)
+        .iter()
+        .filter_map(|p| attachments::read_base64(p).ok())
+        .map(|(media, data)| {
+            json!({
+                "type": "image",
+                "source": { "type": "base64", "media_type": media, "data": data },
+            })
+        })
+        .collect();
+    let content = if images.is_empty() {
+        json!(text)
+    } else {
+        let mut blocks = vec![json!({ "type": "text", "text": text })];
+        blocks.extend(images);
+        Value::Array(blocks)
+    };
+    json!({
+        "type": "user",
+        "message": { "role": "user", "content": content },
+    })
+}
+
 pub struct ClaudeSession {
     process: Process,
     pending: PendingInputs,
+    written: Written,
 }
 
 pub fn args(opts: &StartOptions) -> Vec<OsString> {
@@ -40,6 +111,7 @@ pub fn args(opts: &StartOptions) -> Vec<OsString> {
         "stream-json",
         "--verbose",
         "--include-partial-messages",
+        "--replay-user-messages",
         "--permission-prompt-tool",
         "stdio",
         "--permission-mode",
@@ -81,15 +153,21 @@ impl ClaudeSession {
         events: Sender<ChatEvent>,
     ) -> io::Result<Self> {
         let pending = PendingInputs::default();
+        let written = Written::default();
         let parser = ClaudeParser {
             pending: pending.clone(),
+            written: written.clone(),
             ..Default::default()
         };
         // Lets the TodoWrite-style task tools appear on newer CLIs (as sai does).
         let mut env = vec![("CLAUDE_CODE_ENABLE_TODO_TOOLS", "1")];
         env.extend(opts.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         let process = Process::spawn(program, &args(&opts), &opts.cwd, &env, parser, events)?;
-        Ok(Self { process, pending })
+        Ok(Self {
+            process,
+            pending,
+            written,
+        })
     }
 
     fn control_request(writer: &Writer, request: Value) -> io::Result<()> {
@@ -103,10 +181,12 @@ impl ClaudeSession {
 
 impl Session for ClaudeSession {
     fn send(&mut self, text: &str) -> io::Result<()> {
-        self.process.writer.write_json(&json!({
-            "type": "user",
-            "message": { "role": "user", "content": text },
-        }))
+        write_user(&self.process.writer, &self.written, text, false)
+    }
+
+    fn inject(&mut self, text: &str) -> io::Result<Injected> {
+        write_user(&self.process.writer, &self.written, text, true)?;
+        Ok(Injected::Sent)
     }
 
     fn interrupt(&mut self) {
@@ -194,6 +274,7 @@ fn question_input(mut input: Value, answers: &[String], reply: Option<&str>) -> 
 #[derive(Default)]
 pub struct ClaudeParser {
     pending: PendingInputs,
+    written: Written,
     session_sent: bool,
     model: Option<String>,
     /// `total_cost_usd` is cumulative per process; turn cost is the difference.
@@ -206,6 +287,9 @@ pub struct ClaudeParser {
     /// Task id → the tool call that started it (`task_started` carries it;
     /// `background_tasks_changed` doesn't).
     task_tools: HashMap<String, String>,
+    /// Tool calls that started a subagent still running (its frames carry
+    /// that id as `parent_tool_use_id`).
+    agents: HashSet<String>,
 }
 
 fn tool_result_text(content: &Value) -> String {
@@ -297,6 +381,75 @@ impl ClaudeParser {
     }
 }
 
+impl ClaudeParser {
+    /// A subagent starting or ending, for follow mode. Foreground and
+    /// background agents both report `task_started` and `task_notification`.
+    fn subagent_event(&mut self, subtype: &str, d: &Value, out: &mut Vec<ChatEvent>) {
+        let s = |k: &str| d.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let agent = s("tool_use_id");
+        if agent.is_empty() {
+            return;
+        }
+        let activity = match subtype {
+            "task_started" if s("task_type") == "local_agent" => {
+                self.agents.insert(agent.clone());
+                SubagentActivity::Started {
+                    kind: s("subagent_type"),
+                    description: s("description"),
+                    background: d
+                        .get("is_backgrounded")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                }
+            }
+            "task_notification" if self.agents.remove(&agent) => SubagentActivity::Done,
+            _ => return,
+        };
+        out.push(ChatEvent::Subagent { agent, activity });
+    }
+
+    /// A subagent's tool calls and results (frames with a parent tool id).
+    fn subagent_frame(&mut self, ty: &str, agent: &str, d: &Value, out: &mut Vec<ChatEvent>) {
+        let Some(blocks) = d["message"]["content"].as_array() else {
+            return;
+        };
+        for b in blocks {
+            let activity = match (ty, b.get("type").and_then(Value::as_str)) {
+                ("assistant", Some("tool_use")) => SubagentActivity::ToolStart {
+                    id: b["id"].as_str().unwrap_or_default().to_string(),
+                    name: b["name"].as_str().unwrap_or("tool").to_string(),
+                    input: b.get("input").cloned().unwrap_or(Value::Null),
+                },
+                ("user", Some("tool_result")) => SubagentActivity::ToolEnd {
+                    id: b["tool_use_id"].as_str().unwrap_or_default().to_string(),
+                    is_error: b.get("is_error").and_then(Value::as_bool).unwrap_or(false),
+                },
+                _ => continue,
+            };
+            out.push(ChatEvent::Subagent {
+                agent: agent.to_string(),
+                activity,
+            });
+        }
+    }
+}
+
+impl ClaudeParser {
+    /// Claude took in a user line. Lines are taken in the order written;
+    /// an injected one is now in the turn.
+    fn replayed(&mut self, text: String, out: &mut Vec<ChatEvent>) {
+        let mut w = self.written.lock().unwrap();
+        let Some(i) = w.iter().position(|(t, _)| *t == text) else {
+            return;
+        };
+        let injected = w[i].1;
+        w.drain(..=i);
+        if injected {
+            out.push(ChatEvent::InjectDelivered { text });
+        }
+    }
+}
+
 impl LineParser for ClaudeParser {
     fn line(&mut self, line: &str, out: &mut Vec<ChatEvent>, _writer: &Writer) {
         let Ok(d) = serde_json::from_str::<Value>(line) else {
@@ -325,11 +478,22 @@ impl LineParser for ClaudeParser {
             out.push(ChatEvent::TurnStarted);
         }
         if ty == "system" {
+            self.subagent_event(subtype, &d, out);
             self.background_event(subtype, &d, out);
         }
+        if ty == "user" && d.get("isReplay").and_then(Value::as_bool) == Some(true) {
+            self.replayed(replay_text(&d["message"]["content"]), out);
+            return;
+        }
         // Subagent traffic carries a parent tool id; the parent's tool card
-        // stands for it.
+        // stands for it. Only follow mode sees its tool calls.
         let top_level = d.get("parent_tool_use_id").is_none_or(Value::is_null);
+        if let Some(agent) = d.get("parent_tool_use_id").and_then(Value::as_str)
+            && matches!(ty, "assistant" | "user")
+        {
+            self.subagent_frame(ty, agent, &d, out);
+            return;
+        }
         match ty {
             "stream_event" if top_level => {
                 let ev = &d["event"];
@@ -488,6 +652,126 @@ impl LineParser for ClaudeParser {
 mod tests {
     use super::*;
 
+    #[test]
+    fn plain_messages_stay_a_string() {
+        let m = user_message("hello");
+        assert_eq!(m["type"], "user");
+        assert_eq!(m["message"]["content"], "hello");
+    }
+
+    #[test]
+    fn attached_images_become_image_blocks() {
+        let dir = std::env::temp_dir().join(format!("sai-claude-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("shot.png");
+        std::fs::write(&img, [0x89, b'P', b'N', b'G']).unwrap();
+        let text = attachments::compose(
+            "what is this?",
+            &[
+                attachments::Attachment::new(img.clone()),
+                attachments::Attachment::new(dir.join("notes.md")),
+                attachments::Attachment::new(dir.join("missing.png")),
+            ],
+        );
+        let m = user_message(&text);
+        let blocks = m["message"]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2, "text + the one readable image");
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[0]["text"], text.as_str());
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["source"]["type"], "base64");
+        assert_eq!(blocks[1]["source"]["media_type"], "image/png");
+        assert_eq!(blocks[1]["source"]["data"], "iVBORw==");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn lines(buf: &Mutex<Vec<u8>>) -> Vec<Value> {
+        String::from_utf8(buf.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn args_ask_for_replays() {
+        let opts = StartOptions {
+            cwd: ".".into(),
+            resume: None,
+            model: None,
+            approvals: ApprovalMode::Ask,
+            extra_args: vec![],
+            extra_dirs: vec![],
+            env: vec![],
+        };
+        assert!(args(&opts).iter().any(|a| a == "--replay-user-messages"));
+    }
+
+    /// An injected message is the same stdin line as a normal one; only its
+    /// replay tells the two apart.
+    #[test]
+    fn inject_writes_a_user_line_and_its_replay_delivers_it() {
+        let (w, buf) = Writer::capture();
+        let written = Written::default();
+        write_user(&w, &written, "run it", false).unwrap();
+        write_user(&w, &written, "also say BANANA", true).unwrap();
+        assert_eq!(
+            lines(&buf),
+            [
+                json!({"type":"user","message":{"role":"user","content":"run it"}}),
+                json!({"type":"user","message":{"role":"user","content":"also say BANANA"}}),
+            ]
+        );
+        let mut p = ClaudeParser {
+            written: written.clone(),
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        // Shapes captured from claude 2.1.325 with --replay-user-messages.
+        for l in [
+            r#"{"type":"user","message":{"role":"user","content":"run it"},"session_id":"s","parent_tool_use_id":null,"uuid":"u1","timestamp":"t","isReplay":true}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"t1","type":"tool_result","content":"done","is_error":false}]},"parent_tool_use_id":null,"session_id":"s"}"#,
+            r#"{"type":"user","message":{"role":"user","content":"also say BANANA"},"session_id":"s","parent_tool_use_id":null,"uuid":"u2","timestamp":"t","isReplay":true}"#,
+        ] {
+            p.line(l, &mut out, &w);
+        }
+        assert!(matches!(&out[0], ChatEvent::ToolEnd { id, .. } if id == "t1"));
+        assert_eq!(
+            out[1],
+            ChatEvent::InjectDelivered {
+                text: "also say BANANA".into()
+            }
+        );
+        assert_eq!(out.len(), 2, "a normal message's replay adds nothing");
+        assert!(written.lock().unwrap().is_empty());
+    }
+
+    /// The same words sent, then injected: the first replay is the sent one.
+    #[test]
+    fn replays_match_in_the_order_written() {
+        let (w, _) = Writer::capture();
+        let written = Written::default();
+        write_user(&w, &written, "yes", false).unwrap();
+        write_user(&w, &written, "yes", true).unwrap();
+        let mut p = ClaudeParser {
+            written,
+            ..Default::default()
+        };
+        let replay = r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"yes"},{"type":"image","source":{}}]},"parent_tool_use_id":null,"isReplay":true}"#;
+        let mut out = Vec::new();
+        p.line(replay, &mut out, &w);
+        assert!(out.is_empty());
+        p.line(replay, &mut out, &w);
+        assert_eq!(out, [ChatEvent::InjectDelivered { text: "yes".into() }]);
+    }
+
+    #[test]
+    fn a_failed_write_is_forgotten() {
+        let written = Written::default();
+        assert!(write_user(&Writer::closed(), &written, "x", true).is_err());
+        assert!(written.lock().unwrap().is_empty());
+    }
+
     fn parse(lines: &[&str]) -> Vec<ChatEvent> {
         let mut p = ClaudeParser::default();
         let w = Writer::closed();
@@ -614,6 +898,117 @@ mod tests {
             r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"sub"}},"parent_tool_use_id":"t9"}"#,
         ]);
         assert!(ev.is_empty());
+    }
+
+    /// Shapes captured from claude 2.1.325 (trimmed): one foreground and one
+    /// background agent, each reading a file. Both stream their tool calls
+    /// into the main output tagged with the Agent call's id, the background
+    /// one even after the main turn's `result`. Only `Subagent` events come
+    /// out of them: no transcript items, and the context meter keeps the
+    /// main agent's figure.
+    #[test]
+    fn subagent_tools_are_tagged_for_follow_only() {
+        let ev = parse(&[
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_fg","name":"Agent","input":{"description":"Read f1 and f2 first lines","subagent_type":"general-purpose","prompt":"…","run_in_background":false}}],"usage":{"input_tokens":2,"cache_read_input_tokens":1000,"cache_creation_input_tokens":0,"output_tokens":5}},"parent_tool_use_id":null}"#,
+            r#"{"type":"system","subtype":"task_started","task_id":"a26a","run_id":"r1","tool_use_id":"toolu_fg","description":"Read f1 and f2 first lines","subagent_type":"general-purpose","is_backgrounded":false,"spawn_depth":1,"task_type":"local_agent","prompt":"…"}"#,
+            r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a7e2","run_id":"r2","task_type":"local_agent","subagent_type":"general-purpose","description":"Read f3 and f4 first lines"}]}"#,
+            r#"{"type":"system","subtype":"task_started","task_id":"a7e2","run_id":"r2","tool_use_id":"toolu_bg","description":"Read f3 and f4 first lines","subagent_type":"general-purpose","is_backgrounded":true,"spawn_depth":1,"task_type":"local_agent","prompt":"…"}"#,
+            r#"{"type":"system","subtype":"task_progress","task_id":"a26a","tool_use_id":"toolu_fg","description":"Reading f1.txt","last_tool_name":"Read"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_r1","name":"Read","input":{"file_path":"/tmp/follow-scratch/f1.txt"},"caller":{"type":"direct"}}],"usage":{"input_tokens":2,"cache_creation_input_tokens":34335,"cache_read_input_tokens":0,"output_tokens":17}},"parent_tool_use_id":"toolu_fg","agent_id":"a26a","subagent_type":"general-purpose","task_description":"Read f1 and f2 first lines"}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_r1","type":"tool_result","content":"1\tfile1 line 1\n"}]},"parent_tool_use_id":"toolu_fg","agent_id":"a26a"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"f1: file1 line 1"}]},"parent_tool_use_id":"toolu_fg"}"#,
+            r#"{"type":"system","subtype":"task_notification","task_id":"a26a","tool_use_id":"toolu_fg","status":"completed","output_file":"/var/tmp/x/tasks/a26a.output","summary":"done"}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_fg","type":"tool_result","content":"f1: file1 line 1"}]},"parent_tool_use_id":null}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"usage":{"input_tokens":4},"modelUsage":{}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_r3","name":"Read","input":{"file_path":"/tmp/follow-scratch/f3.txt"}}]},"parent_tool_use_id":"toolu_bg","agent_id":"a7e2"}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_r3","type":"tool_result","content":"oops","is_error":true}]},"parent_tool_use_id":"toolu_bg"}"#,
+            r#"{"type":"system","subtype":"task_started","task_id":"bm3y","tool_use_id":"toolu_sleep","description":"sleep","is_backgrounded":false,"task_type":"local_bash"}"#,
+            r#"{"type":"system","subtype":"task_notification","task_id":"bm3y","tool_use_id":"toolu_sleep","status":"completed","output_file":""}"#,
+            r#"{"type":"system","subtype":"task_notification","task_id":"a7e2","tool_use_id":"toolu_bg","status":"completed","output_file":"/var/tmp/x/tasks/a7e2.output","summary":"done"}"#,
+        ]);
+        let sub: Vec<(&str, &SubagentActivity)> = ev
+            .iter()
+            .filter_map(|e| match e {
+                ChatEvent::Subagent { agent, activity } => Some((agent.as_str(), activity)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sub,
+            vec![
+                (
+                    "toolu_fg",
+                    &SubagentActivity::Started {
+                        kind: "general-purpose".into(),
+                        description: "Read f1 and f2 first lines".into(),
+                        background: false,
+                    }
+                ),
+                (
+                    "toolu_bg",
+                    &SubagentActivity::Started {
+                        kind: "general-purpose".into(),
+                        description: "Read f3 and f4 first lines".into(),
+                        background: true,
+                    }
+                ),
+                (
+                    "toolu_fg",
+                    &SubagentActivity::ToolStart {
+                        id: "toolu_r1".into(),
+                        name: "Read".into(),
+                        input: serde_json::json!({"file_path": "/tmp/follow-scratch/f1.txt"}),
+                    }
+                ),
+                (
+                    "toolu_fg",
+                    &SubagentActivity::ToolEnd {
+                        id: "toolu_r1".into(),
+                        is_error: false
+                    }
+                ),
+                ("toolu_fg", &SubagentActivity::Done),
+                (
+                    "toolu_bg",
+                    &SubagentActivity::ToolStart {
+                        id: "toolu_r3".into(),
+                        name: "Read".into(),
+                        input: serde_json::json!({"file_path": "/tmp/follow-scratch/f3.txt"}),
+                    }
+                ),
+                (
+                    "toolu_bg",
+                    &SubagentActivity::ToolEnd {
+                        id: "toolu_r3".into(),
+                        is_error: true
+                    }
+                ),
+                ("toolu_bg", &SubagentActivity::Done),
+            ]
+        );
+        // The transcript sees only the main agent: its Agent call and result.
+        let mut t = crate::Transcript::default();
+        for e in &ev {
+            t.apply(e);
+        }
+        let tools: Vec<&str> = t
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                crate::Item::Tool { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tools, vec!["Agent"]);
+        assert!(!ev.iter().any(|e| matches!(e, ChatEvent::Text { .. })));
+        let ChatEvent::TurnDone { usage: Some(u), .. } = ev
+            .iter()
+            .find(|e| matches!(e, ChatEvent::TurnDone { .. }))
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(u.context_tokens, Some(1002));
     }
 
     #[test]

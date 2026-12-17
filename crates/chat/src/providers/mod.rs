@@ -52,6 +52,11 @@ impl ProviderKind {
         Self::ALL.into_iter().find(|p| p.id() == id)
     }
 
+    /// Can take a message in the middle of a turn ([`Session::inject`]).
+    pub fn can_inject(self) -> bool {
+        matches!(self, Self::Claude | Self::Codex)
+    }
+
     pub fn install_hint(self) -> &'static str {
         match self {
             Self::Claude => "Install Claude Code: https://docs.claude.com/claude-code",
@@ -90,9 +95,26 @@ pub struct StartOptions {
     pub env: Vec<(String, String)>,
 }
 
+/// What [`Session::inject`] did with a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Injected {
+    /// On its way into the running turn. [`ChatEvent::InjectDelivered`]
+    /// follows when the agent takes it in, or [`ChatEvent::InjectFailed`]
+    /// when the turn won't.
+    Sent,
+    /// The provider can't take it mid-turn (now): queue it for after.
+    Queue,
+}
+
 /// A running chat with one provider.
 pub trait Session: Send {
     fn send(&mut self, text: &str) -> io::Result<()>;
+    /// Add a message to the running turn. The agent takes it in at its
+    /// next step (after the tool call it's in), without stopping.
+    fn inject(&mut self, text: &str) -> io::Result<Injected> {
+        let _ = text;
+        Ok(Injected::Queue)
+    }
     /// Stop the current turn. The session stays usable.
     fn interrupt(&mut self);
     /// Answer an [`ChatEvent::Approval`].

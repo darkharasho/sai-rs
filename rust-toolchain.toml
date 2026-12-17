@@ -1,0 +1,7 @@
+# The toolchain every build uses, locally and in CI. Keep `channel` equal to
+# `rust-version` in Cargo.toml (CI checks), so CI also proves that version
+# builds. Bump both together.
+[toolchain]
+channel = "1.100"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

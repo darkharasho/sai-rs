@@ -12,6 +12,7 @@ use std::{
     net::{SocketAddr, TcpListener, TcpStream},
     sync::Arc,
     thread,
+    time::Duration,
 };
 
 use serde_json::{Value, json};
@@ -152,28 +153,52 @@ pub fn serve() -> io::Result<(BridgeInfo, async_channel::Receiver<ToolCall>)> {
     Ok((info, rx))
 }
 
+/// How long a new connection has to send its hello line.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// The hello line is a token and a window id.
+const HELLO_MAX: u64 = 4096;
+/// A tool call carries at most a canvas or an HTML page.
+const MESSAGE_MAX: u64 = 32 << 20;
+
 fn handle_connection(
     stream: TcpStream,
     token: &str,
     tx: async_channel::Sender<ToolCall>,
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
+    // Anything on this machine can connect: give it a few seconds and a
+    // few KB to prove it has the token.
+    stream.set_read_timeout(Some(HELLO_TIMEOUT))?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
-    let mut first = String::new();
-    reader.read_line(&mut first)?;
+    let mut first = Vec::new();
+    (&mut reader)
+        .take(HELLO_MAX)
+        .read_until(b'\n', &mut first)?;
+    let first = String::from_utf8_lossy(&first);
     let mut hello = first.split_whitespace();
     if hello.next() != Some(token) {
         return Ok(()); // Wrong or missing token: drop the connection.
     }
+    // A provider keeps its bridge open and idle between tool calls. Clear
+    // the reader's own handle: on Windows a cloned socket keeps its timeout.
+    reader.get_ref().set_read_timeout(None)?;
+    writer.set_read_timeout(None)?;
     let window = hello.next().and_then(|w| w.parse::<u64>().ok());
-    let mut line = String::new();
+    let mut line = Vec::new();
     loop {
         line.clear();
-        if reader.read_line(&mut line)? == 0 {
+        let n = (&mut reader)
+            .take(MESSAGE_MAX)
+            .read_until(b'\n', &mut line)?;
+        if n == 0 {
             return Ok(());
         }
-        let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+        if line.last() != Some(&b'\n') && n as u64 == MESSAGE_MAX {
+            // Too big to be ours; the stream can't be resynced.
+            return Err(io::Error::other("bridge message over the size limit"));
+        }
+        let Ok(msg) = serde_json::from_slice::<Value>(line.trim_ascii()) else {
             continue;
         };
         if let Some(resp) = respond(&msg, &tx, window) {
@@ -378,6 +403,50 @@ mod tests {
         let mut buf = String::new();
         let n = BufReader::new(s).read_line(&mut buf).unwrap();
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn silent_connection_times_out() {
+        let (info, _rx) = serve().unwrap();
+        let s = TcpStream::connect(info.addr).unwrap();
+        // Say nothing: the app drops the connection after HELLO_TIMEOUT.
+        let t = std::time::Instant::now();
+        let mut buf = String::new();
+        let n = BufReader::new(s).read_line(&mut buf).unwrap_or(0);
+        assert_eq!(n, 0);
+        assert!(t.elapsed() >= HELLO_TIMEOUT - Duration::from_millis(100));
+        assert!(t.elapsed() < HELLO_TIMEOUT * 3);
+    }
+
+    #[test]
+    fn endless_hello_is_cut_off() {
+        let (info, _rx) = serve().unwrap();
+        let mut s = TcpStream::connect(info.addr).unwrap();
+        // No newline, ever: the app stops reading after HELLO_MAX bytes.
+        let junk = vec![b'a'; 64 * 1024];
+        let _ = s.write_all(&junk);
+        let mut buf = String::new();
+        let n = BufReader::new(s).read_line(&mut buf).unwrap_or(0);
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn authenticated_connection_may_idle() {
+        let (info, rx) = serve().unwrap();
+        thread::spawn(move || {
+            while let Ok(call) = rx.recv_blocking() {
+                let _ = call.reply.send_blocking(ToolResult::ok("ok"));
+            }
+        });
+        let mut s = TcpStream::connect(info.addr).unwrap();
+        s.write_all(format!("{}\n", info.token).as_bytes()).unwrap();
+        // Longer than the hello timeout.
+        thread::sleep(HELLO_TIMEOUT + Duration::from_secs(1));
+        s.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
+            .unwrap();
+        let mut l = String::new();
+        BufReader::new(s).read_line(&mut l).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&l).unwrap()["id"], 1);
     }
 
     #[test]

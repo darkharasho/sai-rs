@@ -4,8 +4,21 @@
 //! [`EditInfo`]s. Highlights are queried only for the visible byte range, so
 //! cost tracks the viewport, not the file. Files over [`MAX_PARSE_BYTES`]
 //! aren't parsed at all.
+//!
+//! Parsing can run off the UI thread: [`Syntax::start_parse`] hands out a
+//! [`ParseJob`] (a `Send` snapshot), and [`Syntax::finish_parse`] takes the
+//! new tree back, replaying edits made in the meantime. Until then,
+//! highlights come from the old tree, shifted by those edits.
 
-use std::{ops::Range, path::Path};
+use std::{
+    collections::HashMap,
+    ops::Range,
+    path::Path,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use ropey::Rope;
 use sai_buffer::EditInfo;
@@ -13,6 +26,10 @@ use streaming_iterator::StreamingIterator;
 use tree_sitter::{InputEdit, Language, Node, Parser, Point, Query, QueryCursor, Tree};
 
 pub const MAX_PARSE_BYTES: usize = 8 << 20;
+
+/// In-progress matches a highlight query may track at once. Too low and
+/// big nested captures get dropped; see the `match_limit` test.
+const MATCH_LIMIT: u32 = 256;
 
 /// Theme-level highlight categories. Capture names map onto these.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -93,43 +110,65 @@ fn config(name: &'static str, language: Language, queries: &[&str]) -> Option<La
     })
 }
 
-/// Pick a language from a file name. Returns `None` for unknown types.
-pub fn language_for(path: &Path) -> Option<LanguageConfig> {
+/// The language key for a file name: (key, display name).
+fn language_key(path: &Path) -> Option<(&'static str, &'static str)> {
     let name = path.file_name()?.to_str()?.to_ascii_lowercase();
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    match (name.as_str(), ext.as_str()) {
-        (_, "rs") => config(
-            "Rust",
+    Some(match (name.as_str(), ext.as_str()) {
+        (_, "rs") => ("rust", "Rust"),
+        (_, "js" | "mjs" | "cjs") => ("js", "JavaScript"),
+        (_, "jsx") => ("jsx", "JavaScript"),
+        (_, "ts" | "mts" | "cts") => ("ts", "TypeScript"),
+        (_, "tsx") => ("tsx", "TSX"),
+        (_, "py" | "pyi") => ("python", "Python"),
+        (_, "json" | "jsonc") => ("json", "JSON"),
+        ("cargo.lock", _) | (_, "toml") => ("toml", "TOML"),
+        (_, "sh" | "bash" | "zsh") | (".bashrc" | ".zshrc" | ".profile", _) => ("shell", "Shell"),
+        (_, "go") => ("go", "Go"),
+        (_, "c" | "h") => ("c", "C"),
+        (_, "css" | "scss") => ("css", "CSS"),
+        (_, "html" | "htm") => ("html", "HTML"),
+        (_, "yml" | "yaml") => ("yaml", "YAML"),
+        (_, "md" | "markdown") => ("markdown", "Markdown"),
+        _ => return None,
+    })
+}
+
+/// Compile a language's grammar and queries (slow: done once per key).
+fn build(key: &'static str, name: &'static str) -> Option<LanguageConfig> {
+    match key {
+        "rust" => config(
+            name,
             tree_sitter_rust::LANGUAGE.into(),
             &[tree_sitter_rust::HIGHLIGHTS_QUERY],
         ),
-        (_, "js" | "mjs" | "cjs") => config(
-            "JavaScript",
+        "js" => config(
+            name,
             tree_sitter_javascript::LANGUAGE.into(),
             &[tree_sitter_javascript::HIGHLIGHT_QUERY],
         ),
-        (_, "jsx") => config(
-            "JavaScript",
+        "jsx" => config(
+            name,
             tree_sitter_javascript::LANGUAGE.into(),
             &[
                 tree_sitter_javascript::JSX_HIGHLIGHT_QUERY,
                 tree_sitter_javascript::HIGHLIGHT_QUERY,
             ],
         ),
-        (_, "ts" | "mts" | "cts") => config(
-            "TypeScript",
+        "ts" => config(
+            name,
             tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
             &[
                 tree_sitter_javascript::HIGHLIGHT_QUERY,
                 tree_sitter_typescript::HIGHLIGHTS_QUERY,
             ],
         ),
-        (_, "tsx") => config(
-            "TSX",
+        "tsx" => config(
+            name,
             tree_sitter_typescript::LANGUAGE_TSX.into(),
             &[
                 tree_sitter_javascript::JSX_HIGHLIGHT_QUERY,
@@ -137,53 +176,53 @@ pub fn language_for(path: &Path) -> Option<LanguageConfig> {
                 tree_sitter_typescript::HIGHLIGHTS_QUERY,
             ],
         ),
-        (_, "py" | "pyi") => config(
-            "Python",
+        "python" => config(
+            name,
             tree_sitter_python::LANGUAGE.into(),
             &[tree_sitter_python::HIGHLIGHTS_QUERY],
         ),
-        (_, "json" | "jsonc") => config(
-            "JSON",
+        "json" => config(
+            name,
             tree_sitter_json::LANGUAGE.into(),
             &[tree_sitter_json::HIGHLIGHTS_QUERY],
         ),
-        ("cargo.lock", _) | (_, "toml") => config(
-            "TOML",
+        "toml" => config(
+            name,
             tree_sitter_toml_ng::LANGUAGE.into(),
             &[tree_sitter_toml_ng::HIGHLIGHTS_QUERY],
         ),
-        (_, "sh" | "bash" | "zsh") | (".bashrc" | ".zshrc" | ".profile", _) => config(
-            "Shell",
+        "shell" => config(
+            name,
             tree_sitter_bash::LANGUAGE.into(),
             &[tree_sitter_bash::HIGHLIGHT_QUERY],
         ),
-        (_, "go") => config(
-            "Go",
+        "go" => config(
+            name,
             tree_sitter_go::LANGUAGE.into(),
             &[tree_sitter_go::HIGHLIGHTS_QUERY],
         ),
-        (_, "c" | "h") => config(
-            "C",
+        "c" => config(
+            name,
             tree_sitter_c::LANGUAGE.into(),
             &[tree_sitter_c::HIGHLIGHT_QUERY],
         ),
-        (_, "css" | "scss") => config(
-            "CSS",
+        "css" => config(
+            name,
             tree_sitter_css::LANGUAGE.into(),
             &[tree_sitter_css::HIGHLIGHTS_QUERY],
         ),
-        (_, "html" | "htm") => config(
-            "HTML",
+        "html" => config(
+            name,
             tree_sitter_html::LANGUAGE.into(),
             &[tree_sitter_html::HIGHLIGHTS_QUERY],
         ),
-        (_, "yml" | "yaml") => config(
-            "YAML",
+        "yaml" => config(
+            name,
             tree_sitter_yaml::LANGUAGE.into(),
             &[tree_sitter_yaml::HIGHLIGHTS_QUERY],
         ),
-        (_, "md" | "markdown") => config(
-            "Markdown",
+        "markdown" => config(
+            name,
             tree_sitter_md::LANGUAGE.into(),
             &[tree_sitter_md::HIGHLIGHT_QUERY_BLOCK],
         ),
@@ -191,10 +230,33 @@ pub fn language_for(path: &Path) -> Option<LanguageConfig> {
     }
 }
 
-/// Display name for the status bar, falling back to the extension.
+type ConfigCache = Mutex<HashMap<&'static str, Option<Arc<LanguageConfig>>>>;
+
+/// Pick a language from a file name. Returns `None` for unknown types.
+/// Compiled configs are cached, so only the first file of a language pays
+/// for compiling its queries.
+pub fn language_for(path: &Path) -> Option<Arc<LanguageConfig>> {
+    static CACHE: OnceLock<ConfigCache> = OnceLock::new();
+    let (key, name) = language_key(path)?;
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(key) {
+        return hit.clone();
+    }
+    // Compile outside the lock; a racing thread at worst compiles twice.
+    let built = build(key, name).map(Arc::new);
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(key)
+        .or_insert(built)
+        .clone()
+}
+
+/// Display name for the status bar, falling back to the extension. Cheap:
+/// nothing is compiled.
 pub fn language_name(path: &Path) -> String {
-    language_for(path)
-        .map(|c| c.name.to_string())
+    language_key(path)
+        .map(|(_, name)| name.to_string())
         .unwrap_or_else(|| {
             path.extension()
                 .and_then(|e| e.to_str())
@@ -211,10 +273,52 @@ pub struct Span {
 }
 
 pub struct Syntax {
-    config: LanguageConfig,
+    config: Arc<LanguageConfig>,
     parser: Parser,
     tree: Option<Tree>,
     cursor: QueryCursor,
+    /// Unique per `Syntax`, so a parse result can't land on another one.
+    id: u64,
+    /// The tree is behind the text.
+    stale: bool,
+    /// While a background parse runs: edits made since its snapshot.
+    in_flight: Option<Vec<InputEdit>>,
+}
+
+/// A parse to run off the UI thread. See [`Syntax::start_parse`].
+pub struct ParseJob {
+    id: u64,
+    language: Language,
+    old: Option<Tree>,
+    rope: Rope,
+}
+
+/// What a [`ParseJob`] produced, for [`Syntax::finish_parse`].
+pub struct Parsed {
+    id: u64,
+    tree: Option<Tree>,
+}
+
+impl ParseJob {
+    pub fn run(self) -> Parsed {
+        let mut parser = Parser::new();
+        let tree = parser
+            .set_language(&self.language)
+            .ok()
+            .and_then(|_| parse_rope(&mut parser, &self.rope, self.old.as_ref()));
+        Parsed { id: self.id, tree }
+    }
+}
+
+fn parse_rope(parser: &mut Parser, rope: &Rope, old: Option<&Tree>) -> Option<Tree> {
+    let mut read = |byte: usize, _: Point| -> &[u8] {
+        if byte >= rope.len_bytes() {
+            return &[];
+        }
+        let (chunk, chunk_start, _, _) = rope.chunk_at_byte(byte);
+        &chunk.as_bytes()[byte - chunk_start..]
+    };
+    parser.parse_with_options(&mut read, old, None)
 }
 
 fn ts_point(p: sai_buffer::Point) -> Point {
@@ -227,58 +331,121 @@ fn ts_point(p: sai_buffer::Point) -> Point {
 impl Syntax {
     /// Parse `rope` with `config`. `None` if the file is too large or the
     /// grammar can't be loaded.
-    pub fn new(config: LanguageConfig, rope: &Rope) -> Option<Self> {
+    pub fn new(config: Arc<LanguageConfig>, rope: &Rope) -> Option<Self> {
+        let mut this = Self::new_unparsed(config, rope)?;
+        this.reparse(rope);
+        Some(this)
+    }
+
+    /// Like [`Syntax::new`] but without parsing yet: the tree comes from
+    /// [`Syntax::reparse`] or a background [`ParseJob`].
+    pub fn new_unparsed(config: Arc<LanguageConfig>, rope: &Rope) -> Option<Self> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         if rope.len_bytes() > MAX_PARSE_BYTES {
             return None;
         }
         let mut parser = Parser::new();
         parser.set_language(&config.language).ok()?;
         let mut cursor = QueryCursor::new();
-        cursor.set_match_limit(256);
-        let mut this = Self {
+        cursor.set_match_limit(MATCH_LIMIT);
+        Some(Self {
             config,
             parser,
             tree: None,
             cursor,
-        };
-        this.reparse(rope);
-        Some(this)
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            stale: true,
+            in_flight: None,
+        })
+    }
+
+    /// The tree is behind the text (an edit since the last parse).
+    pub fn is_stale(&self) -> bool {
+        self.stale
+    }
+
+    /// A background parse is running.
+    pub fn is_parsing(&self) -> bool {
+        self.in_flight.is_some()
+    }
+
+    /// Snapshot the text for a background parse, if one is due and none
+    /// is running. Hand the result to [`Syntax::finish_parse`].
+    pub fn start_parse(&mut self, rope: &Rope) -> Option<ParseJob> {
+        if !self.stale || self.in_flight.is_some() {
+            return None;
+        }
+        self.stale = false;
+        if rope.len_bytes() > MAX_PARSE_BYTES {
+            self.tree = None;
+            return None;
+        }
+        self.in_flight = Some(Vec::new());
+        Some(ParseJob {
+            id: self.id,
+            language: self.config.language.clone(),
+            old: self.tree.clone(),
+            rope: rope.clone(),
+        })
+    }
+
+    /// Take a background parse's tree, replaying edits made since its
+    /// snapshot. Results meant for another `Syntax` are ignored.
+    pub fn finish_parse(&mut self, parsed: Parsed) {
+        if parsed.id != self.id {
+            return;
+        }
+        let edits = self.in_flight.take().unwrap_or_default();
+        if let Some(mut tree) = parsed.tree {
+            for e in &edits {
+                tree.edit(e);
+            }
+            self.tree = Some(tree);
+        }
+    }
+
+    /// The last highlight query hit [`MATCH_LIMIT`] and may have dropped
+    /// captures.
+    pub fn exceeded_match_limit(&self) -> bool {
+        self.cursor.did_exceed_match_limit()
     }
 
     pub fn name(&self) -> &'static str {
         self.config.name
     }
 
-    /// Tell the tree about an edit. Call [`Syntax::reparse`] afterwards.
+    /// Tell the tree about an edit. Call [`Syntax::reparse`] (or start a
+    /// background parse) afterwards.
     pub fn edit(&mut self, e: &EditInfo) {
-        if let Some(tree) = self.tree.as_mut() {
-            tree.edit(&InputEdit {
-                start_byte: e.start_byte,
-                old_end_byte: e.old_end_byte,
-                new_end_byte: e.new_end_byte,
-                start_position: ts_point(e.start_point),
-                old_end_position: ts_point(e.old_end_point),
-                new_end_position: ts_point(e.new_end_point),
-            });
+        if e.start_byte == e.old_end_byte && e.start_byte == e.new_end_byte {
+            return; // Nothing changed.
         }
+        let edit = InputEdit {
+            start_byte: e.start_byte,
+            old_end_byte: e.old_end_byte,
+            new_end_byte: e.new_end_byte,
+            start_position: ts_point(e.start_point),
+            old_end_position: ts_point(e.old_end_point),
+            new_end_position: ts_point(e.new_end_point),
+        };
+        if let Some(tree) = self.tree.as_mut() {
+            tree.edit(&edit);
+        }
+        if let Some(log) = self.in_flight.as_mut() {
+            log.push(edit);
+        }
+        self.stale = true;
     }
 
-    /// Incremental reparse, reading straight from the rope's chunks.
+    /// Incremental reparse on this thread, reading straight from the
+    /// rope's chunks. Don't mix with a running background parse.
     pub fn reparse(&mut self, rope: &Rope) {
+        self.stale = false;
         if rope.len_bytes() > MAX_PARSE_BYTES {
             self.tree = None;
             return;
         }
-        let mut read = |byte: usize, _: Point| -> &[u8] {
-            if byte >= rope.len_bytes() {
-                return &[];
-            }
-            let (chunk, chunk_start, _, _) = rope.chunk_at_byte(byte);
-            &chunk.as_bytes()[byte - chunk_start..]
-        };
-        self.tree = self
-            .parser
-            .parse_with_options(&mut read, self.tree.as_ref(), None);
+        self.tree = parse_rope(&mut self.parser, rope, self.tree.as_ref());
     }
 
     /// Highlight spans for `lines` (each inner Vec is one line), sorted and
@@ -459,5 +626,47 @@ mod tests {
         );
         assert_eq!(v.len(), 3);
         assert_eq!(v[1].cols, 3..5);
+    }
+
+    #[test]
+    fn background_parse_replays_edits_made_meanwhile() {
+        let mut buf = Buffer::from_text("fn a() {}\n");
+        let cfg = language_for(Path::new("x.rs")).unwrap();
+        let mut syn = Syntax::new_unparsed(cfg, buf.rope()).unwrap();
+        let job = syn.start_parse(buf.rope()).unwrap();
+        assert!(syn.start_parse(buf.rope()).is_none(), "one at a time");
+        // Typed while the parse runs.
+        let info = buf.edit(0..0, "// x\n", 0, 5);
+        syn.edit(&info);
+        syn.finish_parse(job.run());
+        assert!(syn.is_stale() && !syn.is_parsing());
+        let job = syn.start_parse(buf.rope()).unwrap();
+        syn.finish_parse(job.run());
+        let lines = syn.highlight_lines(buf.rope(), 0..2);
+        assert!(lines[0].iter().any(|s| s.highlight == Highlight::Comment));
+        assert!(
+            lines[1]
+                .iter()
+                .any(|s| s.cols == (0..2) && s.highlight == Highlight::Keyword),
+            "{:?}",
+            lines[1]
+        );
+    }
+
+    #[test]
+    fn match_limit_keeps_highlights_on_real_files() {
+        for (name, text) in [
+            ("a.rs", include_str!("../../app/src/editor_view.rs")),
+            ("a.rs", include_str!("lib.rs")),
+            ("a.md", include_str!("../../../docs/POLISH.md")),
+        ] {
+            let rope = Rope::from_str(text);
+            let mut syn = Syntax::new(language_for(Path::new(name)).unwrap(), &rope).unwrap();
+            let n = rope.len_lines();
+            for start in (0..n).step_by(60) {
+                syn.highlight_lines(&rope, start..(start + 60).min(n));
+                assert!(!syn.exceeded_match_limit(), "{name} lines {start}..");
+            }
+        }
     }
 }

@@ -2,9 +2,11 @@
 //! apply. Status uses porcelain v2; diffs are parsed from unified output.
 
 use std::{
-    io,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
 };
 
 mod worktree;
@@ -53,10 +55,13 @@ pub struct Status {
 }
 
 pub(crate) fn git(dir: &Path) -> Command {
-    let mut c = sai_host::command(
-        "git",
-        &[("GIT_TERMINAL_PROMPT", "0"), ("GIT_OPTIONAL_LOCKS", "0")],
-    );
+    git_env(dir, &[])
+}
+
+fn git_env(dir: &Path, extra: &[(&str, &str)]) -> Command {
+    let mut env = vec![("GIT_TERMINAL_PROMPT", "0"), ("GIT_OPTIONAL_LOCKS", "0")];
+    env.extend_from_slice(extra);
+    let mut c = sai_host::command("git", &env);
     c.current_dir(dir).stdin(Stdio::null());
     #[cfg(windows)]
     {
@@ -206,12 +211,105 @@ pub fn commit(root: &Path, message: &str) -> io::Result<String> {
     checked(run(root, &["commit", "-m", message])?)
 }
 
-pub fn push(root: &Path) -> io::Result<String> {
-    let out = run(root, &["push"])?;
+/// How long a push or pull may take before it's stopped.
+pub const NETWORK_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Run `cmd` to completion with `stdin` fed in, like `Command::output`,
+/// but kill it when `cancel` is set or after `timeout`. Those come back
+/// as `Interrupted` and `TimedOut` errors.
+pub fn output_limited(
+    mut cmd: Command,
+    stdin: Option<Vec<u8>>,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> io::Result<Output> {
+    cmd.stdin(if stdin.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let feed = child.stdin.take().zip(stdin).map(|(mut pipe, bytes)| {
+        std::thread::spawn(move || {
+            let _ = pipe.write_all(&bytes);
+        })
+    });
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out = drain(child.stdout.take().map(|p| Box::new(p) as _));
+    let err = drain(child.stderr.take().map(|p| Box::new(p) as _));
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        let stop = if cancel.load(Ordering::Relaxed) {
+            Some(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"))
+        } else if start.elapsed() > timeout {
+            Some(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("Timed out after {} s", timeout.as_secs()),
+            ))
+        } else {
+            None
+        };
+        if let Some(e) = stop {
+            sai_host::terminate(&mut child);
+            let _ = child.wait();
+            return Err(e);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if let Some(f) = feed {
+        let _ = f.join();
+    }
+    Ok(Output {
+        status,
+        stdout: out.join().unwrap_or_default(),
+        stderr: err.join().unwrap_or_default(),
+    })
+}
+
+/// A git command for talking to a remote: SSH may not prompt (a prompt
+/// nobody can see would hang it), unless the user set up their own SSH
+/// command.
+fn network(root: &Path) -> Command {
+    let custom = std::env::var_os("GIT_SSH_COMMAND").is_some()
+        || std::env::var_os("GIT_SSH").is_some()
+        || run(root, &["config", "--get", "core.sshCommand"])
+            .is_ok_and(|o| o.status.success() && !o.stdout.trim_ascii().is_empty());
+    if custom {
+        git(root)
+    } else {
+        git_env(root, &[("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")])
+    }
+}
+
+fn run_network(root: &Path, args: &[&str], cancel: &AtomicBool) -> io::Result<Output> {
+    let mut cmd = network(root);
+    cmd.args(args);
+    output_limited(cmd, None, NETWORK_TIMEOUT, cancel)
+}
+
+pub fn push(root: &Path, cancel: &AtomicBool) -> io::Result<String> {
+    let out = run_network(root, &["push"], cancel)?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         if err.contains("has no upstream branch") {
-            return checked(run(root, &["push", "-u", "origin", "HEAD"])?);
+            return checked(run_network(
+                root,
+                &["push", "-u", "origin", "HEAD"],
+                cancel,
+            )?);
         }
     }
     checked(out).map(|s| if s.is_empty() { "Pushed".into() } else { s })
@@ -344,8 +442,8 @@ pub fn switch(root: &Path, branch: &str) -> io::Result<String> {
     checked(run(root, &["switch", branch])?)
 }
 
-pub fn pull(root: &Path) -> io::Result<String> {
-    checked(run(root, &["pull", "--ff-only"])?)
+pub fn pull(root: &Path, cancel: &AtomicBool) -> io::Result<String> {
+    checked(run_network(root, &["pull", "--ff-only"], cancel)?)
 }
 
 /// Unified diff for one file: staged (index vs HEAD) or working tree vs index.
@@ -603,6 +701,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let ok = |args: &[&str]| assert!(run(&dir, args).unwrap().status.success(), "{args:?}");
         ok(&["init", "-q", "-b", "main"]);
+        ok(&["config", "core.autocrlf", "false"]);
         ok(&["config", "user.email", "t@example.com"]);
         ok(&["config", "user.name", "t"]);
         std::fs::write(dir.join("f.txt"), "one\n").unwrap();
@@ -621,8 +720,8 @@ mod tests {
             1
         );
         assert_eq!(
-            repo_root(&dir).unwrap().canonicalize().unwrap(),
-            dir.canonicalize().unwrap()
+            dunce::canonicalize(repo_root(&dir).unwrap()).unwrap(),
+            dunce::canonicalize(&dir).unwrap()
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -655,6 +754,7 @@ mod tests {
             assert!(ok, "git {args:?}");
         };
         git(&["init", "-q"]);
+        git(&["config", "core.autocrlf", "false"]);
         let lines: Vec<String> = (1..=30).map(|i| format!("line {i}")).collect();
         std::fs::write(dir.join("f.txt"), lines.join("\n") + "\n").unwrap();
         git(&["add", "."]);
@@ -696,5 +796,25 @@ mod tests {
         assert_eq!(b.summary, "Fix the thing");
         assert!(!b.uncommitted);
         assert!(super::parse_blame("0000000000000000000000000000000000000000 1 1 1\nauthor External file (--contents)\n").unwrap().uncommitted);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn limited_output_times_out_and_cancels() {
+        let never = AtomicBool::new(false);
+        let mut cat = Command::new("cat");
+        cat.arg("-");
+        let out =
+            output_limited(cat, Some(b"abc".to_vec()), Duration::from_secs(5), &never).unwrap();
+        assert_eq!(out.stdout, b"abc");
+        let mut sleep = Command::new("sleep");
+        sleep.arg("5");
+        let e = output_limited(sleep, None, Duration::from_millis(100), &never).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        let stop = AtomicBool::new(true);
+        let mut sleep = Command::new("sleep");
+        sleep.arg("5");
+        let e = output_limited(sleep, None, Duration::from_secs(5), &stop).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Interrupted);
     }
 }

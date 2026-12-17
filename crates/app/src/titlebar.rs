@@ -152,7 +152,7 @@ pub fn window_buttons(t: &Theme, window: &Window) -> Option<AnyElement> {
             })
             .child(
                 button("win-close", "✕", WindowControlArea::Close, true)
-                    .on_click(|_, window, _| window.remove_window()),
+                    .on_click(|_, window, cx| crate::host::close_window(window, cx)),
             )
             .into_any_element(),
     )

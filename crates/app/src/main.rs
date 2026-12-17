@@ -1,9 +1,18 @@
+// Release builds on Windows are GUI programs: no console window comes up
+// with the app (and closing one can't kill it). Child processes get
+// CREATE_NO_WINDOW from `sai_host::command`. Debug builds keep the console
+// for eprintln! output.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod account;
 mod actions;
 mod app_settings;
 mod canvas_view;
-mod chat_worktree;
 mod chat_view;
+mod chat_worktree;
+mod crash;
+#[cfg(target_os = "linux")]
+mod desktop_entry;
 mod diff_view;
 mod editor_view;
 mod file_tree;
@@ -13,7 +22,9 @@ mod git_panel;
 mod host;
 mod http;
 mod image_view;
+mod notifications;
 mod onboarding;
+mod open_files;
 mod palette;
 mod plugins_panel;
 mod prompt;
@@ -63,8 +74,9 @@ enum Mode {
     Project,
     /// `sai-rs web`: the embedded web pane demo.
     Web,
-    /// `sai-rs open <file> [--bench]` or `sai-rs <file>`.
-    Open { path: String, bench: bool },
+    /// `sai-rs open <file> [--bench]`, or `sai-rs <file>…` (a file manager
+    /// passes several), or `sai-rs <dir> <file>…`.
+    Open { paths: Vec<PathBuf>, bench: bool },
 }
 
 /// Resident memory in MiB (Linux only; 0 elsewhere).
@@ -97,6 +109,7 @@ fn main() {
         }
         return;
     }
+    crash::init();
     let settings = sai_settings::SettingsFile::load_default();
 
     // Must happen before GPUI or GTK start any threads.
@@ -109,39 +122,47 @@ fn main() {
     // Programs sai-rs starts (shells, agents, the browser) get the
     // environment it was started with, not what it set for its own WebKit.
     sai_host::set_child_env(sai_webview::env_changes());
+    // Flatpak: find the provider CLIs on the host before a chat asks.
+    sai_host::prefetch_on_host(&["claude", "codex", "agy"]);
     titlebar::set_custom(settings.settings.ui.custom_titlebar);
+    #[cfg(target_os = "linux")]
+    desktop_entry::ensure_installed();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cwd = std::env::current_dir().unwrap_or_default();
+    let mut targets = open_files::targets(&args);
     // Launched bare from a desktop entry: reopen last time's workspaces.
     let mut restore = false;
     let (mode, root) = match args.first().map(String::as_str) {
         Some("web") => (Mode::Web, cwd.clone()),
         Some("open") if args.len() > 1 => {
-            let path = args[1].clone();
+            let paths = args[1..]
+                .iter()
+                .filter(|a| !a.starts_with("--"))
+                .map(PathBuf::from)
+                .collect();
             (
                 Mode::Open {
-                    path,
+                    paths,
                     bench: args.iter().any(|a| a == "--bench"),
                 },
                 cwd.clone(),
             )
         }
-        Some(arg) if PathBuf::from(arg).is_dir() => (Mode::Project, PathBuf::from(arg)),
-        Some(arg) if PathBuf::from(arg).is_file() => {
-            let p = PathBuf::from(arg);
-            let root = p
-                .parent()
-                .map(PathBuf::from)
-                .filter(|d| !d.as_os_str().is_empty())
-                .unwrap_or(cwd.clone());
-            (
-                Mode::Open {
-                    path: arg.to_string(),
-                    bench: false,
-                },
-                root,
-            )
+        Some(_) if open_files::root(&targets, &cwd).is_some() => {
+            let root = open_files::root(&targets, &cwd).unwrap_or(cwd.clone());
+            if targets.files.is_empty() {
+                (Mode::Project, root)
+            } else {
+                let paths = std::mem::take(&mut targets.files);
+                (
+                    Mode::Open {
+                        paths,
+                        bench: false,
+                    },
+                    root,
+                )
+            }
         }
         // Launched from a desktop entry (cwd is home or /): reopen the last project.
         None if launched_from_desktop(&cwd) => {
@@ -156,10 +177,21 @@ fn main() {
     };
     let process_start = std::time::Instant::now();
 
-    application()
+    let app = application()
         .with_assets(Assets)
-        .with_quit_mode(QuitMode::LastWindowClosed)
-        .run(move |cx: &mut App| {
+        .with_quit_mode(QuitMode::LastWindowClosed);
+    // macOS hands over files opened from Finder this way, not in argv.
+    let (urls_tx, urls_rx) = async_channel::unbounded::<Vec<String>>();
+    app.on_open_urls(move |urls| {
+        let _ = urls_tx.try_send(urls);
+    });
+    app.run(move |cx: &mut App| {
+            cx.spawn(async move |cx| {
+                while let Ok(urls) = urls_rx.recv().await {
+                    cx.update(|cx| open_files::open_urls(urls, cx));
+                }
+            })
+            .detach();
             cx.text_system()
                 .add_fonts(FONTS.iter().map(|f| Cow::Borrowed(*f)).collect())
                 .expect("bundled fonts load");
@@ -171,8 +203,9 @@ fn main() {
             updater::init(cx);
             prompt::init(cx);
             provider_auth::init(cx);
+            notifications::init(cx);
             onboarding::init(cx);
-            cx.on_action(|_: &actions::Quit, cx| cx.quit());
+            cx.on_action(|_: &actions::Quit, cx| host::quit(cx, |cx| cx.quit()));
             cx.on_action(|_: &actions::OpenFolder, cx| {
                 let into = cx.active_window().and_then(|w| w.downcast::<host::Host>());
                 workspace::prompt_open_folder(into, cx)
@@ -183,22 +216,32 @@ fn main() {
             });
 
             // Agent tool calls go to the window whose chat made them.
-            if let Ok((info, calls)) = sai_bridge::serve() {
-                cx.set_global(Bridge(info));
-                cx.spawn(async move |cx| {
-                    while let Ok(call) = calls.recv().await {
-                        let result = cx.update(|cx| match workspace::target(call.window, cx) {
-                            Some((w, shell)) => w
-                                .update(cx, |_, window, cx| {
-                                    shell.update(cx, |shell, cx| shell.handle_tool(&call, window, cx))
-                                })
-                                .unwrap_or_else(|_| sai_bridge::ToolResult::err("window closed")),
-                            None => sai_bridge::ToolResult::err("no sai-rs window is open"),
-                        });
-                        let _ = call.reply.send(result).await;
-                    }
-                })
-                .detach();
+            // Shown in the first window's status bar.
+            let mut notices: Vec<String> = crash::unseen_report_notice().into_iter().collect();
+            match sai_bridge::serve() {
+                Err(e) => {
+                    eprintln!("sai-rs: MCP bridge failed to start: {e}");
+                    notices.push(format!(
+                        "Agent tools (canvases, previews) are off: the MCP bridge didn't start ({e})"
+                    ));
+                }
+                Ok((info, calls)) => {
+                    cx.set_global(Bridge(info));
+                    cx.spawn(async move |cx| {
+                        while let Ok(call) = calls.recv().await {
+                            let result = cx.update(|cx| match workspace::target(call.window, cx) {
+                                Some((w, shell)) => w
+                                    .update(cx, |_, window, cx| {
+                                        shell.update(cx, |shell, cx| shell.handle_tool(&call, window, cx))
+                                    })
+                                    .unwrap_or_else(|_| sai_bridge::ToolResult::err("window closed")),
+                                None => sai_bridge::ToolResult::err("no sai-rs window is open"),
+                            });
+                            let _ = call.reply.send(result).await;
+                        }
+                    })
+                    .detach();
+                }
             }
 
             let backend: gpui::SharedString = if forced_x11 { "x11" } else { "native" }.into();
@@ -206,6 +249,18 @@ fn main() {
                 root,
                 move |shell, window, cx| {
                     shell.backend = backend;
+                    if !notices.is_empty() {
+                        let message = notices.join(" · ");
+                        // Shown like an agent's `notify` call.
+                        let (reply, _) = async_channel::bounded(1);
+                        let notice = sai_bridge::ToolCall {
+                            window: None,
+                            name: "notify".into(),
+                            args: serde_json::json!({ "message": message }),
+                            reply,
+                        };
+                        shell.handle_tool(&notice, window, cx);
+                    }
                     match mode {
                         Mode::Web => {
                             // Linux debug builds: `SAI_RS_WEB_SELFTEST=1` drives a test page instead.
@@ -225,21 +280,26 @@ fn main() {
                                 }
                             }
                         }
-                        Mode::Open { path, bench } => {
+                        Mode::Open { paths, bench: false } => {
+                            for path in &paths {
+                                shell.open_file(path, window, cx);
+                            }
+                        }
+                        Mode::Open { paths, bench: true } => {
+                            let Some(path) = paths.first() else { return };
+                            let path = path.display().to_string();
                             let t0 = std::time::Instant::now();
                             match sai_buffer::Buffer::open(&path) {
                                 Ok(buffer) => {
-                                    if bench {
-                                        println!(
-                                            "open: {} MiB, {} lines in {:.0} ms (rss {:.0} MiB, {:.0} ms since start)",
-                                            buffer.len_bytes() / (1024 * 1024),
-                                            buffer.line_count(),
-                                            t0.elapsed().as_secs_f64() * 1e3,
-                                            rss_mib(),
-                                            process_start.elapsed().as_secs_f64() * 1e3,
-                                        );
-                                    }
-                                    let editor = cx.new(|cx| editor_view::Editor::new(buffer, bench, cx));
+                                    println!(
+                                        "open: {} MiB, {} lines in {:.0} ms (rss {:.0} MiB, {:.0} ms since start)",
+                                        buffer.len_bytes() / (1024 * 1024),
+                                        buffer.line_count(),
+                                        t0.elapsed().as_secs_f64() * 1e3,
+                                        rss_mib(),
+                                        process_start.elapsed().as_secs_f64() * 1e3,
+                                    );
+                                    let editor = cx.new(|cx| editor_view::Editor::new(buffer, true, cx));
                                     shell.add_editor(editor, window, cx);
                                 }
                                 Err(e) => eprintln!("can't open {path}: {e}"),

@@ -2,6 +2,7 @@
 //! Claude / Codex / Antigravity CLIs, the transcript model and the
 //! append-only chat log. No UI code.
 
+pub mod attachments;
 pub mod auth;
 pub mod comments;
 pub mod event;
@@ -12,6 +13,8 @@ pub mod providers;
 pub mod title;
 pub mod transcript;
 
-pub use event::{BackgroundTask, ChatEvent, Question, QuestionOption, Usage, WorktreeRef};
-pub use providers::{ApprovalMode, ProviderKind, Session, StartOptions};
+pub use event::{
+    BackgroundTask, ChatEvent, Question, QuestionOption, SubagentActivity, Usage, WorktreeRef,
+};
+pub use providers::{ApprovalMode, Injected, ProviderKind, Session, StartOptions};
 pub use transcript::{ApprovalState, Item, ToolStatus, Transcript};

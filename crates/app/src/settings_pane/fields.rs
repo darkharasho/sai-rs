@@ -27,6 +27,17 @@ pub struct Field {
     /// Takes effect after a restart.
     pub restart: bool,
     pub kind: Kind,
+    /// Reads the live value.
+    get: Get,
+}
+
+/// How a field reads its value from [`Settings`].
+enum Get {
+    Bool(fn(&Settings) -> bool),
+    Float(fn(&Settings) -> f32),
+    Int(fn(&Settings) -> i64),
+    Str(fn(&Settings) -> String),
+    List(fn(&Settings) -> Vec<String>),
 }
 
 pub struct Section {
@@ -35,7 +46,27 @@ pub struct Section {
     pub fields: &'static [Field],
 }
 
-const fn field(section: &'static str, key: &'static str, label: &'static str, kind: Kind) -> Field {
+impl Field {
+    /// Whether the field matches a lowercase filter `q`.
+    pub fn matches(&self, section: &Section, q: &str) -> bool {
+        let has = |s: &str| s.to_lowercase().contains(q);
+        has(self.label)
+            || has(&format!("{}.{}", self.section, self.key))
+            || self.hint.is_some_and(has)
+            || has(section.title)
+    }
+}
+
+// One constructor per control. Adding a setting to the pane is one line in
+// `SECTIONS` (the setting itself lives in `sai_settings`).
+
+const fn field(
+    section: &'static str,
+    key: &'static str,
+    label: &'static str,
+    kind: Kind,
+    get: Get,
+) -> Field {
     Field {
         section,
         key,
@@ -43,16 +74,84 @@ const fn field(section: &'static str, key: &'static str, label: &'static str, ki
         hint: None,
         restart: false,
         kind,
+        get,
     }
 }
 
-const fn num(min: f64, max: f64, step: f64) -> Kind {
-    Kind::Number {
+const fn toggle(
+    section: &'static str,
+    key: &'static str,
+    label: &'static str,
+    get: fn(&Settings) -> bool,
+) -> Field {
+    field(section, key, label, Kind::Toggle, Get::Bool(get))
+}
+
+const fn number(
+    section: &'static str,
+    key: &'static str,
+    label: &'static str,
+    (min, max, step): (f64, f64, f64),
+    get: fn(&Settings) -> f32,
+) -> Field {
+    let kind = Kind::Number {
         min,
         max,
         step,
         int: false,
-    }
+    };
+    field(section, key, label, kind, Get::Float(get))
+}
+
+const fn int(
+    section: &'static str,
+    key: &'static str,
+    label: &'static str,
+    (min, max): (f64, f64),
+    get: fn(&Settings) -> i64,
+) -> Field {
+    let kind = Kind::Number {
+        min,
+        max,
+        step: 1.,
+        int: true,
+    };
+    field(section, key, label, kind, Get::Int(get))
+}
+
+const fn choice(
+    section: &'static str,
+    key: &'static str,
+    label: &'static str,
+    opts: &'static [(&'static str, &'static str)],
+    get: fn(&Settings) -> String,
+) -> Field {
+    field(section, key, label, Kind::Choice(opts), Get::Str(get))
+}
+
+const fn text(
+    section: &'static str,
+    key: &'static str,
+    label: &'static str,
+    placeholder: &'static str,
+    get: fn(&Settings) -> String,
+) -> Field {
+    field(
+        section,
+        key,
+        label,
+        Kind::Text { placeholder },
+        Get::Str(get),
+    )
+}
+
+const fn args(
+    section: &'static str,
+    key: &'static str,
+    label: &'static str,
+    get: fn(&Settings) -> Vec<String>,
+) -> Field {
+    field(section, key, label, Kind::Args, Get::List(get))
 }
 
 const fn restart(mut f: Field) -> Field {
@@ -60,9 +159,12 @@ const fn restart(mut f: Field) -> Field {
     f
 }
 
-const MODEL: Kind = Kind::Text {
-    placeholder: "CLI default",
-};
+const fn hint(mut f: Field, hint: &'static str) -> Field {
+    f.hint = Some(hint);
+    f
+}
+
+const MODEL: &str = "CLI default";
 
 // Limits match `Settings::sanitize`.
 pub const SECTIONS: &[Section] = &[
@@ -70,169 +172,233 @@ pub const SECTIONS: &[Section] = &[
         title: "APPEARANCE",
         hint: None,
         fields: &[
-            field("ui", "font_size", "Chat text size", num(8., 32., 0.5)),
-            field("ui", "mono_size", "UI mono size", num(8., 32., 0.5)),
-            restart(field(
-                "ui",
-                "custom_titlebar",
-                "Custom title bar",
-                Kind::Toggle,
-            )),
+            number("ui", "font_size", "Chat text size", (8., 32., 0.5), |s| {
+                s.ui.font_size
+            }),
+            number("ui", "mono_size", "UI mono size", (8., 32., 0.5), |s| {
+                s.ui.mono_size
+            }),
+            restart(toggle("ui", "custom_titlebar", "Custom title bar", |s| {
+                s.ui.custom_titlebar
+            })),
         ],
     },
     Section {
         title: "EDITOR",
         hint: None,
         fields: &[
-            field("editor", "font_size", "Font size", num(8., 48., 0.5)),
-            field("editor", "line_height", "Line height", num(8., 96., 1.)),
-            field(
-                "editor",
-                "tab_size",
-                "Tab size",
-                Kind::Number {
-                    min: 1.,
-                    max: 16.,
-                    step: 1.,
-                    int: true,
-                },
-            ),
-            field(
-                "editor",
-                "font_family",
-                "Font",
-                Kind::Text {
-                    placeholder: "Lilex",
-                },
-            ),
-            field("editor", "soft_wrap", "Soft wrap", Kind::Toggle),
-            field("editor", "line_numbers", "Line numbers", Kind::Toggle),
-            field(
+            number("editor", "font_size", "Font size", (8., 48., 0.5), |s| {
+                s.editor.font_size
+            }),
+            number("editor", "line_height", "Line height", (8., 96., 1.), |s| {
+                s.editor.line_height
+            }),
+            int("editor", "tab_size", "Tab size", (1., 16.), |s| {
+                s.editor.tab_size as i64
+            }),
+            text("editor", "font_family", "Font", "Lilex", |s| {
+                s.editor.font_family.clone()
+            }),
+            toggle("editor", "soft_wrap", "Soft wrap", |s| s.editor.soft_wrap),
+            toggle("editor", "line_numbers", "Line numbers", |s| {
+                s.editor.line_numbers
+            }),
+            toggle(
                 "editor",
                 "highlight_current_line",
                 "Highlight current line",
-                Kind::Toggle,
+                |s| s.editor.highlight_current_line,
             ),
-            field("editor", "inline_blame", "Inline blame", Kind::Toggle),
-            field(
-                "editor",
-                "ruler",
-                "Ruler column",
-                Kind::Number {
-                    min: 0.,
-                    max: 400.,
-                    step: 1.,
-                    int: true,
-                },
+            toggle("editor", "inline_blame", "Inline blame", |s| {
+                s.editor.inline_blame
+            }),
+            hint(
+                int("editor", "ruler", "Ruler column", (0., 400.), |s| {
+                    s.editor.ruler as i64
+                }),
+                "0 hides it",
             ),
-            field(
+            choice(
                 "editor",
                 "show_whitespace",
                 "Show whitespace",
-                Kind::Choice(&[("none", "NONE"), ("trailing", "TRAILING"), ("all", "ALL")]),
+                &[("none", "NONE"), ("trailing", "TRAILING"), ("all", "ALL")],
+                |s| s.editor.show_whitespace.clone(),
             ),
-            field("editor", "auto_indent", "Auto indent", Kind::Toggle),
-            field(
-                "editor",
-                "insert_spaces",
-                "Indent with spaces",
-                Kind::Toggle,
-            ),
-            field(
-                "editor",
-                "detect_indentation",
-                "Detect indentation",
-                Kind::Toggle,
-            ),
-            field(
+            toggle("editor", "auto_indent", "Auto indent", |s| {
+                s.editor.auto_indent
+            }),
+            toggle("editor", "insert_spaces", "Indent with spaces", |s| {
+                s.editor.insert_spaces
+            }),
+            toggle("editor", "detect_indentation", "Detect indentation", |s| {
+                s.editor.detect_indentation
+            }),
+            toggle(
                 "editor",
                 "trim_trailing_whitespace",
                 "Trim trailing whitespace on save",
-                Kind::Toggle,
+                |s| s.editor.trim_trailing_whitespace,
             ),
-            field(
+            toggle(
                 "editor",
                 "insert_final_newline",
                 "Final newline on save",
-                Kind::Toggle,
+                |s| s.editor.insert_final_newline,
             ),
-            field("editor", "auto_save", "Auto save", Kind::Toggle),
+            toggle("editor", "auto_save", "Auto save", |s| s.editor.auto_save),
         ],
     },
     Section {
         title: "CHAT",
         hint: None,
         fields: &[
-            field(
+            choice(
                 "chat",
                 "provider",
                 "Provider",
-                Kind::Choice(&[
+                &[
                     ("claude", "CLAUDE"),
                     ("codex", "CODEX"),
                     ("antigravity", "ANTIGRAVITY"),
-                ]),
+                ],
+                |s| s.chat.provider.clone(),
             ),
-            field(
+            choice(
                 "chat",
                 "approvals",
                 "Approvals",
-                Kind::Choice(&[
+                &[
                     ("ask", "ASK"),
                     ("auto-edits", "AUTO EDITS"),
                     ("bypass", "BYPASS"),
-                ]),
+                ],
+                |s| s.chat.approvals.clone(),
             ),
-            field(
+            choice(
                 "chat",
                 "send_while_busy",
                 "Enter while the agent works",
-                Kind::Choice(&[("queue", "QUEUE"), ("interrupt", "INTERRUPT")]),
+                &[
+                    ("queue", "QUEUE"),
+                    ("inject", "INJECT"),
+                    ("interrupt", "INTERRUPT"),
+                ],
+                |s| s.chat.send_while_busy.clone(),
             ),
-            field("chat", "auto_title", "Summarized chat titles", Kind::Toggle),
-            field("chat", "worktrees", "Run each chat in its own worktree", Kind::Toggle),
-            field("chat", "claude_model", "Claude model", MODEL),
-            field("chat", "claude_args", "Claude extra args", Kind::Args),
-            field("chat", "codex_model", "Codex model", MODEL),
-            field("chat", "codex_args", "Codex extra args", Kind::Args),
-            field("chat", "antigravity_model", "Antigravity model", MODEL),
-            field(
+            choice(
                 "chat",
-                "antigravity_args",
-                "Antigravity extra args",
-                Kind::Args,
+                "notifications",
+                "Desktop notifications",
+                &[
+                    ("off", "OFF"),
+                    ("unfocused", "UNFOCUSED"),
+                    ("always", "ALWAYS"),
+                ],
+                |s| s.chat.notifications.clone(),
             ),
+            toggle(
+                "chat",
+                "marquee_background_tasks",
+                "Scroll long background tasks",
+                |s| s.chat.marquee_background_tasks,
+            ),
+            toggle("chat", "auto_title", "Summarized chat titles", |s| {
+                s.chat.auto_title
+            }),
+            toggle(
+                "chat",
+                "worktrees",
+                "Run each chat in its own worktree",
+                |s| s.chat.worktrees,
+            ),
+            text("chat", "claude_model", "Claude model", MODEL, |s| {
+                s.chat.claude_model.clone()
+            }),
+            args("chat", "claude_args", "Claude extra args", |s| {
+                s.chat.claude_args.clone()
+            }),
+            text("chat", "codex_model", "Codex model", MODEL, |s| {
+                s.chat.codex_model.clone()
+            }),
+            args("chat", "codex_args", "Codex extra args", |s| {
+                s.chat.codex_args.clone()
+            }),
+            text(
+                "chat",
+                "antigravity_model",
+                "Antigravity model",
+                MODEL,
+                |s| s.chat.antigravity_model.clone(),
+            ),
+            args("chat", "antigravity_args", "Antigravity extra args", |s| {
+                s.chat.antigravity_args.clone()
+            }),
         ],
     },
     Section {
         title: "LAYOUT",
         hint: Some("Defaults for projects without a saved layout"),
         fields: &[
-            field("layout", "sidebar_visible", "Show sidebar", Kind::Toggle),
-            field(
+            toggle("layout", "sidebar_visible", "Show sidebar", |s| {
+                s.layout.sidebar_visible
+            }),
+            number(
                 "layout",
                 "sidebar_width",
                 "Sidebar width",
-                num(120., 800., 10.),
+                (120., 800., 10.),
+                |s| s.layout.sidebar_width,
             ),
-            field("layout", "chat_share", "Chat share", num(0.2, 0.8, 0.05)),
-            field("layout", "right_visible", "Show right pane", Kind::Toggle),
+            number(
+                "layout",
+                "chat_share",
+                "Chat share",
+                (0.2, 0.8, 0.05),
+                |s| s.layout.chat_share,
+            ),
+            toggle("layout", "right_visible", "Show right pane", |s| {
+                s.layout.right_visible
+            }),
         ],
     },
     Section {
         title: "WEB PANES",
         hint: None,
-        fields: &[restart(field(
+        fields: &[restart(choice(
             "webview",
             "backend",
             "Backend",
-            Kind::Choice(&[("auto", "AUTO"), ("x11", "X11")]),
+            &[("auto", "AUTO"), ("x11", "X11")],
+            |s| {
+                match s.webview.backend {
+                    WebviewBackend::Auto => "auto",
+                    WebviewBackend::X11 => "x11",
+                }
+                .into()
+            },
         ))],
+    },
+    Section {
+        title: "GIT",
+        hint: None,
+        fields: &[hint(
+            text(
+                "git",
+                "commit_model",
+                "Commit message model",
+                "haiku",
+                |s| s.git.commit_model.clone(),
+            ),
+            "Claude model for Write message",
+        )],
     },
     Section {
         title: "UPDATES",
         hint: None,
-        fields: &[field("update", "check", "Check for updates", Kind::Toggle)],
+        fields: &[toggle("update", "check", "Check for updates", |s| {
+            s.update.check
+        })],
     },
 ];
 
@@ -243,50 +409,24 @@ fn widen(x: f32) -> SettingValue {
 
 /// The live value of `field` in `s`.
 pub fn current(field: &Field, s: &Settings) -> SettingValue {
-    use SettingValue::*;
-    match (field.section, field.key) {
-        ("ui", "font_size") => widen(s.ui.font_size),
-        ("ui", "mono_size") => widen(s.ui.mono_size),
-        ("ui", "custom_titlebar") => Bool(s.ui.custom_titlebar),
-        ("editor", "font_size") => widen(s.editor.font_size),
-        ("editor", "line_height") => widen(s.editor.line_height),
-        ("editor", "tab_size") => Int(s.editor.tab_size as i64),
-        ("editor", "font_family") => Str(s.editor.font_family.clone()),
-        ("editor", "soft_wrap") => Bool(s.editor.soft_wrap),
-        ("editor", "line_numbers") => Bool(s.editor.line_numbers),
-        ("editor", "highlight_current_line") => Bool(s.editor.highlight_current_line),
-        ("editor", "inline_blame") => Bool(s.editor.inline_blame),
-        ("editor", "ruler") => Int(s.editor.ruler as i64),
-        ("editor", "show_whitespace") => Str(s.editor.show_whitespace.clone()),
-        ("editor", "auto_indent") => Bool(s.editor.auto_indent),
-        ("editor", "insert_spaces") => Bool(s.editor.insert_spaces),
-        ("editor", "detect_indentation") => Bool(s.editor.detect_indentation),
-        ("editor", "trim_trailing_whitespace") => Bool(s.editor.trim_trailing_whitespace),
-        ("editor", "insert_final_newline") => Bool(s.editor.insert_final_newline),
-        ("editor", "auto_save") => Bool(s.editor.auto_save),
-        ("chat", "provider") => Str(s.chat.provider.clone()),
-        ("chat", "approvals") => Str(s.chat.approvals.clone()),
-        ("chat", "send_while_busy") => Str(s.chat.send_while_busy.clone()),
-        ("chat", "auto_title") => Bool(s.chat.auto_title),
-        ("chat", "worktrees") => Bool(s.chat.worktrees),
-        ("chat", "claude_model") => Str(s.chat.claude_model.clone()),
-        ("chat", "codex_model") => Str(s.chat.codex_model.clone()),
-        ("chat", "antigravity_model") => Str(s.chat.antigravity_model.clone()),
-        ("chat", "claude_args") => List(s.chat.claude_args.clone()),
-        ("chat", "codex_args") => List(s.chat.codex_args.clone()),
-        ("chat", "antigravity_args") => List(s.chat.antigravity_args.clone()),
-        ("layout", "sidebar_visible") => Bool(s.layout.sidebar_visible),
-        ("layout", "sidebar_width") => widen(s.layout.sidebar_width),
-        ("layout", "chat_share") => widen(s.layout.chat_share),
-        ("layout", "right_visible") => Bool(s.layout.right_visible),
-        ("webview", "backend") => Str(match s.webview.backend {
-            WebviewBackend::Auto => "auto",
-            WebviewBackend::X11 => "x11",
-        }
-        .into()),
-        ("update", "check") => Bool(s.update.check),
-        (sec, key) => unreachable!("no setting {sec}.{key}"),
+    match field.get {
+        Get::Bool(f) => SettingValue::Bool(f(s)),
+        Get::Float(f) => widen(f(s)),
+        Get::Int(f) => SettingValue::Int(f(s)),
+        Get::Str(f) => SettingValue::Str(f(s)),
+        Get::List(f) => SettingValue::List(f(s)),
     }
+}
+
+/// Parse a typed number for `kind`: snapped to whole numbers for int
+/// fields, clamped to the range. `None` if it isn't a number.
+pub fn parse_number(text: &str, kind: &Kind) -> Option<f64> {
+    let Kind::Number { min, max, int, .. } = *kind else {
+        return None;
+    };
+    let v: f64 = text.trim().parse().ok().filter(|v: &f64| v.is_finite())?;
+    let v = if int { v.round() } else { v };
+    Some(((v.clamp(min, max)) * 1e4).round() / 1e4)
 }
 
 /// One step up (`dir` > 0) or down from `value`, snapped to the step grid
@@ -422,6 +562,35 @@ mod tests {
         assert_eq!(parse_args(&join_args(&args)), args);
         assert_eq!(parse_args(r#"--a "b c" 'd e'"#), vec!["--a", "b c", "d e"]);
         assert_eq!(join_args(&["--x".into(), "y".into()]), "--x y");
+    }
+
+    #[test]
+    fn typed_numbers_clamp_and_round() {
+        let k = Kind::Number {
+            min: 120.,
+            max: 800.,
+            step: 10.,
+            int: false,
+        };
+        assert_eq!(parse_number(" 333 ", &k), Some(333.));
+        assert_eq!(parse_number("9000", &k), Some(800.));
+        assert_eq!(parse_number("abc", &k), None);
+        assert_eq!(parse_number("NaN", &k), None);
+        let i = Kind::Number {
+            min: 1.,
+            max: 16.,
+            step: 1.,
+            int: true,
+        };
+        assert_eq!(parse_number("3.6", &i), Some(4.));
+    }
+
+    #[test]
+    fn keys_are_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for f in SECTIONS.iter().flat_map(|s| s.fields) {
+            assert!(seen.insert((f.section, f.key)), "{}.{}", f.section, f.key);
+        }
     }
 
     #[test]

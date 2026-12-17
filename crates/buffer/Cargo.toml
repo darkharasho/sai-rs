@@ -6,4 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-ropey = "1.6"
+# Only LF and CRLF break lines (no `unicode_lines`/`cr_lines`), matching
+# git, ripgrep and tree-sitter's row counting.
+ropey = { version = "1.6", default-features = false, features = ["simd"] }
+unicode-segmentation = "1"

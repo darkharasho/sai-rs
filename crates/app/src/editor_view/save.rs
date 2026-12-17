@@ -1,9 +1,13 @@
-//! Save-time cleanups (trim trailing whitespace, final newline) and auto save.
+//! Save-time cleanups (trim trailing whitespace, final newline), auto
+//! save, and the bar shown when the file changed on disk under unsaved
+//! edits.
 
 use std::{ops::Range, time::Duration};
 
-use gpui::Context;
+use gpui::{AnyElement, Context, MouseButton, div, prelude::*, px};
 use sai_buffer::Buffer;
+use sai_theme::{FONT_MONO, Theme};
+use sai_ui::label;
 
 use super::Editor;
 
@@ -84,6 +88,7 @@ impl Editor {
     pub(super) fn schedule_auto_save(&mut self, cx: &mut Context<Self>) {
         let version = self.buffer.version();
         if !self.cfg.auto_save
+            || self.conflict
             || !self.buffer.is_dirty()
             || self.buffer.path().is_none()
             || self.auto_save_for == Some(version)
@@ -94,13 +99,68 @@ impl Editor {
         self.auto_save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(AUTO_SAVE_DELAY).await;
             let _ = this.update(cx, |this, cx| {
-                if this.buffer.version() == version && this.buffer.is_dirty() {
+                if this.buffer.version() == version && this.buffer.is_dirty() && !this.conflict {
                     // No cleanups: trimming mid-typing would eat the space
-                    // just typed.
-                    this.write_to_disk(false, cx);
+                    // just typed. A change on disk since our last read
+                    // stops it (and raises the conflict bar).
+                    this.write_to_disk(false, false, cx);
                 }
             });
         }));
+    }
+}
+
+impl Editor {
+    /// "Changed on disk" bar with Reload and Overwrite; stays until one is
+    /// picked (or the edits are undone, which reloads).
+    pub(super) fn conflict_bar(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.conflict {
+            return None;
+        }
+        let button = |id: &'static str, text: &'static str| {
+            div()
+                .id(id)
+                .h(px(20.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .border_1()
+                .border_color(t.line_strong)
+                .cursor_pointer()
+                .hover(|d| d.bg(t.highlight))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(label(text, t.fg))
+        };
+        Some(
+            div()
+                .flex_none()
+                .px(px(10.))
+                .py(px(4.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .bg(t.surface)
+                .border_b_1()
+                .border_color(t.red)
+                .font_family(FONT_MONO)
+                .text_size(px(11.5))
+                .child(label("Changed on disk", t.red))
+                .child(label("Unsaved edits here. Auto save is paused.", t.muted))
+                .child(div().flex_1())
+                .child(
+                    button("conflict-reload", "Reload")
+                        .on_click(cx.listener(|this, _, _, cx| this.reload_from_disk(cx))),
+                )
+                .child(
+                    button("conflict-overwrite", "Overwrite").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.clean_up_for_save();
+                            this.write_to_disk(true, true, cx);
+                        },
+                    )),
+                )
+                .into_any_element(),
+        )
     }
 }
 

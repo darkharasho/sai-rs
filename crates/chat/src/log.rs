@@ -86,7 +86,8 @@ impl ChatLog {
                 self.pending_thinking.push_str(text);
                 Ok(())
             }
-            ChatEvent::ToolOutputDelta { .. } => Ok(()),
+            // Subagent activity is for follow mode only.
+            ChatEvent::ToolOutputDelta { .. } | ChatEvent::Subagent { .. } => Ok(()),
             ChatEvent::Text { .. } => {
                 // The final text supersedes streamed deltas.
                 self.pending_text.clear();
@@ -158,9 +159,12 @@ pub fn load(path: &Path) -> io::Result<(Header, Transcript)> {
             t.apply(&ev);
         }
     }
-    // A chat reloaded from disk is never mid-turn or running anything.
+    // A chat reloaded from disk is never mid-turn or running anything, and
+    // no agent is left to take an answer to an open card.
     t.busy = false;
     t.background.clear();
+    t.expire_pending();
+    t.settle_injected();
     Ok((header, t))
 }
 
@@ -196,9 +200,7 @@ pub fn list(dir: &Path) -> Vec<ChatSummary> {
                 .take(200)
                 .map_while(Result::ok)
                 .find_map(|l| match serde_json::from_str::<ChatEvent>(&l) {
-                    Ok(ChatEvent::User { text }) => {
-                        Some(text.lines().next().unwrap_or("").chars().take(80).collect())
-                    }
+                    Ok(ChatEvent::User { text }) => Some(title_of(&text)),
                     _ => None,
                 })
                 .unwrap_or_else(|| "(empty chat)".to_string());
@@ -212,6 +214,18 @@ pub fn list(dir: &Path) -> Vec<ChatSummary> {
         .collect();
     out.sort_by_key(|c| std::cmp::Reverse(c.modified));
     out
+}
+
+/// A chat's fallback title: its first message's first line, or the
+/// first attachment's name when the message was only attachments.
+pub fn title_of(text: &str) -> String {
+    let (body, atts) = crate::attachments::split(text);
+    let line = body.lines().find(|l| !l.trim().is_empty());
+    match (line, atts.first()) {
+        (Some(l), _) => l.chars().take(80).collect(),
+        (None, Some(a)) => a.name(),
+        (None, None) => String::new(),
+    }
 }
 
 #[cfg(test)]
@@ -320,6 +334,36 @@ mod tests {
     }
 
     #[test]
+    fn attachments_survive_reload() {
+        use crate::attachments::{self, Attachment};
+        let dir = std::env::temp_dir().join(format!("sai-chatlog-att-{}", std::process::id()));
+        // Absolute on every OS (`/tmp/x` isn't on Windows).
+        let atts = vec![
+            Attachment::new(dir.join("pasted-1.png")),
+            Attachment::new(dir.join("notes.md")),
+        ];
+        {
+            let mut log = ChatLog::create(&dir, &test_header("a1")).unwrap();
+            log.record(&ChatEvent::User {
+                text: attachments::compose("", &atts),
+            })
+            .unwrap();
+        }
+        // Same line shape as before attachments existed.
+        let raw = fs::read_to_string(dir.join("a1.jsonl")).unwrap();
+        let line = raw.lines().nth(1).unwrap();
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(v.as_object().unwrap().len(), 2, "{line}");
+        let (_, t) = load(&dir.join("a1.jsonl")).unwrap();
+        let Item::User(text) = &t.items[0] else {
+            panic!("{:?}", t.items)
+        };
+        assert_eq!(attachments::split(text), (String::new(), atts));
+        assert_eq!(list(&dir)[0].title, "pasted-1.png");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn old_logs_have_no_worktree() {
         let dir = std::env::temp_dir().join(format!("sai-chatlog-nowt-{}", std::process::id()));
         {
@@ -328,6 +372,62 @@ mod tests {
         }
         let (_, t) = load(&dir.join("w2.jsonl")).unwrap();
         assert_eq!(t.worktree, None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn injected_messages_survive_reload_where_they_landed() {
+        let dir = std::env::temp_dir().join(format!("sai-log-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("i.jsonl");
+        {
+            let mut log = ChatLog::create(&dir, &test_header("i")).unwrap();
+            for ev in [
+                ChatEvent::User { text: "go".into() },
+                ChatEvent::Injected { text: "a".into() },
+                ChatEvent::Injected { text: "b".into() },
+                ChatEvent::Text { text: "ran".into() },
+                ChatEvent::InjectDelivered { text: "a".into() },
+                ChatEvent::Text { text: "ok".into() },
+            ] {
+                log.record(&ev).unwrap();
+            }
+        }
+        let (_, t) = load(&path).unwrap();
+        let users: Vec<&Item> = t
+            .items
+            .iter()
+            .filter(|i| matches!(i, Item::User(_)))
+            .collect();
+        assert_eq!(users.len(), 3, "the one never seen taken in shows too");
+        assert_eq!(t.items[2], Item::User("a".into()));
+        assert_eq!(t.items.last(), Some(&Item::User("b".into())));
+        assert!(t.injected.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_expires_open_cards() {
+        let dir = std::env::temp_dir().join(format!("sai-chatlog-exp-{}", std::process::id()));
+        {
+            let mut log = ChatLog::create(&dir, &test_header("e1")).unwrap();
+            log.record(&ChatEvent::User { text: "hi".into() }).unwrap();
+            log.record(&ChatEvent::Approval {
+                id: "a".into(),
+                title: "Allow?".into(),
+                detail: String::new(),
+                tool: "Bash".into(),
+            })
+            .unwrap();
+        }
+        let (_, t) = load(&dir.join("e1.jsonl")).unwrap();
+        assert!(!t.waiting_on_user());
+        assert!(matches!(
+            t.items[1],
+            Item::Approval {
+                state: crate::ApprovalState::Expired,
+                ..
+            }
+        ));
         fs::remove_dir_all(dir).unwrap();
     }
 }

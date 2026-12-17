@@ -7,10 +7,13 @@ use std::{
     ffi::OsString,
     io::{self, BufRead, BufReader, Read, Write},
     path::Path,
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{ChildStdin, Stdio},
     sync::{Arc, Mutex},
     thread,
+    time::Duration,
 };
+
+use sai_host::Tree;
 
 use async_channel::Sender;
 
@@ -18,12 +21,38 @@ use crate::event::ChatEvent;
 
 /// Shared, thread-safe handle for writing JSON lines to the child's stdin.
 #[derive(Clone)]
-pub struct Writer(Arc<Mutex<Option<ChildStdin>>>);
+pub struct Writer(Arc<Mutex<Option<Box<dyn Write + Send>>>>);
 
 impl Writer {
+    fn new(stdin: Option<ChildStdin>) -> Self {
+        Writer(Arc::new(Mutex::new(
+            stdin.map(|s| Box::new(s) as Box<dyn Write + Send>),
+        )))
+    }
+
     /// A writer with no process behind it (tests, finished sessions).
     pub fn closed() -> Self {
         Writer(Arc::new(Mutex::new(None)))
+    }
+
+    /// A writer that keeps what's written, for tests that check the exact
+    /// lines a provider sends.
+    #[cfg(test)]
+    pub(crate) fn capture() -> (Self, Arc<Mutex<Vec<u8>>>) {
+        #[derive(Clone)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let w = Writer(Arc::new(Mutex::new(Some(Box::new(Sink(buf.clone()))))));
+        (w, buf)
     }
 
     pub fn write_json(&self, value: &serde_json::Value) -> io::Result<()> {
@@ -55,7 +84,8 @@ pub trait LineParser: Send + 'static {
 }
 
 pub struct Process {
-    child: Arc<Mutex<Child>>,
+    /// The CLI and whatever it starts (MCP servers, tool shells).
+    tree: Arc<Tree>,
     pub writer: Writer,
 }
 
@@ -78,17 +108,15 @@ impl Process {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let mut child = cmd.spawn()?;
-        let stdout = child.stdout.take().expect("piped stdout");
-        let stderr = child.stderr.take().expect("piped stderr");
-        let writer = Writer(Arc::new(Mutex::new(child.stdin.take())));
-        let child = Arc::new(Mutex::new(child));
+        let tree = Arc::new(Tree::spawn(&mut cmd, true)?);
+        let (stdin, stdout, stderr) = tree.with_child(|c| {
+            (
+                c.stdin.take(),
+                c.stdout.take().expect("piped stdout"),
+                c.stderr.take().expect("piped stderr"),
+            )
+        });
+        let writer = Writer::new(stdin);
 
         let tail = Arc::new(Mutex::new(VecDeque::<String>::new()));
         let stderr_thread = {
@@ -109,7 +137,7 @@ impl Process {
 
         {
             let writer = writer.clone();
-            let child = child.clone();
+            let tree = tree.clone();
             thread::Builder::new()
                 .name("provider-stdout".into())
                 .spawn(move || {
@@ -125,39 +153,45 @@ impl Process {
                     let mut reader = BufReader::with_capacity(1 << 16, stdout);
                     let mut buf = Vec::new();
                     let mut out = Vec::new();
+                    let mut ui_gone = false;
                     loop {
-                        buf.clear();
-                        match (&mut reader)
-                            .take(MAX_LINE as u64)
-                            .read_until(b'\n', &mut buf)
-                        {
-                            Ok(0) | Err(_) => break,
-                            Ok(_) => {}
-                        }
-                        if buf.last() != Some(&b'\n') && buf.len() >= MAX_LINE {
-                            // Skip the rest of an oversized line.
-                            let mut sink = Vec::new();
-                            let _ = reader.read_until(b'\n', &mut sink);
-                            continue;
-                        }
-                        if let Some(f) = tap.as_mut() {
-                            let _ = f.write_all(&buf);
-                        }
-                        let line = String::from_utf8_lossy(&buf);
-                        let line = line.trim();
-                        if line.is_empty() {
-                            continue;
-                        }
-                        parser.line(line, &mut out, &writer);
-                        for ev in out.drain(..) {
-                            if events.send_blocking(ev).is_err() {
-                                return; // UI side is gone.
+                        match read_line_capped(&mut reader, &mut buf, MAX_LINE) {
+                            Ok(Line::Eof) | Err(_) => break,
+                            Ok(Line::Skipped(n)) => {
+                                out.push(ChatEvent::Notice {
+                                    text: format!(
+                                        "Skipped a {} MB line from the provider (over the {} MB limit)",
+                                        n >> 20,
+                                        MAX_LINE >> 20
+                                    ),
+                                });
                             }
+                            Ok(Line::Read) => {
+                                if let Some(f) = tap.as_mut() {
+                                    let _ = f.write_all(&buf);
+                                }
+                                let line = String::from_utf8_lossy(&buf);
+                                let line = line.trim();
+                                if !line.is_empty() {
+                                    parser.line(line, &mut out, &writer);
+                                }
+                            }
+                        }
+                        if out.drain(..).any(|ev| events.send_blocking(ev).is_err()) {
+                            // The UI side is gone: stop the CLI, but still reap it.
+                            ui_gone = true;
+                            tree.kill();
+                            break;
                         }
                     }
                     writer.close();
-                    let code = child.lock().unwrap().wait().ok().and_then(|s| s.code());
+                    // Polls rather than blocking in wait(), so Stop on the UI
+                    // thread never waits for this thread.
+                    let code = tree.wait(Duration::from_millis(50)).code();
                     let _ = stderr_thread.join();
+                    if ui_gone {
+                        return;
+                    }
                     let stderr_tail = tail
                         .lock()
                         .unwrap()
@@ -171,25 +205,12 @@ impl Process {
                     }
                 })?;
         }
-        Ok(Self { child, writer })
+        Ok(Self { tree, writer })
     }
 
+    /// Stop the CLI and everything it started. Never blocks on the reader.
     pub fn kill(&self) {
-        sai_host::terminate(&mut self.child.lock().unwrap());
-    }
-
-    /// Send SIGINT on Unix (CLIs treat it as "stop this turn"); kill elsewhere.
-    pub fn interrupt_signal(&self) {
-        #[cfg(unix)]
-        {
-            let pid = self.child.lock().unwrap().id();
-            let _ = Command::new("kill")
-                .arg("-INT")
-                .arg(pid.to_string())
-                .status();
-        }
-        #[cfg(not(unix))]
-        self.kill();
+        self.tree.kill();
     }
 }
 
@@ -197,6 +218,55 @@ impl Drop for Process {
     fn drop(&mut self) {
         self.writer.close();
         self.kill();
+    }
+}
+
+/// What [`read_line_capped`] found.
+#[derive(Debug, PartialEq)]
+enum Line {
+    /// A line (with its newline, if any) is in the buffer.
+    Read,
+    /// A line longer than the cap was discarded; this many bytes.
+    Skipped(usize),
+    Eof,
+}
+
+/// Read one `\n`-terminated line into `buf` (cleared first). A line longer
+/// than `max` is discarded in buffer-sized chunks, so it never takes more
+/// memory than `max` plus the reader's buffer.
+fn read_line_capped(r: &mut impl BufRead, buf: &mut Vec<u8>, max: usize) -> io::Result<Line> {
+    buf.clear();
+    let n = r.by_ref().take(max as u64).read_until(b'\n', buf)?;
+    if n == 0 {
+        return Ok(Line::Eof);
+    }
+    if buf.last() == Some(&b'\n') || buf.len() < max {
+        return Ok(Line::Read);
+    }
+    // Over the cap: drop what we have and skip to the end of the line.
+    let mut skipped = buf.len();
+    buf.clear();
+    buf.shrink_to(1 << 16);
+    loop {
+        let chunk = match r.fill_buf() {
+            Ok(c) => c,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if chunk.is_empty() {
+            return Ok(Line::Skipped(skipped));
+        }
+        match chunk.iter().position(|&b| b == b'\n') {
+            Some(i) => {
+                r.consume(i + 1);
+                return Ok(Line::Skipped(skipped + i + 1));
+            }
+            None => {
+                let len = chunk.len();
+                r.consume(len);
+                skipped += len;
+            }
+        }
     }
 }
 
@@ -227,4 +297,81 @@ pub fn find_binary(name: &str) -> Option<std::path::PathBuf> {
         std::path::PathBuf::from("/home/linuxbrew/.linuxbrew/bin").join(&exe),
     ];
     candidates.into_iter().find(|p| p.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_lines_are_skipped_in_chunks() {
+        let mut input = Vec::new();
+        input.extend_from_slice(b"short\n");
+        input.extend(std::iter::repeat_n(b'x', 1000));
+        input.extend_from_slice(b"\nafter\nlast");
+        // A small reader buffer, so the skip takes many chunks.
+        let mut r = BufReader::with_capacity(16, &input[..]);
+        let mut buf = Vec::new();
+        let max = 64;
+        assert_eq!(read_line_capped(&mut r, &mut buf, max).unwrap(), Line::Read);
+        assert_eq!(buf, b"short\n");
+        assert_eq!(
+            read_line_capped(&mut r, &mut buf, max).unwrap(),
+            Line::Skipped(1001)
+        );
+        assert!(buf.capacity() <= 1 << 16);
+        assert_eq!(read_line_capped(&mut r, &mut buf, max).unwrap(), Line::Read);
+        assert_eq!(buf, b"after\n");
+        assert_eq!(read_line_capped(&mut r, &mut buf, max).unwrap(), Line::Read);
+        assert_eq!(buf, b"last");
+        assert_eq!(read_line_capped(&mut r, &mut buf, max).unwrap(), Line::Eof);
+    }
+
+    #[test]
+    fn oversized_last_line_without_newline() {
+        let input = [b'y'; 200];
+        let mut r = BufReader::with_capacity(16, &input[..]);
+        let mut buf = Vec::new();
+        assert_eq!(
+            read_line_capped(&mut r, &mut buf, 64).unwrap(),
+            Line::Skipped(200)
+        );
+        assert_eq!(read_line_capped(&mut r, &mut buf, 64).unwrap(), Line::Eof);
+    }
+
+    struct Echo;
+    impl LineParser for Echo {
+        fn line(&mut self, line: &str, out: &mut Vec<ChatEvent>, _: &Writer) {
+            out.push(ChatEvent::Notice { text: line.into() });
+        }
+    }
+
+    /// A CLI that closes stdout but keeps running mustn't make kill() wait.
+    #[cfg(unix)]
+    #[test]
+    fn kill_does_not_wait_for_the_reader() {
+        let (tx, rx) = async_channel::unbounded();
+        let p = Process::spawn(
+            Path::new("sh"),
+            &["-c".into(), "echo hi; exec >&-; sleep 30".into()],
+            &std::env::temp_dir(),
+            &[],
+            Echo,
+            tx,
+        )
+        .unwrap();
+        match rx.recv_blocking().unwrap() {
+            ChatEvent::Notice { text } => assert_eq!(text, "hi"),
+            ev => panic!("{ev:?}"),
+        }
+        // Give the reader time to see EOF and start waiting.
+        std::thread::sleep(Duration::from_millis(200));
+        let t = std::time::Instant::now();
+        p.kill();
+        assert!(t.elapsed() < Duration::from_secs(1));
+        match rx.recv_blocking().unwrap() {
+            ChatEvent::Exited { code, .. } => assert_eq!(code, None),
+            ev => panic!("{ev:?}"),
+        }
+    }
 }

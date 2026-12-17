@@ -23,6 +23,7 @@ pub struct Settings {
     pub webview: Webview,
     pub chat: Chat,
     pub update: Update,
+    pub git: Git,
     /// Extra key bindings, applied after the defaults so they win.
     pub keymap: Vec<KeymapEntry>,
 }
@@ -37,6 +38,21 @@ pub struct Update {
 impl Default for Update {
     fn default() -> Self {
         Self { check: true }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Git {
+    /// The Claude model that writes commit messages.
+    pub commit_model: String,
+}
+
+impl Default for Git {
+    fn default() -> Self {
+        Self {
+            commit_model: "haiku".into(),
+        }
     }
 }
 
@@ -126,9 +142,17 @@ pub struct Chat {
     /// Run each chat in its own git worktree.
     pub worktrees: bool,
     /// What Enter does while the agent is working: `queue` (send after the
-    /// turn) or `interrupt` (stop the turn and send now). Ctrl/Cmd+Enter does
-    /// the other.
+    /// turn), `inject` (the agent takes it in at its next step, without
+    /// stopping; queues where the provider can't) or `interrupt` (stop the
+    /// turn and send now). Ctrl/Cmd+Enter interrupts, or injects when this
+    /// is `interrupt`.
     pub send_while_busy: String,
+    /// Desktop notifications when a turn ends, a chat needs you or the
+    /// agent asks for one: `off`, `unfocused` (only while the window isn't
+    /// focused) or `always`.
+    pub notifications: String,
+    /// Scroll a background task's label that's too long for its row.
+    pub marquee_background_tasks: bool,
     pub claude_args: Vec<String>,
     pub codex_args: Vec<String>,
     pub antigravity_args: Vec<String>,
@@ -208,7 +232,9 @@ impl Default for Chat {
             antigravity_model: String::new(),
             auto_title: true,
             worktrees: true,
-            send_while_busy: "queue".into(),
+            send_while_busy: "inject".into(),
+            notifications: "unfocused".into(),
+            marquee_background_tasks: false,
             claude_args: Vec::new(),
             codex_args: Vec::new(),
             antigravity_args: Vec::new(),
@@ -232,14 +258,21 @@ impl Settings {
         self.editor.tab_size = self.editor.tab_size.clamp(1, 16);
         self.editor.ruler = self.editor.ruler.min(400);
         self.editor.font_family = self.editor.font_family.trim().to_string();
-        if !["queue", "interrupt"].contains(&self.chat.send_while_busy.as_str()) {
-            self.chat.send_while_busy = "queue".into();
+        if !["queue", "inject", "interrupt"].contains(&self.chat.send_while_busy.as_str()) {
+            self.chat.send_while_busy = "inject".into();
+        }
+        if !["off", "unfocused", "always"].contains(&self.chat.notifications.as_str()) {
+            self.chat.notifications = "unfocused".into();
         }
         if !["none", "trailing", "all"].contains(&self.editor.show_whitespace.as_str()) {
             self.editor.show_whitespace = "none".into();
         }
         self.layout.sidebar_width = self.layout.sidebar_width.clamp(120., 800.);
         self.layout.chat_share = self.layout.chat_share.clamp(0.2, 0.8);
+        self.git.commit_model = self.git.commit_model.trim().to_string();
+        if self.git.commit_model.is_empty() {
+            self.git.commit_model = Git::default().commit_model;
+        }
     }
 }
 
@@ -315,10 +348,15 @@ codex_model = ""
 antigravity_model = ""
 auto_title = true     # name chats with a short summary (one Claude Haiku call)
 worktrees = true     # run each chat in its own git worktree
-send_while_busy = "queue"  # queue | interrupt (Enter while the agent works; ctrl/cmd-enter does the other)
+send_while_busy = "inject"  # queue | inject | interrupt: Enter while the agent works (inject = it reads the message at its next step without stopping; queues where the provider can't). ctrl/cmd-enter interrupts, or injects when this is interrupt
+notifications = "unfocused"  # off | unfocused | always: desktop notifications when a turn ends or a chat needs you
+marquee_background_tasks = false  # scroll background task labels too long for their row
 
 [update]
 check = true          # look for new releases on start and every 6 hours
+
+[git]
+commit_model = "haiku"  # the Claude model that writes commit messages
 
 # Extra key bindings. "secondary" means cmd on macOS and ctrl elsewhere.
 # The command palette shows every action's id.
@@ -465,6 +503,18 @@ pub fn set_in(
 /// Write via a temp file in the same directory and rename, so a crash never
 /// leaves a half-written file.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_mode(path, bytes, 0o666)
+}
+
+/// [`write_atomic`] for secrets: on Unix the file is readable only by the
+/// user from the moment it's created, not just after the rename.
+pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_mode(path, bytes, 0o600)
+}
+
+/// `mode` is the Unix permission bits the temp file is created with (less
+/// the umask); ignored elsewhere.
+fn write_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     use std::io::Write;
     let dir = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
@@ -473,12 +523,86 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
         std::process::id()
     ));
-    {
-        let mut f = fs::File::create(&tmp)?;
+    // A leftover from a crashed run: start fresh so `mode` applies.
+    let _ = fs::remove_file(&tmp);
+    let result = (|| {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, mode);
+        #[cfg(not(unix))]
+        let _ = mode;
+        let mut f = opts.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        drop(f);
+        rename_retrying(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    fs::rename(&tmp, path)
+    result
+}
+
+/// `fs::rename`, retried once on Windows, where a virus scanner or the
+/// search indexer briefly holding the target makes it fail.
+fn rename_retrying(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::rename(from, to) {
+        Err(_) if cfg!(windows) => {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            fs::rename(from, to)
+        }
+        r => r,
+    }
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("sai-settings-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn write_atomic_replaces() {
+        let d = scratch("atomic");
+        let p = d.join("a.txt");
+        write_atomic(&p, b"one").unwrap();
+        write_atomic(&p, b"two").unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"two");
+        assert_eq!(
+            fs::read_dir(&d).unwrap().count(),
+            1,
+            "temp file left behind"
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_is_never_group_or_world_readable() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = scratch("private");
+        let p = d.join("token.json");
+        // An existing readable file, and a stale temp file from a crash.
+        fs::write(&p, b"old").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+        let stale = d.join(format!(".token.json.tmp-{}", std::process::id()));
+        fs::write(&stale, b"stale").unwrap();
+        fs::set_permissions(&stale, fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&p, b"secret").unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"secret");
+        assert_eq!(
+            fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!stale.exists());
+        let _ = fs::remove_dir_all(&d);
+    }
 }
 
 #[cfg(test)]
@@ -527,12 +651,23 @@ mod tests {
     }
 
     #[test]
-    fn send_while_busy_is_queue_or_interrupt() {
-        assert_eq!(Chat::default().send_while_busy, "queue");
-        let s = Settings::parse("[chat]\nsend_while_busy = \"interrupt\"\n").unwrap();
-        assert_eq!(s.chat.send_while_busy, "interrupt");
+    fn notifications_default_to_unfocused() {
+        assert_eq!(Chat::default().notifications, "unfocused");
+        let s = Settings::parse("[chat]\nnotifications = \"always\"\n").unwrap();
+        assert_eq!(s.chat.notifications, "always");
+        let s = Settings::parse("[chat]\nnotifications = \"loud\"\n").unwrap();
+        assert_eq!(s.chat.notifications, "unfocused");
+    }
+
+    #[test]
+    fn send_while_busy_is_queue_inject_or_interrupt() {
+        assert_eq!(Chat::default().send_while_busy, "inject");
+        for v in ["queue", "inject", "interrupt"] {
+            let s = Settings::parse(&format!("[chat]\nsend_while_busy = \"{v}\"\n")).unwrap();
+            assert_eq!(s.chat.send_while_busy, v);
+        }
         let s = Settings::parse("[chat]\nsend_while_busy = \"steer\"\n").unwrap();
-        assert_eq!(s.chat.send_while_busy, "queue");
+        assert_eq!(s.chat.send_while_busy, "inject");
     }
 
     #[test]

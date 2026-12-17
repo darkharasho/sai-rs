@@ -47,7 +47,9 @@ pub(crate) unsafe fn remove_own(name: &str) {
 }
 
 /// The integer scale GTK should use for the given output scales: the highest
-/// valid one (1..=4, clamped), or 2 when there is none to go by.
+/// valid one (1..=4, clamped), or 1 when there is none to go by (a probe
+/// that failed or timed out; the pane then offers a restart if the window
+/// turns out sharper).
 #[allow(dead_code)]
 fn gdk_scale_for(output_scales: &[i32]) -> i32 {
     output_scales
@@ -56,30 +58,51 @@ fn gdk_scale_for(output_scales: &[i32]) -> i32 {
         .filter(|s| *s >= 1)
         .map(|s| s.min(4))
         .max()
-        .unwrap_or(2)
+        .unwrap_or(1)
 }
 
-/// Ask the compositor for every output's integer scale. None on any error.
+/// How long startup may wait for the compositor to list its outputs.
+#[cfg(target_os = "linux")]
+const PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Ask the compositor for every output's integer scale. None on any error,
+/// or if it hasn't answered by [`PROBE_DEADLINE`].
 #[cfg(target_os = "linux")]
 fn probe_output_scales() -> Option<Vec<i32>> {
+    use std::os::fd::AsRawFd;
+    use std::time::Instant;
     use wayland_client::{
-        Connection, Dispatch, QueueHandle,
-        globals::{GlobalListContents, registry_queue_init},
-        protocol::{wl_output, wl_registry},
+        Connection, Dispatch, EventQueue, QueueHandle,
+        protocol::{wl_callback, wl_output, wl_registry},
     };
 
+    #[derive(Default)]
     struct Probe {
         scales: Vec<i32>,
+        outputs: Vec<wl_output::WlOutput>,
+        synced: u32,
     }
-    impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Probe {
+    impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
         fn event(
-            _: &mut Self,
-            _: &wl_registry::WlRegistry,
-            _: wl_registry::Event,
-            _: &GlobalListContents,
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
             _: &Connection,
-            _: &QueueHandle<Self>,
+            qh: &QueueHandle<Self>,
         ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+                && interface == "wl_output"
+                && version >= 2
+            {
+                state
+                    .outputs
+                    .push(registry.bind::<wl_output::WlOutput, _, _>(name, version.min(3), qh, ()));
+            }
         }
     }
     impl Dispatch<wl_output::WlOutput, ()> for Probe {
@@ -96,27 +119,75 @@ fn probe_output_scales() -> Option<Vec<i32>> {
             }
         }
     }
-
-    let conn = Connection::connect_to_env().ok()?;
-    let (globals, mut queue) = registry_queue_init::<Probe>(&conn).ok()?;
-    let qh = queue.handle();
-    let mut probe = Probe { scales: Vec::new() };
-    let mut outputs = Vec::new();
-    for g in globals.contents().clone_list() {
-        if g.interface == "wl_output" && g.version >= 2 {
-            outputs.push(globals.registry().bind::<wl_output::WlOutput, _, _>(
-                g.name,
-                g.version.min(3),
-                &qh,
-                (),
-            ));
+    impl Dispatch<wl_callback::WlCallback, ()> for Probe {
+        fn event(
+            state: &mut Self,
+            _: &wl_callback::WlCallback,
+            event: wl_callback::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_callback::Event::Done { .. } = event {
+                state.synced += 1;
+            }
         }
     }
-    // One roundtrip delivers the bound outputs' events, the second catches
-    // anything sent in reply to them.
-    queue.roundtrip(&mut probe).ok()?;
-    queue.roundtrip(&mut probe).ok()?;
-    drop(outputs);
+
+    /// A roundtrip that gives up at `deadline` instead of blocking.
+    fn sync(
+        conn: &Connection,
+        queue: &mut EventQueue<Probe>,
+        probe: &mut Probe,
+        deadline: Instant,
+    ) -> Option<()> {
+        let target = probe.synced + 1;
+        conn.display().sync(&queue.handle(), ());
+        loop {
+            queue.dispatch_pending(probe).ok()?;
+            if probe.synced >= target {
+                return Some(());
+            }
+            // WouldBlock here just means "try again after the poll".
+            let _ = queue.flush();
+            let Some(guard) = queue.prepare_read() else {
+                continue; // Events already queued: dispatch them.
+            };
+            let left = deadline.checked_duration_since(Instant::now())?;
+            let mut pfd = libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: poll(2) on one valid fd for at most `left`.
+            let ready = unsafe { libc::poll(&mut pfd, 1, left.as_millis().max(1) as libc::c_int) };
+            if ready < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return None;
+            }
+            if ready == 0 {
+                return None; // Timed out (the guard cancels the read).
+            }
+            match guard.read() {
+                Ok(_) => {}
+                Err(wayland_client::backend::WaylandError::Io(e))
+                    if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => return None,
+            }
+        }
+    }
+
+    let deadline = Instant::now() + PROBE_DEADLINE;
+    let conn = Connection::connect_to_env().ok()?;
+    let mut queue = conn.new_event_queue::<Probe>();
+    let mut probe = Probe::default();
+    let _registry = conn.display().get_registry(&queue.handle(), ());
+    // The first roundtrip lists the globals (outputs get bound as they
+    // arrive), the second delivers the bound outputs' events.
+    sync(&conn, &mut queue, &mut probe, deadline)?;
+    sync(&conn, &mut queue, &mut probe, deadline)?;
     Some(probe.scales)
 }
 
@@ -151,8 +222,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_outputs_falls_back_to_2() {
-        assert_eq!(gdk_scale_for(&[]), 2);
+    fn no_outputs_falls_back_to_1() {
+        assert_eq!(gdk_scale_for(&[]), 1);
     }
     #[test]
     fn single_scale_1() {
@@ -164,7 +235,7 @@ mod tests {
     }
     #[test]
     fn clamps_nonsense() {
-        assert_eq!(gdk_scale_for(&[0, -3]), 2);
+        assert_eq!(gdk_scale_for(&[0, -3]), 1);
         assert_eq!(gdk_scale_for(&[9]), 4);
     }
 
@@ -175,6 +246,9 @@ mod tests {
     #[ignore]
     fn probe_manual() {
         let scales = probe_output_scales();
-        eprintln!("PROBE {scales:?} -> {}", gdk_scale_for(&scales.clone().unwrap_or_default()));
+        eprintln!(
+            "PROBE {scales:?} -> {}",
+            gdk_scale_for(&scales.clone().unwrap_or_default())
+        );
     }
 }

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use gpui::{App, BorrowAppContext, ClipboardItem, Global, SharedString, actions};
+use gpui::{App, BorrowAppContext, ClipboardItem, Global, SharedString, Task, actions};
 use sai_github::{Account, DeviceCode, Poll};
 
 use crate::app_settings::AppSettings;
@@ -25,6 +25,10 @@ pub struct GithubState {
     pub pending: Option<DeviceCode>,
     pub status: Option<SharedString>,
     pub syncing: bool,
+    /// Settings changed while a sync ran; sync again when it's done.
+    again: bool,
+    /// The pending sync after a settings change; a newer change replaces it.
+    debounce: Option<Task<()>>,
 }
 
 impl Global for GithubState {}
@@ -55,16 +59,16 @@ pub fn init(cx: &mut App) {
     if signed_in {
         sync_now(cx);
     }
-    // Push local edits a few seconds after settings.toml changes.
+    // Push local edits a few seconds after settings.toml stops changing.
     cx.observe_global::<AppSettings>(|cx| {
         if cx.global::<GithubState>().account.is_none() {
             return;
         }
-        cx.spawn(async move |cx| {
+        let task = cx.spawn(async move |cx| {
             cx.background_executor().timer(Duration::from_secs(3)).await;
             cx.update(sync_now);
-        })
-        .detach();
+        });
+        cx.update_global::<GithubState, _>(|g, _| g.debounce = Some(task));
     })
     .detach();
 }
@@ -159,6 +163,8 @@ pub fn sync_now(cx: &mut App) {
         return;
     };
     if g.syncing {
+        // Don't drop this change: run once more after the current sync.
+        cx.update_global::<GithubState, _>(|g, _| g.again = true);
         return;
     }
     let path = cx.global::<AppSettings>().file.path.clone();
@@ -180,19 +186,24 @@ pub fn sync_now(cx: &mut App) {
                 let _ = sai_github::sign_out();
                 cx.update_global::<GithubState, _>(|g, _| {
                     g.syncing = false;
+                    g.again = false;
                     g.account = None;
                 });
                 set_status(cx, "GitHub sign-in expired. Sign in again.");
                 return;
             }
             let _ = sai_github::save_account(&account);
-            cx.update_global::<GithubState, _>(|g, _| {
+            let again = cx.update_global::<GithubState, _>(|g, _| {
                 g.syncing = false;
                 g.account = Some(account);
+                std::mem::take(&mut g.again)
             });
             match r {
                 Ok(msg) => set_status(cx, msg),
                 Err(e) => set_status(cx, format!("Sync failed: {e}")),
+            }
+            if again {
+                sync_now(cx);
             }
         });
     })

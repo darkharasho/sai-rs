@@ -10,7 +10,10 @@ use std::{
     ffi::OsString,
     io,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use async_channel::Sender;
@@ -27,7 +30,40 @@ pub struct AgySession {
     opts: StartOptions,
     events: Sender<ChatEvent>,
     conversation: Arc<Mutex<Option<String>>>,
-    current: Option<Process>,
+    /// The running turn's process, and the flag that tells its parser the
+    /// process was stopped on purpose.
+    current: Option<(Process, Arc<AtomicBool>)>,
+}
+
+/// Longest prompt passed on agy's command line. Windows caps a whole
+/// command line at 32,767 UTF-16 units; Linux caps one argument at 128 KiB.
+const PROMPT_LIMIT: usize = if cfg!(windows) {
+    30_000
+} else if cfg!(target_os = "macos") {
+    500_000
+} else {
+    128 * 1024 - 1
+};
+
+/// The prompt goes on the command line, which has a size limit.
+fn check_prompt(prompt: &str) -> io::Result<()> {
+    // UTF-16 units on Windows, bytes elsewhere.
+    let size = if cfg!(windows) {
+        prompt.encode_utf16().count()
+    } else {
+        prompt.len()
+    };
+    if size <= PROMPT_LIMIT {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "This message is too long for Antigravity ({size} characters; the limit is \
+             about {PROMPT_LIMIT}). Shorten it, or save the text to a file and ask \
+             the agent to read it."
+        ),
+    ))
 }
 
 impl AgySession {
@@ -70,13 +106,14 @@ impl AgySession {
 
 impl Session for AgySession {
     fn send(&mut self, text: &str) -> io::Result<()> {
-        if let Some(p) = self.current.take() {
-            p.kill();
-        }
+        check_prompt(text)?;
+        self.interrupt();
         let conversation = self.conversation.lock().unwrap().clone();
         let args = Self::args(&self.opts, conversation.as_deref(), text);
+        let stopped = Arc::new(AtomicBool::new(false));
         let parser = AgyParser {
             conversation: self.conversation.clone(),
+            stopped: stopped.clone(),
             ..Default::default()
         };
         let env: Vec<(&str, &str)> = self
@@ -94,24 +131,31 @@ impl Session for AgySession {
             self.events.clone(),
         )?;
         process.writer.close();
-        self.current = Some(process);
+        self.current = Some((process, stopped));
         Ok(())
     }
 
     fn interrupt(&mut self) {
-        if let Some(p) = self.current.take() {
+        if let Some((p, stopped)) = self.current.take() {
+            stopped.store(true, Ordering::SeqCst);
             p.kill();
         }
     }
 
     fn respond(&mut self, _approval_id: &str, _allow: bool) -> io::Result<()> {
-        Ok(())
+        // Print mode never asks: the approval mode picks flags at launch.
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Antigravity can't take approvals while it runs",
+        ))
     }
 }
 
 #[derive(Default)]
 pub struct AgyParser {
     conversation: Arc<Mutex<Option<String>>>,
+    /// Set when sai-rs killed the process (Stop, or a newer message).
+    stopped: Arc<AtomicBool>,
     session_sent: bool,
     saw_text: bool,
     saw_result: bool,
@@ -166,7 +210,7 @@ impl LineParser for AgyParser {
                     .and_then(Value::as_str)
                     .unwrap_or("Antigravity failed");
                 let hint = if err.contains("authentication") {
-                    " Run `agy` in a terminal once to sign in."
+                    " Use Sign in above the message box."
                 } else {
                     ""
                 };
@@ -270,19 +314,15 @@ impl LineParser for AgyParser {
         if self.saw_result {
             return;
         }
-        let mut msg = format!(
-            "agy exited ({})",
-            code.map_or("signal".into(), |c| c.to_string())
-        );
         let tail = stderr_tail.trim();
-        if tail.contains("Authentication required") {
-            msg = "Antigravity isn't signed in. Run `agy` in a terminal once to sign in.".into();
-        } else if !tail.is_empty() {
-            msg.push_str(":\n");
-            msg.push_str(tail);
-        }
-        if code != Some(0) || !tail.is_empty() {
-            out.push(ChatEvent::Error { message: msg });
+        // Stopped on purpose: the turn just ends.
+        if !self.stopped.load(Ordering::SeqCst) && (code != Some(0) || !tail.is_empty()) {
+            let message = if tail.contains("Authentication required") {
+                crate::event::signed_out_message("Antigravity")
+            } else {
+                crate::event::exit_message(code, tail)
+            };
+            out.push(ChatEvent::Error { message });
         }
         out.push(ChatEvent::TurnDone {
             usage: None,
@@ -305,11 +345,31 @@ mod tests {
             &mut out,
             &Writer::closed(),
         );
-        assert!(matches!(&out[0], ChatEvent::Error { message } if message.contains("sign in")));
+        assert!(matches!(&out[0], ChatEvent::Error { message } if message.contains("Sign in")));
         assert!(matches!(out[1], ChatEvent::TurnDone { .. }));
         let mut tail = Vec::new();
         p.finish(Some(1), "Authentication required".into(), &mut tail);
         assert!(tail.is_empty(), "result already reported");
+    }
+
+    #[test]
+    fn a_stopped_turn_ends_without_an_error() {
+        let mut p = AgyParser::default();
+        p.stopped.store(true, Ordering::SeqCst);
+        let mut out = Vec::new();
+        p.finish(None, String::new(), &mut out);
+        assert!(matches!(out[..], [ChatEvent::TurnDone { .. }]), "{out:?}");
+        let mut p = AgyParser::default();
+        let mut out = Vec::new();
+        p.finish(None, String::new(), &mut out);
+        assert!(matches!(&out[0], ChatEvent::Error { message } if message.contains("signal")));
+    }
+
+    #[test]
+    fn overlong_prompts_are_refused() {
+        assert!(check_prompt("hi").is_ok());
+        let e = check_prompt(&"x".repeat(PROMPT_LIMIT + 1)).unwrap_err();
+        assert!(e.to_string().contains("too long"));
     }
 
     #[test]

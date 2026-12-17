@@ -6,8 +6,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    App, AppContext, Context, Entity, EntityId, FocusHandle, Focusable, IntoElement, ParentElement,
-    PromptLevel, Render, Styled, Subscription, Window, div,
+    AnyWindowHandle, App, AppContext, Context, Entity, EntityId, FocusHandle, Focusable,
+    IntoElement, ParentElement, PromptLevel, Render, SharedString, Styled, Subscription, Window,
+    WindowHandle, div,
 };
 
 use crate::shell::Shell;
@@ -29,6 +30,221 @@ pub struct Host {
     was_busy: HashMap<EntityId, bool>,
     done: HashSet<EntityId>,
     subs: HashMap<EntityId, Subscription>,
+    window: AnyWindowHandle,
+    /// The user already agreed to close; don't ask again.
+    closing: bool,
+}
+
+/// What closing some workspaces would throw away.
+#[derive(Default)]
+struct Loss {
+    /// Titles of tabs with unsaved changes.
+    files: Vec<SharedString>,
+    /// Chats with a turn running.
+    chats: usize,
+}
+
+impl Loss {
+    fn of<'a>(shells: impl IntoIterator<Item = &'a Entity<Shell>>, cx: &App) -> Self {
+        let mut loss = Loss::default();
+        for s in shells {
+            let s = s.read(cx);
+            loss.files.extend(s.unsaved(cx));
+            loss.chats += s.chat_view().read(cx).busy() as usize;
+        }
+        loss
+    }
+
+    fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.chats == 0
+    }
+
+    fn detail(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.files.is_empty() {
+            let mut names: Vec<&str> = self.files.iter().take(5).map(|f| f.as_ref()).collect();
+            if self.files.len() > 5 {
+                names.push("…");
+            }
+            parts.push(format!("Unsaved changes: {}.", names.join(", ")));
+        }
+        match self.chats {
+            0 => {}
+            1 => parts.push("A running chat will be stopped. Its history is kept.".into()),
+            n => parts.push(format!(
+                "{n} running chats will be stopped. Their history is kept."
+            )),
+        }
+        parts.join("\n")
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum Answer {
+    /// Save the files, then go ahead.
+    Save,
+    /// Go ahead without saving.
+    Discard,
+    Cancel,
+}
+
+/// Ask whether to go ahead with closing (`go` names the button: "Close",
+/// "Quit"…). With unsaved files the choices are Save, Don't Save, Cancel.
+fn ask(
+    loss: &Loss,
+    title: &str,
+    go: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl std::future::Future<Output = Answer> + use<> {
+    let with_files = !loss.files.is_empty();
+    let save = format!("Save and {go}");
+    let buttons: Vec<&str> = if with_files {
+        vec![&save, "Don't Save", "Cancel"]
+    } else {
+        vec![go, "Cancel"]
+    };
+    let answer = window.prompt(
+        PromptLevel::Warning,
+        title,
+        Some(&loss.detail()),
+        &buttons,
+        cx,
+    );
+    async move {
+        match (answer.await, with_files) {
+            (Ok(0), true) => Answer::Save,
+            (Ok(1), true) | (Ok(0), false) => Answer::Discard,
+            _ => Answer::Cancel,
+        }
+    }
+}
+
+/// Every window's workspaces.
+fn hosts(cx: &App) -> Vec<WindowHandle<Host>> {
+    cx.windows()
+        .into_iter()
+        .filter_map(|w| w.downcast::<Host>())
+        .collect()
+}
+
+/// Quit the app, first asking about unsaved files and running chats in
+/// every window, then saving each workspace's session. `then` does the
+/// quitting (or restarts into an update).
+pub fn quit(cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
+    // Actions arrive mid window update, when that window's workspaces
+    // can't be read; look once it's done.
+    cx.defer(move |cx| quit_now(cx, then));
+}
+
+fn quit_now(cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
+    let all = hosts(cx);
+    let shells: Vec<Entity<Shell>> = all
+        .iter()
+        .filter_map(|h| h.read(cx).ok().map(|h| h.shells.clone()))
+        .flatten()
+        .collect();
+    let loss = Loss::of(&shells, cx);
+    if loss.is_empty() {
+        finish_quit(&all, cx);
+        then(cx);
+        return;
+    }
+    let target = cx
+        .active_window()
+        .and_then(|w| w.downcast::<Host>())
+        .or_else(|| all.first().copied());
+    let Some(target) = target else {
+        then(cx);
+        return;
+    };
+    let Ok(answer) = target.update(cx, |_, window, cx| {
+        window.activate_window();
+        ask(&loss, "Quit sai-rs?", "Quit", window, cx)
+    }) else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        let answer = answer.await;
+        cx.update(|cx| {
+            if answer == Answer::Cancel {
+                return;
+            }
+            if answer == Answer::Save && !save_all(&shells, cx) {
+                return;
+            }
+            finish_quit(&hosts(cx), cx);
+            then(cx);
+        });
+    })
+    .detach();
+}
+
+/// Save every unsaved file in `shells`. On a failure, says which files in
+/// their workspace and returns false.
+fn save_all(shells: &[Entity<Shell>], cx: &mut App) -> bool {
+    let mut ok = true;
+    for s in shells {
+        let left = s.update(cx, |s, cx| {
+            let left = s.save_all(cx);
+            if !left.is_empty() {
+                let names: Vec<&str> = left.iter().map(|n| n.as_ref()).collect();
+                s.set_notice(format!("Couldn't save {}", names.join(", ")), cx);
+            }
+            left
+        });
+        ok &= left.is_empty();
+    }
+    ok
+}
+
+fn finish_quit(all: &[WindowHandle<Host>], cx: &mut App) {
+    for h in all {
+        let _ = h.update(cx, |h, _, cx| {
+            for s in h.shells.clone() {
+                s.update(cx, |s, cx| s.save_session_now(cx));
+            }
+        });
+    }
+    save_open(Vec::new(), None, cx);
+}
+
+/// Write the workspaces open in every window for the next launch: `first`,
+/// then those of every other window but `skip` (the active one first). A
+/// window in the middle of an update can't be read; it passes its own
+/// workspaces as `first`.
+fn save_open(first: Vec<PathBuf>, skip: Option<AnyWindowHandle>, cx: &App) {
+    let mut workspaces = first;
+    let mut all = hosts(cx);
+    if let Some(active) = cx.active_window() {
+        all.sort_by_key(|h| AnyWindowHandle::from(*h) != active);
+    }
+    for h in all {
+        if Some(AnyWindowHandle::from(h)) == skip {
+            continue;
+        }
+        let Ok(host) = h.read(cx) else { continue };
+        for s in &host.shells {
+            let root = s.read(cx).root.clone();
+            if !workspaces.contains(&root) {
+                workspaces.push(root);
+            }
+        }
+    }
+    if let Ok(json) = serde_json::to_vec_pretty(&Saved { workspaces }) {
+        let _ = sai_settings::write_atomic(&saved_path(), &json);
+    }
+}
+
+/// Close `window` the way its ✕ does, asking first if needed.
+pub fn close_window(window: &mut Window, cx: &mut App) {
+    let Some(Some(host)) = window.root::<Host>() else {
+        window.remove_window();
+        return;
+    };
+    if host.update(cx, |h, cx| h.request_close(window, cx)) {
+        window.remove_window();
+    }
 }
 
 /// Open workspaces saved for the next launch.
@@ -55,9 +271,62 @@ impl Host {
             was_busy: HashMap::new(),
             done: HashSet::new(),
             subs: HashMap::new(),
+            window: window.window_handle(),
+            closing: false,
         };
         this.add(root, window, cx);
+        // The OS close button and window-manager close come through here.
+        let host = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            host.update(cx, |h, cx| h.request_close(window, cx))
+                .unwrap_or(true)
+        });
         this
+    }
+
+    /// Whether the window can close now. If closing would lose unsaved
+    /// files or stop a chat this asks first, returns false, and closes the
+    /// window itself once the user agrees.
+    pub fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.closing {
+            return true;
+        }
+        let loss = Loss::of(&self.shells, cx);
+        if loss.is_empty() {
+            self.before_close(cx);
+            return true;
+        }
+        let answer = ask(&loss, "Close this window?", "Close", window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = answer.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if answer == Answer::Cancel {
+                    return;
+                }
+                if answer == Answer::Save && !save_all(&this.shells.clone(), cx) {
+                    return;
+                }
+                this.before_close(cx);
+                window.remove_window();
+            });
+        })
+        .detach();
+        false
+    }
+
+    /// Save sessions and the open-workspace list before the window goes.
+    fn before_close(&mut self, cx: &mut Context<Self>) {
+        self.closing = true;
+        for s in self.shells.clone() {
+            s.update(cx, |s, cx| s.save_session_now(cx));
+        }
+        // The last window closing quits the app: keep its workspaces for
+        // next time. Otherwise they're closed, so leave them out.
+        let me = self.window;
+        let others = hosts(cx)
+            .into_iter()
+            .any(|h| AnyWindowHandle::from(h) != me);
+        self.save_with(others.then_some(me), cx);
     }
 
     fn add(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> usize {
@@ -164,45 +433,45 @@ impl Host {
         let Some(shell) = self.shells.get(ix).cloned() else {
             return;
         };
-        let (dirty, busy, root) = {
-            let s = shell.read(cx);
-            (
-                s.is_dirty(cx),
-                s.chat_view().read(cx).busy(),
-                s.root.clone(),
-            )
-        };
-        if !(dirty || busy) {
+        let loss = Loss::of([&shell], cx);
+        if loss.is_empty() {
             self.remove(ix, window, cx);
             return;
         }
-        let detail = match (dirty, busy) {
-            (true, true) => "Unsaved changes will be lost and the running chat stopped.",
-            (true, false) => "Unsaved changes will be lost.",
-            _ => "The running chat will be stopped. Its history is kept.",
-        };
-        let answer = window.prompt(
-            PromptLevel::Warning,
+        let root = shell.read(cx).root.clone();
+        let answer = ask(
+            &loss,
             &format!("Close {}?", name(&root)),
-            Some(detail),
-            &["Close", "Cancel"],
+            "Close",
+            window,
             cx,
         );
         let id = shell.entity_id();
         cx.spawn_in(window, async move |this, cx| {
-            if answer.await == Ok(0) {
-                let _ = this.update_in(cx, |this, window, cx| {
-                    if let Some(ix) = this.shells.iter().position(|s| s.entity_id() == id) {
-                        this.remove(ix, window, cx);
+            let answer = answer.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if answer == Answer::Cancel
+                    || (answer == Answer::Save && !save_all(std::slice::from_ref(&shell), cx))
+                {
+                    return;
+                }
+                if let Some(ix) = this.shells.iter().position(|s| s.entity_id() == id) {
+                    if this.shells.len() <= 1 {
+                        // The window goes with it; that's agreed to already.
+                        this.before_close(cx);
                     }
-                });
-            }
+                    this.remove(ix, window, cx);
+                }
+            });
         })
         .detach();
     }
 
     fn remove(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.shells.len() <= 1 {
+            if !self.closing {
+                self.before_close(cx);
+            }
             window.remove_window();
             return;
         }
@@ -221,17 +490,23 @@ impl Host {
         self.activate(self.active, window, cx);
     }
 
+    /// Save the workspaces open in every window (this one's first).
     fn save(&self, cx: &App) {
-        let saved = Saved {
-            workspaces: self
-                .shells
+        self.save_with(None, cx);
+    }
+
+    /// [`save_open`] from inside this host's update. `skip` set to this
+    /// window leaves its workspaces out.
+    fn save_with(&self, skip: Option<AnyWindowHandle>, cx: &App) {
+        let own = if skip == Some(self.window) {
+            Vec::new()
+        } else {
+            self.shells
                 .iter()
                 .map(|s| s.read(cx).root.clone())
-                .collect(),
+                .collect()
         };
-        if let Ok(json) = serde_json::to_vec_pretty(&saved) {
-            let _ = sai_settings::write_atomic(&saved_path(), &json);
-        }
+        save_open(own, Some(self.window), cx);
     }
 
     /// Reopen the workspaces that were open last time, behind this one.

@@ -79,6 +79,11 @@ fn frame_size(logical: (i32, i32), scale: i32) -> Option<(i32, i32)> {
 
 /// The window's current contents at device resolution. None when the size
 /// is empty, the window has no surface yet, or cairo fails.
+///
+/// Cairo paints straight into the buffer the frame keeps: one allocation
+/// and one copy per frame. (GPUI images are immutable, so each frame needs
+/// a buffer of its own; reusing one or copying only the damaged rect
+/// wouldn't save that.)
 pub fn grab(
     win: &gtk::OffscreenWindow,
     logical: (i32, i32),
@@ -86,18 +91,38 @@ pub fn grab(
 ) -> Option<Arc<RenderImage>> {
     let (pw, ph) = frame_size(logical, scale)?;
     let src = win.surface()?;
-    let img = cairo::ImageSurface::create(cairo::Format::ARgb32, pw, ph).ok()?;
-    img.set_device_scale(scale.max(1) as f64, scale.max(1) as f64);
-    {
-        let ctx = cairo::Context::new(&img).ok()?;
-        ctx.set_source_surface(&src, 0.0, 0.0).ok()?;
-        ctx.paint().ok()?;
-    }
-    img.flush();
-    let stride = img.stride() as usize;
+    let stride = cairo::Format::ARgb32.stride_for_width(pw as u32).ok()?;
     let (w, h) = (pw as usize, ph as usize);
-    let mut buf = Vec::new();
-    img.with_data(|d| buf = pack_rows(d, stride, w, h)).ok()?;
+    let mut buf = vec![0u8; stride as usize * h];
+    {
+        // SAFETY: `buf` outlives the surface: the surface is finished and
+        // dropped (with the context, its only other user) before `buf` is
+        // touched again, and `buf` holds `stride * ph` bytes.
+        let img = unsafe {
+            cairo::ImageSurface::from_raw_full(cairo::ffi::cairo_image_surface_create_for_data(
+                buf.as_mut_ptr(),
+                cairo::Format::ARgb32.into(),
+                pw,
+                ph,
+                stride,
+            ))
+        }
+        .ok()?;
+        img.set_device_scale(scale.max(1) as f64, scale.max(1) as f64);
+        let painted = (|| {
+            let ctx = cairo::Context::new(&img).ok()?;
+            ctx.set_source_surface(&src, 0.0, 0.0).ok()?;
+            ctx.paint().ok()
+        })();
+        img.flush();
+        img.finish();
+        painted?;
+    }
+    // ARGB32 rows are 4-byte pixels, so the stride is the row; pack anyway
+    // in case cairo ever pads.
+    if stride as usize != w * 4 {
+        buf = pack_rows(&buf, stride as usize, w, h);
+    }
     // Cairo ARGB32 is BGRA in memory on little-endian, which is GPUI's format.
     let rgba = image::RgbaImage::from_raw(pw as u32, ph as u32, buf)?;
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
@@ -113,7 +138,10 @@ mod tests {
 
     #[test]
     fn snap_rounds_each_edge() {
-        assert_eq!(snap_to_device(b(100.4, 0.5, 799.4, 10.), 1.), (100, 0, 900, 10));
+        assert_eq!(
+            snap_to_device(b(100.4, 0.5, 799.4, 10.), 1.),
+            (100, 0, 900, 10)
+        );
         assert_eq!(snap_to_device(b(10.25, 3., 5.5, 2.), 2.), (20, 6, 31, 10));
     }
 
@@ -143,7 +171,10 @@ mod tests {
                 // Inside the pane's own device rect, at most a device pixel
                 // per scale step short of it.
                 let (pl, pt, pr, pb) = snap_to_device(bounds, s);
-                assert!(l == pl && t == pt && rr <= pr && bb <= pb, "{bounds:?} {r:?}");
+                assert!(
+                    l == pl && t == pt && rr <= pr && bb <= pb,
+                    "{bounds:?} {r:?}"
+                );
                 assert!(pr - rr < gtk && pb - bb < gtk, "{bounds:?} {r:?}");
             }
         }
