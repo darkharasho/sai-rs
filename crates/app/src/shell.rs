@@ -14,7 +14,7 @@ use gpui::{
     prelude::*, px,
 };
 use sai_theme::Theme;
-use sai_ui::{crosshair, label};
+use sai_ui::crosshair;
 use sai_webview::{WebContent, WebPane, WebPaneEvent};
 
 use crate::{
@@ -1684,13 +1684,6 @@ impl Render for Shell {
                     })
                     .into_any_element(),
                 crate::onboarding::Gate::Needed => crate::onboarding::render(&t, window, cx),
-                crate::onboarding::Gate::Checking => div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(label("checking sign-ins…", t.faint))
-                    .into_any_element(),
             })
             .child(self.status_bar(&t, cx))
             // Grid crosshairs where the title bar meets the vertical hairlines.

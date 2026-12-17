@@ -1,8 +1,11 @@
-//! sai-rs theme: cool near-black neutrals, hairline borders, one amber accent.
+//! sai-rs themes: hairline borders, one amber accent.
 //!
-//! Colours come from the approved mock (oklch ramp at hue 240, converted to sRGB).
+//! Dark: cool near-black neutrals from the approved mock (oklch ramp at hue
+//! 240, converted to sRGB). Light: warm paper and ink, with the accent and
+//! the hues darkened until text in them passes WCAG AA on every surface
+//! (see the `contrast` tests).
 
-use gpui::{Hsla, Rgba, rgb};
+use gpui::{Hsla, Rgba, rgb, rgba};
 
 /// Monospace face for code and UI structure (bundled, OFL).
 pub const FONT_MONO: &str = "Lilex";
@@ -178,6 +181,13 @@ pub struct Theme {
     pub yellow: Rgba,
     pub diff_add_bg: Rgba,
     pub diff_del_bg: Rgba,
+    /// Dims the window behind a modal dialog.
+    pub scrim: Rgba,
+    /// The terminal's 16 ANSI colours: black, red, green, yellow, blue,
+    /// magenta, cyan, white, then the bright eight.
+    pub ansi: [Rgba; 16],
+    /// Dark backgrounds with light text; web pages and the like follow it.
+    pub is_dark: bool,
 }
 
 impl Theme {
@@ -201,6 +211,81 @@ impl Theme {
             yellow: rgb(0xdeb866),
             diff_add_bg: rgb(0x0d1f0f),
             diff_del_bg: rgb(0x2e100e),
+            scrim: rgba(0x00000099),
+            ansi: [
+                rgb(0x1b1e21),
+                rgb(0xe8605b),
+                rgb(0x6bba72),
+                rgb(0xdeb866),
+                rgb(0x6da9e7),
+                rgb(0xb49ce1),
+                rgb(0x5fb3b3),
+                rgb(0x898d8f),
+                rgb(0x4a4e52),
+                rgb(0xf07a75),
+                rgb(0x8fd394),
+                rgb(0xf0cd85),
+                rgb(0x93c1f0),
+                rgb(0xc9b6ee),
+                rgb(0x86d0d0),
+                rgb(0xdcdee0),
+            ],
+            is_dark: true,
+        }
+    }
+
+    /// Warm paper and ink. The amber is the dark theme's hue, deepened so
+    /// amber text passes AA on paper and paper text passes AA on amber.
+    pub fn light() -> Self {
+        Self {
+            bg: rgb(0xf7f4ed),
+            surface: rgb(0xefebe2),
+            raised: rgb(0xe9e4d8),
+            highlight: rgb(0xe0d9ca),
+            line: rgb(0xd5cdbd),
+            line_strong: rgb(0xb5ab98),
+            fg: rgb(0x1f1b16),
+            muted: rgb(0x5e574c),
+            faint: rgb(0x776f62),
+            accent: rgb(0x7f540f),
+            accent_ink: rgb(0xfbf8f1),
+            green: rgb(0x2b6430),
+            red: rgb(0xb3261e),
+            blue: rgb(0x1f5f9e),
+            violet: rgb(0x6b47a8),
+            yellow: rgb(0x735400),
+            diff_add_bg: rgb(0xdcebd6),
+            diff_del_bg: rgb(0xf3d9d3),
+            scrim: rgba(0x1f1b1659),
+            ansi: [
+                rgb(0x3a342b),
+                rgb(0xb3261e),
+                rgb(0x2b6430),
+                rgb(0x735400),
+                rgb(0x1f5f9e),
+                rgb(0x6b47a8),
+                rgb(0x16666a),
+                rgb(0x5e574c),
+                rgb(0x776f62),
+                rgb(0x9e2a22),
+                rgb(0x26592a),
+                rgb(0x664a00),
+                rgb(0x1a5490),
+                rgb(0x5e3d96),
+                rgb(0x115a5d),
+                rgb(0x1f1b16),
+            ],
+            is_dark: false,
+        }
+    }
+
+    /// The theme for a `ui.theme` setting: "light", "system" (follows
+    /// `os_dark`), anything else dark.
+    pub fn for_setting(name: &str, os_dark: bool) -> Self {
+        match name {
+            "light" => Self::light(),
+            "system" if !os_dark => Self::light(),
+            _ => Self::dark(),
         }
     }
 }
@@ -218,10 +303,132 @@ pub fn hsla(c: Rgba) -> Hsla {
     c.into()
 }
 
+/// WCAG relative luminance of an sRGB colour (alpha ignored).
+pub fn luminance(c: Rgba) -> f32 {
+    let f = |x: f32| {
+        if x <= 0.04045 {
+            x / 12.92
+        } else {
+            ((x + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
+}
+
+/// WCAG contrast ratio between two opaque colours, 1 to 21.
+pub fn contrast(a: Rgba, b: Rgba) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// `top` with its alpha painted over opaque `under`.
+pub fn over(top: Rgba, under: Rgba) -> Rgba {
+    let m = |t: f32, u: f32| t * top.a + u * (1. - top.a);
+    Rgba {
+        r: m(top.r, under.r),
+        g: m(top.g, under.g),
+        b: m(top.b, under.b),
+        a: 1.,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn css_hex() {
-        assert_eq!(super::css(gpui::rgb(0xc8943e)), "#c8943e");
+        assert_eq!(css(gpui::rgb(0xc8943e)), "#c8943e");
+    }
+
+    #[test]
+    fn setting_picks_theme() {
+        assert!(Theme::for_setting("dark", false).is_dark);
+        assert!(!Theme::for_setting("light", true).is_dark);
+        assert!(Theme::for_setting("system", true).is_dark);
+        assert!(!Theme::for_setting("system", false).is_dark);
+        assert!(Theme::for_setting("bogus", false).is_dark);
+    }
+
+    /// Every pair the UI draws text in. AA is 4.5:1 for body text; `faint`
+    /// (hints, comments, disabled labels) is held to 2.8:1 on the panels it
+    /// sits on, which the shipped dark theme already uses.
+    fn check(name: &str, t: &Theme) {
+        let mut fails = Vec::new();
+        let mut need = |what: String, fg: Rgba, bg: Rgba, min: f32| {
+            let r = contrast(fg, bg);
+            if r < min {
+                fails.push(format!("{name}: {what} {r:.2} < {min}"));
+            }
+        };
+        let surfaces = [
+            ("bg", t.bg),
+            ("surface", t.surface),
+            ("raised", t.raised),
+            ("highlight", t.highlight),
+        ];
+        let text = [
+            ("fg", t.fg),
+            ("muted", t.muted),
+            ("accent", t.accent),
+            ("green", t.green),
+            ("red", t.red),
+            ("blue", t.blue),
+            ("violet", t.violet),
+            ("yellow", t.yellow),
+        ];
+        for (sn, s) in surfaces {
+            for (tn, c) in text {
+                need(format!("{tn} on {sn}"), c, s, 4.5);
+            }
+        }
+        for (sn, s) in &surfaces[..3] {
+            need(format!("faint on {sn}"), t.faint, *s, 2.8);
+        }
+        // Buttons and the inverted active state.
+        need("accent_ink on accent".into(), t.accent_ink, t.accent, 4.5);
+        need("bg on fg".into(), t.bg, t.fg, 4.5);
+        // Diff rows carry code in syntax colours.
+        for (bn, b) in [
+            ("diff_add_bg", t.diff_add_bg),
+            ("diff_del_bg", t.diff_del_bg),
+        ] {
+            for (tn, c) in text {
+                need(format!("{tn} on {bn}"), c, b, 4.5);
+            }
+        }
+        // Selected text (accent at 35% over the page, as editors draw it).
+        let sel = over(
+            Rgba {
+                a: 0.35,
+                ..t.accent
+            },
+            t.bg,
+        );
+        need("fg on selection".into(), t.fg, sel, 4.5);
+        // Terminal: the six hues and both bright sets on the page.
+        for i in (1..7).chain(9..15) {
+            need(format!("ansi {i} on bg"), t.ansi[i], t.bg, 4.5);
+        }
+        need("ansi 15 on bg".into(), t.ansi[15], t.bg, 4.5);
+        assert!(fails.is_empty(), "{}", fails.join("\n"));
+    }
+
+    #[test]
+    fn contrast_dark() {
+        check("dark", &Theme::dark());
+    }
+
+    #[test]
+    fn contrast_light() {
+        check("light", &Theme::light());
+    }
+
+    #[test]
+    fn contrast_is_symmetric_and_bounded() {
+        let (w, k) = (rgb(0xffffff), rgb(0x000000));
+        assert!((contrast(w, k) - 21.).abs() < 0.01);
+        assert!((contrast(k, w) - 21.).abs() < 0.01);
+        assert!((contrast(w, w) - 1.).abs() < 0.01);
     }
 }

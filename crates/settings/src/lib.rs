@@ -65,6 +65,8 @@ pub struct Ui {
     pub mono_size: f32,
     /// Draw sai-rs's own title bar. Off uses the system's. Needs a restart.
     pub custom_titlebar: bool,
+    /// "dark" | "light" | "system" (follows the OS appearance).
+    pub theme: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -176,6 +178,7 @@ impl Default for Ui {
             font_size: 13.5,
             mono_size: 12.,
             custom_titlebar: true,
+            theme: "dark".into(),
         }
     }
 }
@@ -258,6 +261,9 @@ impl Settings {
         self.editor.tab_size = self.editor.tab_size.clamp(1, 16);
         self.editor.ruler = self.editor.ruler.min(400);
         self.editor.font_family = self.editor.font_family.trim().to_string();
+        if !["dark", "light", "system"].contains(&self.ui.theme.as_str()) {
+            self.ui.theme = "dark".into();
+        }
         if !["queue", "inject", "interrupt"].contains(&self.chat.send_while_busy.as_str()) {
             self.chat.send_while_busy = "inject".into();
         }
@@ -310,6 +316,7 @@ pub const TEMPLATE: &str = r#"# sai-rs settings. Every key is optional; delete w
 font_size = 13.5      # chat prose, px
 mono_size = 12        # labels, sidebar, status bar, px
 custom_titlebar = true  # false = the system title bar (restart to apply)
+theme = "dark"        # dark | light | system (follows the OS)
 
 [editor]
 font_size = 12.5
@@ -635,6 +642,15 @@ mod set_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn theme_defaults_to_dark_and_rejects_unknown() {
+        assert_eq!(Settings::default().ui.theme, "dark");
+        let s = Settings::parse("[ui]\ntheme = \"light\"\n").unwrap();
+        assert_eq!(s.ui.theme, "light");
+        let s = Settings::parse("[ui]\ntheme = \"solarized\"\n").unwrap();
+        assert_eq!(s.ui.theme, "dark");
+    }
 
     #[test]
     fn template_parses_to_defaults() {

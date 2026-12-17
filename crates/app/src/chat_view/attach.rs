@@ -5,8 +5,8 @@
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, ClipboardEntry, Context, ExternalPaths, Focusable, ImageFormat, ObjectFit,
-    PathPromptOptions, Window, div, img, prelude::*, px,
+    AnyElement, ClipboardEntry, Context, ExternalPaths, ImageFormat, ObjectFit, PathPromptOptions,
+    Window, div, img, prelude::*, px,
 };
 use sai_chat::{
     ChatEvent, ProviderKind,
@@ -141,7 +141,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         self.attach_paths(paths.paths().to_vec(), cx);
-        let handle = self.composer.focus_handle(cx);
+        let handle = self.composer_focus(cx);
         window.focus(&handle, cx);
     }
 

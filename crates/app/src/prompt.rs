@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use gpui::{
     AnyWindowHandle, App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent,
     PromptButton, PromptHandle, PromptLevel, PromptResponse, RenderablePromptHandle, WeakEntity,
-    Window, div, prelude::*, px, rgba,
+    Window, div, prelude::*, px,
 };
 use sai_theme::{FONT_MONO, FONT_SANS, Theme};
 use sai_ui::label;
@@ -186,7 +186,7 @@ impl Render for Dialog {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x00000099))
+            .bg(t.scrim)
             .child(dialog)
     }
 }

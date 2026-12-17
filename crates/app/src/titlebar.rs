@@ -119,7 +119,8 @@ pub fn window_buttons(t: &Theme, window: &Window) -> Option<AnyElement> {
             .window_control_area(area)
             .hover(move |d| {
                 if danger {
-                    d.bg(t.red).text_color(t.fg)
+                    // Light glyph on red in both themes.
+                    d.bg(t.red).text_color(if t.is_dark { t.fg } else { t.bg })
                 } else {
                     d.bg(t.highlight).text_color(t.fg)
                 }

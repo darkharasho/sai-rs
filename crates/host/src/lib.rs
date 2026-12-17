@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-/// The Flatpak app id; also how the host starts `sai-rs mcp-bridge`.
+/// The Flatpak app id.
 pub const APP_ID: &str = "io.github.darkharasho.SaiRs";
 
 /// Whether this process runs inside a Flatpak sandbox.
@@ -438,19 +438,6 @@ pub fn host_shell() -> Option<String> {
         .map(str::to_string)
 }
 
-/// How a provider on the host starts `sai-rs mcp-bridge`: (command, args
-/// before `mcp-bridge`).
-pub fn bridge_command(exe: &Path) -> (String, Vec<String>) {
-    if flatpak() {
-        (
-            "flatpak".into(),
-            vec!["run".into(), "--command=sai-rs".into(), APP_ID.into()],
-        )
-    } else {
-        (exe.to_string_lossy().into_owned(), Vec::new())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,7 +480,6 @@ mod tests {
         assert_eq!(p, "git");
         assert!(a.is_empty());
         assert!(find_on_host("git").is_none());
-        assert_eq!(bridge_command(Path::new("/x/sai-rs")).0, "/x/sai-rs");
     }
 
     /// Whether `pid` is gone (or a zombie waiting for init to reap it).

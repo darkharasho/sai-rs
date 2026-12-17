@@ -37,11 +37,12 @@ pub(super) fn mermaid_page(code: &str, t: &Theme) -> String {
         css(t.accent),
         css(t.red),
     );
+    let scheme = if t.is_dark { "dark" } else { "light" };
     let (raised, highlight, surface, line) =
         (css(t.raised), css(t.highlight), css(t.surface), css(t.line));
     format!(
         r##"<!doctype html><html><head><meta charset="utf-8">
-<style>html,body{{margin:0;background:{bg};color:{fg};font-family:"IBM Plex Sans",sans-serif}}
+<style>:root{{color-scheme:{scheme}}} html,body{{margin:0;background:{bg};color:{fg};font-family:"IBM Plex Sans",sans-serif}}
 main{{padding:24px;display:flex;flex-direction:column;align-items:center;gap:12px}}
 .note{{color:{muted};font:12px "Lilex",monospace}} .err{{color:{red};font:12px "Lilex",monospace;white-space:pre-wrap}}
 pre.src{{align-self:stretch;margin:0;padding:12px;border:1px solid {line};background:{surface};color:{fg};font:12px "Lilex",monospace;white-space:pre-wrap}}</style>
@@ -82,6 +83,10 @@ mod tests {
         let page = super::mermaid_page("graph TD; a-->b", &t);
         assert!(page.contains(&sai_theme::css(t.accent)));
         assert!(page.contains("a--&gt;b"));
+        let light = sai_theme::Theme::light();
+        let page = super::mermaid_page("graph TD; a-->b", &light);
+        assert!(page.contains(&sai_theme::css(light.bg)));
+        assert!(page.contains("color-scheme:light"));
     }
 
     #[test]

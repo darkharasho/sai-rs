@@ -21,6 +21,10 @@ doesn't publish. Use it to try the pipeline.
 
 The Linux builds use the system's GTK 3 and WebKitGTK 4.1, which most desktop distros have.
 The Flatpak uses the `org.gnome.Platform//50` runtime instead.
+Linking them costs every launch about 43 ms and 43 MB RSS (see the GTK item in
+`docs/POLISH.md`). Only the app pays it: provider CLIs reach its MCP tools over
+localhost HTTP, so no second `sai-rs` process (the old `mcp-bridge` helper) starts
+per chat, and there's no helper binary to ship or update.
 
 The AppImage is built with a pinned `appimagetool` and type2 runtime, both
 checked against their published SHA-256s in `release.yml`. GitHub Actions are

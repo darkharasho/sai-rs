@@ -88,24 +88,7 @@ fn palette(t: &Theme) -> Palette {
             | (r.b * 255.).round() as u32
     };
     Palette {
-        ansi: [
-            0x1b1e21,
-            c(t.red),
-            c(t.green),
-            c(t.yellow),
-            c(t.blue),
-            c(t.violet),
-            0x5fb3b3,
-            c(t.muted),
-            0x4a4e52,
-            0xf07a75,
-            0x8fd394,
-            0xf0cd85,
-            0x93c1f0,
-            0xc9b6ee,
-            0x86d0d0,
-            c(t.fg),
-        ],
+        ansi: t.ansi.map(c),
         fg: c(t.fg),
         bg: c(t.bg),
         cursor: c(t.accent),

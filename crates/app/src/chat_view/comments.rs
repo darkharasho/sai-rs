@@ -171,7 +171,7 @@ impl ChatView {
             });
         }
         self.list.splice(d.item..d.item + 1, 1);
-        let handle = self.composer.focus_handle(cx);
+        let handle = self.composer_focus(cx);
         window.focus(&handle, cx);
         cx.notify();
     }
@@ -180,7 +180,7 @@ impl ChatView {
         if let Some(d) = self.chat.draft.take() {
             self.list.splice(d.item..d.item + 1, 1);
         }
-        let handle = self.composer.focus_handle(cx);
+        let handle = self.composer_focus(cx);
         window.focus(&handle, cx);
         cx.notify();
     }

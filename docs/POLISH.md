@@ -52,6 +52,9 @@ These go against the "stable, no lost work" goal. Fix them first.
   Codex `respond` returns `Ok` for unknown ids, and Antigravity's `respond` does nothing (`codex.rs:173`, `antigravity.rs:107`). Codex `requestUserInput` is answered with empty answers and never shown (`codex.rs:366`). Return errors for unknown ids and turn `requestUserInput` into a `ChatEvent::Question`.
 - [x] **Antigravity prompts can go over the OS command-line limit.** M (medium confidence)
   The whole prompt is passed as `--print` (`antigravity.rs:65`), and Windows caps a command line at about 32K. Check the length first and show a clear error, or use stdin if agy supports it.
+  Done: the prompt goes over stdin as one `{"event":"user","message":{"role":"user","content":…}}` line (`--input-format stream-json --print ""`, agy 1.5.32), so there's no limit to check.
+- [x] **Antigravity replies only show once the turn ends, if at all.** S
+  agy 1.5.32 streams replies as `step_update.text_delta` on `agent_response` steps, which the parser never read: the reply only came from the final `result.response`, all at once after every tool card, and was lost whenever a turn had no result (Stop, crash). Tool steps had no id, so a second tool replaced the first card; failed and output-less tools never finished; subagent steps were dropped; usage was the whole conversation's. Read the step frames as they come.
 - [x] **The follow view's `pending` map only grows.** S
   Entries are removed only on `End` (`follow_view.rs:368, 412`). Clear it when a turn ends and on `RootChanged`.
 
@@ -193,12 +196,13 @@ These go against the "stable, no lost work" goal. Fix them first.
 - [x] **Number settings only have +/− buttons.** S
   Moving the sidebar width from 120 to 800 takes about 68 clicks (`settings_pane.rs:151`). Let the field take typed numbers.
 - [x] **Hard-coded values that should follow settings or the theme.** M
-  - The theme is fixed to `Theme::dark()` (`main.rs:166`); there is no light theme. (Left for now: a light theme needs its own palette review.)
+  - The theme is fixed to `Theme::dark()` (`main.rs:166`); there is no light theme. (Done: `Theme::light()`, warm paper and ink with a deepened amber, AA-checked by tests; `ui.theme = "dark" | "light" | "system"` applies live, and the terminal's ANSI colours and the dialog scrim come from the theme.)
   - The Mermaid page copies theme hex values and loads the library from a CDN, so diagrams fail offline (`shell.rs:2903`). Bundle it and take colors from `Theme`. (Done without bundling, to keep the binary small: colours come from `Theme`, and offline it says so and shows the source.)
   - The commit-message model is hard-coded to `"haiku"` (`git_panel.rs:320`). Add `git.commit_model`.
   - "Open Web Demo" shows up in the release palette (`actions.rs:59`).
-- [ ] **Sign-in blocks the whole editor, GitHub included.** M (GitHub part done: "Local only" skips it. Opening with chat disabled is still open.)
+- [x] **Sign-in blocks the whole editor, GitHub included.** M
   `onboarding.rs:56`. Offline users can't open a file. Make GitHub optional ("local settings only"), and allow the editor to open with chat disabled until a provider is signed in.
+  Done: "Local only" skips GitHub and "Continue without chat" skips the providers. Passing the screen once is remembered (`onboarded`), so later launches open the editor at once and never wait on the sign-in checks. With no provider signed in, the chat pane shows which CLIs were found with a Sign in button each, and the composer comes back once one signs in. "Write message" in git is disabled with a reason, and the follow tab says chat is off.
 
 ---
 
@@ -216,7 +220,8 @@ These go against the "stable, no lost work" goal. Fix them first.
   `wayland_env.rs:100`. Add a deadline, and fall back to 1 or to GPUI's scale.
 - [ ] **Every Linux launch links GTK and WebKitGTK.** L (measure first)
   This costs startup time and memory, and the AppImage won't start without WebKitGTK 4.1. If `LD_DEBUG=statistics` shows real cost, move webviews into a helper process or behind a cargo feature.
-  Measured (release build, warm cache, Fedora 44): an empty C program linked against WebKitGTK 4.1 and GTK 3 takes 42.8 ms to start and exit and peaks at 43 MB RSS, against 0.7 ms and 1.3 MB unlinked. The dynamic loader alone is about 16M cycles (55k relocations, 165 libraries); the rest is library constructors and page faults. `sai-rs mcp-bridge`, which exits at once, takes 50 ms and 47 MB, so these libraries are most of the app's load cost, and every provider's bridge process pays it too. Not restructured: moving webviews into a helper process or loading WebKitGTK with `dlopen` touches every webview path. The cheapest next step is a tiny separate bridge binary, but the updater and all five package formats would have to ship and update it.
+  Measured (release build, warm cache, Fedora 44): an empty C program linked against WebKitGTK 4.1 and GTK 3 takes 42.8 ms to start and exit and peaks at 43 MB RSS, against 0.7 ms and 1.3 MB unlinked. The dynamic loader alone is about 16M cycles (55k relocations, 165 libraries); the rest is library constructors and page faults. `sai-rs mcp-bridge`, which exits at once, took 50 ms and 47 MB, so these libraries are most of the app's load cost, and every provider's bridge process paid it too. Not restructured: moving webviews into a helper process or loading WebKitGTK with `dlopen` touches every webview path.
+  Bridge cost removed: the app now serves MCP over streamable HTTP on its 127.0.0.1 listener (bearer token, `/mcp/<window>`), and Claude (`--mcp-config` `type: http`) and Codex (`mcp_servers.<name>.url` + `bearer_token_env_var`) connect to it directly, so `sai-rs mcp-bridge` and its GTK load are gone. Per chat (debug build, Fedora 44) that is one process and about 49 MB RSS less: before, a Claude or Codex chat had a `sai-rs mcp-bridge` child at 49.3–49.6 MB; after, none. The Flatpak shares the host network (`--share=network`), so host CLIs reach the sandbox's listener the same way. Antigravity gets no sai-rs tools, as before: `agy` takes HTTP MCP servers, but only through the persistent `agy mcp add`. The app itself still links GTK and WebKitGTK.
 - [x] **Opening files from the OS.** S/M
   `Exec=sai-rs %F` passes several files, but only the first is read (`main.rs:118`). There's no single-instance handoff, so each open starts a new process. `Info.plist` has no `CFBundleDocumentTypes`.
   Done: every file argument opens, and macOS gets `CFBundleDocumentTypes` plus the open-documents event. Not done: single-instance handoff on Linux and Windows (each open still starts a new process).
