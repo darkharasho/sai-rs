@@ -18,13 +18,13 @@ These go against the "stable, no lost work" goal. Fix them first.
   The next keystroke clears the status (`editor_view.rs:589`). `disk_mtime` has already been updated, so the conflict never comes back, and `write_to_disk` doesn't stat the file before writing. Show a badge that stays until resolved, and compare mtimes before every save.
 - [ ] **CRLF files get corrupted.** `Stability` M
   Right, Delete and Backspace move one char, so the cursor can land between `\r` and `\n` (`editor_view.rs:642-770`). Typing there writes `\rX\n`, and deleting leaves a lone CR. Treat `\r\n` as one unit in every motion and delete, using a `next_pos`/`prev_pos` helper on `Buffer`.
-- [ ] **A failed send loses the typed message.** `Stability` S
+- [x] **A failed send loses the typed message.** `Stability` S
   `submit` clears the composer (`chat_view.rs:1315`) before `send_now` checks `ensure_session` (`:1507`). If the CLI is missing or won't start, the text is gone. Clear the composer only after the session starts, or put the text back on failure.
-- [ ] **Background chats drop queued messages without a word.** `Stability` S
+- [x] **Background chats drop queued messages without a word.** `Stability` S
   In `Parked::on_events` (`chat_view.rs:118-148`), a failed send or an exit clears `queued`. Record a notice that lists what wasn't sent, or keep the queue so it goes out when the chat is reopened.
-- [ ] **Per-chat state leaks or disappears when switching chats.** `Stability` S
+- [x] **Per-chat state leaks or disappears when switching chats.** `Stability` S
   `new_chat` and `open_saved` throw away unsent comments and the comment draft (`chat_view.rs:906, 949`). `canvas_updates` is never parked, so ticks from chat A ride along with the next message in chat B. The composer text follows you between chats. Store this state per chat id (see the `ChatState` item under Code).
-- [ ] **Chat log write failures are ignored.** `Stability` S
+- [x] **Chat log write failures are ignored.** `Stability` S
   `ensure_log` and every `log.record` throw away their errors (`chat_view.rs:1298, 1913, 155`). On a full disk the chat looks fine but is gone after a restart. On the first failure, show an error that stays ("Chat isn't being saved: …").
 - [ ] **Release builds have no panic hook, crash log or log file.** `Stability` `Infra` M
   `main.rs` installs no hook. `eprintln!` output goes nowhere when the app is launched from Finder or a .desktop file. Write panics (message, backtrace, version, OS) to `<data_dir>/crash/` and offer them on the next launch. Add a small rotating log, and keep split debug info as a release artifact so crash backtraces can be symbolicated.
@@ -62,7 +62,7 @@ These go against the "stable, no lost work" goal. Fix them first.
   `assistant_body` (`chat_view.rs:2257`) runs `markdown::blocks` over the whole message, then a second parse per block (`markdown.rs:1025, 1131`). Total work grows with the square of the reply length. Cache blocks per item, keyed by item and text length, and re-parse only the last block while streaming.
 - [ ] **The ticker redraws the whole window.** S/M
   Have the 100 ms tick redraw only the live status line, not every visible message.
-- [ ] **Every turn end re-measures the whole transcript.** S
+- [x] **Every turn end re-measures the whole transcript.** S
   `TurnDone` and `BackgroundTasks` set `target = Some(0)` (`chat_view.rs:1950`), which re-measures every item and can make the scroll position jump. Splice only the tool items that changed.
 - [ ] **Tool output has no size limit.** S/M
   `ToolOutputDelta` keeps appending (`transcript.rs:117`). Each render runs `lines().collect()` over all of it just to show the last 6 lines (`chat_view.rs:3394`). Track the line count and tail as output arrives, cap storage at about 256 KB with a "truncated" marker, and add "open in tab" for the full output.
@@ -241,13 +241,13 @@ These go against the "stable, no lost work" goal. Fix them first.
 
 ## Code health
 
-- [ ] **Extract a `ChatState` struct.** M
+- [x] **Extract a `ChatState` struct.** M
   `Parked` copies `ChatView`'s fields one by one in four places and has already missed some (`chat_view.rs:74, 897, 933, 1046`). Swap the struct with `mem::replace`. This fixes the per-chat state item in P0.
 - [ ] **Split `chat_view.rs` (4,250 lines).** M/L
   Move cards, footer, watch, comments and worktree code into `chat_view/*`. `watch_card` calls `ensure_watch` during render (`:2732`), which starts polling tasks from inside render. Start watches from `on_events` and on load instead.
 - [ ] **Split `shell.rs` (2,966 lines).** L
   Move out `handle_tool` → `bridge_tools.rs`, the pickers → `pickers.rs`, worktree tabs, the region renderers → `shell/`, and the Mermaid and URL helpers.
-- [ ] **One auto-allow helper for sai-rs tools.** S
+- [x] **One auto-allow helper for sai-rs tools.** S
   The `mcp__sai-rs__` check appears three times, each slightly different (`chat_view.rs:106, 1907, 1990`).
 - [ ] **Shared widgets in `sai_ui`.** M
   There are four button implementations at three heights (`git_panel.rs:350`, `plugins_panel.rs:225`, `onboarding.rs:94`, `settings_pane.rs:328`). Selected rows are styled differently in different places. Small leftovers: the crosshair hard-codes `32.` instead of `titlebar::HEIGHT` (`shell.rs:2829`), the hint string "ctrl-`" is hard-coded (`:2156`), and `SidebarView::Terminal` looks unreachable.
