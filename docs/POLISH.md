@@ -194,7 +194,7 @@ These go against the "stable, no lost work" goal. Fix them first.
   - The Mermaid page copies theme hex values and loads the library from a CDN, so diagrams fail offline (`shell.rs:2903`). Bundle it and take colors from `Theme`. (Done without bundling, to keep the binary small: colours come from `Theme`, and offline it says so and shows the source.)
   - The commit-message model is hard-coded to `"haiku"` (`git_panel.rs:320`). Add `git.commit_model`.
   - "Open Web Demo" shows up in the release palette (`actions.rs:59`).
-- [ ] **Sign-in blocks the whole editor, GitHub included.** M
+- [ ] **Sign-in blocks the whole editor, GitHub included.** M (GitHub part done: "Local only" skips it. Opening with chat disabled is still open.)
   `onboarding.rs:56`. Offline users can't open a file. Make GitHub optional ("local settings only"), and allow the editor to open with chat disabled until a provider is signed in.
 
 ---
@@ -249,5 +249,5 @@ These go against the "stable, no lost work" goal. Fix them first.
   Move out `handle_tool` → `bridge_tools.rs`, the pickers → `pickers.rs`, worktree tabs, the region renderers → `shell/`, and the Mermaid and URL helpers.
 - [ ] **One auto-allow helper for sai-rs tools.** S
   The `mcp__sai-rs__` check appears three times, each slightly different (`chat_view.rs:106, 1907, 1990`).
-- [ ] **Shared widgets in `sai_ui`.** M
-  There are four button implementations at three heights (`git_panel.rs:350`, `plugins_panel.rs:225`, `onboarding.rs:94`, `settings_pane.rs:328`). Selected rows are styled differently in different places. Small leftovers: the crosshair hard-codes `32.` instead of `titlebar::HEIGHT` (`shell.rs:2829`), the hint string "ctrl-`" is hard-coded (`:2156`), and `SidebarView::Terminal` looks unreachable.
+- [x] **Shared widgets in `sai_ui`.** M
+  There are four button implementations at three heights (`git_panel.rs:350`, `plugins_panel.rs:225`, `onboarding.rs:94`, `settings_pane.rs:328`). Selected rows are styled differently in different places. Small leftovers: the crosshair hard-codes `32.` instead of `titlebar::HEIGHT` (`shell.rs:2829`), the hint string "ctrl-`" is hard-coded (`:2156`), and `SidebarView::Terminal` looks unreachable. (Buttons, segments and tooltips now come from `sai_ui`; list-row selection styles were left as they are.)
