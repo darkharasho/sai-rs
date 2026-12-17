@@ -101,6 +101,9 @@ pub fn matching_bracket(buffer: &Buffer, pos: usize) -> Option<(usize, usize)> {
 impl Editor {
     /// Type `text` at the cursor, with pair handling for single chars.
     pub(super) fn type_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.read_only(cx) {
+            return;
+        }
         let mut chars = text.chars();
         let (Some(c), None) = (chars.next(), chars.next()) else {
             return self.insert(text, cx);

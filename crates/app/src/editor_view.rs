@@ -323,6 +323,17 @@ pub(crate) fn char_cols(c: char) -> usize {
     unicode_width::UnicodeWidthChar::width(c).unwrap_or(1)
 }
 
+/// The Unicode "control picture" for a C0 control or DEL (␀, ␍, ␌...)
+/// when the mono font has it, else `?`.
+fn control_picture(c: char) -> char {
+    let pic = match c as u32 {
+        n @ 0..=0x1f => char::from_u32(0x2400 + n),
+        0x7f => Some('\u{2421}'),
+        _ => None,
+    };
+    pic.filter(|p| sai_theme::mono_has(*p)).unwrap_or('?')
+}
+
 /// Expand tabs: display string plus char col → display col (len chars+1).
 /// Columns follow [`char_cols`]; the display string holds one char per
 /// raw char except tabs, which become spaces.
@@ -336,6 +347,10 @@ pub(crate) fn expand_tabs(line: &str, tab: usize) -> (String, Vec<usize>) {
             let n = tab - (col % tab);
             out.extend(std::iter::repeat_n(' ', n));
             col += n;
+        } else if c.is_control() {
+            // NUL, a lone CR, form feed...: a visible one-column stand-in.
+            out.push(control_picture(c));
+            col += 1;
         } else {
             out.push(c);
             col += char_cols(c);
@@ -628,8 +643,18 @@ impl Editor {
                     let _ = this.update(cx, |this, cx| this.load_head(cx));
                 }
                 let now = disk_stamp(&path);
-                let Ok(changed) = this.update(cx, |this, _| now.is_some() && now != this.disk)
-                else {
+                // Changed under unsaved edits: flag it, nothing to read.
+                let Ok(changed) = this.update(cx, |this, cx| {
+                    let changed = now.is_some() && now != this.disk && !this.loading;
+                    if changed && this.buffer.is_dirty() {
+                        if !this.conflict {
+                            this.conflict = true;
+                            cx.notify();
+                        }
+                        return false;
+                    }
+                    changed
+                }) else {
                     break;
                 };
                 if !changed {
@@ -829,7 +854,22 @@ impl Editor {
 
     // ---- editing -------------------------------------------------------
 
+    /// Edits are ignored (binary, undecodable or still loading); says so.
+    fn read_only(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.buffer.is_read_only() {
+            return false;
+        }
+        if !self.loading {
+            self.status = Some("Read-only".into());
+            cx.notify();
+        }
+        true
+    }
+
     fn replace(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+        if self.read_only(cx) {
+            return;
+        }
         let before = self.cursor;
         let after = range.start + text.chars().count();
         let info = self.buffer.edit(range, text, before, after);
@@ -1110,6 +1150,9 @@ impl Editor {
     }
 
     fn indent(&mut self, _: &Indent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only(cx) {
+            return;
+        }
         let lines = self.selected_lines();
         if lines.len() > 1
             || !self.selection().is_empty()
@@ -1148,6 +1191,9 @@ impl Editor {
     }
 
     fn outdent(&mut self, _: &Outdent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only(cx) {
+            return;
+        }
         let lines = self.selected_lines();
         let tab = AppSettings::tab_size_or(4);
         self.buffer.break_undo_group();
@@ -1237,6 +1283,9 @@ impl Editor {
         }
     }
     fn duplicate_line(&mut self, _: &DuplicateLine, _: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only(cx) {
+            return;
+        }
         let lines = self.selected_lines();
         let start = self.buffer.line_to_char(lines.start);
         let end = self.buffer.line_to_char(lines.end);
@@ -1263,6 +1312,9 @@ impl Editor {
         self.replace(start..end, "", cx);
     }
     fn toggle_comment(&mut self, _: &ToggleComment, _: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only(cx) {
+            return;
+        }
         let Some(token) = line_comment(self.buffer.path()) else {
             return;
         };
@@ -2490,6 +2542,10 @@ mod tests {
         assert_eq!(map, vec![0, 1, 1, 3, 4, 5]);
         assert_eq!(disp, "e\u{301}中 x");
         assert_eq!(show_whitespace(raw, &disp, &map, 0), "e\u{301}中→x");
+        // Control chars take one visible column.
+        let (disp, map) = expand_tabs("a\0b", 4);
+        assert_eq!(map, vec![0, 1, 2, 3]);
+        assert_eq!(disp.chars().count(), 3);
     }
 
     #[test]
