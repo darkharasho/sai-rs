@@ -16,8 +16,10 @@ use std::{
 use ropey::Rope;
 use unicode_segmentation::GraphemeCursor;
 
-/// Lines longer than this are cut for display; the rope keeps the full text.
-pub const MAX_DISPLAY_LINE: usize = 1024;
+/// Lines longer than this are cut for display; the rope keeps the full
+/// text. The editor only shapes the visible part of a long line, so this
+/// just bounds the per-line column bookkeeping.
+pub const MAX_DISPLAY_LINE: usize = 100_000;
 
 /// Consecutive edits closer together than this merge into one undo step.
 const GROUP_WINDOW: Duration = Duration::from_millis(800);
@@ -872,7 +874,7 @@ mod tests {
 
     #[test]
     fn long_lines_are_cut_for_display() {
-        let long = "x".repeat(MAX_DISPLAY_LINE * 3);
+        let long = "x".repeat(MAX_DISPLAY_LINE + 10);
         let b = Buffer::from_text(&long);
         assert_eq!(b.display_line(0).len(), MAX_DISPLAY_LINE);
     }

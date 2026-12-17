@@ -439,14 +439,8 @@ impl Editor {
             .enumerate()
             .take_while(|(_, m)| m.start < line_end)
             .map(|(k, m)| {
-                let a = map
-                    .get(m.start.saturating_sub(line_start))
-                    .copied()
-                    .unwrap_or(0) as f32;
-                let b = map
-                    .get(m.end.min(line_end) - line_start)
-                    .copied()
-                    .unwrap_or(0) as f32;
+                let a = super::col_at(map, m.start.saturating_sub(line_start)) as f32;
+                let b = super::col_at(map, m.end.min(line_end) - line_start) as f32;
                 (a, b, f.current == Some(first + k))
             })
             .collect()

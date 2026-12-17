@@ -265,7 +265,7 @@ impl Editor {
         map: &[usize],
     ) -> (Vec<(f32, f32)>, Vec<f32>) {
         let le = line_start + line_len;
-        let col = |p: usize| map.get(p - line_start).copied().unwrap_or(0) as f32;
+        let col = |p: usize| super::col_at(map, p - line_start) as f32;
         let mut rects = Vec::new();
         let mut carets = Vec::new();
         for s in &self.extra {

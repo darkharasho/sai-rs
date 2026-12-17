@@ -285,6 +285,35 @@ pub struct Editor {
     _watch: Option<Task<()>>,
 }
 
+/// Display column of char `i` in a line, from its [`expand_tabs`] map.
+/// Past the map (a line cut at `MAX_DISPLAY_LINE`) it's the last column.
+pub(crate) fn col_at(map: &[usize], i: usize) -> usize {
+    map.get(i).or(map.last()).copied().unwrap_or(0)
+}
+
+/// Lines shorter than this are shaped whole; longer ones only around
+/// the visible columns.
+const WINDOW_MIN_CHARS: usize = 1024;
+
+/// The part of `disp` covering columns `from..to`: (its first column,
+/// byte range). Cuts fall on char boundaries.
+fn visible_slice(disp: &str, from: usize, to: usize) -> (usize, Range<usize>) {
+    let mut col = 0;
+    let mut start = None;
+    for (b, c) in disp.char_indices() {
+        if start.is_none() && col >= from {
+            start = Some((col, b));
+        }
+        if col >= to {
+            let (c0, b0) = start.unwrap_or((col, b));
+            return (c0, b0..b);
+        }
+        col += char_cols(c);
+    }
+    let (c0, b0) = start.unwrap_or((col, disp.len()));
+    (c0, b0..disp.len())
+}
+
 /// Columns a char takes: 2 for wide (CJK, most emoji), 0 for combining
 /// marks and other zero-width chars, else 1.
 pub(crate) fn char_cols(c: char) -> usize {
@@ -694,7 +723,7 @@ impl Editor {
         let tab = AppSettings::tab_size_or(4);
         let text = self.buffer.display_line(line);
         let (_, map) = expand_tabs(&text, tab);
-        map.get(col).copied().unwrap_or(*map.last().unwrap_or(&0))
+        col_at(&map, col)
     }
 
     fn char_at_display_col(&self, line: usize, dcol: usize) -> usize {
@@ -1634,8 +1663,8 @@ impl Editor {
                 let s = sel.start.max(line_start);
                 let e = sel.end.min(le + 1);
                 (s < e || (sel.start <= line_start && sel.end > le)).then(|| {
-                    let c0 = map.get(s - line_start).copied().unwrap_or(0);
-                    let c1 = map.get((e.min(le)) - line_start).copied().unwrap_or(0);
+                    let c0 = col_at(&map, s - line_start);
+                    let c1 = col_at(&map, e.min(le) - line_start);
                     let extra = if sel.end > le { 0.6 } else { 0. };
                     (c0 as f32, c1 as f32 + extra)
                 })
@@ -1643,7 +1672,7 @@ impl Editor {
             .flatten();
         let cursor_col = (r == cursor_row).then(|| {
             let col = self.cursor - line_start;
-            map.get(col).copied().unwrap_or(0) as f32
+            col_at(&map, col) as f32
         });
         let is_current = self.row(cursor_row).line == ix;
         let first_piece = row.start == 0;
@@ -1683,7 +1712,7 @@ impl Editor {
             .into_iter()
             .flat_map(|(a, b)| [a, b])
             .filter(|p| (line_start..line_start + line_len).contains(p))
-            .map(|p| map[p - line_start] as f32)
+            .map(|p| col_at(&map, p - line_start) as f32)
             .filter(|c| *c >= lo && (*c < hi || row.last))
             .collect();
         let mark = self.mark_for(ix);
@@ -1691,6 +1720,21 @@ impl Editor {
         // The guide sits at a screen column, so wrapped rows share it.
         let ruler =
             (self.cfg.ruler > 0).then_some(PAD_LEFT + self.cfg.ruler as f32 * cw - self.scroll_x);
+        // A long line is shaped only around what's on screen: the row's
+        // span when wrapped, else the scrolled-to columns plus a margin.
+        let (first_col, disp, runs) = if raw.len() > WINDOW_MIN_CHARS {
+            let (from, to) = if row.end != usize::MAX {
+                (row.start, row.end + 1)
+            } else {
+                let w = self.text_bounds.get().map_or(2000., |b| f32::from(b.size.width));
+                let from = (self.scroll_x / cw) as usize;
+                (from.saturating_sub(64), from + (w / cw) as usize + 64)
+            };
+            let (c0, bytes) = visible_slice(&disp, from, to);
+            (c0, disp[bytes.clone()].to_string(), slice_runs(&runs, bytes))
+        } else {
+            (0, disp, runs)
+        };
         // Wide chars sit in their own two-column cells so the font's own
         // CJK/emoji advance can't push later text off the column grid.
         let pieces: Vec<_> = text_pieces(&disp, runs)
@@ -1699,7 +1743,7 @@ impl Editor {
                 div()
                     .absolute()
                     .top_0()
-                    .left(px(col as f32 * cw))
+                    .left(px((first_col + col) as f32 * cw))
                     .whitespace_nowrap()
                     .child(StyledText::new(SharedString::from(text)).with_runs(runs))
             })
@@ -2470,6 +2514,18 @@ mod tests {
             shape,
             vec![(0, "ab", vec![1, 1]), (2, "中", vec![3]), (4, "cd", vec![2])]
         );
+    }
+
+    #[test]
+    fn visible_slices_cut_on_columns() {
+        use super::visible_slice;
+        let s = "abcdef中gh";
+        assert_eq!(visible_slice(s, 2, 4), (2, 2..4));
+        // The wide char spans columns 6-7.
+        assert_eq!(visible_slice(s, 6, 9), (6, 6..10));
+        assert_eq!(visible_slice(s, 7, 9), (8, 9..10));
+        assert_eq!(visible_slice(s, 50, 60), (10, 11..11));
+        assert_eq!(super::col_at(&[0, 1, 2], 9), 2);
     }
 
     #[test]
