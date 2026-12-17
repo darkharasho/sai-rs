@@ -1,26 +1,25 @@
-//! MCP bridge between provider CLIs and the running app.
+//! MCP server for provider CLIs, inside the running app.
 //!
-//! The app listens on a localhost TCP port. Provider CLIs start
-//! `sai-rs mcp-bridge` as a normal stdio MCP server; that process connects to
-//! the port, sends the token, then relays bytes both ways. The app side speaks
-//! a minimal MCP (JSON-RPC 2.0, newline-delimited): `initialize`,
-//! `tools/list` and `tools/call`. Tool calls are handed to the UI thread over
-//! a channel and answered when it replies.
+//! The app listens on a random 127.0.0.1 port and speaks MCP's streamable
+//! HTTP transport there (see [`http`]): provider CLIs connect to
+//! `http://127.0.0.1:<port>/mcp/<window>` with a per-run bearer token, so no
+//! helper process starts per chat. The MCP part is minimal: `initialize`,
+//! `tools/list` and `tools/call`. Tool calls are handed to the UI thread
+//! over a channel and answered when it replies.
+
+mod http;
 
 use std::{
-    io::{self, BufRead, BufReader, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    io,
+    net::{SocketAddr, TcpListener},
     sync::Arc,
     thread,
-    time::Duration,
 };
 
 use serde_json::{Value, json};
 
-/// Env var carrying `host:port/token` to the bridge process.
-pub const ENV: &str = "SAI_RS_BRIDGE";
-/// Env var naming the app window whose chat started the provider.
-pub const WINDOW_ENV: &str = "SAI_RS_WINDOW";
+/// Env var Codex reads the bearer token from.
+pub const TOKEN_ENV: &str = "SAI_RS_MCP_TOKEN";
 pub const SERVER_NAME: &str = "sai-rs";
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
@@ -31,13 +30,14 @@ pub struct BridgeInfo {
 }
 
 impl BridgeInfo {
-    pub fn env_value(&self) -> String {
-        format!("{}/{}", self.addr, self.token)
+    /// The MCP endpoint for one window's chats.
+    pub fn url(&self, window: u64) -> String {
+        format!("http://{}{}/{window}", self.addr, http::PATH)
     }
 }
 
 pub struct ToolCall {
-    /// Window id from the bridge client's environment, when known.
+    /// Window id from the request's URL, when known.
     pub window: Option<u64>,
     pub name: String,
     pub args: Value,
@@ -138,77 +138,23 @@ pub fn serve() -> io::Result<(BridgeInfo, async_channel::Receiver<ToolCall>)> {
     let (tx, rx) = async_channel::unbounded();
     let token = Arc::new(info.token.clone());
     thread::Builder::new()
-        .name("mcp-bridge-accept".into())
+        .name("mcp-http-accept".into())
         .spawn(move || {
             for stream in listener.incoming().flatten() {
                 let tx = tx.clone();
                 let token = token.clone();
                 let _ = thread::Builder::new()
-                    .name("mcp-bridge-conn".into())
+                    .name("mcp-http-conn".into())
                     .spawn(move || {
-                        let _ = handle_connection(stream, &token, tx);
+                        let _ = http::serve(stream, &token, &tx);
                     });
             }
         })?;
     Ok((info, rx))
 }
 
-/// How long a new connection has to send its hello line.
-const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
-/// The hello line is a token and a window id.
-const HELLO_MAX: u64 = 4096;
 /// A tool call carries at most a canvas or an HTML page.
 const MESSAGE_MAX: u64 = 32 << 20;
-
-fn handle_connection(
-    stream: TcpStream,
-    token: &str,
-    tx: async_channel::Sender<ToolCall>,
-) -> io::Result<()> {
-    stream.set_nodelay(true)?;
-    // Anything on this machine can connect: give it a few seconds and a
-    // few KB to prove it has the token.
-    stream.set_read_timeout(Some(HELLO_TIMEOUT))?;
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut writer = stream;
-    let mut first = Vec::new();
-    (&mut reader)
-        .take(HELLO_MAX)
-        .read_until(b'\n', &mut first)?;
-    let first = String::from_utf8_lossy(&first);
-    let mut hello = first.split_whitespace();
-    if hello.next() != Some(token) {
-        return Ok(()); // Wrong or missing token: drop the connection.
-    }
-    // A provider keeps its bridge open and idle between tool calls. Clear
-    // the reader's own handle: on Windows a cloned socket keeps its timeout.
-    reader.get_ref().set_read_timeout(None)?;
-    writer.set_read_timeout(None)?;
-    let window = hello.next().and_then(|w| w.parse::<u64>().ok());
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        let n = (&mut reader)
-            .take(MESSAGE_MAX)
-            .read_until(b'\n', &mut line)?;
-        if n == 0 {
-            return Ok(());
-        }
-        if line.last() != Some(&b'\n') && n as u64 == MESSAGE_MAX {
-            // Too big to be ours; the stream can't be resynced.
-            return Err(io::Error::other("bridge message over the size limit"));
-        }
-        let Ok(msg) = serde_json::from_slice::<Value>(line.trim_ascii()) else {
-            continue;
-        };
-        if let Some(resp) = respond(&msg, &tx, window) {
-            let mut out = serde_json::to_vec(&resp)?;
-            out.push(b'\n');
-            writer.write_all(&out)?;
-            writer.flush()?;
-        }
-    }
-}
 
 /// Answer one JSON-RPC message (None for notifications).
 fn respond(
@@ -217,7 +163,7 @@ fn respond(
     window: Option<u64>,
 ) -> Option<Value> {
     let id = msg.get("id").cloned()?;
-    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+    let method = msg.get("method")?.as_str().unwrap_or("");
     let result = match method {
         "initialize" => json!({
             "protocolVersion": msg.pointer("/params/protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL_VERSION),
@@ -267,83 +213,31 @@ fn respond(
     Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
 }
 
-/// `sai-rs mcp-bridge`: relay stdin/stdout to the app. Returns when either
-/// side closes.
-pub fn run_client() -> io::Result<()> {
-    let spec = std::env::var(ENV).map_err(|_| io::Error::other(format!("{ENV} is not set")))?;
-    let (addr, token) = spec
-        .split_once('/')
-        .ok_or_else(|| io::Error::other("bad bridge spec"))?;
-    let mut stream = TcpStream::connect(addr)?;
-    stream.set_nodelay(true)?;
-    let window = std::env::var(WINDOW_ENV).unwrap_or_default();
-    stream.write_all(format!("{token} {window}\n").as_bytes())?;
-    let mut upstream = stream.try_clone()?;
-    let to_app = thread::spawn(move || -> io::Result<()> {
-        let mut stdin = io::stdin().lock();
-        io::copy(&mut stdin, &mut upstream)?;
-        upstream.shutdown(std::net::Shutdown::Write)
-    });
-    let mut stdout = io::stdout().lock();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = stream.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        stdout.write_all(&buf[..n])?;
-        stdout.flush()?;
-    }
-    drop(to_app);
-    Ok(())
-}
-
-/// Claude's `--mcp-config` JSON for this bridge.
-/// `command` and `args` start the bridge (`sai-rs`, or `flatpak run …`).
-pub fn claude_mcp_config(command: &str, args: &[String], info: &BridgeInfo, window: u64) -> Value {
-    let args: Vec<&str> = args
-        .iter()
-        .map(String::as_str)
-        .chain(["mcp-bridge"])
-        .collect();
+/// Claude's `--mcp-config` JSON for this server.
+pub fn claude_mcp_config(info: &BridgeInfo, window: u64) -> Value {
     json!({
         "mcpServers": {
             SERVER_NAME: {
-                "type": "stdio",
-                "command": command,
-                "args": args,
-                "env": { ENV: info.env_value(), WINDOW_ENV: window.to_string() },
+                "type": "http",
+                "url": info.url(window),
+                "headers": { "Authorization": format!("Bearer {}", info.token) },
             }
         }
     })
 }
 
-/// Codex `-c` overrides for this bridge.
-pub fn codex_overrides(
-    command: &str,
-    args: &[String],
-    info: &BridgeInfo,
-    window: u64,
-) -> Vec<String> {
+/// Codex `-c` overrides for this server. Codex reads the token from
+/// [`TOKEN_ENV`], which the caller sets on its process, so the token stays
+/// off the command line.
+pub fn codex_overrides(info: &BridgeInfo, window: u64) -> Vec<String> {
     let q = |s: &str| serde_json::to_string(s).unwrap_or_default();
-    let args: Vec<&str> = args
-        .iter()
-        .map(String::as_str)
-        .chain(["mcp-bridge"])
-        .collect();
     vec![
         "-c".into(),
-        format!("mcp_servers.{SERVER_NAME}.command={}", q(command)),
+        format!("mcp_servers.{SERVER_NAME}.url={}", q(&info.url(window))),
         "-c".into(),
         format!(
-            "mcp_servers.{SERVER_NAME}.args={}",
-            serde_json::to_string(&args).unwrap_or_default()
-        ),
-        "-c".into(),
-        format!(
-            "mcp_servers.{SERVER_NAME}.env={{{ENV}={},{WINDOW_ENV}={}}}",
-            q(&info.env_value()),
-            q(&window.to_string())
+            "mcp_servers.{SERVER_NAME}.bearer_token_env_var={}",
+            q(TOKEN_ENV)
         ),
     ]
 }
@@ -351,116 +245,329 @@ pub fn codex_overrides(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use std::{
+        io::{Read, Write},
+        net::TcpStream,
+        time::{Duration, Instant},
+    };
 
-    #[test]
-    fn end_to_end_over_tcp() {
+    struct Reply {
+        status: u16,
+        head: String,
+        body: Vec<u8>,
+    }
+
+    impl Reply {
+        fn json(&self) -> Value {
+            serde_json::from_slice(&self.body).unwrap()
+        }
+    }
+
+    /// Send raw bytes and read the whole response (the server always closes).
+    fn raw(info: &BridgeInfo, bytes: &[u8]) -> Reply {
+        let mut s = TcpStream::connect(info.addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        let _ = s.write_all(bytes);
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        let split = out
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map_or(out.len(), |i| i + 4);
+        let head = String::from_utf8_lossy(&out[..split]).to_string();
+        let status = head
+            .split(' ')
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        Reply {
+            status,
+            head,
+            body: out[split..].to_vec(),
+        }
+    }
+
+    fn request(info: &BridgeInfo, method: &str, path: &str, headers: &str, body: &str) -> Reply {
+        raw(
+            info,
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: {}\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+                info.addr,
+                body.len()
+            )
+            .as_bytes(),
+        )
+    }
+
+    fn post(info: &BridgeInfo, path: &str, body: Value) -> Reply {
+        let auth = format!(
+            "Authorization: Bearer {}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\n",
+            info.token
+        );
+        request(info, "POST", path, &auth, &body.to_string())
+    }
+
+    /// A fake UI thread that answers tool calls with `name:window:message`.
+    fn serve_echo() -> BridgeInfo {
         let (info, rx) = serve().unwrap();
-        // Fake UI thread answering tool calls.
         thread::spawn(move || {
             while let Ok(call) = rx.recv_blocking() {
-                assert_eq!(call.window, Some(42));
                 let text = format!(
-                    "{}:{}",
+                    "{}:{:?}:{}",
                     call.name,
+                    call.window,
                     call.args["message"].as_str().unwrap_or("")
                 );
                 let _ = call.reply.send_blocking(ToolResult::ok(text));
             }
         });
-        let mut s = TcpStream::connect(info.addr).unwrap();
-        let mut r = BufReader::new(s.try_clone().unwrap());
-        s.write_all(format!("{} 42\n", info.token).as_bytes())
-            .unwrap();
-        let mut send = |v: Value| {
-            s.write_all(format!("{v}\n").as_bytes()).unwrap();
-        };
-        let mut read = || {
-            let mut l = String::new();
-            r.read_line(&mut l).unwrap();
-            serde_json::from_str::<Value>(&l).unwrap()
-        };
-        send(
-            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}),
+        info
+    }
+
+    #[test]
+    fn round_trip_over_http() {
+        let info = serve_echo();
+        let path = "/mcp/42";
+        let r = post(
+            &info,
+            path,
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
         );
-        assert_eq!(read()["result"]["serverInfo"]["name"], "sai-rs");
-        send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
-        send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
-        assert!(read()["result"]["tools"].as_array().unwrap().len() >= 5);
-        send(
+        assert_eq!(r.status, 200, "{}", r.head);
+        assert!(r.head.contains("Content-Type: application/json"));
+        assert_eq!(r.json()["result"]["serverInfo"]["name"], "sai-rs");
+        assert_eq!(r.json()["result"]["protocolVersion"], "2025-11-25");
+
+        let r = post(
+            &info,
+            path,
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        );
+        assert_eq!(r.status, 202);
+        assert!(r.body.is_empty());
+
+        let r = post(
+            &info,
+            path,
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        );
+        assert!(r.json()["result"]["tools"].as_array().unwrap().len() >= 5);
+
+        let r = post(
+            &info,
+            path,
             json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"notify","arguments":{"message":"hi"}}}),
         );
-        let resp = read();
-        assert_eq!(resp["result"]["content"][0]["text"], "notify:hi");
-        assert_eq!(resp["result"]["isError"], false);
+        assert_eq!(r.json()["id"], 3);
+        assert_eq!(
+            r.json()["result"]["content"][0]["text"],
+            "notify:Some(42):hi"
+        );
+        assert_eq!(r.json()["result"]["isError"], false);
+
+        // No window in the path: the call isn't routed to one.
+        let r = post(
+            &info,
+            "/mcp",
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"notify","arguments":{"message":"x"}}}),
+        );
+        assert_eq!(r.json()["result"]["content"][0]["text"], "notify:None:x");
+
+        // Unknown methods (e.g. a 2026 client's server/discover probe) are a
+        // JSON-RPC error, which tells the client to fall back to initialize.
+        let r = post(
+            &info,
+            path,
+            json!({"jsonrpc":"2.0","id":5,"method":"server/discover"}),
+        );
+        assert_eq!(r.status, 200);
+        assert_eq!(r.json()["error"]["code"], -32601);
+
+        let r = request(
+            &info,
+            "POST",
+            path,
+            &format!("Authorization: Bearer {}\r\n", info.token),
+            "{not json",
+        );
+        assert_eq!(r.status, 400);
+        assert_eq!(r.json()["error"]["code"], -32700);
     }
 
     #[test]
-    fn wrong_token_is_dropped() {
-        let (info, _rx) = serve().unwrap();
-        let mut s = TcpStream::connect(info.addr).unwrap();
-        s.write_all(b"nope\n{\"id\":1,\"method\":\"ping\"}\n")
-            .unwrap();
-        let mut buf = String::new();
-        let n = BufReader::new(s).read_line(&mut buf).unwrap();
-        assert_eq!(n, 0);
-    }
-
-    #[test]
-    fn silent_connection_times_out() {
-        let (info, _rx) = serve().unwrap();
-        let s = TcpStream::connect(info.addr).unwrap();
-        // Say nothing: the app drops the connection after HELLO_TIMEOUT.
-        let t = std::time::Instant::now();
-        let mut buf = String::new();
-        let n = BufReader::new(s).read_line(&mut buf).unwrap_or(0);
-        assert_eq!(n, 0);
-        assert!(t.elapsed() >= HELLO_TIMEOUT - Duration::from_millis(100));
-        assert!(t.elapsed() < HELLO_TIMEOUT * 3);
-    }
-
-    #[test]
-    fn endless_hello_is_cut_off() {
-        let (info, _rx) = serve().unwrap();
-        let mut s = TcpStream::connect(info.addr).unwrap();
-        // No newline, ever: the app stops reading after HELLO_MAX bytes.
-        let junk = vec![b'a'; 64 * 1024];
-        let _ = s.write_all(&junk);
-        let mut buf = String::new();
-        let n = BufReader::new(s).read_line(&mut buf).unwrap_or(0);
-        assert_eq!(n, 0);
-    }
-
-    #[test]
-    fn authenticated_connection_may_idle() {
+    fn requests_without_the_token_are_refused() {
         let (info, rx) = serve().unwrap();
-        thread::spawn(move || {
-            while let Ok(call) = rx.recv_blocking() {
-                let _ = call.reply.send_blocking(ToolResult::ok("ok"));
-            }
-        });
-        let mut s = TcpStream::connect(info.addr).unwrap();
-        s.write_all(format!("{}\n", info.token).as_bytes()).unwrap();
-        // Longer than the hello timeout.
-        thread::sleep(HELLO_TIMEOUT + Duration::from_secs(1));
-        s.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
-            .unwrap();
-        let mut l = String::new();
-        BufReader::new(s).read_line(&mut l).unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&l).unwrap()["id"], 1);
+        let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"notify","arguments":{"message":"x"}}}).to_string();
+        for auth in [
+            "",
+            "Authorization: Bearer nope\r\n",
+            "Authorization: Basic abc\r\n",
+            &format!("Authorization: Bearer {}x\r\n", info.token),
+        ] {
+            let r = request(&info, "POST", "/mcp/1", auth, &call);
+            assert_eq!(r.status, 401, "{auth:?}");
+            assert!(r.head.contains("WWW-Authenticate: Bearer"));
+        }
+        // Wrong path, even with the token.
+        let r = request(
+            &info,
+            "POST",
+            "/other",
+            &format!("Authorization: Bearer {}\r\n", info.token),
+            &call,
+        );
+        assert_eq!(r.status, 404);
+        // A web page on another origin, even with the token.
+        let r = request(
+            &info,
+            "POST",
+            "/mcp/1",
+            &format!(
+                "Origin: http://evil.example\r\nAuthorization: Bearer {}\r\n",
+                info.token
+            ),
+            &call,
+        );
+        assert_eq!(r.status, 403);
+        assert!(rx.try_recv().is_err(), "no tool call got through");
+        let r = request(
+            &info,
+            "POST",
+            "/mcp/1",
+            &format!(
+                "Origin: http://localhost:3000\r\nAuthorization: Bearer {}\r\n",
+                info.token
+            ),
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+        );
+        assert_eq!(r.status, 200);
     }
 
     #[test]
-    fn codex_overrides_are_toml() {
+    fn size_limits() {
+        let info = serve_echo();
+        let auth = format!("Authorization: Bearer {}\r\n", info.token);
+        // Refused from the header alone; the body is never read.
+        let r = raw(
+            &info,
+            format!(
+                "POST /mcp HTTP/1.1\r\n{auth}Content-Length: {}\r\n\r\n",
+                MESSAGE_MAX + 1
+            )
+            .as_bytes(),
+        );
+        assert_eq!(r.status, 413);
+        // No length, or a chunked body.
+        let r = raw(
+            &info,
+            format!("POST /mcp HTTP/1.1\r\n{auth}\r\n").as_bytes(),
+        );
+        assert_eq!(r.status, 411);
+        let r = raw(
+            &info,
+            format!("POST /mcp HTTP/1.1\r\n{auth}Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+                .as_bytes(),
+        );
+        assert_eq!(r.status, 411);
+        // A head that never ends is cut off at HEAD_MAX.
+        let mut junk = b"POST /mcp HTTP/1.1\r\nX: ".to_vec();
+        junk.resize(http::HEAD_MAX as usize * 4, b'a');
+        let r = raw(&info, &junk);
+        assert_eq!(r.status, 400);
+        // A large message within the limit goes through.
+        let big = "x".repeat(4 << 20);
+        let r = post(
+            &info,
+            "/mcp/1",
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"render_html","arguments":{"message":big}}}),
+        );
+        assert_eq!(r.status, 200);
+        assert_eq!(
+            r.json()["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .len(),
+            "render_html:Some(1):".len() + big.len()
+        );
+    }
+
+    #[test]
+    fn silent_and_slow_clients_time_out() {
+        let (info, _rx) = serve().unwrap();
+        // Says nothing.
+        let t = Instant::now();
+        let r = raw(&info, b"");
+        assert_eq!(r.status, 0);
+        assert!(t.elapsed() >= http::HEAD_TIMEOUT - Duration::from_millis(100));
+        assert!(t.elapsed() < http::HEAD_TIMEOUT * 3);
+        // Trickles its head a byte at a time: the deadline is for the whole
+        // head, not per read.
+        let mut s = TcpStream::connect(info.addr).unwrap();
+        let t = Instant::now();
+        let mut cut = false;
+        for b in b"POST /mcp HTTP/1.1\r\nX-Slow: ".iter().cycle() {
+            if s.write_all(&[*b]).is_err() || t.elapsed() > http::HEAD_TIMEOUT * 3 {
+                cut = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+        assert!(cut);
+        assert!(t.elapsed() < http::HEAD_TIMEOUT * 3, "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn no_sessions() {
+        let info = serve_echo();
+        let auth = format!("Authorization: Bearer {}\r\n", info.token);
+        let r = post(
+            &info,
+            "/mcp/1",
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+        );
+        assert!(!r.head.to_ascii_lowercase().contains("mcp-session-id"));
+        // A session id from the client is ignored, not checked.
+        let r = request(
+            &info,
+            "POST",
+            "/mcp/1",
+            &format!("{auth}Mcp-Session-Id: made-up\r\nMCP-Protocol-Version: 2025-06-18\r\n"),
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        );
+        assert_eq!(r.status, 200);
+        // No server-to-client stream, and no session to end.
+        for method in ["GET", "DELETE"] {
+            let r = request(&info, method, "/mcp/1", &auth, "");
+            assert_eq!(r.status, 405, "{method}");
+            assert!(r.head.contains("Allow: POST"));
+        }
+        // Every response closes the connection.
+        assert!(r.head.contains("Connection: close"));
+    }
+
+    #[test]
+    fn provider_configs() {
         let info = BridgeInfo {
             addr: "127.0.0.1:5".parse().unwrap(),
             token: "t".into(),
         };
-        let o = codex_overrides("/bin/sai-rs", &[], &info, 7);
-        assert_eq!(o[1], "mcp_servers.sai-rs.command=\"/bin/sai-rs\"");
-        assert_eq!(o[3], "mcp_servers.sai-rs.args=[\"mcp-bridge\"]");
         assert_eq!(
-            o[5],
-            "mcp_servers.sai-rs.env={SAI_RS_BRIDGE=\"127.0.0.1:5/t\",SAI_RS_WINDOW=\"7\"}"
+            claude_mcp_config(&info, 7),
+            json!({"mcpServers":{"sai-rs":{
+                "type":"http",
+                "url":"http://127.0.0.1:5/mcp/7",
+                "headers":{"Authorization":"Bearer t"}
+            }}})
+        );
+        assert_eq!(
+            codex_overrides(&info, 7),
+            [
+                "-c",
+                "mcp_servers.sai-rs.url=\"http://127.0.0.1:5/mcp/7\"",
+                "-c",
+                "mcp_servers.sai-rs.bearer_token_env_var=\"SAI_RS_MCP_TOKEN\"",
+            ]
         );
     }
 }

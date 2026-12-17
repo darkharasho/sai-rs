@@ -120,28 +120,37 @@ fn approval_mode(s: &str) -> ApprovalMode {
     }
 }
 
-/// Args that give a provider the sai-rs MCP tools (canvases, previews…).
-fn bridge_args(provider: ProviderKind, window: u64, cx: &App) -> Vec<String> {
+/// Args and env that give a provider the sai-rs MCP tools (canvases,
+/// previews…). They reach the app's MCP server over localhost HTTP, so no
+/// helper process starts. Inside the Flatpak this works too: the sandbox
+/// shares the host's network (`--share=network`), so host CLIs reach it.
+fn bridge_args(
+    provider: ProviderKind,
+    window: u64,
+    cx: &App,
+) -> (Vec<String>, Vec<(String, String)>) {
     let Some(crate::Bridge(info)) = cx.try_global::<crate::Bridge>() else {
-        return Vec::new();
+        return Default::default();
     };
-    let Ok(exe) = std::env::current_exe() else {
-        return Vec::new();
-    };
-    let (exe, exe_args) = sai_host::bridge_command(&exe);
     match provider {
         ProviderKind::Claude => {
             let path = sai_settings::data_dir()
                 .join(format!("mcp-bridge-{}-{window}.json", std::process::id()));
-            let json = sai_bridge::claude_mcp_config(&exe, &exe_args, info, window).to_string();
+            let json = sai_bridge::claude_mcp_config(info, window).to_string();
             if sai_settings::write_private(&path, json.as_bytes()).is_err() {
-                return Vec::new();
+                return Default::default();
             }
-            vec!["--mcp-config".into(), path.to_string_lossy().into_owned()]
+            (
+                vec!["--mcp-config".into(), path.to_string_lossy().into_owned()],
+                Vec::new(),
+            )
         }
-        ProviderKind::Codex => sai_bridge::codex_overrides(&exe, &exe_args, info, window),
+        ProviderKind::Codex => (
+            sai_bridge::codex_overrides(info, window),
+            vec![(sai_bridge::TOKEN_ENV.into(), info.token.clone())],
+        ),
         // agy only supports persistent `agy mcp add`; don't touch the user's config.
-        ProviderKind::Antigravity => Vec::new(),
+        ProviderKind::Antigravity => Default::default(),
     }
 }
 
@@ -856,7 +865,11 @@ impl ChatView {
             ProviderKind::Antigravity => (&settings.antigravity_model, &settings.antigravity_args),
         };
         let mut extra_args = extra.clone();
-        extra_args.extend(bridge_args(self.chat.provider, self.window_id, cx));
+        let (bridge, mut env) = bridge_args(self.chat.provider, self.window_id, cx);
+        extra_args.extend(bridge);
+        if self.chat.cwd != self.chat.project {
+            env.extend(chat_worktree::build_env(&self.chat.project));
+        }
         let opts = StartOptions {
             cwd: self.chat.cwd.clone(),
             resume: self.chat.transcript.session_id.clone(),
@@ -864,11 +877,7 @@ impl ChatView {
             approvals: self.chat.session_mode,
             extra_args,
             extra_dirs: self.extra_dirs.clone(),
-            env: if self.chat.cwd != self.chat.project {
-                chat_worktree::build_env(&self.chat.project)
-            } else {
-                Vec::new()
-            },
+            env,
         };
         let (tx, rx) = async_channel::unbounded::<ChatEvent>();
         match providers::start(self.chat.provider, opts, tx) {
