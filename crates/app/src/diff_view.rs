@@ -48,6 +48,8 @@ pub struct DiffView {
     counts: (usize, usize),
     /// The first load hasn't finished.
     loading: bool,
+    /// A reload is running; the hunks on screen may be stale.
+    reloading: bool,
     _load: Option<Task<()>>,
 }
 
@@ -96,6 +98,7 @@ impl DiffView {
             rows: None,
             counts: (0, 0),
             loading: true,
+            reloading: false,
             _load: None,
         }
     }
@@ -122,6 +125,7 @@ impl DiffView {
             .into_owned();
         let (root, base, staged, untracked) =
             (self.root.clone(), self.base.clone(), self.staged, self.untracked);
+        self.reloading = true;
         self._load = Some(cx.spawn(async move |this, cx| {
             let parsed = cx
                 .background_executor()
@@ -136,6 +140,7 @@ impl DiffView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.loading = false;
+                this.reloading = false;
                 match parsed {
                     Ok((hunks, patch)) => {
                         let count = |k| {
@@ -176,9 +181,13 @@ impl DiffView {
 
     /// Stage hunk `i` (or unstage it in a staged diff).
     fn apply_hunk(&mut self, i: usize, cx: &mut Context<Self>) {
+        if self.reloading {
+            return; // The hunk list is about to change.
+        }
         let Some(hunk) = self.patch.1.get(i) else {
             return;
         };
+        self.reloading = true;
         let patch = format!("{}{}", self.patch.0, hunk);
         let (root, reverse) = (self.root.clone(), self.staged);
         cx.spawn(async move |this, cx| {
@@ -188,6 +197,7 @@ impl DiffView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if let Err(e) = r {
+                    this.reloading = false;
                     this.error = Some(format!(
                         "Couldn't {} the hunk: {e}",
                         if reverse { "unstage" } else { "stage" }

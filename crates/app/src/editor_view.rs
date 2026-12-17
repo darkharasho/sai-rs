@@ -199,6 +199,9 @@ pub struct Bench {
     max_frames: usize,
 }
 
+/// (cursor, version) → the bracket pair to outline there.
+type BracketCache = (Option<(usize, u64)>, Option<(usize, usize)>);
+
 /// What a file on disk looked like when we last read or wrote it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DiskStamp {
@@ -280,8 +283,7 @@ pub struct Editor {
     /// Positions of closers auto-inserted after an opener, which typing
     /// the closer skips over.
     autoclosed: Vec<usize>,
-    /// (cursor, version) → the bracket pair to outline there.
-    bracket_cache: (Option<(usize, u64)>, Option<(usize, usize)>),
+    bracket_cache: BracketCache,
     _watch: Option<Task<()>>,
 }
 
@@ -459,8 +461,9 @@ fn line_comment(path: Option<&Path>) -> Option<&'static str> {
 
 impl Editor {
     pub fn new(buffer: Buffer, bench: bool, cx: &mut Context<Self>) -> Self {
+        let stamp = buffer.path().and_then(disk_stamp);
         let mut this = Self::empty(buffer, bench, cx);
-        this.loaded(cx);
+        this.loaded(stamp, cx);
         this
     }
 
@@ -479,8 +482,9 @@ impl Editor {
                 this.loading = false;
                 match read {
                     Ok(loaded) => {
+                        let stamp = loaded.stamp().map(|(mtime, len)| DiskStamp { mtime, len });
                         this.buffer.finish_load(loaded);
-                        this.loaded(cx);
+                        this.loaded(stamp, cx);
                     }
                     Err(e) => {
                         this.load_error = Some(format!("Can't open {}: {e}", path.display()))
@@ -494,7 +498,8 @@ impl Editor {
     }
 
     /// Set up everything that depends on the buffer's text, once it's in.
-    fn loaded(&mut self, cx: &mut Context<Self>) {
+    /// `stamp` is the file as it was when read.
+    fn loaded(&mut self, stamp: Option<DiskStamp>, cx: &mut Context<Self>) {
         let buffer = &self.buffer;
         self.syntax = buffer
             .path()
@@ -502,8 +507,14 @@ impl Editor {
             .and_then(|cfg| Syntax::new_unparsed(cfg, buffer.rope()));
         self.uses_tabs =
             (0..buffer.line_count().min(2000)).any(|i| buffer.display_line(i).starts_with('\t'));
-        self.disk = buffer.path().and_then(disk_stamp);
+        self.disk = stamp;
         self.wrap = wrap::WrapMap::default();
+        // Nothing typed into the placeholder carries over.
+        self.marked = None;
+        self.composing = false;
+        let len = buffer.len_chars();
+        self.cursor = self.cursor.min(len);
+        self.anchor = self.anchor.min(len);
         let enc = buffer.encoding();
         if enc.binary {
             self.status = Some("Binary file: read-only".into());
@@ -638,7 +649,7 @@ impl Editor {
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 tick += 1;
-                if tick % 5 == 0 {
+                if tick.is_multiple_of(5) {
                     // Commits and checkouts move HEAD under the marks.
                     let _ = this.update(cx, |this, cx| this.load_head(cx));
                 }
@@ -1232,6 +1243,8 @@ impl Editor {
         }
     }
     fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked = None;
+        self.end_composition();
         self.extra.clear();
         if let Some((cur, infos)) = self.buffer.redo() {
             for i in &infos {
@@ -2018,7 +2031,13 @@ impl EntityInputHandler for Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only(cx) {
+            self.marked = None;
+            self.end_composition();
+            return;
+        }
         if range.is_none() && self.marked.is_none() {
+            self.end_composition(); // A composition the IME never closed.
             // Plain typing: pairs auto-close, at every cursor.
             let text = text.to_string();
             self.multi(window, cx, |this, _, cx| this.type_text(&text, cx));
@@ -2041,6 +2060,9 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only(cx) {
+            return;
+        }
         // The whole composition, through to the commit, is one undo step.
         if !self.composing && !self.buffer.in_batch() {
             self.buffer.begin_batch();
@@ -2141,6 +2163,12 @@ impl Render for Editor {
         let count = self.row_count();
         let cursor_row = self.row_of(self.cursor);
         let focused = self.focus.is_focused(window);
+        if !focused && self.composing {
+            // Focus went elsewhere mid-composition; don't keep merging
+            // every later edit into its undo step.
+            self.marked = None;
+            self.end_composition();
+        }
 
         if std::mem::take(&mut self.autoscroll) {
             self.scroll
@@ -2493,10 +2521,16 @@ impl Editor {
         if was_clean {
             self.write_to_disk(false, false, cx);
             if self.buffer.is_dirty() {
-                return Err(self
-                    .status
-                    .as_ref()
-                    .map_or("not saved".into(), |s| s.to_string()));
+                let why = if self.conflict {
+                    "it changed on disk".to_string()
+                } else {
+                    self.status.as_ref().map_or("unknown".into(), |s| s.to_string())
+                };
+                cx.notify();
+                return Err(format!(
+                    "replaced {} in the editor but not saved ({why})",
+                    chars.len()
+                ));
             }
         }
         cx.notify();

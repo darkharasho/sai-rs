@@ -10,7 +10,7 @@ use std::{
     io::{self, Write},
     ops::Range,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use ropey::Rope;
@@ -108,11 +108,18 @@ pub struct Loaded {
     path: PathBuf,
     text: String,
     encoding: Encoding,
+    /// (mtime, size) taken before reading, so a write that lands during
+    /// the read still looks like a change afterwards.
+    stamp: Option<(SystemTime, u64)>,
 }
 
 impl Loaded {
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn stamp(&self) -> Option<(SystemTime, u64)> {
+        self.stamp
     }
 }
 
@@ -138,12 +145,14 @@ pub fn decode(bytes: Vec<u8>) -> (String, Encoding) {
     };
     if let Some(big_endian) = utf16 {
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| {
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| {
                 if big_endian {
-                    u16::from_be_bytes([c[0], c[1]])
+                    u16::from_be_bytes(c)
                 } else {
-                    u16::from_le_bytes([c[0], c[1]])
+                    u16::from_le_bytes(c)
                 }
             })
             .collect();
@@ -205,11 +214,15 @@ impl Buffer {
     /// Read and decode a file; safe to run off the UI thread.
     pub fn read(path: impl AsRef<Path>) -> io::Result<Loaded> {
         let path = path.as_ref();
+        let stamp = std::fs::metadata(path)
+            .ok()
+            .and_then(|m| Some((m.modified().ok()?, m.len())));
         let (text, encoding) = decode(std::fs::read(path)?);
         Ok(Loaded {
             path: path.to_path_buf(),
             text,
             encoding,
+            stamp,
         })
     }
 
@@ -262,7 +275,10 @@ impl Buffer {
     /// Swap in a file's text once it has loaded: the buffer becomes that
     /// file, fresh and clean, as if just opened.
     pub fn finish_load(&mut self, loaded: Loaded) {
+        let version = self.version;
         *self = Self::from_loaded(loaded);
+        // A new version, so caches keyed on it don't think nothing changed.
+        self.version = version + 1;
     }
 
     pub fn encoding(&self) -> Encoding {
@@ -720,8 +736,12 @@ impl Buffer {
             self.write_text(&mut f)?;
             let f = f.into_inner().map_err(|e| e.into_error())?;
             if let Some(meta) = meta {
-                // Keep the original file's permissions and owner.
-                f.set_permissions(meta.permissions())?;
+                // Keep the original file's permissions and owner; where
+                // that's refused (some network or FUSE mounts), write in
+                // place instead, which keeps them by definition.
+                if f.set_permissions(meta.permissions()).is_err() {
+                    return Ok(false);
+                }
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::MetadataExt;

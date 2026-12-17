@@ -252,6 +252,10 @@ impl TerminalView {
         if !self.focus.is_focused(window) {
             return;
         }
+        // Mid-composition, keys belong to the input method.
+        if self.preedit.is_some() {
+            return;
+        }
         let Some(term) = self.term.as_ref() else {
             return;
         };

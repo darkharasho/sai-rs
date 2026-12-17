@@ -236,7 +236,7 @@ impl Editor {
         let Some(f) = self.find.as_ref() else { return };
         let with = f.replace.read(cx).text().to_string();
         let sel = self.selection();
-        let on_match = f.matches.iter().any(|m| *m == sel);
+        let on_match = f.matches.contains(&sel);
         if !on_match {
             // First press just moves to the next match.
             self.jump_from(sel.start, true, false, cx);
@@ -478,10 +478,8 @@ mod tests {
         let text: String = (0..6).map(|i| format!("foo word{i}\n")).collect();
         let mut b = Buffer::from_text(&text);
         let mut m = b.find_all("foo", false, LIMIT);
-        let mut at = 0;
-        for c in "foofoo \n".chars() {
+        for (at, c) in "foofoo \n".chars().enumerate() {
             let info = b.edit(at..at, &c.to_string(), at, at + 1);
-            at += 1;
             let mut d = None;
             DirtyLines::add(&mut d, &info);
             patch_matches(&b, &mut m, d.unwrap(), "foo", false);

@@ -184,7 +184,7 @@ impl SearchPanel {
             let mut replaced = 0;
             let mut errors: Vec<String> = Vec::new();
             let mut closed = Vec::new();
-            let _ = cx.update(|cx| {
+            cx.update(|cx| {
                 for f in files {
                     match crate::editor_view::open_editor_for(&f, cx) {
                         Some(ed) => match ed.update(cx, |e, cx| e.replace_matches(&q, &with, cx)) {

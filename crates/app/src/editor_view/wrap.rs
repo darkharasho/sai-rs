@@ -53,6 +53,7 @@ fn line_rows(buffer: &Buffer, line: usize, cols: usize, tab: usize) -> impl Iter
 /// after a space in the second half of a span.
 /// [`wrap_line`] in display columns (wide chars take two, combining marks
 /// none); a wide char never straddles two rows.
+#[allow(clippy::single_range_in_vec_init)]
 pub fn wrap_columns(disp: &str, cols: usize) -> Vec<Range<usize>> {
     let total: usize = disp.chars().map(char_cols).sum();
     if total <= cols || cols == 0 {
@@ -130,6 +131,7 @@ impl WrapMap {
     }
 }
 
+#[allow(clippy::single_range_in_vec_init)]
 pub fn wrap_line(disp: &str, cols: usize) -> Vec<Range<usize>> {
     let chars: Vec<char> = disp.chars().collect();
     let n = chars.len();
