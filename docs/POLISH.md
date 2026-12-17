@@ -100,7 +100,7 @@ These go against the "stable, no lost work" goal. Fix them first.
   `group_until` moves forward on every edit (`buffer/src/lib.rs:328`), so a minute of typing becomes one undo step. Also break groups on word and line boundaries, when switching between insert and delete, and after 2-3 s.
 - [x] **Reloading from disk wipes undo history.** M
   `reload` (`buffer/src/lib.rs:436`) replaces the whole rope. Apply it as one recorded edit, ideally a minimal diff, so you can undo back to your version.
-- [ ] **No bracket or quote auto-close, no matching-bracket highlight, and naive indenting.** M
+- [x] **No bracket or quote auto-close, no matching-bracket highlight, and naive indenting.** M
   Enter between `{|}` doesn't split the pair, and the `:` indent rule fires in every language (`editor_view.rs:790`). Add a per-language pairs table with skip-over, split on Enter, and a bounded matching-bracket highlight.
 - [ ] **Lines over 1024 chars are cut off, and the caret falls back to column 0.** M/L
   `display_line` truncates the line (`buffer/src/lib.rs:172`), and a missing map entry falls back to column 0 (`editor_view.rs:1276`). Render the visible horizontal window instead of a fixed prefix, and clamp the fallback to `map.last()`.

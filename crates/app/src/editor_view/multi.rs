@@ -27,10 +27,6 @@ fn shift(p: usize, delta: isize) -> usize {
 }
 
 impl Editor {
-    pub(super) fn has_extra_cursors(&self) -> bool {
-        !self.extra.is_empty()
-    }
-
     /// Run `f` (a single-cursor command) at every cursor.
     pub(super) fn multi(
         &mut self,

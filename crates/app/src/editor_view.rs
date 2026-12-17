@@ -32,6 +32,7 @@ mod dirty;
 mod find;
 mod marks;
 mod multi;
+mod pairs;
 mod save;
 pub(crate) mod wrap;
 
@@ -276,6 +277,11 @@ pub struct Editor {
     auto_save_task: Option<Task<()>>,
     /// Cursors besides the primary one (`anchor`/`cursor`).
     extra: Vec<multi::Sel>,
+    /// Positions of closers auto-inserted after an opener, which typing
+    /// the closer skips over.
+    autoclosed: Vec<usize>,
+    /// (cursor, version) → the bracket pair to outline there.
+    bracket_cache: (Option<(usize, u64)>, Option<(usize, usize)>),
     _watch: Option<Task<()>>,
 }
 
@@ -524,6 +530,8 @@ impl Editor {
             auto_save_for: None,
             auto_save_task: None,
             extra: Vec::new(),
+            autoclosed: Vec::new(),
+            bracket_cache: (None, None),
             _watch: None,
         }
     }
@@ -671,6 +679,7 @@ impl Editor {
 
     fn set_cursor(&mut self, pos: usize, select: bool, cx: &mut Context<Self>) {
         let pos = self.buffer.snap(pos);
+        self.autoclosed.clear();
         self.cursor = pos;
         if !select {
             self.anchor = pos;
@@ -812,6 +821,7 @@ impl Editor {
             s.edit(info);
         }
         dirty::DirtyLines::add(&mut self.wrap.dirty, info);
+        self.shift_autoclosed(info.start_char, info.old_end_char, info.new_end_char);
         if let Some(f) = self.find.as_mut() {
             dirty::DirtyLines::add(&mut f.dirty, info);
         }
@@ -995,6 +1005,9 @@ impl Editor {
         if self.cursor == 0 {
             return;
         }
+        if let Some(pair) = self.empty_pair_at_cursor() {
+            return self.replace(pair, "", cx);
+        }
         // Delete back to the previous tab stop inside leading spaces.
         let (line, col) = self.buffer.char_to_line_col(self.cursor);
         let text = self.buffer.display_line(line);
@@ -1046,11 +1059,24 @@ impl Editor {
             .take_while(|c| auto && (*c == ' ' || *c == '\t'))
             .collect();
         let before = text.chars().take(col).collect::<String>();
-        if auto && before.trim_end().ends_with(['{', '(', '[', ':']) {
+        self.buffer.break_undo_group();
+        // Enter between `{` and `}`: closer on its own line, cursor
+        // indented in between.
+        if auto && let Some((text, at)) = self.split_pair(&indent) {
+            let start = self.selection().start;
+            self.insert(&text, cx);
+            self.cursor = start + at;
+            self.anchor = self.cursor;
+            return;
+        }
+        let trimmed = before.trim_end();
+        if auto
+            && (trimmed.ends_with(['{', '(', '['])
+                || (trimmed.ends_with(':') && pairs::colon_indents(&self.language)))
+        {
             indent.push_str(&self.indent_unit());
         }
         let nl = self.buffer.line_ending().as_str().to_string();
-        self.buffer.break_undo_group();
         self.insert(&format!("{nl}{indent}"), cx);
     }
 
@@ -1335,6 +1361,7 @@ impl Editor {
         window.focus(&self.focus, cx);
         self.marked = None;
         self.end_composition();
+        self.autoclosed.clear();
         let pos = self.hit(line, ev.position.x);
         self.goal_col = None;
         if ev.modifiers.alt && ev.click_count == 1 {
@@ -1648,6 +1675,17 @@ impl Editor {
             .into_iter()
             .filter_map(|(a, b, cur)| clamp((a, b)).map(|(a, b)| (a, b, cur)))
             .collect();
+        // The bracket at the cursor and its match, outlined.
+        let brackets: Vec<f32> = self
+            .bracket_cache
+            .1
+            .filter(|_| focused)
+            .into_iter()
+            .flat_map(|(a, b)| [a, b])
+            .filter(|p| (line_start..line_start + line_len).contains(p))
+            .map(|p| map[p - line_start] as f32)
+            .filter(|c| *c >= lo && (*c < hi || row.last))
+            .collect();
         let mark = self.mark_for(ix);
         let numbers = self.cfg.line_numbers;
         // The guide sits at a screen column, so wrapped rows share it.
@@ -1738,6 +1776,17 @@ impl Editor {
                                 ..t.accent
                             })
                             .when(current, |d| d.border_1().border_color(t.accent))
+                    }))
+                    .children(brackets.into_iter().map(|c| {
+                        div()
+                            .absolute()
+                            .top(px(1.))
+                            .h(px(row_h - 2.))
+                            .left(px(PAD_LEFT + c * cw - sx))
+                            .w(px(cw))
+                            .border_1()
+                            .border_color(t.line_strong)
+                            .bg(t.highlight)
                     }))
                     .children(extra_rects.into_iter().map(|(a, b)| {
                         div()
@@ -1873,11 +1922,10 @@ impl EntityInputHandler for Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if range.is_none() && self.marked.is_none() && self.has_extra_cursors() {
+        if range.is_none() && self.marked.is_none() {
+            // Plain typing: pairs auto-close, at every cursor.
             let text = text.to_string();
-            self.multi(window, cx, |this, _, cx| {
-                this.replace(this.selection(), &text, cx)
-            });
+            self.multi(window, cx, |this, _, cx| this.type_text(&text, cx));
             return;
         }
         let rope = self.buffer.rope();
@@ -2012,6 +2060,7 @@ impl Render for Editor {
             }
         }
 
+        self.bracket_pair();
         // Keep match highlights and change marks current as the text changes.
         self.refresh_matches(false);
         self.schedule_marks(cx);
