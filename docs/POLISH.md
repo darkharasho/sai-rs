@@ -12,11 +12,11 @@ These go against the "stable, no lost work" goal. Fix them first.
 
 - [ ] **Quit and window close skip the unsaved-changes prompt.** `Stability` M
   `main.rs:175` calls `cx.quit()` directly. The title bar ✕ (`titlebar.rs:155`) and restart-to-update (`updater.rs:186`) skip the check too. Only `Host::close` (`host.rs:162`) prompts, and auto save is off by default. Send all four through one check for dirty buffers and running chats, then save the session.
-- [ ] **Auto save overwrites changes made on disk.** `Stability` S
+- [x] **Auto save overwrites changes made on disk.** `Stability` S
   When a dirty file changes on disk, `editor_view.rs:428` only sets a status line. `schedule_auto_save` (`editor_view/save.rs:84`) then writes over the change, which is often the agent's edit. Set a `conflict` flag that stops auto save until the user picks reload, overwrite or diff.
-- [ ] **The external-change warning goes away and Save never checks the disk.** `Stability` M
+- [x] **The external-change warning goes away and Save never checks the disk.** `Stability` M
   The next keystroke clears the status (`editor_view.rs:589`). `disk_mtime` has already been updated, so the conflict never comes back, and `write_to_disk` doesn't stat the file before writing. Show a badge that stays until resolved, and compare mtimes before every save.
-- [ ] **CRLF files get corrupted.** `Stability` M
+- [x] **CRLF files get corrupted.** `Stability` M
   Right, Delete and Backspace move one char, so the cursor can land between `\r` and `\n` (`editor_view.rs:642-770`). Typing there writes `\rX\n`, and deleting leaves a lone CR. Treat `\r\n` as one unit in every motion and delete, using a `next_pos`/`prev_pos` helper on `Buffer`.
 - [ ] **A failed send loses the typed message.** `Stability` S
   `submit` clears the composer (`chat_view.rs:1315`) before `send_now` checks `ensure_session` (`:1507`). If the CLI is missing or won't start, the text is gone. Clear the composer only after the session starts, or put the text back on failure.
@@ -84,9 +84,9 @@ These go against the "stable, no lost work" goal. Fix them first.
 ## Editor
 
 ### Stability
-- [ ] **Atomic save replaces symlinks and drops owner and xattrs.** S/M
+- [x] **Atomic save replaces symlinks and drops owner and xattrs.** S/M
   `rename(tmp, path)` (`buffer/src/lib.rs:403`) turns a symlinked dotfile into a regular file, breaks hard links, and fails when the directory isn't writable. Canonicalize the path first, and write in place when the file has several links or the directory isn't writable.
-- [ ] **Opening files blocks the UI and fails on non-UTF-8 or binary files.** M
+- [x] **Opening files blocks the UI and fails on non-UTF-8 or binary files.** M
   `Rope::from_reader` and a full tree-sitter parse run on the UI thread (`buffer/src/lib.rs:100`, `shell.rs:949`). Load in the background behind a placeholder tab, sniff for NUL bytes and BOMs, and fall back to lossy, read-only text for invalid UTF-8.
 - [x] **ropey's line breaks may not match git, ripgrep or tree-sitter.** S (check this)
   If ropey's default features treat FF, VT, NEL, U+2028 and U+2029 as line breaks, search hits and gutter marks land on the wrong line. Consider `default-features = false, features = ["simd"]`.
@@ -96,9 +96,9 @@ These go against the "stable, no lost work" goal. Fix them first.
   `search/src/lib.rs:138` writes to disk directly. The next save of an open editor undoes the replacement, per-file errors are `.ok()`'d away, and the temp file drops the extension and isn't fsynced. Send open files through their `Buffer` as one undo step and report failures.
 
 ### Feel
-- [ ] **Undo groups never break during steady typing.** S
+- [x] **Undo groups never break during steady typing.** S
   `group_until` moves forward on every edit (`buffer/src/lib.rs:328`), so a minute of typing becomes one undo step. Also break groups on word and line boundaries, when switching between insert and delete, and after 2-3 s.
-- [ ] **Reloading from disk wipes undo history.** M
+- [x] **Reloading from disk wipes undo history.** M
   `reload` (`buffer/src/lib.rs:436`) replaces the whole rope. Apply it as one recorded edit, ideally a minimal diff, so you can undo back to your version.
 - [ ] **No bracket or quote auto-close, no matching-bracket highlight, and naive indenting.** M
   Enter between `{|}` doesn't split the pair, and the `:` indent rule fires in every language (`editor_view.rs:790`). Add a per-language pairs table with skip-over, split on Enter, and a bounded matching-bracket highlight.

@@ -9,7 +9,7 @@
 use std::{
     cell::Cell,
     ops::Range,
-    path::Path,
+    path::{Path, PathBuf},
     rc::Rc,
     time::{Duration, Instant, SystemTime},
 };
@@ -196,11 +196,24 @@ pub struct Bench {
     max_frames: usize,
 }
 
+/// What a file on disk looked like when we last read or wrote it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DiskStamp {
+    mtime: SystemTime,
+    len: u64,
+}
+
+/// Files under this size reparse on the UI thread (it takes well under a
+/// frame); bigger ones parse in the background.
+const SYNC_PARSE_MAX_BYTES: usize = 256 << 10;
+
 pub struct Editor {
     focus: FocusHandle,
     buffer: Buffer,
     syntax: Option<Syntax>,
-    syntax_version: u64,
+    parse_task: Option<Task<()>>,
+    /// Status bar name of the language, worked out once per path.
+    language: String,
     /// Char offsets. The selection is `anchor..cursor` (either order).
     cursor: usize,
     anchor: usize,
@@ -215,7 +228,17 @@ pub struct Editor {
     text_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     char_w: f32,
     uses_tabs: bool,
-    disk_mtime: Option<SystemTime>,
+    /// The file as of our last read or write; a different stamp on disk
+    /// means someone else changed it.
+    disk: Option<DiskStamp>,
+    /// The file changed on disk while there were unsaved edits. Auto save
+    /// and plain Save hold off until the user reloads or overwrites.
+    conflict: bool,
+    /// The file's text is still being read in the background.
+    loading: bool,
+    load_error: Option<String>,
+    /// A `goto_line` that came in while loading.
+    pending_goto: Option<u64>,
     pub status: Option<SharedString>,
     bench: Option<Bench>,
     find: Option<find::Find>,
@@ -286,8 +309,17 @@ fn show_whitespace(raw: &str, disp: &str, map: &[usize], from: usize) -> String 
     cols.into_iter().collect()
 }
 
-fn mtime(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+pub(crate) fn disk_stamp(path: &Path) -> Option<DiskStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(DiskStamp {
+        mtime: meta.modified().ok()?,
+        len: meta.len(),
+    })
+}
+
+fn language_label(path: Option<&Path>) -> String {
+    path.map(sai_syntax::language_name)
+        .unwrap_or_else(|| "Plain text".into())
 }
 
 fn line_comment(path: Option<&Path>) -> Option<&'static str> {
@@ -303,12 +335,64 @@ fn line_comment(path: Option<&Path>) -> Option<&'static str> {
 
 impl Editor {
     pub fn new(buffer: Buffer, bench: bool, cx: &mut Context<Self>) -> Self {
-        let syntax = buffer
+        let mut this = Self::empty(buffer, bench, cx);
+        this.loaded(cx);
+        this
+    }
+
+    /// Open `path` with its text read in the background; the tab shows
+    /// right away and fills in when the read finishes.
+    pub fn open(path: PathBuf, cx: &mut Context<Self>) -> Self {
+        let mut this = Self::empty(Buffer::placeholder(path.clone()), false, cx);
+        this.loading = true;
+        cx.spawn(async move |this, cx| {
+            let p = path.clone();
+            let read = cx
+                .background_executor()
+                .spawn(async move { Buffer::read(&p) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.loading = false;
+                match read {
+                    Ok(loaded) => {
+                        this.buffer.finish_load(loaded);
+                        this.loaded(cx);
+                    }
+                    Err(e) => {
+                        this.load_error = Some(format!("Can't open {}: {e}", path.display()))
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        this
+    }
+
+    /// Set up everything that depends on the buffer's text, once it's in.
+    fn loaded(&mut self, cx: &mut Context<Self>) {
+        let buffer = &self.buffer;
+        self.syntax = buffer
             .path()
             .and_then(sai_syntax::language_for)
-            .and_then(|cfg| Syntax::new(cfg, buffer.rope()));
-        let uses_tabs =
+            .and_then(|cfg| Syntax::new_unparsed(cfg, buffer.rope()));
+        self.uses_tabs =
             (0..buffer.line_count().min(2000)).any(|i| buffer.display_line(i).starts_with('\t'));
+        self.disk = buffer.path().and_then(disk_stamp);
+        let enc = buffer.encoding();
+        if enc.binary {
+            self.status = Some("Binary file: read-only".into());
+        } else if enc.lossy {
+            self.status = Some("Not UTF-8: read-only".into());
+        }
+        self.watch_disk(cx);
+        self.load_head(cx);
+        if let Some(line) = self.pending_goto.take() {
+            self.goto_line(line, cx);
+        }
+    }
+
+    fn empty(buffer: Buffer, bench: bool, cx: &mut Context<Self>) -> Self {
         let bench = bench.then(|| Bench {
             started: Instant::now(),
             last: Instant::now(),
@@ -317,12 +401,12 @@ impl Editor {
             step: 37,
             max_frames: 1200,
         });
-        let disk_mtime = buffer.path().and_then(mtime);
-        let mut this = Self {
+        Self {
             focus: cx.focus_handle(),
-            syntax_version: buffer.version(),
+            language: language_label(buffer.path()),
             buffer,
-            syntax,
+            syntax: None,
+            parse_task: None,
             cursor: 0,
             anchor: 0,
             goal_col: None,
@@ -333,8 +417,12 @@ impl Editor {
             selecting: false,
             text_bounds: Rc::new(Cell::new(None)),
             char_w: 7.6,
-            uses_tabs,
-            disk_mtime,
+            uses_tabs: false,
+            disk: None,
+            conflict: false,
+            loading: false,
+            load_error: None,
+            pending_goto: None,
             status: None,
             bench,
             find: None,
@@ -353,10 +441,7 @@ impl Editor {
             auto_save_task: None,
             extra: Vec::new(),
             _watch: None,
-        };
-        this.watch_disk(cx);
-        this.load_head(cx);
-        this
+        }
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -365,6 +450,10 @@ impl Editor {
 
     /// Put the cursor at the start of 1-based `line` and scroll it into view.
     pub fn goto_line(&mut self, line: u64, cx: &mut Context<Self>) {
+        if self.loading {
+            self.pending_goto = Some(line);
+            return;
+        }
         let l = (line.saturating_sub(1) as usize).min(self.buffer.line_count().saturating_sub(1));
         let pos = self.buffer.line_to_char(l);
         self.extra.clear();
@@ -388,9 +477,7 @@ impl Editor {
     }
 
     pub fn language(&self) -> String {
-        self.path()
-            .map(sai_syntax::language_name)
-            .unwrap_or_else(|| "Plain text".into())
+        self.language.clone()
     }
 
     /// "Ln 12, Col 4" for the status bar.
@@ -419,19 +506,32 @@ impl Editor {
                     // Commits and checkouts move HEAD under the marks.
                     let _ = this.update(cx, |this, cx| this.load_head(cx));
                 }
-                let now = mtime(&path);
+                let now = disk_stamp(&path);
+                let Ok(changed) = this.update(cx, |this, _| now.is_some() && now != this.disk)
+                else {
+                    break;
+                };
+                if !changed {
+                    continue;
+                }
+                let p = path.clone();
+                let read = cx
+                    .background_executor()
+                    .spawn(async move { Buffer::read(&p) })
+                    .await;
                 let alive = this.update(cx, |this, cx| {
-                    if now.is_none() || now == this.disk_mtime {
-                        return;
-                    }
-                    this.disk_mtime = now;
                     if this.buffer.is_dirty() {
-                        this.status = Some("Changed on disk; save to overwrite".into());
-                    } else if this.buffer.reload().is_ok() {
-                        this.after_bulk_change();
+                        // Keep `disk` at what we last saw, so Save still
+                        // notices until the user decides.
+                        if !this.conflict {
+                            this.conflict = true;
+                            cx.notify();
+                        }
+                    } else if let Ok(loaded) = read {
+                        this.apply_reload(loaded, now);
                         this.status = Some("Reloaded from disk".into());
+                        cx.notify();
                     }
-                    cx.notify();
                 });
                 if alive.is_err() {
                     break;
@@ -440,14 +540,43 @@ impl Editor {
         }));
     }
 
-    fn after_bulk_change(&mut self) {
-        let len = self.buffer.len_chars();
-        self.cursor = self.cursor.min(len);
-        self.anchor = self.anchor.min(len);
-        if let Some(cfg) = self.buffer.path().and_then(sai_syntax::language_for) {
-            self.syntax = Syntax::new(cfg, self.buffer.rope());
+    /// Replace the text with `loaded` as one undoable step.
+    fn apply_reload(&mut self, loaded: sai_buffer::Loaded, stamp: Option<DiskStamp>) {
+        if let Some(info) = self.buffer.reload_from(loaded) {
+            self.note_edit(&info);
+            let shift = |p: usize| {
+                if p >= info.old_end_char {
+                    p + info.new_end_char - info.old_end_char
+                } else {
+                    p.min(info.new_end_char.max(info.start_char))
+                }
+            };
+            self.cursor = shift(self.cursor);
+            self.anchor = shift(self.anchor);
+            self.extra.clear();
         }
-        self.syntax_version = self.buffer.version();
+        let len = self.buffer.len_chars();
+        self.cursor = self.buffer.snap(self.cursor.min(len));
+        self.anchor = self.buffer.snap(self.anchor.min(len));
+        self.disk = stamp;
+        self.conflict = false;
+    }
+
+    /// The conflict bar's Reload: take the disk version; undo brings the
+    /// unsaved version back.
+    pub(super) fn reload_from_disk(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.buffer.path().map(Path::to_path_buf) else {
+            return;
+        };
+        let stamp = disk_stamp(&path);
+        match Buffer::read(&path) {
+            Ok(loaded) => {
+                self.apply_reload(loaded, stamp);
+                self.status = Some("Reloaded from disk; undo to get your version back".into());
+            }
+            Err(e) => self.status = Some(format!("Reload failed: {e}").into()),
+        }
+        cx.notify();
     }
 
     // ---- selection helpers -------------------------------------------
@@ -457,7 +586,7 @@ impl Editor {
     }
 
     fn set_cursor(&mut self, pos: usize, select: bool, cx: &mut Context<Self>) {
-        let pos = pos.min(self.buffer.len_chars());
+        let pos = self.buffer.snap(pos);
         self.cursor = pos;
         if !select {
             self.anchor = pos;
@@ -497,18 +626,19 @@ impl Editor {
         };
         if forward {
             while i < len
-                && self
-                    .buffer
-                    .char(i)
-                    .is_some_and(|c| c.is_whitespace() && c != '\n')
+                && self.buffer.char(i).is_some_and(|c| {
+                    c.is_whitespace()
+                        && c != '\n'
+                        && !(c == '\r' && self.buffer.char(i + 1) == Some('\n'))
+                })
             {
                 i += 1;
             }
             let Some(c0) = self.buffer.char(i) else {
                 return len;
             };
-            if c0 == '\n' {
-                return i + 1;
+            if c0 == '\n' || (c0 == '\r' && self.buffer.char(i + 1) == Some('\n')) {
+                return self.buffer.next_pos(i);
             }
             let k = class(c0);
             while i < len
@@ -529,7 +659,8 @@ impl Editor {
                 i -= 1;
             }
             if i > 0 && self.buffer.char(i - 1) == Some('\n') {
-                return if i == from { i - 1 } else { i };
+                // At a line start, step over the whole line break (CRLF too).
+                return if i == from { self.buffer.prev_pos(i) } else { i };
             }
             let Some(c0) = (i > 0).then(|| self.buffer.char(i - 1)).flatten() else {
                 return 0;
@@ -619,13 +750,35 @@ impl Editor {
         first..last + 1
     }
 
-    fn reparse_if_needed(&mut self) {
-        if self.syntax_version != self.buffer.version() {
-            if let Some(s) = self.syntax.as_mut() {
-                s.reparse(self.buffer.rope());
-            }
-            self.syntax_version = self.buffer.version();
+    /// Bring the syntax tree up to date: on this thread for small files,
+    /// in the background for big ones (highlights lag a moment, shifted by
+    /// the edits, until the parse lands).
+    fn schedule_parse(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = self.syntax.as_mut() else {
+            return;
+        };
+        if !s.is_stale() || s.is_parsing() {
+            return;
         }
+        // The first parse of a file goes to the background regardless, so
+        // opening never waits on it.
+        let first = self.parse_task.is_none();
+        if !first && self.buffer.len_bytes() <= SYNC_PARSE_MAX_BYTES {
+            s.reparse(self.buffer.rope());
+            return;
+        }
+        let Some(job) = s.start_parse(self.buffer.rope()) else {
+            return;
+        };
+        self.parse_task = Some(cx.spawn(async move |this, cx| {
+            let parsed = cx.background_executor().spawn(async move { job.run() }).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(s) = this.syntax.as_mut() {
+                    s.finish_parse(parsed);
+                }
+                cx.notify();
+            });
+        }));
     }
 
     // ---- actions -------------------------------------------------------
@@ -633,7 +786,7 @@ impl Editor {
     fn move_left(&mut self, _: &MoveLeft, _: &mut Window, cx: &mut Context<Self>) {
         let sel = self.selection();
         let pos = if sel.is_empty() {
-            self.cursor.saturating_sub(1)
+            self.buffer.prev_pos(self.cursor)
         } else {
             sel.start
         };
@@ -642,17 +795,17 @@ impl Editor {
     fn move_right(&mut self, _: &MoveRight, _: &mut Window, cx: &mut Context<Self>) {
         let sel = self.selection();
         let pos = if sel.is_empty() {
-            self.cursor + 1
+            self.buffer.next_pos(self.cursor)
         } else {
             sel.end
         };
         self.horizontal(pos, false, cx);
     }
     fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
-        self.horizontal(self.cursor.saturating_sub(1), true, cx);
+        self.horizontal(self.buffer.prev_pos(self.cursor), true, cx);
     }
     fn select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
-        self.horizontal(self.cursor + 1, true, cx);
+        self.horizontal(self.buffer.next_pos(self.cursor), true, cx);
     }
     fn move_up(&mut self, _: &MoveUp, _: &mut Window, cx: &mut Context<Self>) {
         self.vertical(-1, false, cx);
@@ -751,18 +904,19 @@ impl Editor {
         let text = self.buffer.display_line(line);
         let tab = AppSettings::tab_size_or(4);
         let prefix: String = text.chars().take(col).collect();
-        let n = if !self.uses_tabs && col > 0 && prefix.chars().all(|c| c == ' ') {
+        let from = if !self.uses_tabs && col > 0 && prefix.chars().all(|c| c == ' ') {
             let rem = col % tab;
-            if rem == 0 { tab } else { rem }
+            self.cursor - if rem == 0 { tab } else { rem }.min(col)
         } else {
-            1
+            // One grapheme: a CRLF pair or a char with its combining marks.
+            self.buffer.prev_pos(self.cursor)
         };
-        self.replace(self.cursor - n.min(self.cursor)..self.cursor, "", cx);
+        self.replace(from..self.cursor, "", cx);
     }
     fn delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
         let sel = self.selection();
         let range = if sel.is_empty() {
-            self.cursor..(self.cursor + 1).min(self.buffer.len_chars())
+            self.cursor..self.buffer.next_pos(self.cursor)
         } else {
             sel
         };
@@ -917,6 +1071,13 @@ impl Editor {
     }
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+            // Pasted line breaks follow the file's, so a paste can't mix
+            // CRLF into an LF file or the other way round.
+            let lf = text.replace("\r\n", "\n");
+            let text = match self.buffer.line_ending() {
+                sai_buffer::LineEnding::CrLf => lf.replace('\n', "\r\n"),
+                sai_buffer::LineEnding::Lf => lf,
+            };
             self.buffer.break_undo_group();
             self.insert(&text, cx);
             self.buffer.break_undo_group();
@@ -1003,14 +1164,26 @@ impl Editor {
     pub fn save_now(&mut self, cx: &mut Context<Self>) {
         self.cfg = AppSettings::get(cx).editor.clone();
         self.clean_up_for_save();
-        self.write_to_disk(true, cx);
+        self.write_to_disk(true, false, cx);
     }
 
     /// Write the buffer out. `report` shows "Saved" (auto saves don't).
-    fn write_to_disk(&mut self, report: bool, cx: &mut Context<Self>) {
+    /// Unless `force`, a file changed on disk since we last read or wrote
+    /// it isn't overwritten: the conflict bar asks first.
+    pub(super) fn write_to_disk(&mut self, report: bool, force: bool, cx: &mut Context<Self>) {
+        if self.loading {
+            return;
+        }
+        let on_disk = self.buffer.path().and_then(disk_stamp);
+        if !force && on_disk.is_some() && on_disk != self.disk {
+            self.conflict = true;
+            cx.notify();
+            return;
+        }
         match self.buffer.save() {
             Ok(()) => {
-                self.disk_mtime = self.buffer.path().and_then(mtime);
+                self.disk = self.buffer.path().and_then(disk_stamp);
+                self.conflict = false;
                 if report {
                     self.status = Some("Saved".into());
                 }
@@ -1585,7 +1758,7 @@ impl Render for Editor {
         if self.bench.is_some() {
             self.bench_tick(window, cx);
         }
-        self.reparse_if_needed();
+        self.schedule_parse(cx);
         let t = *cx.global::<Theme>();
         if self.cfg != AppSettings::get(cx).editor {
             self.cfg = AppSettings::get(cx).editor.clone();
@@ -1638,6 +1811,17 @@ impl Render for Editor {
         self.schedule_blame(cx);
         self.schedule_auto_save(cx);
         let find_bar = self.find_bar(&t, cx);
+        let conflict_bar = self.conflict_bar(&t, cx);
+        let placeholder = (self.loading || self.load_error.is_some()).then(|| {
+            div()
+                .p(px(12.))
+                .text_color(if self.load_error.is_some() {
+                    t.red
+                } else {
+                    t.faint
+                })
+                .child(self.load_error.clone().unwrap_or_else(|| "Loading…".into()))
+        });
         let bounds_cell = self.text_bounds.clone();
         let entity = cx.entity();
         let focus = self.focus.clone();
@@ -1798,7 +1982,9 @@ impl Render for Editor {
             .font_family(self.font_name())
             .text_size(px(font_size))
             .line_height(px(row_h))
+            .children(conflict_bar)
             .children(find_bar)
+            .children(placeholder)
             .child(
                 uniform_list(
                     "editor-lines",

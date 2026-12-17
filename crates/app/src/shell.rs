@@ -946,9 +946,18 @@ impl Shell {
             self.activate(ix, window, cx);
             return;
         }
-        match sai_buffer::Buffer::open(path) {
-            Ok(buffer) => {
-                let editor = cx.new(|cx| Editor::new(buffer, false, cx));
+        // The text loads in the background; a quick stat catches missing
+        // files and folders first.
+        match std::fs::metadata(path).and_then(|m| {
+            if m.is_dir() {
+                Err(std::io::Error::other("is a folder"))
+            } else {
+                Ok(())
+            }
+        }) {
+            Ok(()) => {
+                let path = path.to_path_buf();
+                let editor = cx.new(|cx| Editor::open(path, cx));
                 self.add_editor(editor, window, cx);
             }
             Err(e) => {
