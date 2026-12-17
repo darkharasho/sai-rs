@@ -63,7 +63,14 @@ fn write_report(info: &std::panic::PanicHookInfo<'_>) -> io::Result<PathBuf> {
         .name()
         .unwrap_or("(unnamed)")
         .to_string();
-    let backtrace = std::backtrace::Backtrace::force_capture().to_string();
+    // Release builds are stripped, so the symbolic backtrace is mostly
+    // `<unknown>`; the raw frames (module + offset) resolve against the
+    // release's debug file (see docs/RELEASING.md).
+    let mut backtrace = std::backtrace::Backtrace::force_capture().to_string();
+    if let Some(frames) = raw_frames() {
+        backtrace.push_str("\nframes (module+offset):\n");
+        backtrace.push_str(&frames);
+    }
     let report = report_text(&message, &location, &thread, &backtrace, &homes());
 
     let dir = crash_dir();
@@ -79,6 +86,40 @@ fn write_report(info: &std::panic::PanicHookInfo<'_>) -> io::Result<PathBuf> {
     eprintln!("sai-rs: crash report written to {}", path.display());
     prune(&dir);
     Ok(path)
+}
+
+/// The current stack as `module+0xoffset` lines, one per frame, offsets
+/// relative to each module's load address (what `addr2line -e` takes for a
+/// PIE binary, with the debug file).
+#[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
+fn raw_frames() -> Option<String> {
+    use std::fmt::Write;
+    let mut ips = [std::ptr::null_mut::<libc::c_void>(); 128];
+    // SAFETY: backtrace(3) fills at most `len` slots of our buffer.
+    let n = unsafe { libc::backtrace(ips.as_mut_ptr(), ips.len() as _) };
+    let mut out = String::new();
+    for &ip in &ips[..n.max(0) as usize] {
+        // SAFETY: dladdr(3) only reads the address; `info` is plain data.
+        let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+        let found = unsafe { libc::dladdr(ip, &mut info) } != 0;
+        let module = (found && !info.dli_fname.is_null())
+            // SAFETY: dladdr returns a NUL-terminated path that lives as
+            // long as the module is loaded.
+            .then(|| unsafe { std::ffi::CStr::from_ptr(info.dli_fname) })
+            .map(|p| {
+                let p = p.to_string_lossy();
+                p.rsplit('/').next().unwrap_or(&p).to_string()
+            })
+            .unwrap_or_else(|| "?".into());
+        let offset = (ip as usize).wrapping_sub(info.dli_fbase as usize);
+        let _ = writeln!(out, "  {module}+{offset:#x}");
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+#[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
+fn raw_frames() -> Option<String> {
+    None
 }
 
 /// The home directory as written, and as resolved (they differ when it's

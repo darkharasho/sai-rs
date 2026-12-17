@@ -26,7 +26,7 @@ These go against the "stable, no lost work" goal. Fix them first.
   `new_chat` and `open_saved` throw away unsent comments and the comment draft (`chat_view.rs:906, 949`). `canvas_updates` is never parked, so ticks from chat A ride along with the next message in chat B. The composer text follows you between chats. Store this state per chat id (see the `ChatState` item under Code).
 - [ ] **Chat log write failures are ignored.** `Stability` S
   `ensure_log` and every `log.record` throw away their errors (`chat_view.rs:1298, 1913, 155`). On a full disk the chat looks fine but is gone after a restart. On the first failure, show an error that stays ("Chat isn't being saved: …").
-- [ ] **Release builds have no panic hook, crash log or log file.** `Stability` `Infra` M
+- [x] **Release builds have no panic hook, crash log or log file.** `Stability` `Infra` M
   `main.rs` installs no hook. `eprintln!` output goes nowhere when the app is launched from Finder or a .desktop file. Write panics (message, backtrace, version, OS) to `<data_dir>/crash/` and offer them on the next launch. Add a small rotating log, and keep split debug info as a release artifact so crash backtraces can be symbolicated.
 - [x] **Windows opens a console window with the app.** `Platform` S
   There is no `windows_subsystem` attribute in `main.rs`, and closing the console kills the editor. Add `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`. Do the `CREATE_NO_WINDOW` item under Platform first, or child processes will start flashing consoles.

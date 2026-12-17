@@ -14,7 +14,7 @@ doesn't publish. Use it to try the pipeline.
 
 | Platform | Assets | Signing |
 | --- | --- | --- |
-| Linux x86_64 | `sai-rs-<v>-x86_64.AppImage`, `sai-rs-<v>-linux-x86_64.tar.gz` | none |
+| Linux x86_64 | `sai-rs-<v>-x86_64.AppImage`, `sai-rs-<v>-linux-x86_64.tar.gz`, debug info `sai-rs-<v>-linux-x86_64-debug.tar.gz` | none |
 | Linux x86_64 (Flatpak) | `sai-rs-<v>-x86_64.flatpak` (single-file bundle, `io.github.darkharasho.SaiRs`; updated by `flatpak update`, not the in-app updater) | none |
 | Windows x86_64 | `sai-rs-<v>-windows-x86_64.zip` | Azure Artifact Signing (`darkharasho-signing` / `public-trust`) |
 | macOS universal | `sai-rs-<v>-macos-universal.dmg`, `.zip` | Developer ID, notarized and stapled |
@@ -38,6 +38,18 @@ A panic writes a report to `<data dir>/sai-rs/crash/` and the next launch
 points at it; stderr also goes to `<data dir>/sai-rs/logs/sai-rs.log`. Users
 can attach either to an issue: reports show the home directory as `~` and hold
 nothing from the environment.
+
+Release binaries are stripped, so a report's symbolic backtrace is mostly
+`<unknown>`. Its `frames (module+offset)` list (Linux and macOS) resolves
+against the Linux debug info, published as
+`sai-rs-<v>-linux-x86_64-debug.tar.gz`:
+
+```sh
+tar -xzf sai-rs-<v>-linux-x86_64-debug.tar.gz
+addr2line -f -C -e sai-rs.debug 0x1b4c317 0x3e4bf22 …   # the sai-rs+0x… offsets
+```
+
+macOS dSYMs and Windows PDBs aren't kept yet.
 
 ## Auto-update
 
