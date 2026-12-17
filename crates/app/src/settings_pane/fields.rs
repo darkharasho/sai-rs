@@ -172,6 +172,13 @@ pub const SECTIONS: &[Section] = &[
         title: "APPEARANCE",
         hint: None,
         fields: &[
+            choice(
+                "ui",
+                "theme",
+                "Theme",
+                &[("dark", "DARK"), ("light", "LIGHT"), ("system", "SYSTEM")],
+                |s| s.ui.theme.clone(),
+            ),
             number("ui", "font_size", "Chat text size", (8., 32., 0.5), |s| {
                 s.ui.font_size
             }),

@@ -2,8 +2,9 @@
 
 use std::time::Duration;
 
-use gpui::{App, BorrowAppContext, Global};
+use gpui::{App, BorrowAppContext, Global, WindowAppearance};
 use sai_settings::{Settings, SettingsFile};
+use sai_theme::Theme;
 
 use crate::actions;
 
@@ -36,6 +37,7 @@ pub fn init(file: SettingsFile, cx: &mut App) {
         file,
         keymap_errors,
     });
+    apply_theme(cx);
 
     // Polling the mtime once a second is cheap and works the same on every
     // platform and filesystem, unlike native watchers.
@@ -65,4 +67,19 @@ pub fn reapply(cx: &mut App) {
     let keymap = cx.global::<AppSettings>().file.settings.keymap.clone();
     let errors = actions::apply_keymap(&keymap, cx);
     cx.update_global::<AppSettings, _>(|s, _| s.keymap_errors = errors);
+    apply_theme(cx);
+}
+
+/// Set the [`Theme`] global from `ui.theme` and the OS appearance, and
+/// redraw if it changed. Windows call this when the OS appearance flips.
+pub fn apply_theme(cx: &mut App) {
+    let os_dark = matches!(
+        cx.window_appearance(),
+        WindowAppearance::Dark | WindowAppearance::VibrantDark
+    );
+    let theme = Theme::for_setting(&AppSettings::get(cx).ui.theme, os_dark);
+    if cx.try_global::<Theme>().map(|t| t.is_dark) != Some(theme.is_dark) {
+        cx.set_global(theme);
+        cx.refresh_windows();
+    }
 }

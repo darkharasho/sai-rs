@@ -84,6 +84,10 @@ pub fn open(
             ..Default::default()
         },
         move |window, cx| {
+            // `ui.theme = "system"` follows the OS as it changes.
+            window
+                .observe_window_appearance(|_, cx| crate::app_settings::apply_theme(cx))
+                .detach();
             cx.new(|cx| {
                 let host = Host::new(root, window, cx);
                 host.active_shell()
