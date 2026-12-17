@@ -548,6 +548,7 @@ impl ChatView {
                 cx,
             )
             .multiline()
+            .max_lines(12)
         });
         let subs = vec![
             cx.subscribe_in(&composer, window, |this, _, ev, _, cx| match ev {
@@ -2088,7 +2089,11 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         let input =
-            cx.new(|cx| TextInput::new("Comment…  (Enter to add, Esc to cancel)", cx).multiline());
+            cx.new(|cx| {
+            TextInput::new("Comment…  (Enter to add, Esc to cancel)", cx)
+                .multiline()
+                .max_lines(10)
+        });
         let sub = cx.subscribe_in(&input, window, |this, _, ev, window, cx| {
             if let InputEvent::Submit | InputEvent::SubmitAlt = ev {
                 this.save_draft(window, cx);
