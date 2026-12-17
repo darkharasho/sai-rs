@@ -307,8 +307,7 @@ mod job {
             if ok == 0 {
                 return None;
             }
-            if AssignProcessToJobObject(job.as_raw_handle() as _, child.as_raw_handle() as _) == 0
-            {
+            if AssignProcessToJobObject(job.as_raw_handle() as _, child.as_raw_handle() as _) == 0 {
                 return None;
             }
             Some(job)

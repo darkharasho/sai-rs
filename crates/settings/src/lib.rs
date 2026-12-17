@@ -536,7 +536,11 @@ mod write_tests {
         write_atomic(&p, b"one").unwrap();
         write_atomic(&p, b"two").unwrap();
         assert_eq!(fs::read(&p).unwrap(), b"two");
-        assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "temp file left behind");
+        assert_eq!(
+            fs::read_dir(&d).unwrap().count(),
+            1,
+            "temp file left behind"
+        );
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -554,7 +558,10 @@ mod write_tests {
         fs::set_permissions(&stale, fs::Permissions::from_mode(0o644)).unwrap();
         write_private(&p, b"secret").unwrap();
         assert_eq!(fs::read(&p).unwrap(), b"secret");
-        assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         assert!(!stale.exists());
         let _ = fs::remove_dir_all(&d);
     }

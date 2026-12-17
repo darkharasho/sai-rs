@@ -159,7 +159,7 @@ These go against the "stable, no lost work" goal. Fix them first.
   `update.rs:267` uses `/tmp/sai-rs-update-{version}`. Use a random private directory or one under the cache dir.
 - [x] **The token file is briefly world-readable.** S
   `write_atomic` sets 0600 only after the rename (`github/src/lib.rs:211`, `settings/src/lib.rs:467`). Create the file with `mode(0o600)`, and retry the rename once on Windows.
-- [ ] **The bridge has no read timeout or line limit, and a failed `serve()` is silent.** S
+- [x] **The bridge has no read timeout or line limit, and a failed `serve()` is silent.** S
   `bridge/src/lib.rs:139-164`, `main.rs:186`. Add `set_read_timeout`, `take(4096)` on the hello line, and a status-bar notice when it fails.
 
 ### Perf

@@ -189,22 +189,31 @@ fn main() {
             });
 
             // Agent tool calls go to the window whose chat made them.
-            if let Ok((info, calls)) = sai_bridge::serve() {
-                cx.set_global(Bridge(info));
-                cx.spawn(async move |cx| {
-                    while let Ok(call) = calls.recv().await {
-                        let result = cx.update(|cx| match workspace::target(call.window, cx) {
-                            Some((w, shell)) => w
-                                .update(cx, |_, window, cx| {
-                                    shell.update(cx, |shell, cx| shell.handle_tool(&call, window, cx))
-                                })
-                                .unwrap_or_else(|_| sai_bridge::ToolResult::err("window closed")),
-                            None => sai_bridge::ToolResult::err("no sai-rs window is open"),
-                        });
-                        let _ = call.reply.send(result).await;
-                    }
-                })
-                .detach();
+            let mut bridge_error = None;
+            match sai_bridge::serve() {
+                Err(e) => {
+                    eprintln!("sai-rs: MCP bridge failed to start: {e}");
+                    bridge_error = Some(format!(
+                        "Agent tools (canvases, previews) are off: the MCP bridge didn't start ({e})"
+                    ));
+                }
+                Ok((info, calls)) => {
+                    cx.set_global(Bridge(info));
+                    cx.spawn(async move |cx| {
+                        while let Ok(call) = calls.recv().await {
+                            let result = cx.update(|cx| match workspace::target(call.window, cx) {
+                                Some((w, shell)) => w
+                                    .update(cx, |_, window, cx| {
+                                        shell.update(cx, |shell, cx| shell.handle_tool(&call, window, cx))
+                                    })
+                                    .unwrap_or_else(|_| sai_bridge::ToolResult::err("window closed")),
+                                None => sai_bridge::ToolResult::err("no sai-rs window is open"),
+                            });
+                            let _ = call.reply.send(result).await;
+                        }
+                    })
+                    .detach();
+                }
             }
 
             let backend: gpui::SharedString = if forced_x11 { "x11" } else { "native" }.into();
@@ -212,6 +221,17 @@ fn main() {
                 root,
                 move |shell, window, cx| {
                     shell.backend = backend;
+                    if let Some(message) = bridge_error {
+                        // Shown like an agent's `notify` call.
+                        let (reply, _) = async_channel::bounded(1);
+                        let notice = sai_bridge::ToolCall {
+                            window: None,
+                            name: "notify".into(),
+                            args: serde_json::json!({ "message": message }),
+                            reply,
+                        };
+                        shell.handle_tool(&notice, window, cx);
+                    }
                     match mode {
                         Mode::Web => {
                             // Linux debug builds: `SAI_RS_WEB_SELFTEST=1` drives a test page instead.

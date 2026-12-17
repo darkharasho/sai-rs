@@ -375,11 +375,7 @@ fn apply(install: &Install, archive: &Path, work: &Path) -> io::Result<PathBuf> 
             let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
             let mut tar = Command::new(Path::new(&root).join("System32").join("tar.exe"));
             sai_host::no_window(&mut tar);
-            run(tar
-                .arg("-xf")
-                .arg(archive)
-                .arg("-C")
-                .arg(&out))?;
+            run(tar.arg("-xf").arg(archive).arg("-C").arg(&out))?;
             let new = find(&out, "sai-rs.exe").ok_or_else(|| err("no sai-rs.exe in the update"))?;
             // A running exe can be renamed but not overwritten.
             let old = exe.with_extension("exe.old");
