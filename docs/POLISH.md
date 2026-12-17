@@ -201,9 +201,9 @@ These go against the "stable, no lost work" goal. Fix them first.
 
 ## Platform
 
-- [ ] **Set `CREATE_NO_WINDOW` in `sai_host::command` instead of at each call site.** S
+- [x] **Set `CREATE_NO_WINDOW` in `sai_host::command` instead of at each call site.** S
   It's missing for the commit-message `claude` call, `title.rs:73, 87`, `gh auth token` (`runs.rs:108`) and updater `tar` (`update.rs:320`). Routing `gh` through `sai_host` also makes it work inside the Flatpak.
-- [ ] **The Windows updater runs whatever `tar` is first on PATH.** S
+- [x] **The Windows updater runs whatever `tar` is first on PATH.** S
   GNU tar from Git-for-Windows can't read zip. Call `%SystemRoot%\System32\tar.exe`, or use a zip crate.
 - [ ] **WebView2 data probably lands next to the exe.** S (check this)
   `webview/src/lib.rs:656` passes no `WebContext`. Use `data_dir()/webview`.

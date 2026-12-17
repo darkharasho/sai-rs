@@ -105,7 +105,8 @@ pub fn token() -> Option<String> {
     if let Some(a) = crate::load_account() {
         return Some(a.token);
     }
-    let out = std::process::Command::new("gh")
+    // Through sai_host: the host's gh inside a Flatpak, no console on Windows.
+    let out = sai_host::command("gh", &[])
         .args(["auth", "token"])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

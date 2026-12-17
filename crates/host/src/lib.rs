@@ -24,7 +24,8 @@ pub fn flatpak() -> bool {
 /// `current_dir` works as usual (flatpak-spawn passes its own cwd on).
 ///
 /// The program doesn't inherit what this process changed in its own
-/// environment (see [`set_child_env`]).
+/// environment (see [`set_child_env`]), and on Windows it gets no console
+/// window (see [`no_window`]).
 pub fn command(program: impl AsRef<OsStr>, env: &[(&str, &str)]) -> Command {
     if flatpak() {
         let (program, args) = wrap(program.as_ref(), env);
@@ -35,7 +36,22 @@ pub fn command(program: impl AsRef<OsStr>, env: &[(&str, &str)]) -> Command {
     let mut cmd = Command::new(program);
     restore_env(&mut cmd, child_env());
     cmd.envs(env.iter().copied());
+    no_window(&mut cmd);
     cmd
+}
+
+/// On Windows, start `cmd` without a console window. The app has none of
+/// its own to share, so a console program would otherwise flash one up.
+/// Does nothing elsewhere.
+pub fn no_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
 }
 
 /// The program and leading args that run `program` on the host, for APIs

@@ -5197,6 +5197,7 @@ version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "rustls",
+ "sai-host",
  "sai-settings",
  "serde",
  "serde_json",

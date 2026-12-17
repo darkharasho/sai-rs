@@ -316,8 +316,12 @@ fn apply(install: &Install, archive: &Path, work: &Path) -> io::Result<PathBuf> 
         Install::Exe(exe) => {
             let out = work.join("x");
             fs::create_dir_all(&out)?;
-            // Windows 10+ ships bsdtar, which reads zip.
-            run(Command::new("tar")
+            // Windows 10+ ships bsdtar, which reads zip. Name it by path: a
+            // GNU tar earlier on PATH (Git for Windows) can't.
+            let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+            let mut tar = Command::new(Path::new(&root).join("System32").join("tar.exe"));
+            sai_host::no_window(&mut tar);
+            run(tar
                 .arg("-xf")
                 .arg(archive)
                 .arg("-C")
