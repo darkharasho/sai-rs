@@ -35,7 +35,7 @@ use crate::{
     chat_worktree::{self, Plan},
 };
 
-gpui::actions!(chat, [StopTurn, CycleProvider]);
+gpui::actions!(chat, [StopTurn, CycleProvider, AllowPending, DenyPending]);
 
 struct Comment {
     /// Transcript item and block (see `markdown::blocks`) it's about.
@@ -393,6 +393,8 @@ pub struct ChatView {
     closing: HashSet<String>,
     /// The saved chat whose log is being read, to open when it's loaded.
     opening: Option<PathBuf>,
+    /// Keys for Allow and Deny on the newest approval card.
+    approval_keys: (String, String),
 }
 
 /// A live CI card's state; polling stops when the task drops.
@@ -700,6 +702,7 @@ impl ChatView {
             work: None,
             closing: HashSet::new(),
             opening: None,
+            approval_keys: Default::default(),
         }
     }
 
@@ -1861,6 +1864,40 @@ impl ChatView {
             },
             cx,
         );
+    }
+
+    /// The newest approval card still waiting, by item index.
+    fn newest_pending_approval(&self) -> Option<usize> {
+        if !self.chat.transcript.waiting_on_user() {
+            return None;
+        }
+        self.chat.transcript.items.iter().rposition(|i| {
+            matches!(
+                i,
+                Item::Approval {
+                    state: ApprovalState::Pending,
+                    ..
+                }
+            )
+        })
+    }
+
+    fn answer_newest(&mut self, allow: bool, cx: &mut Context<Self>) {
+        let Some(ix) = self.newest_pending_approval() else {
+            return;
+        };
+        if let Some(Item::Approval { id, .. }) = self.chat.transcript.items.get(ix) {
+            let id = id.clone();
+            self.answer(id, allow, cx);
+        }
+    }
+
+    fn allow_pending(&mut self, _: &AllowPending, _: &mut Window, cx: &mut Context<Self>) {
+        self.answer_newest(true, cx);
+    }
+
+    fn deny_pending(&mut self, _: &DenyPending, _: &mut Window, cx: &mut Context<Self>) {
+        self.answer_newest(false, cx);
     }
 
     fn answer(&mut self, id: String, allow: bool, cx: &mut Context<Self>) {
@@ -3717,6 +3754,9 @@ impl ChatView {
                 state,
             } => {
                 let pending = *state == ApprovalState::Pending;
+                // The newest open card answers to the keyboard.
+                let keys = (pending && self.newest_pending_approval() == Some(ix))
+                    .then(|| self.approval_keys.clone());
                 let id_allow = id.clone();
                 let id_deny = id.clone();
                 div()
@@ -3756,7 +3796,13 @@ impl ChatView {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.answer(id_allow.clone(), true, cx)
                                     }))
-                                    .child(label("Allow", t.accent_ink)),
+                                    .gap(px(6.))
+                                    .child(label("Allow", t.accent_ink))
+                                    .children(keys.as_ref().map(|k| {
+                                        keycap(&t, k.0.clone())
+                                            .text_color(t.accent_ink)
+                                            .border_color(t.accent_ink)
+                                    })),
                             )
                             .child(
                                 div()
@@ -3772,7 +3818,9 @@ impl ChatView {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.answer(id_deny.clone(), false, cx)
                                     }))
-                                    .child(label("Deny", t.muted)),
+                                    .gap(px(6.))
+                                    .child(label("Deny", t.muted))
+                                    .children(keys.as_ref().map(|k| keycap(&t, k.1.clone()))),
                             )
                     } else {
                         div().child(label(
@@ -4185,6 +4233,59 @@ impl ChatView {
     }
 }
 
+impl ChatView {
+    /// The empty chat's line of keys: send, queue or interrupt, switch
+    /// provider, stop.
+    fn key_hints(&self, t: &Theme, window: &Window, cx: &App) -> impl IntoElement {
+        // Written the way `keys_for` writes keys.
+        let alt = if cfg!(target_os = "macos") {
+            "cmd-ENTER"
+        } else {
+            "ctrl-ENTER"
+        };
+        let interrupt = AppSettings::get(cx).chat.send_while_busy == "interrupt";
+        let (enter_busy, alt_busy) = if interrupt {
+            ("interrupts", "queues")
+        } else {
+            ("queues", "interrupts")
+        };
+        let hint = |keys: String, what: String| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(keycap(t, keys))
+                .child(div().text_color(t.faint).child(what))
+        };
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(14.))
+            .gap_y(px(6.))
+            .font_family(FONT_MONO)
+            .text_size(px(11.))
+            .child(
+                div()
+                    .text_color(t.muted)
+                    .child(self.chat.provider.label().to_uppercase()),
+            )
+            .child(hint(
+                "ENTER".into(),
+                format!("send ({enter_busy} while working)"),
+            ))
+            .child(hint(alt.into(), alt_busy.into()))
+            .child(hint(
+                crate::actions::keys_for(window, &CycleProvider, cx),
+                "switch provider".into(),
+            ))
+            .child(hint(
+                crate::actions::keys_for(window, &StopTurn, cx),
+                "stop".into(),
+            ))
+    }
+}
+
 impl Focusable for ChatView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.composer.focus_handle(cx)
@@ -4195,6 +4296,10 @@ impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.global::<Theme>();
         let keys = crate::actions::keys_for(window, &FocusChat, cx);
+        self.approval_keys = (
+            crate::actions::keys_for(window, &AllowPending, cx),
+            crate::actions::keys_for(window, &DenyPending, cx),
+        );
         let empty = self.chat.transcript.items.is_empty();
         self.sel.borrow_mut().begin_frame();
         if self
@@ -4217,6 +4322,8 @@ impl Render for ChatView {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::stop_turn))
             .on_action(cx.listener(Self::cycle_provider))
+            .on_action(cx.listener(Self::allow_pending))
+            .on_action(cx.listener(Self::deny_pending))
             .on_action(cx.listener(Self::copy_selection))
             .on_action(cx.listener(Self::select_all_text))
             .size_full()
@@ -4251,20 +4358,7 @@ impl Render for ChatView {
                     .flex()
                     .flex_col()
                     .gap(px(10.))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(6.))
-                            .font_family(FONT_MONO)
-                            .text_size(px(11.5))
-                            .text_color(t.muted)
-                            .child(div().text_color(t.accent).child("[00:00.0]"))
-                            .child(format!(
-                                "READY · {}",
-                                self.chat.provider.label().to_uppercase()
-                            ))
-                            .child(div().w(px(7.)).h(px(13.)).bg(t.accent)),
-                    )
+                    .child(self.key_hints(&t, window, cx))
                     .child(
                         div()
                             .font_family(FONT_MONO)

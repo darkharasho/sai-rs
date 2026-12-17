@@ -70,13 +70,13 @@ These go against the "stable, no lost work" goal. Fix them first.
   `log::load` when opening a chat (`chat_view.rs:933`), `git worktree list` on the first send (`:1361` → `worktree.rs:84`), and `Scene::build` doing a full parse of files up to 4 MB in follow mode (`follow_view.rs:457`). Move each to the background executor.
 
 ### UX
-- [ ] **Approvals have no keyboard controls.** S
+- [x] **Approvals have no keyboard controls.** S
   Allow and Deny are mouse-only (`chat_view.rs:3495`). Add `AllowPending` and `DenyPending` actions for the newest card and show their keycaps.
 - [x] **Pressing Stop on Antigravity shows a red error.** S
   `interrupt` kills the process, then `finish` emits `Error "agy exited (signal)"` (`antigravity.rs:101, 269`). Set a `stopped` flag so `finish` emits only `TurnDone`.
 - [x] **Error cards don't help the user recover.** S
   The wording varies ("Provider exited" vs "agy exited"), and auth errors say to run `agy` in a terminal even though the app has its own Sign in bar. Write all error messages in one helper, point auth failures at the in-app sign-in, and add Retry and Copy buttons.
-- [ ] **The empty state shows a fake clock and no key hints.** S
+- [x] **The empty state shows a fake clock and no key hints.** S
   Replace the hard-coded `[00:00.0] READY` (`chat_view.rs:3947`) with a dense row of keycaps: send, queue or interrupt (per `send_while_busy`), cycle provider, stop.
 
 ---

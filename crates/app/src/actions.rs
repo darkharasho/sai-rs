@@ -139,6 +139,16 @@ fn defaults() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)> {
             Box::new(crate::chat_view::CycleProvider),
             Some("Chat"),
         ),
+        (
+            "secondary-alt-y",
+            Box::new(crate::chat_view::AllowPending),
+            Some("Chat"),
+        ),
+        (
+            "secondary-alt-n",
+            Box::new(crate::chat_view::DenyPending),
+            Some("Chat"),
+        ),
         ("secondary-shift-c", Box::new(ShowChats), w),
         ("secondary-shift-e", Box::new(ShowFiles), w),
         ("secondary-shift-g", Box::new(ShowGit), w),
