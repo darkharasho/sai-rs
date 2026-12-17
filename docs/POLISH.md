@@ -232,13 +232,15 @@ These go against the "stable, no lost work" goal. Fix them first.
 
 - [ ] **CI has no fmt or clippy gate.** S
   Add `cargo fmt --check` and `cargo clippy --workspace --all-targets -- -D warnings` (`ci.yml:41`).
-- [ ] **CI never runs the web selftest, never tests macOS arm64, and has no size limit.** M
+- [x] **CI never runs the web selftest, never tests macOS arm64, and has no size limit.** M
   Add a weston job that runs `scripts/headless-wayland.sh`, an arm64 test job, and a binary-size threshold that fails the build.
-- [ ] **Release profile and dependencies.** S
+- [x] **Release profile and dependencies.** S
   Try `lto = "fat"`. Remove duplicate crate versions (`sha2` 0.10/0.11, `base64` 0.22/0.23, `dirs` 6/7). Add a `rust-toolchain.toml`, and test the declared `rust-version` in CI.
 - [ ] **Release supply chain.** S
   Scope `contents: write` to the publish job only and pin actions to commit SHAs (`release.yml:15`). Pin and checksum `appimagetool` (`:80`). Consider signing `SHA256SUMS` with minisign and having the updater verify it.
 - [ ] **RELEASING.md is missing the Flatpak asset from its table.** S
+  Done, but not run in CI yet: the weston selftest step and the arm64 job (pushes to main only, since arm64 runners queue) are unverified until the first run. Size limits: Linux 48 MiB; macOS and Windows a loose 64 MiB until measured.
+  Done: fat LTO (43.5 vs 47.3 MB, about 80 s more per warm release build); sha2 0.10 dropped. base64 0.22 (alacritty_terminal) and dirs 6 (zed-font-kit) stay, since our crates aren't their only users. `rust-toolchain.toml` pins 1.100, and CI checks it equals `rust-version`, so every CI build tests the MSRV.
 
 ---
 
