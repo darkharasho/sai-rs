@@ -88,7 +88,7 @@ These go against the "stable, no lost work" goal. Fix them first.
   `rename(tmp, path)` (`buffer/src/lib.rs:403`) turns a symlinked dotfile into a regular file, breaks hard links, and fails when the directory isn't writable. Canonicalize the path first, and write in place when the file has several links or the directory isn't writable.
 - [ ] **Opening files blocks the UI and fails on non-UTF-8 or binary files.** M
   `Rope::from_reader` and a full tree-sitter parse run on the UI thread (`buffer/src/lib.rs:100`, `shell.rs:949`). Load in the background behind a placeholder tab, sniff for NUL bytes and BOMs, and fall back to lossy, read-only text for invalid UTF-8.
-- [ ] **ropey's line breaks may not match git, ripgrep or tree-sitter.** S (check this)
+- [x] **ropey's line breaks may not match git, ripgrep or tree-sitter.** S (check this)
   If ropey's default features treat FF, VT, NEL, U+2028 and U+2029 as line breaks, search hits and gutter marks land on the wrong line. Consider `default-features = false, features = ["simd"]`.
 - [ ] **Replace All stops at 10,000 matches without saying so.** S
   `find.rs:16, 199` acts on the capped match list. Run it uncapped inside `begin_batch`/`end_batch`.
@@ -114,7 +114,7 @@ These go against the "stable, no lost work" goal. Fix them first.
   The composer, commit message and comments can't recover from select-all-and-type (`ui/src/text_input.rs:50`). Add a snapshot stack, shift-home/end, shift-word selection, and double-click to select a word.
 
 ### Perf
-- [ ] **The status bar compiles a tree-sitter query on every shell render.** S
+- [x] **The status bar compiles a tree-sitter query on every shell render.** S
   `Editor::language()` → `language_name` → `language_for` → `Query::new` (`syntax/src/lib.rs:84, 195`). It runs on every keystroke and is worst for JS/TS. Store the name on the editor and cache compiled `LanguageConfig`s in a `OnceLock`.
 - [ ] **The wrap map is rebuilt on every keystroke.** M
   The cache key includes the buffer version (`editor_view/wrap.rs:63`). Rebuild only the lines that changed, and do a full rebuild only when the width or tab size changes.
@@ -122,7 +122,7 @@ These go against the "stable, no lost work" goal. Fix them first.
   `find.rs:107` also clones the query each frame and folds case for ASCII only. Debounce the search, rescan only the touched lines, and compare the key without cloning.
 - [ ] **Git marks and blame copy the whole buffer on the UI thread.** S
   `rope().to_string()` (`editor_view/marks.rs:58, 108`). Send `rope().clone()`, which shares structure, to the background task and convert it there.
-- [ ] **Syntax reparse runs inside `render`.** M
+- [x] **Syntax reparse runs inside `render`.** M
   `editor_view.rs:622`. Parse on a background thread (a tree-sitter `Tree` is `Send`) and show the last highlights until it finishes. Also check whether `set_match_limit(256)` drops highlights.
 - [ ] **The diff view runs git on the UI thread and clones every hunk each frame.** S/M
   `diff_view.rs:94, 159`. Load in the background and cache the rows. Later, add word-level change highlighting, delta style.
