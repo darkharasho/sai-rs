@@ -203,6 +203,8 @@ impl Transcript {
                 }
             }
             ChatEvent::BackgroundTasks { tasks } => self.background = tasks.clone(),
+            // Follow mode only: subagents stay behind their parent's tool card.
+            ChatEvent::Subagent { .. } => {}
             ChatEvent::TurnDone { usage, .. } => {
                 self.busy = false;
                 self.block_closed = true;

@@ -86,7 +86,8 @@ impl ChatLog {
                 self.pending_thinking.push_str(text);
                 Ok(())
             }
-            ChatEvent::ToolOutputDelta { .. } => Ok(()),
+            // Subagent activity is for follow mode only.
+            ChatEvent::ToolOutputDelta { .. } | ChatEvent::Subagent { .. } => Ok(()),
             ChatEvent::Text { .. } => {
                 // The final text supersedes streamed deltas.
                 self.pending_text.clear();

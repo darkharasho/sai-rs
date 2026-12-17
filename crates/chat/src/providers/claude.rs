@@ -8,7 +8,7 @@
 //! process (and its context) survives a stop.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsString,
     io,
     path::Path,
@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use super::{ApprovalMode, Session, StartOptions, summarize_input};
 use crate::{
-    event::{BackgroundTask, ChatEvent, Question, Usage},
+    event::{BackgroundTask, ChatEvent, Question, SubagentActivity, Usage},
     process::{LineParser, Process, Writer},
 };
 
@@ -206,6 +206,9 @@ pub struct ClaudeParser {
     /// Task id → the tool call that started it (`task_started` carries it;
     /// `background_tasks_changed` doesn't).
     task_tools: HashMap<String, String>,
+    /// Tool calls that started a subagent still running (its frames carry
+    /// that id as `parent_tool_use_id`).
+    agents: HashSet<String>,
 }
 
 fn tool_result_text(content: &Value) -> String {
@@ -297,6 +300,59 @@ impl ClaudeParser {
     }
 }
 
+impl ClaudeParser {
+    /// A subagent starting or ending, for follow mode. Foreground and
+    /// background agents both report `task_started` and `task_notification`.
+    fn subagent_event(&mut self, subtype: &str, d: &Value, out: &mut Vec<ChatEvent>) {
+        let s = |k: &str| d.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let agent = s("tool_use_id");
+        if agent.is_empty() {
+            return;
+        }
+        let activity = match subtype {
+            "task_started" if s("task_type") == "local_agent" => {
+                self.agents.insert(agent.clone());
+                SubagentActivity::Started {
+                    kind: s("subagent_type"),
+                    description: s("description"),
+                    background: d
+                        .get("is_backgrounded")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                }
+            }
+            "task_notification" if self.agents.remove(&agent) => SubagentActivity::Done,
+            _ => return,
+        };
+        out.push(ChatEvent::Subagent { agent, activity });
+    }
+
+    /// A subagent's tool calls and results (frames with a parent tool id).
+    fn subagent_frame(&mut self, ty: &str, agent: &str, d: &Value, out: &mut Vec<ChatEvent>) {
+        let Some(blocks) = d["message"]["content"].as_array() else {
+            return;
+        };
+        for b in blocks {
+            let activity = match (ty, b.get("type").and_then(Value::as_str)) {
+                ("assistant", Some("tool_use")) => SubagentActivity::ToolStart {
+                    id: b["id"].as_str().unwrap_or_default().to_string(),
+                    name: b["name"].as_str().unwrap_or("tool").to_string(),
+                    input: b.get("input").cloned().unwrap_or(Value::Null),
+                },
+                ("user", Some("tool_result")) => SubagentActivity::ToolEnd {
+                    id: b["tool_use_id"].as_str().unwrap_or_default().to_string(),
+                    is_error: b.get("is_error").and_then(Value::as_bool).unwrap_or(false),
+                },
+                _ => continue,
+            };
+            out.push(ChatEvent::Subagent {
+                agent: agent.to_string(),
+                activity,
+            });
+        }
+    }
+}
+
 impl LineParser for ClaudeParser {
     fn line(&mut self, line: &str, out: &mut Vec<ChatEvent>, _writer: &Writer) {
         let Ok(d) = serde_json::from_str::<Value>(line) else {
@@ -325,11 +381,18 @@ impl LineParser for ClaudeParser {
             out.push(ChatEvent::TurnStarted);
         }
         if ty == "system" {
+            self.subagent_event(subtype, &d, out);
             self.background_event(subtype, &d, out);
         }
         // Subagent traffic carries a parent tool id; the parent's tool card
-        // stands for it.
+        // stands for it. Only follow mode sees its tool calls.
         let top_level = d.get("parent_tool_use_id").is_none_or(Value::is_null);
+        if let Some(agent) = d.get("parent_tool_use_id").and_then(Value::as_str)
+            && matches!(ty, "assistant" | "user")
+        {
+            self.subagent_frame(ty, agent, &d, out);
+            return;
+        }
         match ty {
             "stream_event" if top_level => {
                 let ev = &d["event"];
@@ -614,6 +677,117 @@ mod tests {
             r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"sub"}},"parent_tool_use_id":"t9"}"#,
         ]);
         assert!(ev.is_empty());
+    }
+
+    /// Shapes captured from claude 2.1.325 (trimmed): one foreground and one
+    /// background agent, each reading a file. Both stream their tool calls
+    /// into the main output tagged with the Agent call's id, the background
+    /// one even after the main turn's `result`. Only `Subagent` events come
+    /// out of them: no transcript items, and the context meter keeps the
+    /// main agent's figure.
+    #[test]
+    fn subagent_tools_are_tagged_for_follow_only() {
+        let ev = parse(&[
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_fg","name":"Agent","input":{"description":"Read f1 and f2 first lines","subagent_type":"general-purpose","prompt":"…","run_in_background":false}}],"usage":{"input_tokens":2,"cache_read_input_tokens":1000,"cache_creation_input_tokens":0,"output_tokens":5}},"parent_tool_use_id":null}"#,
+            r#"{"type":"system","subtype":"task_started","task_id":"a26a","run_id":"r1","tool_use_id":"toolu_fg","description":"Read f1 and f2 first lines","subagent_type":"general-purpose","is_backgrounded":false,"spawn_depth":1,"task_type":"local_agent","prompt":"…"}"#,
+            r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a7e2","run_id":"r2","task_type":"local_agent","subagent_type":"general-purpose","description":"Read f3 and f4 first lines"}]}"#,
+            r#"{"type":"system","subtype":"task_started","task_id":"a7e2","run_id":"r2","tool_use_id":"toolu_bg","description":"Read f3 and f4 first lines","subagent_type":"general-purpose","is_backgrounded":true,"spawn_depth":1,"task_type":"local_agent","prompt":"…"}"#,
+            r#"{"type":"system","subtype":"task_progress","task_id":"a26a","tool_use_id":"toolu_fg","description":"Reading f1.txt","last_tool_name":"Read"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_r1","name":"Read","input":{"file_path":"/tmp/follow-scratch/f1.txt"},"caller":{"type":"direct"}}],"usage":{"input_tokens":2,"cache_creation_input_tokens":34335,"cache_read_input_tokens":0,"output_tokens":17}},"parent_tool_use_id":"toolu_fg","agent_id":"a26a","subagent_type":"general-purpose","task_description":"Read f1 and f2 first lines"}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_r1","type":"tool_result","content":"1\tfile1 line 1\n"}]},"parent_tool_use_id":"toolu_fg","agent_id":"a26a"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"f1: file1 line 1"}]},"parent_tool_use_id":"toolu_fg"}"#,
+            r#"{"type":"system","subtype":"task_notification","task_id":"a26a","tool_use_id":"toolu_fg","status":"completed","output_file":"/var/tmp/x/tasks/a26a.output","summary":"done"}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_fg","type":"tool_result","content":"f1: file1 line 1"}]},"parent_tool_use_id":null}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"usage":{"input_tokens":4},"modelUsage":{}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_r3","name":"Read","input":{"file_path":"/tmp/follow-scratch/f3.txt"}}]},"parent_tool_use_id":"toolu_bg","agent_id":"a7e2"}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_r3","type":"tool_result","content":"oops","is_error":true}]},"parent_tool_use_id":"toolu_bg"}"#,
+            r#"{"type":"system","subtype":"task_started","task_id":"bm3y","tool_use_id":"toolu_sleep","description":"sleep","is_backgrounded":false,"task_type":"local_bash"}"#,
+            r#"{"type":"system","subtype":"task_notification","task_id":"bm3y","tool_use_id":"toolu_sleep","status":"completed","output_file":""}"#,
+            r#"{"type":"system","subtype":"task_notification","task_id":"a7e2","tool_use_id":"toolu_bg","status":"completed","output_file":"/var/tmp/x/tasks/a7e2.output","summary":"done"}"#,
+        ]);
+        let sub: Vec<(&str, &SubagentActivity)> = ev
+            .iter()
+            .filter_map(|e| match e {
+                ChatEvent::Subagent { agent, activity } => Some((agent.as_str(), activity)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sub,
+            vec![
+                (
+                    "toolu_fg",
+                    &SubagentActivity::Started {
+                        kind: "general-purpose".into(),
+                        description: "Read f1 and f2 first lines".into(),
+                        background: false,
+                    }
+                ),
+                (
+                    "toolu_bg",
+                    &SubagentActivity::Started {
+                        kind: "general-purpose".into(),
+                        description: "Read f3 and f4 first lines".into(),
+                        background: true,
+                    }
+                ),
+                (
+                    "toolu_fg",
+                    &SubagentActivity::ToolStart {
+                        id: "toolu_r1".into(),
+                        name: "Read".into(),
+                        input: serde_json::json!({"file_path": "/tmp/follow-scratch/f1.txt"}),
+                    }
+                ),
+                (
+                    "toolu_fg",
+                    &SubagentActivity::ToolEnd {
+                        id: "toolu_r1".into(),
+                        is_error: false
+                    }
+                ),
+                ("toolu_fg", &SubagentActivity::Done),
+                (
+                    "toolu_bg",
+                    &SubagentActivity::ToolStart {
+                        id: "toolu_r3".into(),
+                        name: "Read".into(),
+                        input: serde_json::json!({"file_path": "/tmp/follow-scratch/f3.txt"}),
+                    }
+                ),
+                (
+                    "toolu_bg",
+                    &SubagentActivity::ToolEnd {
+                        id: "toolu_r3".into(),
+                        is_error: true
+                    }
+                ),
+                ("toolu_bg", &SubagentActivity::Done),
+            ]
+        );
+        // The transcript sees only the main agent: its Agent call and result.
+        let mut t = crate::Transcript::default();
+        for e in &ev {
+            t.apply(e);
+        }
+        let tools: Vec<&str> = t
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                crate::Item::Tool { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tools, vec!["Agent"]);
+        assert!(!ev.iter().any(|e| matches!(e, ChatEvent::Text { .. })));
+        let ChatEvent::TurnDone { usage: Some(u), .. } = ev
+            .iter()
+            .find(|e| matches!(e, ChatEvent::TurnDone { .. }))
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(u.context_tokens, Some(1002));
     }
 
     #[test]
