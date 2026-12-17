@@ -701,6 +701,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let ok = |args: &[&str]| assert!(run(&dir, args).unwrap().status.success(), "{args:?}");
         ok(&["init", "-q", "-b", "main"]);
+        ok(&["config", "core.autocrlf", "false"]);
         ok(&["config", "user.email", "t@example.com"]);
         ok(&["config", "user.name", "t"]);
         std::fs::write(dir.join("f.txt"), "one\n").unwrap();
@@ -753,6 +754,7 @@ mod tests {
             assert!(ok, "git {args:?}");
         };
         git(&["init", "-q"]);
+        git(&["config", "core.autocrlf", "false"]);
         let lines: Vec<String> = (1..=30).map(|i| format!("line {i}")).collect();
         std::fs::write(dir.join("f.txt"), lines.join("\n") + "\n").unwrap();
         git(&["add", "."]);

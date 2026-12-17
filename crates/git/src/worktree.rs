@@ -342,6 +342,8 @@ mod tests {
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         ok(&repo, &["init", "-q", "-b", "main"]);
+        // Windows runners default to autocrlf; keep checkouts byte-exact.
+        ok(&repo, &["config", "core.autocrlf", "false"]);
         ok(&repo, &["config", "user.email", "t@example.com"]);
         ok(&repo, &["config", "user.name", "t"]);
         ok(&repo, &["config", "commit.gpgsign", "false"]);

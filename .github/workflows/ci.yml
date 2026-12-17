@@ -98,7 +98,7 @@ jobs:
         run: cargo build --workspace --locked
 
       - name: Test
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       # Web panes on native Wayland: drives the offscreen WebKitGTK pane on a
       # private headless weston (see the script's header). Runs in Fedora:
@@ -152,4 +152,4 @@ jobs:
         run: rustup toolchain install --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Test
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast

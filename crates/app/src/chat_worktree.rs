@@ -602,6 +602,7 @@ mod tests {
     fn repo(name: &str) -> PathBuf {
         let d = tmp(name);
         git(&d, &["init", "-q", "-b", "main"]);
+        git(&d, &["config", "core.autocrlf", "false"]);
         std::fs::create_dir_all(d.join("sub")).unwrap();
         std::fs::write(d.join("sub/a.txt"), "a").unwrap();
         std::fs::write(d.join("README"), "r").unwrap();
