@@ -27,6 +27,7 @@ use sai_theme::{FONT_MONO, Theme};
 
 use crate::app_settings::AppSettings;
 
+mod dirty;
 mod find;
 mod marks;
 mod multi;
@@ -379,6 +380,7 @@ impl Editor {
         self.uses_tabs =
             (0..buffer.line_count().min(2000)).any(|i| buffer.display_line(i).starts_with('\t'));
         self.disk = buffer.path().and_then(disk_stamp);
+        self.wrap = wrap::WrapMap::default();
         let enc = buffer.encoding();
         if enc.binary {
             self.status = Some("Binary file: read-only".into());
@@ -726,9 +728,15 @@ impl Editor {
         cx.notify();
     }
 
+    /// Every buffer edit (and undo/redo/reload step) comes through here, so
+    /// the parser, wrap map and find matches can update just what changed.
     fn note_edit(&mut self, info: &EditInfo) {
         if let Some(s) = self.syntax.as_mut() {
             s.edit(info);
+        }
+        dirty::DirtyLines::add(&mut self.wrap.dirty, info);
+        if let Some(f) = self.find.as_mut() {
+            dirty::DirtyLines::add(&mut f.dirty, info);
         }
     }
 

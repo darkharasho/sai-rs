@@ -506,9 +506,9 @@ impl Buffer {
                 if out.len() >= limit {
                     return out;
                 }
-                let step = hay[at..].chars().next().map_or(1, char::len_utf8);
-                chars_before += 1;
-                from = at + step;
+                // Matches don't overlap (Replace All relies on that).
+                chars_before += qlen;
+                from = at + needle.len();
             }
         }
         out

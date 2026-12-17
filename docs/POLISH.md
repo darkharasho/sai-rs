@@ -116,9 +116,9 @@ These go against the "stable, no lost work" goal. Fix them first.
 ### Perf
 - [x] **The status bar compiles a tree-sitter query on every shell render.** S
   `Editor::language()` → `language_name` → `language_for` → `Query::new` (`syntax/src/lib.rs:84, 195`). It runs on every keystroke and is worst for JS/TS. Store the name on the editor and cache compiled `LanguageConfig`s in a `OnceLock`.
-- [ ] **The wrap map is rebuilt on every keystroke.** M
+- [x] **The wrap map is rebuilt on every keystroke.** M
   The cache key includes the buffer version (`editor_view/wrap.rs:63`). Rebuild only the lines that changed, and do a full rebuild only when the width or tab size changes.
-- [ ] **The find bar rescans the whole file on every edit.** S/M
+- [x] **The find bar rescans the whole file on every edit.** S/M
   `find.rs:107` also clones the query each frame and folds case for ASCII only. Debounce the search, rescan only the touched lines, and compare the key without cloning.
 - [x] **Git marks and blame copy the whole buffer on the UI thread.** S
   `rope().to_string()` (`editor_view/marks.rs:58, 108`). Send `rope().clone()`, which shares structure, to the background task and convert it there.
