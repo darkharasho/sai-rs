@@ -56,7 +56,7 @@ These go against the "stable, no lost work" goal. Fix them first.
   Entries are removed only on `End` (`follow_view.rs:368, 412`). Clear it when a turn ends and on `RootChanged`.
 
 ### Perf
-- [ ] **The chat list reads every chat log on every render.** M
+- [x] **The chat list reads every chat log on every render.** M
   `shell.rs:2290` calls `log::list(chats_dir())` from `chat_list()`. That opens every `.jsonl` file for every project and parses up to 200 lines of each. During a turn the 100 ms ticker (`chat_view.rs:1129`) makes this about 10 times a second. Cache the list in `Shell` and refresh it on `StatusChanged` or `TitleChanged`.
 - [ ] **Assistant markdown is re-parsed in full on every render.** M
   `assistant_body` (`chat_view.rs:2257`) runs `markdown::blocks` over the whole message, then a second parse per block (`markdown.rs:1025, 1131`). Total work grows with the square of the reply length. Cache blocks per item, keyed by item and text length, and re-parse only the last block while streaming.

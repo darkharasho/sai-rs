@@ -237,6 +237,10 @@ pub struct Shell {
     /// the last time it was idle, so a running chat moves only when its
     /// turn ends, not on every event it logs.
     chat_order: RefCell<HashMap<String, SystemTime>>,
+    /// This project's saved chats, read in the background when a chat's
+    /// title or status changes (not on every render).
+    chats: Vec<sai_chat::log::ChatSummary>,
+    _chats_task: Option<gpui::Task<()>>,
     right_visible: bool,
     drag: Option<Drag>,
     chat: Entity<ChatView>,
@@ -334,7 +338,10 @@ impl Shell {
                 ChatViewEvent::RunInTerminal { command } => {
                     this.run_in_terminal(command, window, cx)
                 }
-                ChatViewEvent::TitleChanged | ChatViewEvent::StatusChanged => cx.notify(),
+                ChatViewEvent::TitleChanged | ChatViewEvent::StatusChanged => {
+                    this.refresh_chats(cx);
+                    cx.notify();
+                }
                 ChatViewEvent::RootChanged => {
                     let root = chat.read(cx).active_root().to_path_buf();
                     this.set_active_root(root, cx);
@@ -366,6 +373,8 @@ impl Shell {
             sidebar_width: 220.,
             chat_share: 0.5,
             chat_order: RefCell::default(),
+            chats: Vec::new(),
+            _chats_task: None,
             right_visible: true,
             drag: None,
             chat,
@@ -384,6 +393,7 @@ impl Shell {
         };
         this.load_layout(cx);
         this.restore_session(window, cx);
+        this.refresh_chats(cx);
         window.focus(&this.focus, cx);
         this
     }
@@ -1712,6 +1722,10 @@ impl Shell {
         if self.sidebar_visible && self.sidebar == SidebarView::Plugins {
             self.plugins.update(cx, |p, cx| p.shown(cx));
         }
+        // Another window may have added chats to this project.
+        if self.sidebar_visible && self.sidebar == SidebarView::Chats {
+            self.refresh_chats(cx);
+        }
         cx.notify();
     }
 
@@ -2313,12 +2327,28 @@ impl Shell {
             .child(self.chat.clone())
     }
 
+    /// Re-read this project's chat list off the UI thread. A newer refresh
+    /// replaces (cancels) one still running.
+    fn refresh_chats(&mut self, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        let task = cx.background_executor().spawn(async move {
+            sai_chat::log::list(&sai_chat::log::chats_dir())
+                .into_iter()
+                .filter(|c| c.header.project == root)
+                .collect::<Vec<_>>()
+        });
+        self._chats_task = Some(cx.spawn(async move |this, cx| {
+            let chats = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.chats = chats;
+                cx.notify();
+            });
+        }));
+    }
+
     fn chat_list(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.chat.read(cx).chat_id().to_string();
-        let mut chats: Vec<_> = sai_chat::log::list(&sai_chat::log::chats_dir())
-            .into_iter()
-            .filter(|c| c.header.project == self.root)
-            .collect();
+        let mut chats: Vec<&sai_chat::log::ChatSummary> = self.chats.iter().collect();
         {
             let chat = self.chat.read(cx);
             let mut order = self.chat_order.borrow_mut();
@@ -2366,6 +2396,7 @@ impl Shell {
                 let on = c.header.chat_id == current;
                 let status = self.chat.read(cx).chat_status(&c.header.chat_id);
                 let path = c.path.clone();
+                let title = c.title.clone();
                 div()
                     .id(("chat-row", i))
                     .px(px(12.))
@@ -2386,7 +2417,7 @@ impl Shell {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_color(if on { t.fg } else { t.muted })
-                            .child(c.title),
+                            .child(title),
                     )
                     .child(
                         div()
