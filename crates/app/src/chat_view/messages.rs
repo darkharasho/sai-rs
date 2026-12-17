@@ -7,6 +7,18 @@ use sai_theme::{FONT_MONO, FONT_SANS, Theme};
 use sai_ui::{label, markdown, selection};
 
 use super::{ChatView, ChatViewEvent};
+use crate::reply_layout;
+
+/// What every block of one assistant reply renders with.
+struct ReplyCtx<'a> {
+    ix: usize,
+    text: &'a str,
+    blocks: &'a [markdown::Block],
+    t: &'a Theme,
+    body_t: Theme,
+    font_size: f32,
+    hooks: markdown::Hooks,
+}
 
 /// An assistant message's parsed blocks (see `ChatView::blocks_for`).
 pub(super) struct BlockCache {
@@ -46,9 +58,7 @@ impl ChatView {
         let (sent, rest) = sai_chat::comments::split(text);
         let (rest, attached) = sai_chat::attachments::split(rest);
         div()
-            .pl(px(10.))
-            .border_l_2()
-            .border_color(t.line_strong)
+            .max_w(px(font_size * 34.))
             .flex()
             .flex_col()
             .gap(px(6.))
@@ -201,106 +211,207 @@ impl ChatView {
             on_run: Some(on_run),
             select: None,
         };
+        let layout = reply_layout::layout(text, &blocks);
+        let rc = ReplyCtx {
+            ix,
+            text,
+            blocks: &blocks,
+            t,
+            body_t: Theme { fg: t.body, ..*t },
+            font_size,
+            hooks,
+        };
         let mut col = div().w_full().flex().flex_col();
-        for (bi, b) in blocks.iter().enumerate() {
-            let src = text[b.range.clone()].to_string();
-            let gap = match bi {
-                0 => 0.,
-                _ if b.list_item && blocks[bi - 1].list_item => 3.,
-                _ => 10.,
-            };
-            let group: SharedString = format!("blk-{ix}-{bi}").into();
-            let quote = src.clone();
-            let has_comments = self
-                .chat
-                .comments
-                .iter()
-                .any(|c| c.item == ix && c.block == bi);
+        // Lead and body: everything before the first section.
+        for bi in layout.lead.into_iter().chain(layout.body.clone()) {
+            col = col.children(self.reply_block(&rc, bi, 0, 0., layout.lead == Some(bi), cx));
+        }
+        if !layout.sections.is_empty() {
+            let flow = layout.lead.is_some() || !layout.body.is_empty();
             col = col.child(
                 div()
-                    .group(group.clone())
-                    .relative()
-                    // Reach into the gutter so the + stays hovered.
-                    .ml(px(-30.))
-                    .pl(px(30.))
-                    .mt(px(gap))
-                    .child(markdown::render_linked(
-                        &src,
-                        format!("m{ix}-{bi}"),
-                        font_size,
-                        t,
-                        markdown::Hooks {
-                            select: Some(markdown::Select {
-                                reg: self.sel.clone(),
-                                item: ix,
-                                block: bi,
-                            }),
-                            ..hooks.clone()
-                        },
-                    ))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("add-cmt-{ix}-{bi}")))
-                            .absolute()
-                            .left(px(4.))
-                            .top(px(1.))
-                            .size(px(18.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .border_1()
-                            .border_color(t.line_strong)
-                            .bg(t.surface)
-                            .font_family(FONT_MONO)
-                            .text_size(px(12.))
-                            .text_color(t.accent)
-                            .cursor_pointer()
-                            .opacity(if has_comments { 0.6 } else { 0. })
-                            .group_hover(group, |s| s.opacity(1.))
-                            .hover(|d| d.bg(t.highlight))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.start_comment(ix, bi, quote.clone(), window, cx)
-                            }))
-                            .child("+"),
+                    .when(flow, |d| d.mt(px(10.)))
+                    .ml(px(3.))
+                    .border_l_1()
+                    .border_color(t.line_strong)
+                    .flex()
+                    .flex_col()
+                    .children(
+                        layout
+                            .sections
+                            .iter()
+                            .enumerate()
+                            .map(|(si, sec)| self.reply_section(&rc, si, sec, cx)),
                     ),
             );
-            for (ci, c) in self
-                .chat
-                .comments
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.item == ix && c.block == bi)
-            {
-                col = col.child(self.comment_card(ci, c, t, font_size, cx));
-            }
-            if let Some(d) = self
-                .chat
-                .draft
-                .as_ref()
-                .filter(|d| d.item == ix && d.block == bi)
-            {
-                col = col.child(
-                    div()
-                        .mt(px(6.))
-                        .px(px(10.))
-                        .py(px(6.))
-                        .border_l_2()
-                        .border_color(t.accent)
-                        .bg(t.surface)
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(label("Comment", t.accent))
-                        .child(
-                            div()
-                                .font_family(FONT_SANS)
-                                .text_size(px(font_size * 0.95))
-                                .text_color(t.fg)
-                                .child(d.input.clone()),
-                        ),
-                );
-            }
         }
         col.into_any_element()
+    }
+
+    /// A section on the reply's spine: a tick, its label, then its blocks.
+    fn reply_section(
+        &self,
+        rc: &ReplyCtx,
+        si: usize,
+        sec: &reply_layout::Section,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = rc.t;
+        let tone = match reply_layout::tone(&sec.label) {
+            reply_layout::Tone::Plain => t.faint,
+            reply_layout::Tone::Good => t.green,
+            reply_layout::Tone::Warn => t.accent,
+            reply_layout::Tone::Bad => t.red,
+        };
+        let mut el = div()
+            .relative()
+            .pl(px(16.))
+            .mt(px(if si == 0 { 0. } else { 12. }))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(9.))
+                    .w(px(9.))
+                    .border_t_1()
+                    .border_color(t.line_strong),
+            )
+            .child(label(sec.label.clone(), tone));
+        for bi in sec.blocks.clone() {
+            el = el.children(self.reply_block(rc, bi, sec.blocks.start, 1., false, cx));
+        }
+        el.into_any_element()
+    }
+
+    /// One reply block with its `+` comment button, then its comment cards
+    /// and any open draft. A block that opens its run (`first`) sits `top`
+    /// below what precedes it. `lead` bolds the first sentence in the
+    /// normal theme (the comment quote stays the source); other blocks use
+    /// the dimmer body theme. Cards always use the normal theme.
+    fn reply_block(
+        &self,
+        rc: &ReplyCtx,
+        bi: usize,
+        first: usize,
+        top: f32,
+        lead: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let (ix, t, font_size, hooks) = (rc.ix, rc.t, rc.font_size, &rc.hooks);
+        let prose = if lead { t } else { &rc.body_t };
+        let src = rc.text[rc.blocks[bi].range.clone()].to_string();
+        let gap = match bi {
+            _ if bi == first => top,
+            _ if rc.blocks[bi].list_item && rc.blocks[bi - 1].list_item => 3.,
+            _ => 12.,
+        };
+        let mut out = Vec::new();
+        let group: SharedString = format!("blk-{ix}-{bi}").into();
+        let shown = if lead {
+            reply_layout::bold_lead(&src)
+        } else {
+            src.clone()
+        };
+        let quote = src;
+        let has_comments = self
+            .chat
+            .comments
+            .iter()
+            .any(|c| c.item == ix && c.block == bi);
+        out.push(
+            div()
+                .group(group.clone())
+                .relative()
+                // Reach into the gutter so the + stays hovered.
+                .ml(px(-30.))
+                .pl(px(30.))
+                .mt(px(gap))
+                .child(
+                    div()
+                        .when(!reply_layout::is_wide(&shown), |d| {
+                            d.max_w(px(font_size * 34.))
+                        })
+                        .child(markdown::render_linked(
+                            &shown,
+                            format!("m{ix}-{bi}"),
+                            font_size,
+                            prose,
+                            markdown::Hooks {
+                                select: Some(markdown::Select {
+                                    reg: self.sel.clone(),
+                                    item: ix,
+                                    block: bi,
+                                }),
+                                ..hooks.clone()
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("add-cmt-{ix}-{bi}")))
+                        .absolute()
+                        .left(px(4.))
+                        .top(px(1.))
+                        .size(px(18.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .border_1()
+                        .border_color(t.line_strong)
+                        .bg(t.surface)
+                        .font_family(FONT_MONO)
+                        .text_size(px(12.))
+                        .text_color(t.accent)
+                        .cursor_pointer()
+                        .opacity(if has_comments { 0.6 } else { 0. })
+                        .group_hover(group, |s| s.opacity(1.))
+                        .hover(|d| d.bg(t.highlight))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.start_comment(ix, bi, quote.clone(), window, cx)
+                        }))
+                        .child("+"),
+                )
+                .into_any_element(),
+        );
+        for (ci, c) in self
+            .chat
+            .comments
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.item == ix && c.block == bi)
+        {
+            out.push(self.comment_card(ci, c, t, font_size, cx));
+        }
+        if let Some(d) = self
+            .chat
+            .draft
+            .as_ref()
+            .filter(|d| d.item == ix && d.block == bi)
+        {
+            out.push(
+                div()
+                    .mt(px(6.))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .border_l_2()
+                    .border_color(t.accent)
+                    .bg(t.surface)
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(label("Comment", t.accent))
+                    .child(
+                        div()
+                            .font_family(FONT_SANS)
+                            .text_size(px(font_size * 0.95))
+                            .text_color(t.fg)
+                            .child(d.input.clone()),
+                    )
+                    .into_any_element(),
+            );
+        }
+        out
     }
 }

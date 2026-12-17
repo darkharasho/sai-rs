@@ -169,6 +169,8 @@ pub struct Theme {
     /// Stronger hairline: keycaps, crosshairs.
     pub line_strong: Rgba,
     pub fg: Rgba,
+    /// Assistant prose after the lead: a step below `fg`.
+    pub body: Rgba,
     pub muted: Rgba,
     pub faint: Rgba,
     pub accent: Rgba,
@@ -200,6 +202,7 @@ impl Theme {
             line: rgb(0x212527),
             line_strong: rgb(0x303336),
             fg: rgb(0xdcdee0),
+            body: rgb(0xc4c7c9),
             muted: rgb(0x898d8f),
             faint: rgb(0x5b5e61),
             accent: rgb(0xc8943e),
@@ -245,6 +248,7 @@ impl Theme {
             line: rgb(0xd5cdbd),
             line_strong: rgb(0xb5ab98),
             fg: rgb(0x1f1b16),
+            body: rgb(0x3a352d),
             muted: rgb(0x5e574c),
             faint: rgb(0x776f62),
             accent: rgb(0x7f540f),
@@ -369,6 +373,7 @@ mod tests {
         ];
         let text = [
             ("fg", t.fg),
+            ("body", t.body),
             ("muted", t.muted),
             ("accent", t.accent),
             ("green", t.green),

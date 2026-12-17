@@ -201,6 +201,7 @@ impl ChatView {
         let Some(item) = self.chat.transcript.items.get(ix) else {
             return div().into_any_element();
         };
+        let user = matches!(item, Item::User(_));
         let (speaker, body): (Option<(SharedString, gpui::Rgba)>, AnyElement) = if is_activity(item)
         {
             // A run of thinking and tool calls draws once, from its first item.
@@ -232,10 +233,17 @@ impl ChatView {
                 _ => (None, self.item_body(ix, cx)),
             }
         };
-        div()
+        let row = div()
             .w_full()
             .px(px(22.))
-            .pt(px(if ix == 0 { 18. } else { 12. }))
+            .when(user, |d| {
+                d.bg(t.raised)
+                    .py(px(10.))
+                    .border_color(t.line)
+                    .border_b_1()
+                    .when(ix > 0, |d| d.border_t_1())
+            })
+            .when(!user, |d| d.pt(px(if ix == 0 { 18. } else { 12. })))
             .flex()
             .child(
                 div()
@@ -245,8 +253,14 @@ impl ChatView {
                     .whitespace_nowrap()
                     .children(speaker.map(|(name, color)| label(name, color))),
             )
-            .child(div().flex_1().min_w(px(0.)).child(body))
-            .into_any_element()
+            .child(div().flex_1().min_w(px(0.)).child(body));
+        // The gap above a band is padding on a wrapper: the list doesn't
+        // count an item's own margin, which pulled the next row up under it.
+        if user && ix > 0 {
+            div().w_full().pt(px(14.)).child(row).into_any_element()
+        } else {
+            row.into_any_element()
+        }
     }
 
     /// The collapsed line for a run of thinking and tool calls, plus the
