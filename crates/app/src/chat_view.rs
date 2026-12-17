@@ -1912,22 +1912,8 @@ impl ChatView {
             if let Some(log) = self.log.as_mut() {
                 let _ = log.record(ev);
             }
-            match ev {
-                ChatEvent::ToolStart { id, name, input } => cx.emit(ChatViewEvent::Tool(
-                    crate::follow_view::ToolActivity::Start {
-                        id: id.clone(),
-                        name: name.clone(),
-                        input: input.clone(),
-                        cwd: self.cwd.clone(),
-                    },
-                )),
-                ChatEvent::ToolEnd { id, is_error, .. } => {
-                    cx.emit(ChatViewEvent::Tool(crate::follow_view::ToolActivity::End {
-                        id: id.clone(),
-                        is_error: *is_error,
-                    }))
-                }
-                _ => {}
+            if let Some(activity) = crate::follow_view::ToolActivity::from_event(ev, &self.cwd) {
+                cx.emit(ChatViewEvent::Tool(activity));
             }
             // In-place updates to earlier items (tool results, approvals).
             let target = match ev {

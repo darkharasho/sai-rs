@@ -338,6 +338,9 @@ impl Shell {
                 ChatViewEvent::RootChanged => {
                     let root = chat.read(cx).active_root().to_path_buf();
                     this.set_active_root(root, cx);
+                    if let Some(f) = this.follow_tab() {
+                        f.update(cx, |f, cx| f.reset(cx));
+                    }
                 }
                 ChatViewEvent::Worktree(action) => {
                     this.worktree_action(chat.clone(), *action, window, cx)
@@ -1058,9 +1061,38 @@ impl Shell {
                         id: "debug".into(),
                         name: "Read".into(),
                         input: serde_json::json!({ "file_path": file.to_string_lossy() }),
-                        cwd: root,
+                        cwd: root.clone(),
+                        agent: None,
                     };
                     view.update(cx, |v, cx| v.on_tool(&ev, cx));
+                    // `SAI_RS_FOLLOW_AGENTS=a:b`: subagents reading those.
+                    if let Some(files) = std::env::var_os("SAI_RS_FOLLOW_AGENTS") {
+                        for (i, f) in std::env::split_paths(&files).enumerate() {
+                            let agent = format!("debug-{i}");
+                            let evs = [
+                                crate::follow_view::ToolActivity::AgentStarted {
+                                    agent: agent.clone(),
+                                    kind: if i == 0 {
+                                        "Explore".into()
+                                    } else {
+                                        String::new()
+                                    },
+                                    description: format!("Debug agent {i}"),
+                                    background: i > 0,
+                                },
+                                crate::follow_view::ToolActivity::Start {
+                                    id: format!("debug-{i}-read"),
+                                    name: "Read".into(),
+                                    input: serde_json::json!({ "file_path": f.to_string_lossy() }),
+                                    cwd: root.clone(),
+                                    agent: Some(agent),
+                                },
+                            ];
+                            for ev in &evs {
+                                view.update(cx, |v, cx| v.on_tool(ev, cx));
+                            }
+                        }
+                    }
                 }
                 self.tabs.push(Tab::Follow(view));
                 let ix = self.tabs.len() - 1;
