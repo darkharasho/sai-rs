@@ -55,6 +55,17 @@ impl ProviderAuth {
     pub fn pending_for(&self, kind: ProviderKind) -> Option<&PendingLogin> {
         self.pending.as_ref().filter(|p| p.kind == kind)
     }
+
+    pub fn any_signed_in(&self) -> bool {
+        ProviderKind::ALL
+            .iter()
+            .any(|k| self.status(*k).is_some_and(AuthStatus::signed_in))
+    }
+
+    /// The user started, finished or cancelled a sign-in this session.
+    pub fn touched(&self) -> bool {
+        self.pending.is_some() || !self.message.is_empty()
+    }
 }
 
 fn update(cx: &mut App, f: impl FnOnce(&mut ProviderAuth)) {

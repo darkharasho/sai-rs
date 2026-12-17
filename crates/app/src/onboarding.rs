@@ -1,5 +1,8 @@
-//! The sign-in gate shown before the workspace: first GitHub (settings
-//! sync, or "local only" to skip it), then at least one chat provider.
+//! The sign-in screen shown before the workspace on first launch: GitHub
+//! (settings sync, or "local only" to skip it), then the chat providers
+//! (or "continue without chat": the editor opens with chat off until one
+//! is signed in). Passing it once is remembered, so later launches open
+//! the editor straight away and never wait on the sign-in checks.
 
 use gpui::{
     AnyElement, App, Div, Global, KeyDownEvent, MouseButton, SharedString, Window, div, prelude::*,
@@ -21,16 +24,21 @@ gpui::actions!(
     onboarding,
     [
         /// Keep settings on this machine instead of syncing them via GitHub.
-        UseLocalSettings
+        UseLocalSettings,
+        /// Open the editor with chat off until a provider is signed in.
+        ContinueWithoutChat
     ]
 );
 
-/// Set once the gate has been passed; it doesn't come back mid-session.
+/// Set once the screen has been passed; it doesn't come back mid-session.
 #[derive(Default)]
 pub struct Onboarding {
     pub passed: bool,
     /// The user chose to keep settings local (no GitHub sign-in).
     local_only: bool,
+    /// The user did something on the screen, so it waits for Continue
+    /// instead of vanishing when the last check comes in.
+    acted: bool,
 }
 
 impl Global for Onboarding {}
@@ -40,19 +48,36 @@ fn local_only_marker() -> std::path::PathBuf {
     sai_settings::data_dir().join("github-skipped")
 }
 
+/// Marks the screen as passed (signed in, or "continue without chat").
+fn passed_marker() -> std::path::PathBuf {
+    sai_settings::data_dir().join("onboarded")
+}
+
+fn touch(path: &std::path::Path) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, b"");
+}
+
 pub fn init(cx: &mut App) {
-    // For development and screenshots only.
-    let passed = std::env::var_os("SAI_RS_SKIP_SIGNIN").is_some();
+    // SAI_RS_SKIP_SIGNIN is for development and screenshots only.
+    let passed = std::env::var_os("SAI_RS_SKIP_SIGNIN").is_some() || passed_marker().exists();
     let local_only = local_only_marker().exists();
-    cx.set_global(Onboarding { passed, local_only });
+    cx.set_global(Onboarding {
+        passed,
+        local_only,
+        acted: false,
+    });
     cx.on_action(|_: &UseLocalSettings, cx| {
-        let path = local_only_marker();
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(&path, b"");
+        touch(&local_only_marker());
         cx.global_mut::<Onboarding>().local_only = true;
         cx.refresh_windows();
+    });
+    cx.on_action(|_: &ContinueWithoutChat, cx| {
+        if github_done(cx) {
+            pass(cx);
+        }
     });
 }
 
@@ -62,9 +87,7 @@ fn local_only(cx: &App) -> bool {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Gate {
-    /// Still asking the CLIs whether they're signed in.
-    Checking,
-    /// Something's missing; show the sign-in screen.
+    /// Show the sign-in screen.
     Needed,
     Open,
 }
@@ -77,48 +100,42 @@ fn github_done(cx: &App) -> bool {
 }
 
 fn any_provider(cx: &App) -> bool {
-    cx.try_global::<ProviderAuth>().is_some_and(|a| {
-        ProviderKind::ALL
-            .iter()
-            .any(|k| a.status(*k).is_some_and(AuthStatus::signed_in))
-    })
+    cx.try_global::<ProviderAuth>()
+        .is_some_and(ProviderAuth::any_signed_in)
 }
 
 pub fn gate(cx: &mut App) -> Gate {
-    if cx.try_global::<Onboarding>().is_none_or(|o| o.passed) {
+    let Some(o) = cx.try_global::<Onboarding>() else {
+        return Gate::Open;
+    };
+    if o.passed {
         return Gate::Open;
     }
-    let checked = cx
-        .try_global::<ProviderAuth>()
-        .is_some_and(|a| ProviderKind::ALL.iter().all(|k| a.status(*k).is_some()));
-    let done = github_done(cx) && any_provider(cx);
-    if done && !checked_shown(cx) {
+    let untouched = !o.acted && cx.try_global::<ProviderAuth>().is_none_or(|a| !a.touched());
+    if untouched && github_done(cx) && any_provider(cx) {
         // Everything was already signed in at launch: go straight in.
-        cx.global_mut::<Onboarding>().passed = true;
+        pass(cx);
         return Gate::Open;
-    }
-    if !checked && !github_done(cx) {
-        return Gate::Needed; // GitHub is missing either way.
-    }
-    if !checked {
-        return Gate::Checking;
     }
     Gate::Needed
 }
 
-/// Whether the sign-in screen has been on screen (so finishing sign-in
-/// there waits for Continue instead of vanishing).
-fn checked_shown(cx: &App) -> bool {
-    cx.try_global::<Shown>().is_some()
+/// Leave the screen for good (this launch and the next ones).
+fn pass(cx: &mut App) {
+    touch(&passed_marker());
+    cx.global_mut::<Onboarding>().passed = true;
+    cx.refresh_windows();
 }
 
-struct Shown;
-impl Global for Shown {}
+fn acted(cx: &mut App) {
+    if cx.has_global::<Onboarding>() {
+        cx.global_mut::<Onboarding>().acted = true;
+    }
+}
 
 fn continue_(cx: &mut App) {
     if github_done(cx) && any_provider(cx) {
-        cx.global_mut::<Onboarding>().passed = true;
-        cx.refresh_windows();
+        pass(cx);
     }
 }
 
@@ -142,7 +159,10 @@ fn action_button(
         if primary { Tone::Primary } else { Tone::Normal },
     )
     .children(key.map(|k| cap(t, k, primary)))
-    .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+    .on_click(move |_, window, cx| {
+        acted(cx);
+        window.dispatch_action(action.boxed_clone(), cx)
+    })
     .into_any_element()
 }
 
@@ -165,7 +185,14 @@ fn cap(t: &Theme, k: &'static str, primary: bool) -> AnyElement {
     }
 }
 
-fn step_header(t: &Theme, n: &str, title: &str, done: bool, active: bool) -> Div {
+fn step_header(
+    t: &Theme,
+    n: &str,
+    title: &str,
+    done: bool,
+    active: bool,
+    need: &'static str,
+) -> Div {
     div()
         .flex()
         .items_center()
@@ -186,7 +213,7 @@ fn step_header(t: &Theme, n: &str, title: &str, done: bool, active: bool) -> Div
         .child(if done {
             div().text_color(t.green).child("DONE")
         } else if active {
-            div().text_color(t.accent).child("REQUIRED")
+            div().text_color(t.accent).child(need)
         } else {
             div().text_color(t.faint).child("LOCKED")
         })
@@ -271,8 +298,10 @@ fn github_step(t: &Theme, cx: &App) -> Div {
                     .child(code.user_code.clone()),
             )
             .child(
-                button(t, "gh-open".into(), "Open page", Tone::Normal)
-                    .on_click(move |_, _, cx| sai_webview::open_url(&uri, cx)),
+                button(t, "gh-open".into(), "Open page", Tone::Normal).on_click(move |_, _, cx| {
+                    acted(cx);
+                    sai_webview::open_url(&uri, cx)
+                }),
             );
     } else if login.is_none() && !local {
         r = r
@@ -303,6 +332,7 @@ fn github_step(t: &Theme, cx: &App) -> Div {
             "GitHub",
             login.is_some() || local,
             true,
+            "REQUIRED",
         ))
         .child(r)
 }
@@ -313,9 +343,10 @@ fn provider_step(t: &Theme, unlocked: bool, cx: &App) -> Div {
     let mut col = div().flex().flex_col().gap(px(10.)).child(step_header(
         t,
         "02",
-        "AI provider · at least one",
+        "AI provider · for chat",
         any,
         unlocked,
+        "OPTIONAL",
     ));
     let mut rows = div()
         .flex()
@@ -476,12 +507,14 @@ pub fn on_key(ev: &KeyDownEvent, window: &mut Window, cx: &mut App) {
     if m.control || m.alt || m.platform {
         return;
     }
+    let skip = github_done(cx) && !any_provider(cx);
     let action: Option<Box<dyn gpui::Action>> = match key {
         "g" if !github_done(cx) => Some(Box::new(SignIn)),
         "l" if !github_done(cx) => Some(Box::new(UseLocalSettings)),
         "1" if github_done(cx) => Some(sign_in_action(ProviderKind::Claude)),
         "2" if github_done(cx) => Some(sign_in_action(ProviderKind::Codex)),
         "3" if github_done(cx) => Some(sign_in_action(ProviderKind::Antigravity)),
+        "c" if skip => Some(Box::new(ContinueWithoutChat)),
         "enter" => {
             continue_(cx);
             None
@@ -489,13 +522,13 @@ pub fn on_key(ev: &KeyDownEvent, window: &mut Window, cx: &mut App) {
         _ => None,
     };
     if let Some(a) = action {
+        acted(cx);
         window.dispatch_action(a, cx);
     }
 }
 
 /// The full-window sign-in screen.
 pub fn render(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
-    cx.set_global(Shown);
     let gh = github_done(cx);
     let ready = gh && any_provider(cx);
     let version = env!("CARGO_PKG_VERSION");
@@ -549,11 +582,26 @@ pub fn render(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
                         .child(
                             div()
                                 .flex_1()
+                                .min_w(px(0.))
                                 .font_family(FONT_SANS)
                                 .text_size(px(12.))
                                 .text_color(t.faint)
-                                .child("Each provider signs in with its own CLI; sai-rs never sees the token."),
+                                .child(if gh && !ready {
+                                    "Files, git, search and the terminal work without chat. Sign in from the chat pane any time."
+                                } else {
+                                    "Each provider signs in with its own CLI; sai-rs never sees the token."
+                                }),
                         )
+                        .when(gh && !ready, |d| {
+                            d.child(action_button(
+                                t,
+                                "no-chat",
+                                "Continue without chat",
+                                Some("C"),
+                                false,
+                                Box::new(ContinueWithoutChat),
+                            ))
+                        })
                         .child(if ready {
                             button(t, "continue".into(), "Continue", Tone::Primary)
                                 .child(cap(t, "enter", true))
