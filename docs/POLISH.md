@@ -187,7 +187,7 @@ These go against the "stable, no lost work" goal. Fix them first.
   "01 CHT … 04 SRC" (`shell.rs:2061`) looks like Ctrl+1…6, but the real keys are secondary-shift-letter. Add tooltips with keycaps from `keys_for`, or bind secondary-1…6.
 - [ ] **The status bar always shows a "Normal" mode pill.** S
   `shell.rs:2597` shows it, but there is no modal editing. Remove it, or use the slot for something real.
-- [ ] **Number settings only have +/− buttons.** S
+- [x] **Number settings only have +/− buttons.** S
   Moving the sidebar width from 120 to 800 takes about 68 clicks (`settings_pane.rs:151`). Let the field take typed numbers.
 - [ ] **Hard-coded values that should follow settings or the theme.** M
   - The theme is fixed to `Theme::dark()` (`main.rs:166`); there is no light theme.

@@ -1,34 +1,53 @@
-//! Settings pane: a full-screen view of every setting, writing each change
-//! straight to settings.toml (one key at a time, comments kept).
+//! Settings pane: one page per section, picked from the list on the left,
+//! writing each change straight to settings.toml (one key at a time,
+//! comments kept). Typing filters across every section.
 
 pub mod fields;
 
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, ScrollHandle, SharedString, Stateful, Window,
-    actions, div, prelude::*, px,
+    App, Context, Entity, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, SharedString,
+    Stateful, Window, actions, div, point, prelude::*, px,
 };
 use sai_settings::SettingValue;
 use sai_theme::{FONT_MONO, Theme};
-use sai_ui::{InputEvent, TextInput, label};
+use sai_ui::{InputEvent, TextInput, keycap, label};
 
 use crate::{actions::OpenSettingsFile, app_settings::AppSettings};
-use fields::{Field, Kind, SECTIONS, current, join_args, parse_args, step};
+use fields::{Field, Kind, SECTIONS, Section, current, join_args, parse_args, parse_number, step};
 
 actions!(
     settings_pane,
     [
         /// Leave the settings pane.
-        CloseSettings
+        CloseSettings,
+        /// Show the next settings section.
+        NextSection,
+        /// Show the previous settings section.
+        PrevSection
     ]
 );
+
+/// Key bindings inside the pane.
+pub fn key_bindings() -> Vec<(&'static str, Box<dyn gpui::Action>)> {
+    vec![
+        ("escape", Box::new(CloseSettings)),
+        ("down", Box::new(NextSection)),
+        ("up", Box::new(PrevSection)),
+        ("ctrl-pagedown", Box::new(NextSection)),
+        ("ctrl-pageup", Box::new(PrevSection)),
+    ]
+}
 
 pub const CONTEXT: &str = "SettingsPane";
 
 pub struct SettingsPane {
     focus: FocusHandle,
     scroll: ScrollHandle,
-    /// Highlighted entry in the section list; `SECTIONS.len()` is Account.
-    active: usize,
+    /// The page shown: an index into `SECTIONS`, or `SECTIONS.len()` for
+    /// Account.
+    page: usize,
+    /// Typing here shows matching settings from every section.
+    filter: Entity<TextInput>,
     inputs: Vec<(&'static Field, Entity<TextInput>)>,
     /// Last failed write.
     error: Option<SharedString>,
@@ -54,6 +73,7 @@ impl SettingsPane {
             let placeholder = match f.kind {
                 Kind::Text { placeholder } => placeholder,
                 Kind::Args => "none",
+                Kind::Number { .. } => "",
                 _ => continue,
             };
             let input = cx.new(|cx| TextInput::new(placeholder, cx));
@@ -74,10 +94,20 @@ impl SettingsPane {
                 this.sync_inputs(window, cx)
             }),
         );
+        let filter = cx.new(|cx| TextInput::new("Filter settings", cx));
+        subs.push(
+            cx.subscribe_in(&filter, window, |this, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Changed) {
+                    this.scroll.set_offset(point(px(0.), px(0.)));
+                }
+                cx.notify();
+            }),
+        );
         let mut this = Self {
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
-            active: 0,
+            page: 0,
+            filter,
             inputs,
             error: None,
             _subs: subs,
@@ -117,10 +147,26 @@ impl SettingsPane {
         }
         let v = match f.kind {
             Kind::Args => SettingValue::List(parse_args(&text)),
+            Kind::Number { int, .. } => match parse_number(&text, &f.kind) {
+                Some(n) if int => SettingValue::Int(n as i64),
+                Some(n) => SettingValue::Float(n),
+                None => {
+                    self.error = Some(format!("{} needs a number", f.label).into());
+                    let back = display(&current(f, AppSettings::get(cx)));
+                    input.update(cx, |i, cx| i.set_text(back, cx));
+                    cx.notify();
+                    return;
+                }
+            },
             _ => SettingValue::Str(text.trim().to_string()),
         };
         if v != current(f, AppSettings::get(cx)) {
             self.write(f, v, cx);
+        }
+        // Show what was saved (a clamped or reformatted number).
+        let saved = display(&current(f, AppSettings::get(cx)));
+        if self.inputs[ix].1.read(cx).text() != saved {
+            self.inputs[ix].1.update(cx, |i, cx| i.set_text(saved, cx));
         }
     }
 
@@ -138,10 +184,88 @@ impl SettingsPane {
         cx.notify();
     }
 
-    fn jump(&mut self, ix: usize, cx: &mut Context<Self>) {
-        self.active = ix;
-        self.scroll.scroll_to_top_of_item(ix);
+    /// Number of pages: every section, then Account.
+    const PAGES: usize = SECTIONS.len() + 1;
+
+    fn query(&self, cx: &App) -> String {
+        self.filter.read(cx).text().trim().to_lowercase()
+    }
+
+    /// Show page `ix`, clearing any filter.
+    fn select(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = ix.min(Self::PAGES - 1);
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        if !self.filter.read(cx).text().is_empty() {
+            self.filter.update(cx, |f, cx| f.set_text("", cx));
+        }
+        // A field on the old page may hold focus; it's gone now.
+        if !self.focus.is_focused(window) {
+            window.focus(&self.focus, cx);
+        }
         cx.notify();
+    }
+
+    /// Up/down step through sections from the list or the filter field;
+    /// in a value field they stay with the field. Ctrl+PageUp/Down always do.
+    fn step_page(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let from_list =
+            self.focus.is_focused(window) || self.filter.focus_handle(cx).is_focused(window);
+        if !from_list && !window.modifiers().control {
+            cx.propagate();
+            return;
+        }
+        let next = (self.page as isize + delta).rem_euclid(Self::PAGES as isize) as usize;
+        self.select(next, window, cx);
+    }
+
+    fn next_section(&mut self, _: &NextSection, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_page(1, window, cx);
+    }
+
+    fn prev_section(&mut self, _: &PrevSection, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_page(-1, window, cx);
+    }
+
+    /// Escape clears the filter, then leaves a field, then closes the pane.
+    fn close(&mut self, _: &CloseSettings, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.filter.read(cx).text().is_empty() {
+            self.filter.update(cx, |f, cx| f.set_text("", cx));
+            window.focus(&self.focus, cx);
+            cx.notify();
+        } else if !self.focus.is_focused(window) {
+            window.focus(&self.focus, cx);
+        } else {
+            cx.propagate();
+        }
+    }
+
+    /// Typing with the list focused starts a filter.
+    fn type_to_filter(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus.is_focused(window) {
+            return;
+        }
+        let k = &ev.keystroke;
+        if k.modifiers.control || k.modifiers.alt || k.modifiers.platform || k.modifiers.function {
+            return;
+        }
+        let Some(text) = k.key_char.as_deref() else {
+            return;
+        };
+        if text.is_empty() || text.chars().any(char::is_control) {
+            return;
+        }
+        let text = text.to_string();
+        self.filter.update(cx, |f, cx| f.insert(&text, cx));
+        let h = self.filter.focus_handle(cx);
+        window.focus(&h, cx);
+        cx.stop_propagation();
+    }
+
+    fn input_for(&self, f: &'static Field) -> Option<Entity<TextInput>> {
+        self.inputs
+            .iter()
+            .find(|(g, _)| std::ptr::eq(*g, f))
+            .map(|(_, i)| i.clone())
     }
 
     fn control(&self, f: &'static Field, t: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -179,15 +303,16 @@ impl SettingsPane {
                     .child(button(-1, cx))
                     .child(
                         div()
-                            .w(px(56.))
+                            .w(px(64.))
                             .h(px(22.))
+                            .px(px(6.))
                             .flex()
                             .items_center()
-                            .justify_center()
                             .border_y_1()
                             .border_color(t.line)
+                            .bg(t.bg)
                             .text_color(t.fg)
-                            .child(n.to_string()),
+                            .children(self.input_for(f)),
                     )
                     .child(button(1, cx))
                     .into_any_element()
@@ -214,11 +339,7 @@ impl SettingsPane {
                 }))
                 .into_any_element(),
             Kind::Text { .. } | Kind::Args => {
-                let input = self
-                    .inputs
-                    .iter()
-                    .find(|(g, _)| std::ptr::eq(*g, f))
-                    .map(|(_, i)| i.clone());
+                let input = self.input_for(f);
                 div()
                     .w(px(320.))
                     .px(px(6.))
@@ -363,6 +484,136 @@ impl Focusable for SettingsPane {
     }
 }
 
+impl SettingsPane {
+    /// The section list on the left.
+    fn nav(&self, t: &Theme, q: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let filtering = !q.is_empty();
+        let entries: Vec<(usize, &'static str, Option<usize>)> = SECTIONS
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let hits = filtering.then(|| s.fields.iter().filter(|f| f.matches(s, q)).count());
+                (i, s.title, hits)
+            })
+            .chain(std::iter::once((
+                SECTIONS.len(),
+                "ACCOUNT",
+                filtering.then_some(0),
+            )))
+            .collect();
+        div()
+            .flex_none()
+            .w(px(180.))
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(t.surface)
+            .border_r_1()
+            .border_color(t.line)
+            .child(
+                div()
+                    .h(px(30.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(t.line)
+                    .child(label("settings", t.muted))
+                    .child(div().flex_1())
+                    .child(keycap(t, "↑↓")),
+            )
+            .child(
+                div()
+                    .h(px(28.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(t.line)
+                    .bg(t.bg)
+                    .text_color(t.fg)
+                    .child(self.filter.clone()),
+            )
+            .children(entries.into_iter().map(|(i, title, hits)| {
+                let on = !filtering && i == self.page;
+                let dim = hits == Some(0);
+                div()
+                    .id(("settings-nav", i))
+                    .h(px(28.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .when(on, |d| d.bg(t.fg))
+                    .when(!on, |d| d.hover(|d| d.bg(t.highlight)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.select(i, window, cx)))
+                    .child(label(
+                        format!("{:02}", i + 1),
+                        if on { t.bg } else { t.faint },
+                    ))
+                    .child(label(
+                        title,
+                        if on {
+                            t.bg
+                        } else if dim {
+                            t.faint
+                        } else {
+                            t.muted
+                        },
+                    ))
+                    .child(div().flex_1())
+                    .children(
+                        hits.filter(|n| *n > 0)
+                            .map(|n| label(n.to_string(), t.accent)),
+                    )
+            }))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .p(px(12.))
+                    .border_t_1()
+                    .border_color(t.line)
+                    .child(edit_link(t, "settings-edit-file")),
+            )
+    }
+
+    /// One section: its heading and rows.
+    fn section(
+        &self,
+        t: &Theme,
+        i: usize,
+        sec: &'static Section,
+        q: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let rows: Vec<_> = sec
+            .fields
+            .iter()
+            .filter(|f| q.is_empty() || f.matches(sec, q))
+            .map(|f| self.row(f, t, cx).into_any_element())
+            .collect();
+        if rows.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .pb(px(24.))
+                .child(section_head(t, i + 1, sec.title, sec.hint))
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+}
+
+fn edit_link(t: &Theme, id: &'static str) -> impl IntoElement {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSettingsFile), cx))
+        .child(label("edit settings.toml", t.accent))
+}
+
 impl Render for SettingsPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.global::<Theme>();
@@ -371,103 +622,49 @@ impl Render for SettingsPane {
             .error
             .clone()
             .or_else(|| AppSettings::problem(cx).map(Into::into));
-        let titles = SECTIONS
-            .iter()
-            .map(|s| s.title)
-            .chain(std::iter::once("ACCOUNT"))
-            .enumerate()
-            .collect::<Vec<_>>();
-        let edit_link = |id: &'static str| {
-            div()
-                .id(id)
-                .cursor_pointer()
-                .text_color(t.accent)
-                .hover(|d| d.text_color(t.fg))
-                .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSettingsFile), cx))
-                .child(label("edit settings.toml", t.accent))
-        };
-        let mut sections: Vec<gpui::AnyElement> = Vec::new();
-        for (i, sec) in SECTIONS.iter().enumerate() {
-            let rows: Vec<_> = sec
-                .fields
+        let q = self.query(cx);
+        let body: Vec<gpui::AnyElement> = if !q.is_empty() {
+            let found: Vec<_> = SECTIONS
                 .iter()
-                .map(|f| self.row(f, &t, cx).into_any_element())
+                .enumerate()
+                .filter_map(|(i, sec)| self.section(&t, i, sec, &q, cx))
                 .collect();
-            sections.push(
+            if found.is_empty() {
+                vec![
+                    div()
+                        .text_color(t.faint)
+                        .child(format!("No setting matches \"{q}\"."))
+                        .into_any_element(),
+                ]
+            } else {
+                found
+            }
+        } else if let Some(sec) = SECTIONS.get(self.page) {
+            self.section(&t, self.page, sec, "", cx)
+                .into_iter()
+                .collect()
+        } else {
+            vec![
                 div()
-                    .id(("settings-section", i))
-                    .pt(px(if i == 0 { 0. } else { 28. }))
-                    .child(section_head(&t, i + 1, sec.title, sec.hint))
-                    .children(rows)
+                    .child(section_head(&t, SECTIONS.len() + 1, "ACCOUNT", None))
+                    .child(self.account(&t, cx))
                     .into_any_element(),
-            );
-        }
-        sections.push(
-            div()
-                .id("settings-account")
-                .pt(px(28.))
-                .pb(px(48.))
-                .child(section_head(&t, SECTIONS.len() + 1, "ACCOUNT", None))
-                .child(self.account(&t, cx))
-                .into_any_element(),
-        );
+            ]
+        };
         div()
             .id("settings-pane")
             .key_context(CONTEXT)
             .track_focus(&self.focus)
+            .on_action(cx.listener(Self::next_section))
+            .on_action(cx.listener(Self::prev_section))
+            .on_action(cx.listener(Self::close))
+            .on_key_down(cx.listener(Self::type_to_filter))
             .size_full()
             .flex()
             .bg(t.bg)
             .font_family(FONT_MONO)
             .text_size(px(mono))
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(180.))
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .bg(t.surface)
-                    .border_r_1()
-                    .border_color(t.line)
-                    .child(
-                        div()
-                            .h(px(30.))
-                            .px(px(12.))
-                            .flex()
-                            .items_center()
-                            .border_b_1()
-                            .border_color(t.line)
-                            .child(label("settings", t.muted)),
-                    )
-                    .children(titles.into_iter().map(|(i, title)| {
-                        let on = i == self.active;
-                        div()
-                            .id(("settings-nav", i))
-                            .h(px(28.))
-                            .px(px(12.))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .cursor_pointer()
-                            .when(on, |d| d.bg(t.fg))
-                            .when(!on, |d| d.hover(|d| d.bg(t.highlight)))
-                            .on_click(cx.listener(move |this, _, _, cx| this.jump(i, cx)))
-                            .child(label(
-                                format!("{:02}", i + 1),
-                                if on { t.bg } else { t.faint },
-                            ))
-                            .child(label(title, if on { t.bg } else { t.muted }))
-                    }))
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .p(px(12.))
-                            .border_t_1()
-                            .border_color(t.line)
-                            .child(edit_link("settings-edit-file")),
-                    ),
-            )
+            .child(self.nav(&t, &q, cx))
             .child(
                 div()
                     .flex_1()
@@ -487,7 +684,7 @@ impl Render for SettingsPane {
                             .border_color(t.red)
                             .text_color(t.red)
                             .child(div().flex_1().child(p))
-                            .child(edit_link("settings-edit-file-banner"))
+                            .child(edit_link(&t, "settings-edit-file-banner"))
                     }))
                     .child(
                         div()
@@ -498,7 +695,7 @@ impl Render for SettingsPane {
                             .track_scroll(&self.scroll)
                             .px(px(24.))
                             .pt(px(20.))
-                            .children(sections.into_iter().map(|s| div().max_w(px(760.)).child(s))),
+                            .children(body.into_iter().map(|s| div().max_w(px(760.)).child(s))),
                     ),
             )
     }
