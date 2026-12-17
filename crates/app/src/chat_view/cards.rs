@@ -242,16 +242,20 @@ impl ChatView {
             let mut block = div().flex().flex_col().gap(px(4.)).child(
                 div()
                     .flex()
-                    .items_center()
+                    .items_start()
                     .gap(px(8.))
                     .when(!q.header.is_empty(), |d| {
-                        d.child(label(
+                        d.child(div().flex_none().child(label(
                             q.header.clone(),
                             if pending { t.accent } else { t.muted },
-                        ))
+                        )))
                     })
+                    // flex_1 + min_w(0) let a long question wrap instead of
+                    // running off the card.
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.))
                             .text_color(if pending { t.fg } else { t.muted })
                             .child(q.question.clone()),
                     ),
@@ -289,21 +293,24 @@ impl ChatView {
                                     .text_color(if on { t.accent } else { t.faint })
                                     .child(mark),
                             )
+                            // Label over its description, both wrapping.
                             .child(
                                 div()
-                                    .flex_none()
-                                    .text_color(if on { t.fg } else { t.muted })
-                                    .child(o.label.clone()),
-                            )
-                            .when(!o.description.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .text_color(t.faint)
-                                        .child(o.description.clone()),
-                                )
-                            }),
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_color(if on { t.fg } else { t.muted })
+                                            .child(o.label.clone()),
+                                    )
+                                    .when(!o.description.is_empty(), |d| {
+                                        d.child(
+                                            div().text_color(t.faint).child(o.description.clone()),
+                                        )
+                                    }),
+                            ),
                     );
                 }
             } else if let Some(a) = answers.and_then(|a| a.get(qi)).filter(|a| !a.is_empty()) {
@@ -311,6 +318,7 @@ impl ChatView {
                     div()
                         .font_family(FONT_MONO)
                         .text_size(px(11.5))
+                        .min_w(px(0.))
                         .text_color(t.fg)
                         .child(format!("→ {a}")),
                 );
