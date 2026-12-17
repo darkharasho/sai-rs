@@ -163,8 +163,16 @@ fn install(cx: &mut App) {
 }
 
 fn restart(cx: &mut App) {
-    let Some(program) = cx.global::<UpdateState>().installed.clone() else {
+    if cx.global::<UpdateState>().installed.is_none() {
         install(cx);
+        return;
+    }
+    // Unsaved files and running chats get asked about first.
+    crate::host::quit(cx, restart_now);
+}
+
+fn restart_now(cx: &mut App) {
+    let Some(program) = cx.global::<UpdateState>().installed.clone() else {
         return;
     };
     // Reopen the project that's in front.

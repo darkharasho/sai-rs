@@ -172,7 +172,7 @@ fn main() {
             prompt::init(cx);
             provider_auth::init(cx);
             onboarding::init(cx);
-            cx.on_action(|_: &actions::Quit, cx| cx.quit());
+            cx.on_action(|_: &actions::Quit, cx| host::quit(cx, |cx| cx.quit()));
             cx.on_action(|_: &actions::OpenFolder, cx| {
                 let into = cx.active_window().and_then(|w| w.downcast::<host::Host>());
                 workspace::prompt_open_folder(into, cx)

@@ -10,7 +10,7 @@ Effort: **S** about an hour, **M** about a day, **L** several days. Tags: `UX` Â
 
 These go against the "stable, no lost work" goal. Fix them first.
 
-- [ ] **Quit and window close skip the unsaved-changes prompt.** `Stability` M
+- [x] **Quit and window close skip the unsaved-changes prompt.** `Stability` M
   `main.rs:175` calls `cx.quit()` directly. The title bar âœ• (`titlebar.rs:155`) and restart-to-update (`updater.rs:186`) skip the check too. Only `Host::close` (`host.rs:162`) prompts, and auto save is off by default. Send all four through one check for dirty buffers and running chats, then save the session.
 - [ ] **Auto save overwrites changes made on disk.** `Stability` S
   When a dirty file changes on disk, `editor_view.rs:428` only sets a status line. `schedule_auto_save` (`editor_view/save.rs:84`) then writes over the change, which is often the agent's edit. Set a `conflict` flag that stops auto save until the user picks reload, overwrite or diff.
@@ -151,7 +151,7 @@ These go against the "stable, no lost work" goal. Fix them first.
   `close_tab_at` (`shell.rs:1546`) uses the index after the async prompt returns. Look the tab up again by entity id.
 - [ ] **Settings sync isn't debounced and can drop edits.** S
   Every change schedules its own sync, and changes made during a sync never get pushed (`account.rs:59, 161`). Keep one pending flag and run again after the current sync finishes.
-- [ ] **Each window overwrites `open-workspaces.json`.** S
+- [x] **Each window overwrites `open-workspaces.json`.** S
   `host.rs:224` writes only that window's shells. Save the union across all windows, and save on close and quit.
 - [ ] **Update downloads fail after 30 s.** S
   The shared client sets `timeout_global(30s)` (`github/src/lib.rs:37`). Give downloads a client with a connect timeout and a stall timeout instead, and stream to a file while hashing.

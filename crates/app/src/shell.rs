@@ -832,8 +832,36 @@ impl Shell {
         &self.chat
     }
 
-    pub fn is_dirty(&self, cx: &App) -> bool {
-        self.tabs.iter().any(|t| t.dirty(cx))
+    /// Titles of the tabs with unsaved changes.
+    pub fn unsaved(&self, cx: &App) -> Vec<SharedString> {
+        self.tabs
+            .iter()
+            .filter(|t| t.dirty(cx))
+            .map(|t| t.title(cx))
+            .collect()
+    }
+
+    /// Save every editor with changes. Returns the titles still unsaved
+    /// (a failed write, or a file with no path).
+    pub fn save_all(&mut self, cx: &mut Context<Self>) -> Vec<SharedString> {
+        for tab in &self.tabs {
+            if let Tab::Editor(e) = tab
+                && e.read(cx).is_dirty()
+            {
+                e.update(cx, |e, cx| e.save_now(cx));
+            }
+        }
+        self.unsaved(cx)
+    }
+
+    /// Write the session file now, before a quit or close, instead of
+    /// waiting for the next periodic save.
+    pub fn save_session_now(&mut self, cx: &App) {
+        let now = self.session(cx);
+        if self.saved_session.as_ref() != Some(&now) {
+            crate::session::save(&self.root, &now);
+            self.saved_session = Some(now);
+        }
     }
 
     /// Show or background this workspace. Native web panes are separate
@@ -1350,7 +1378,7 @@ impl Shell {
         }
     }
 
-    fn set_notice(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+    pub(crate) fn set_notice(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         let text = text.into();
         self.notice = Some(text.clone());
         cx.spawn(async move |this, cx| {
