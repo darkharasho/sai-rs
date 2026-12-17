@@ -153,9 +153,9 @@ These go against the "stable, no lost work" goal. Fix them first.
   Every change schedules its own sync, and changes made during a sync never get pushed (`account.rs:59, 161`). Keep one pending flag and run again after the current sync finishes.
 - [ ] **Each window overwrites `open-workspaces.json`.** S
   `host.rs:224` writes only that window's shells. Save the union across all windows, and save on close and quit.
-- [ ] **Update downloads fail after 30 s.** S
+- [x] **Update downloads fail after 30 s.** S
   The shared client sets `timeout_global(30s)` (`github/src/lib.rs:37`). Give downloads a client with a connect timeout and a stall timeout instead, and stream to a file while hashing.
-- [ ] **The updater uses a predictable `/tmp` path.** S
+- [x] **The updater uses a predictable `/tmp` path.** S
   `update.rs:267` uses `/tmp/sai-rs-update-{version}`. Use a random private directory or one under the cache dir.
 - [x] **The token file is briefly world-readable.** S
   `write_atomic` sets 0600 only after the rename (`github/src/lib.rs:211`, `settings/src/lib.rs:467`). Create the file with `mode(0o600)`, and retry the rename once on Windows.

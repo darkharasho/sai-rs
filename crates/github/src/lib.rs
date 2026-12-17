@@ -24,7 +24,7 @@ pub const SYNC_REPO: &str = "sai-rs-config";
 const SYNC_FILE: &str = "settings.toml";
 pub(crate) const UA: &str = "sai-rs";
 
-pub(crate) fn agent() -> ureq::Agent {
+pub(crate) fn install_tls() {
     static TLS: Once = Once::new();
     TLS.call_once(|| {
         // ring builds everywhere without cmake/NASM; aws-lc (post-quantum)
@@ -32,6 +32,11 @@ pub(crate) fn agent() -> ureq::Agent {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
+}
+
+/// The client for API calls: small responses, so a 30 s deadline.
+pub(crate) fn agent() -> ureq::Agent {
+    install_tls();
     ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(30)))

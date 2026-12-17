@@ -12,9 +12,10 @@
 
 use std::{
     fs,
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::Command,
+    time::Duration,
 };
 
 use sha2::{Digest, Sha256};
@@ -185,8 +186,24 @@ fn env_override_version() -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-fn download(url: &str) -> io::Result<Vec<u8>> {
-    let mut resp = agent()
+/// A client for release downloads. No overall deadline (the shared one's
+/// 30 s cut off big downloads on slow links); instead connecting must
+/// finish in time and the transfer must never stall for long.
+fn download_agent() -> ureq::Agent {
+    crate::install_tls();
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_resolve(Some(Duration::from_secs(20)))
+        .timeout_connect(Some(Duration::from_secs(20)))
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .timeout_per_read(Some(Duration::from_secs(30)))
+        .build()
+        .into()
+}
+
+/// GET `url` into `out`, at most `limit` bytes. Returns the body's SHA-256.
+fn download(url: &str, limit: u64, out: &mut impl Write) -> io::Result<String> {
+    let mut resp = download_agent()
         .get(url)
         .header("User-Agent", UA)
         .call()
@@ -197,13 +214,46 @@ fn download(url: &str) -> io::Result<Vec<u8>> {
             resp.status().as_u16()
         )));
     }
-    let mut buf = Vec::new();
-    resp.body_mut()
-        .with_config()
-        .limit(512 * 1024 * 1024)
-        .reader()
-        .read_to_end(&mut buf)?;
-    Ok(buf)
+    let mut reader = resp.body_mut().with_config().limit(limit).reader();
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        hasher.update(&buf[..n]);
+        out.write_all(&buf[..n])?;
+    }
+    out.flush()?;
+    Ok(hex(&hasher.finalize()))
+}
+
+/// A new, empty directory only this user can enter, for unpacking an
+/// update. Under the app's local data dir rather than a fixed /tmp name
+/// another user could create first.
+fn work_dir() -> io::Result<PathBuf> {
+    let parent = sai_settings::data_local_dir().join("updates");
+    fs::create_dir_all(&parent)?;
+    // Old runs that crashed halfway (not one another copy is running now).
+    let stale = |e: &fs::DirEntry| {
+        e.metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(24 * 60 * 60))
+    };
+    for e in fs::read_dir(&parent)?.flatten().filter(stale) {
+        let _ = fs::remove_dir_all(e.path());
+    }
+    let dir = parent.join(uuid::Uuid::new_v4().simple().to_string());
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700).create(&dir)?;
+    #[cfg(not(unix))]
+    fs::create_dir(&dir)?;
+    Ok(dir)
 }
 
 fn expected_sum(sums: &str, name: &str) -> Option<String> {
@@ -264,24 +314,28 @@ fn replace_file(src: &Path, dest: &Path) -> io::Result<()> {
 /// the new version.
 pub fn install(release: &Release) -> io::Result<PathBuf> {
     let install = current_install()?;
-    let work = std::env::temp_dir().join(format!("sai-rs-update-{}", release.version));
+    let work = work_dir()?;
+    let result = fetch_and_apply(release, &install, &work);
     let _ = fs::remove_dir_all(&work);
-    fs::create_dir_all(&work)?;
+    result
+}
 
-    let sums = String::from_utf8_lossy(&download(&release.sums_url)?).into_owned();
+fn fetch_and_apply(release: &Release, install: &Install, work: &Path) -> io::Result<PathBuf> {
+    let mut sums = Vec::new();
+    download(&release.sums_url, 1 << 20, &mut sums)?;
+    let sums = String::from_utf8_lossy(&sums);
     let want = expected_sum(&sums, &release.asset_name)
         .ok_or_else(|| err(format!("{} is missing from SHA256SUMS", release.asset_name)))?;
-    let bytes = download(&release.asset_url)?;
-    let got = hex(&Sha256::digest(&bytes));
+    // Streamed to disk while hashing, never held in memory whole.
+    let archive = work.join(&release.asset_name);
+    let got = {
+        let mut f = io::BufWriter::new(fs::File::create(&archive)?);
+        download(&release.asset_url, 512 * 1024 * 1024, &mut f)?
+    };
     if got != want {
         return Err(err("checksum mismatch; update discarded"));
     }
-    let archive = work.join(&release.asset_name);
-    fs::write(&archive, &bytes)?;
-
-    let result = apply(&install, &archive, &work);
-    let _ = fs::remove_dir_all(&work);
-    result
+    apply(install, &archive, work)
 }
 
 fn apply(install: &Install, archive: &Path, work: &Path) -> io::Result<PathBuf> {
@@ -430,6 +484,39 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn download_streams_and_hashes() {
+        use std::io::{BufRead, BufReader};
+        let body: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = body.clone();
+        std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut line = String::new();
+            while r.read_line(&mut line).unwrap() > 2 {
+                line.clear();
+            }
+            let mut s = s;
+            write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                served.len()
+            )
+            .unwrap();
+            // In two parts with a pause, like a slow link.
+            let (a, b) = served.split_at(served.len() / 2);
+            s.write_all(a).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            s.write_all(b).unwrap();
+        });
+        let mut out = Vec::new();
+        let sum = download(&format!("http://{addr}/x"), 10 << 20, &mut out).unwrap();
+        assert_eq!(out, body);
+        assert_eq!(sum, hex(&Sha256::digest(&body)));
+    }
 
     #[test]
     fn versions_compare() {

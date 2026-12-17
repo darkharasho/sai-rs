@@ -12,5 +12,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sai-settings.workspace = true
 sai-host.workspace = true
+uuid = { version = "1", features = ["v4"] }
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json", "gzip"] }
 sha2 = "0.10"
