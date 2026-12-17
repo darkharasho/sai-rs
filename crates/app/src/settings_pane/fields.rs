@@ -313,6 +313,9 @@ pub const SECTIONS: &[Section] = &[
             toggle("chat", "auto_title", "Summarized chat titles", |s| {
                 s.chat.auto_title
             }),
+            toggle("chat", "style_hint", "Structured replies", |s| {
+                s.chat.style_hint
+            }),
             toggle(
                 "chat",
                 "worktrees",

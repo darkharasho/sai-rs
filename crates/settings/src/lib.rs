@@ -141,6 +141,9 @@ pub struct Chat {
     /// Name new chats with a short summary (one Claude Haiku call) instead
     /// of their first line.
     pub auto_title: bool,
+    /// Ask the agent for a lead line and short `##` sections. Read when a
+    /// session starts, so it affects new sessions only.
+    pub style_hint: bool,
     /// Run each chat in its own git worktree.
     pub worktrees: bool,
     /// What Enter does while the agent is working: `queue` (send after the
@@ -234,6 +237,7 @@ impl Default for Chat {
             codex_model: String::new(),
             antigravity_model: String::new(),
             auto_title: true,
+            style_hint: true,
             worktrees: true,
             send_while_busy: "inject".into(),
             notifications: "unfocused".into(),
@@ -354,6 +358,7 @@ claude_model = ""     # empty = the CLI's default
 codex_model = ""
 antigravity_model = ""
 auto_title = true     # name chats with a short summary (one Claude Haiku call)
+style_hint = true     # ask the agent for a lead line and short ## sections
 worktrees = true     # run each chat in its own git worktree
 send_while_busy = "inject"  # queue | inject | interrupt: Enter while the agent works (inject = it reads the message at its next step without stopping; queues where the provider can't). ctrl/cmd-enter interrupts, or injects when this is interrupt
 notifications = "unfocused"  # off | unfocused | always: desktop notifications when a turn ends or a chat needs you
@@ -655,6 +660,14 @@ mod tests {
     #[test]
     fn template_parses_to_defaults() {
         assert_eq!(Settings::parse(TEMPLATE).unwrap(), Settings::default());
+    }
+
+    #[test]
+    fn style_hint_default_on() {
+        assert!(Chat::default().style_hint);
+        let s = Settings::parse("[chat]\nstyle_hint = false\n").unwrap();
+        assert!(!s.chat.style_hint);
+        assert!(Settings::parse(TEMPLATE).unwrap().chat.style_hint);
     }
 
     #[test]

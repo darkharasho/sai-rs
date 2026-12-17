@@ -890,6 +890,9 @@ impl ChatView {
             ProviderKind::Antigravity => (&settings.antigravity_model, &settings.antigravity_args),
         };
         let mut extra_args = extra.clone();
+        if settings.style_hint {
+            extra_args = sai_chat::style_hint::with_style_hint(self.chat.provider, extra_args);
+        }
         let (bridge, mut env) = bridge_args(self.chat.provider, self.window_id, cx);
         extra_args.extend(bridge);
         if self.chat.cwd != self.chat.project {
