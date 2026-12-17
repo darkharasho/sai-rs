@@ -68,7 +68,11 @@ fn with_repo(extras: &[PathBuf], active: Option<&PathBuf>) -> Vec<PathBuf> {
 impl GitPanel {
     pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let message =
-            cx.new(|cx| TextInput::new("Commit message (Enter to commit)", cx).multiline());
+            cx.new(|cx| {
+            TextInput::new("Commit message (Enter to commit)", cx)
+                .multiline()
+                .max_lines(10)
+        });
         let subs = vec![cx.subscribe_in(&message, window, |this, _, ev, _, cx| {
             if let InputEvent::Submit | InputEvent::SubmitAlt = ev {
                 this.commit(cx);

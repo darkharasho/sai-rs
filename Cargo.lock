@@ -5175,6 +5175,8 @@ name = "sai-chat"
 version = "0.2.2"
 dependencies = [
  "async-channel",
+ "base64 0.22.1",
+ "image",
  "sai-host",
  "sai-settings",
  "serde",

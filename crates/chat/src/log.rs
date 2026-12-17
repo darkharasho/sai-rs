@@ -198,9 +198,7 @@ pub fn list(dir: &Path) -> Vec<ChatSummary> {
                 .take(200)
                 .map_while(Result::ok)
                 .find_map(|l| match serde_json::from_str::<ChatEvent>(&l) {
-                    Ok(ChatEvent::User { text }) => {
-                        Some(text.lines().next().unwrap_or("").chars().take(80).collect())
-                    }
+                    Ok(ChatEvent::User { text }) => Some(title_of(&text)),
                     _ => None,
                 })
                 .unwrap_or_else(|| "(empty chat)".to_string());
@@ -214,6 +212,18 @@ pub fn list(dir: &Path) -> Vec<ChatSummary> {
         .collect();
     out.sort_by_key(|c| std::cmp::Reverse(c.modified));
     out
+}
+
+/// A chat's fallback title: its first message's first line, or the
+/// first attachment's name when the message was only attachments.
+pub fn title_of(text: &str) -> String {
+    let (body, atts) = crate::attachments::split(text);
+    let line = body.lines().find(|l| !l.trim().is_empty());
+    match (line, atts.first()) {
+        (Some(l), _) => l.chars().take(80).collect(),
+        (None, Some(a)) => a.name(),
+        (None, None) => String::new(),
+    }
 }
 
 #[cfg(test)]
@@ -318,6 +328,35 @@ mod tests {
             })
         );
         assert_eq!(t.items.len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn attachments_survive_reload() {
+        use crate::attachments::{self, Attachment};
+        let dir = std::env::temp_dir().join(format!("sai-chatlog-att-{}", std::process::id()));
+        let atts = vec![
+            Attachment::new("/tmp/pasted-1.png".into()),
+            Attachment::new("/home/u/notes.md".into()),
+        ];
+        {
+            let mut log = ChatLog::create(&dir, &test_header("a1")).unwrap();
+            log.record(&ChatEvent::User {
+                text: attachments::compose("", &atts),
+            })
+            .unwrap();
+        }
+        // Same line shape as before attachments existed.
+        let raw = fs::read_to_string(dir.join("a1.jsonl")).unwrap();
+        let line = raw.lines().nth(1).unwrap();
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(v.as_object().unwrap().len(), 2, "{line}");
+        let (_, t) = load(&dir.join("a1.jsonl")).unwrap();
+        let Item::User(text) = &t.items[0] else {
+            panic!("{:?}", t.items)
+        };
+        assert_eq!(attachments::split(text), (String::new(), atts));
+        assert_eq!(list(&dir)[0].title, "pasted-1.png");
         fs::remove_dir_all(dir).unwrap();
     }
 

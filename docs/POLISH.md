@@ -113,7 +113,7 @@ These go against the "stable, no lost work" goal. Fix them first.
   `bounds_for_range` ignores the range and soft wrap (`editor_view.rs:1556`), `new_selected` is ignored, and every composition step goes into undo.
 - [ ] **Drag-select stops at the viewport edge, and horizontal scroll has no right limit.** S/M
   `editor_view.rs:1103`. Track the drag on the root element with autoscroll, and clamp `scroll_x`.
-- [ ] **`TextInput` has no undo or redo.** M
+- [x] **`TextInput` has no undo or redo.** M
   The composer, commit message and comments can't recover from select-all-and-type (`ui/src/text_input.rs:50`). Add a snapshot stack, shift-home/end, shift-word selection, and double-click to select a word.
 
 ### Perf
