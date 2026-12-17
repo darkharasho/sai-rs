@@ -5,12 +5,12 @@
 use std::{io, path::PathBuf, rc::Rc};
 
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, PromptLevel, SharedString, Window, div,
-    prelude::*, px, uniform_list,
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable, PromptLevel, SharedString, Window,
+    div, prelude::*, px, uniform_list,
 };
 use sai_chat::plugins::{self, Available, Catalog, Installed};
 use sai_theme::{FONT_MONO, Theme};
-use sai_ui::{InputEvent, TextInput, label};
+use sai_ui::{InputEvent, TextInput, Tone, label, small_button};
 
 pub struct PluginsPanel {
     project: PathBuf,
@@ -19,10 +19,15 @@ pub struct PluginsPanel {
     loading: bool,
     /// The plugin an operation is running for, and what it's doing.
     busy: Option<(String, SharedString)>,
-    /// Last result or error (text, is_error).
-    notice: Option<(SharedString, bool)>,
+    /// The last failure; stays until the next operation or a good reload.
+    error: Option<SharedString>,
     _subs: Vec<gpui::Subscription>,
 }
+
+/// A confirmation for the status bar ("Enabled x").
+pub struct PluginsNotice(pub SharedString);
+
+impl EventEmitter<PluginsNotice> for PluginsPanel {}
 
 #[derive(Clone)]
 enum Row {
@@ -47,7 +52,7 @@ impl PluginsPanel {
             catalog: None,
             loading: false,
             busy: None,
-            notice: None,
+            error: None,
             _subs: subs,
         }
     }
@@ -71,8 +76,17 @@ impl PluginsPanel {
             let _ = this.update(cx, |this, cx| {
                 this.loading = false;
                 match res {
-                    Ok(c) => this.catalog = Some(c),
-                    Err(e) => this.notice = Some((format!("Can't list plugins: {e}").into(), true)),
+                    Ok(c) => {
+                        this.catalog = Some(c);
+                        if this
+                            .error
+                            .as_ref()
+                            .is_some_and(|e| e.starts_with("Can't list"))
+                        {
+                            this.error = None;
+                        }
+                    }
+                    Err(e) => this.error = Some(format!("Can't list plugins: {e}").into()),
                 }
                 cx.notify();
             });
@@ -93,7 +107,7 @@ impl PluginsPanel {
             return;
         }
         self.busy = Some((id, doing.to_string().into()));
-        self.notice = None;
+        self.error = None;
         cx.notify();
         let project = self.project.clone();
         cx.spawn(async move |this, cx| {
@@ -103,10 +117,12 @@ impl PluginsPanel {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = None;
-                this.notice = Some(match res {
-                    Ok(_) => (format!("{done}. New chats pick it up.").into(), false),
-                    Err(e) => (e.to_string().into(), true),
-                });
+                match res {
+                    Ok(_) => cx.emit(PluginsNotice(
+                        format!("{done}. New chats pick it up.").into(),
+                    )),
+                    Err(e) => this.error = Some(e.to_string().into()),
+                }
                 this.reload(cx);
             });
         })
@@ -222,28 +238,6 @@ impl PluginsPanel {
     }
 }
 
-fn small_button(
-    t: &Theme,
-    id: (&'static str, usize),
-    text: &'static str,
-    primary: bool,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .h(px(18.))
-        .px(px(6.))
-        .flex()
-        .items_center()
-        .cursor_pointer()
-        .when(primary, |d| d.bg(t.accent))
-        .when(!primary, |d| {
-            d.border_1()
-                .border_color(t.line)
-                .hover(|d| d.bg(t.highlight))
-        })
-        .child(label(text, if primary { t.accent_ink } else { t.muted }))
-}
-
 impl Focusable for PluginsPanel {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.filter.focus_handle(cx)
@@ -263,7 +257,7 @@ impl Render for PluginsPanel {
         } else if let Some((_, doing)) = &self.busy {
             Some((format!("{doing}…").into(), false))
         } else {
-            self.notice.clone()
+            self.error.clone().map(|e| (e, true))
         };
         let count = rows.len();
         div()
@@ -423,7 +417,7 @@ impl Render for PluginsPanel {
                                                                         &t,
                                                                         ("plugin-update", ix),
                                                                         "Update",
-                                                                        false,
+                                                                        Tone::Normal,
                                                                     )
                                                                     .on_click(move |_, _, cx| {
                                                                         let _ = e2.update(
@@ -439,7 +433,7 @@ impl Render for PluginsPanel {
                                                                         &t,
                                                                         ("plugin-remove", ix),
                                                                         "×",
-                                                                        false,
+                                                                        Tone::Normal,
                                                                     )
                                                                     .on_click(
                                                                         move |_, window, cx| {
@@ -465,7 +459,11 @@ impl Render for PluginsPanel {
                                                                 } else {
                                                                     "Off"
                                                                 },
-                                                                p.enabled,
+                                                                if p.enabled {
+                                                                    Tone::Primary
+                                                                } else {
+                                                                    Tone::Normal
+                                                                },
                                                             )
                                                             .on_click(move |_, _, cx| {
                                                                 let _ = e1
@@ -546,7 +544,7 @@ impl Render for PluginsPanel {
                                                                         &t,
                                                                         ("plugin-install", ix),
                                                                         "Install",
-                                                                        true,
+                                                                        Tone::Primary,
                                                                     )
                                                                     .on_click(move |_, _, cx| {
                                                                         let a = a.clone();

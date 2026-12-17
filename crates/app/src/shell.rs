@@ -46,11 +46,24 @@ pub enum Tab {
     Diff(Entity<DiffView>),
     Image(Entity<ImageView>),
     Follow(Entity<FollowView>),
+    /// A file tab restored from the last session, read from disk the first
+    /// time it's shown.
+    Unloaded(PathBuf),
 }
 
 impl Tab {
     fn title(&self, cx: &App) -> SharedString {
         match self {
+            Tab::Unloaded(p) => {
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                match crate::chat_worktree::tab_tag(p) {
+                    Some(tag) => format!("{tag} · {name}").into(),
+                    None => name.into(),
+                }
+            }
             Tab::Editor(e) => {
                 let e = e.read(cx);
                 match e.path().and_then(crate::chat_worktree::tab_tag) {
@@ -71,8 +84,8 @@ impl Tab {
         matches!(self, Tab::Editor(e) if e.read(cx).is_dirty())
     }
 
-    fn view(&self) -> AnyView {
-        match self {
+    fn view(&self) -> Option<AnyView> {
+        Some(match self {
             Tab::Editor(e) => e.clone().into(),
             Tab::Web { view, .. } => view.clone().into(),
             Tab::Canvas(c) => c.clone().into(),
@@ -80,13 +93,15 @@ impl Tab {
             Tab::Diff(d) => d.clone().into(),
             Tab::Image(i) => i.clone().into(),
             Tab::Follow(f) => f.clone().into(),
-        }
+            Tab::Unloaded(_) => return None,
+        })
     }
 
     fn path(&self, cx: &App) -> Option<PathBuf> {
         match self {
             Tab::Editor(e) => e.read(cx).path().map(Path::to_path_buf),
             Tab::Canvas(c) => Some(c.read(cx).path().to_path_buf()),
+            Tab::Unloaded(p) => Some(p.clone()),
             Tab::Web { .. } | Tab::Terminal(_) | Tab::Diff(_) | Tab::Image(_) | Tab::Follow(_) => {
                 None
             }
@@ -163,8 +178,12 @@ impl SidebarView {
         }
     }
 
+    /// The sidebar view saved as `id`. (Old sessions may say "terminal",
+    /// which isn't a sidebar.)
     fn from_id(id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|v| v.id() == id)
+        Self::ALL
+            .into_iter()
+            .find(|v| v.id() == id && *v != Self::Terminal)
     }
 
     fn number(self) -> &'static str {
@@ -237,6 +256,12 @@ pub struct Shell {
     /// the last time it was idle, so a running chat moves only when its
     /// turn ends, not on every event it logs.
     chat_order: RefCell<HashMap<String, SystemTime>>,
+    /// This project's saved chats, read in the background when a chat's
+    /// title or status changes (not on every render).
+    chats: Vec<sai_chat::log::ChatSummary>,
+    _chats_task: Option<gpui::Task<()>>,
+    /// The last quick-open walk: (folders walked, (path, label) per file).
+    file_index: Option<(Vec<PathBuf>, Vec<(PathBuf, String)>)>,
     right_visible: bool,
     drag: Option<Drag>,
     chat: Entity<ChatView>,
@@ -288,6 +313,7 @@ impl Shell {
                         .unwrap_or_else(|| this.root.clone());
                     this.open_diff(root, path.clone(), *staged, *untracked, window, cx);
                 }
+                GitEvent::Notice(text) => this.set_notice(text.clone(), cx),
             },
         ));
         subs.push(cx.subscribe_in(
@@ -322,7 +348,7 @@ impl Shell {
                 ChatViewEvent::OpenImage { src } => this.open_image(src, window, cx),
                 ChatViewEvent::Preview { lang, code } => {
                     let html = match lang.to_ascii_lowercase().as_str() {
-                        "mermaid" => mermaid_page(code),
+                        "mermaid" => mermaid_page(code, cx.global::<Theme>()),
                         "svg" => format!(
                             "<!doctype html><html><body style=\"margin:0;display:grid;\
                              place-items:center;min-height:100vh\">{code}</body></html>"
@@ -334,7 +360,10 @@ impl Shell {
                 ChatViewEvent::RunInTerminal { command } => {
                     this.run_in_terminal(command, window, cx)
                 }
-                ChatViewEvent::TitleChanged | ChatViewEvent::StatusChanged => cx.notify(),
+                ChatViewEvent::TitleChanged | ChatViewEvent::StatusChanged => {
+                    this.refresh_chats(cx);
+                    cx.notify();
+                }
                 ChatViewEvent::RootChanged => {
                     let root = chat.read(cx).active_root().to_path_buf();
                     this.set_active_root(root, cx);
@@ -351,6 +380,12 @@ impl Shell {
             },
         ));
         subs.push(cx.observe(&git, |_, _, cx| cx.notify()));
+        subs.push(cx.subscribe(
+            &plugins,
+            |this, _, ev: &crate::plugins_panel::PluginsNotice, cx| {
+                this.set_notice(ev.0.clone(), cx)
+            },
+        ));
         // Layout settings are only defaults for a project without a saved
         // layout (applied below); re-applying them here would overwrite every
         // open project's layout, and the session save would make that stick.
@@ -369,6 +404,9 @@ impl Shell {
             sidebar_width: 220.,
             chat_share: 0.5,
             chat_order: RefCell::default(),
+            chats: Vec::new(),
+            _chats_task: None,
+            file_index: None,
             right_visible: true,
             drag: None,
             chat,
@@ -387,6 +425,7 @@ impl Shell {
         };
         this.load_layout(cx);
         this.restore_session(window, cx);
+        this.refresh_chats(cx);
         window.focus(&this.focus, cx);
         this
     }
@@ -421,13 +460,7 @@ impl Shell {
             if let Some(v) = s.sidebar.as_deref().and_then(SidebarView::from_id) {
                 self.sidebar = v;
             }
-            let git_on = self.sidebar_visible && self.sidebar == SidebarView::Git;
-            self.git.update(cx, |g, cx| {
-                g.visible = git_on;
-                if git_on {
-                    g.refresh(cx);
-                }
-            });
+            self.sync_panels(cx);
             if self.sidebar_visible && self.sidebar == SidebarView::Plugins {
                 self.plugins.update(cx, |p, cx| p.shown(cx));
             }
@@ -441,10 +474,20 @@ impl Shell {
             if !folders.is_empty() {
                 self.set_folders(folders, cx);
             }
+            // Only the tab in front is read now; the rest load when shown.
+            let front = s.active.and_then(|i| s.files.get(i));
             for f in s.files.iter().filter(|f| f.is_file()) {
-                self.open_file(f, window, cx);
+                let canvas = f.extension().is_some_and(|e| e == "md")
+                    && f
+                        .parent()
+                        .is_some_and(|d| d.ends_with(Path::new(".sai").join("canvas")));
+                if Some(f) == front || canvas {
+                    self.open_file(f, window, cx);
+                } else if !self.tabs.iter().any(|t| t.path(cx).as_deref() == Some(f)) {
+                    self.tabs.push(Tab::Unloaded(f.clone()));
+                }
             }
-            if let Some(f) = s.active.and_then(|i| s.files.get(i))
+            if let Some(f) = front
                 && let Some(ix) = self
                     .tabs
                     .iter()
@@ -589,21 +632,47 @@ impl Shell {
         );
     }
 
+    /// Open the file picker at once with the last list of files, then fill
+    /// it from a fresh walk of the workspace in the background.
     fn quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
-        let (files, labels): (Vec<PathBuf>, Vec<String>) =
-            file_tree::workspace_files(&self.tree.all_folders())
-                .into_iter()
-                .unzip();
-        let items = labels
-            .into_iter()
-            .map(|label| Command {
-                action: Box::new(QuickOpen),
-                title: label.into(),
-                id: "".into(),
-                keys: None,
-            })
-            .collect();
-        self.open_picker(items, "Open file…", PickerKind::Files(files), window, cx);
+        if self.palette.is_some() {
+            return;
+        }
+        let folders = self.tree.all_folders();
+        let cached = self
+            .file_index
+            .as_ref()
+            .filter(|(f, _)| *f == folders)
+            .map(|(_, files)| files.clone())
+            .unwrap_or_default();
+        let fresh = cached.is_empty();
+        let (paths, items) = file_items(&cached);
+        self.open_picker(
+            items,
+            if fresh { "Open file… (listing files)" } else { "Open file…" },
+            PickerKind::Files(paths),
+            window,
+            cx,
+        );
+        let walk = folders.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { file_tree::workspace_files(&walk) });
+        cx.spawn(async move |this, cx| {
+            let files = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let (paths, items) = file_items(&files);
+                this.file_index = Some((folders, files));
+                if let Some((picker, _, PickerKind::Files(old))) = &mut this.palette {
+                    *old = paths;
+                    picker.update(cx, |p, cx| {
+                        p.set_placeholder("Open file…", cx);
+                        p.set_items(items, cx);
+                    });
+                }
+            });
+        })
+        .detach();
     }
 
     // ---- workspace folders -----------------------------------------------
@@ -771,20 +840,40 @@ impl Shell {
             return;
         };
         let current = self.git.read(cx).branch().map(str::to_string);
-        let names: Vec<String> = match sai_git::branches(&root) {
-            Ok(b) => b
-                .into_iter()
-                .filter(|b| Some(b) != current.as_ref())
-                .collect(),
-            Err(e) => {
-                self.set_notice(format!("Can't list branches: {e}"), cx);
-                return;
-            }
-        };
-        if names.is_empty() {
-            self.set_notice("No other local branches", cx);
-            return;
-        }
+        let dir = root.clone();
+        let listing = cx
+            .background_executor()
+            .spawn(async move { sai_git::branches(&dir) });
+        cx.spawn_in(window, async move |this, cx| {
+            let listed = listing.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let names: Vec<String> = match listed {
+                    Ok(b) => b
+                        .into_iter()
+                        .filter(|b| Some(b) != current.as_ref())
+                        .collect(),
+                    Err(e) => {
+                        this.set_notice(format!("Can't list branches: {e}"), cx);
+                        return;
+                    }
+                };
+                if names.is_empty() {
+                    this.set_notice("No other local branches", cx);
+                    return;
+                }
+                this.branch_picker(root, names, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn branch_picker(
+        &mut self,
+        root: PathBuf,
+        names: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let items = names
             .iter()
             .map(|n| Command {
@@ -835,8 +924,36 @@ impl Shell {
         &self.chat
     }
 
-    pub fn is_dirty(&self, cx: &App) -> bool {
-        self.tabs.iter().any(|t| t.dirty(cx))
+    /// Titles of the tabs with unsaved changes.
+    pub fn unsaved(&self, cx: &App) -> Vec<SharedString> {
+        self.tabs
+            .iter()
+            .filter(|t| t.dirty(cx))
+            .map(|t| t.title(cx))
+            .collect()
+    }
+
+    /// Save every editor with changes. Returns the titles still unsaved
+    /// (a failed write, or a file with no path).
+    pub fn save_all(&mut self, cx: &mut Context<Self>) -> Vec<SharedString> {
+        for tab in &self.tabs {
+            if let Tab::Editor(e) = tab
+                && e.read(cx).is_dirty()
+            {
+                e.update(cx, |e, cx| e.save_now(cx));
+            }
+        }
+        self.unsaved(cx)
+    }
+
+    /// Write the session file now, before a quit or close, instead of
+    /// waiting for the next periodic save.
+    pub fn save_session_now(&mut self, cx: &App) {
+        let now = self.session(cx);
+        if self.saved_session.as_ref() != Some(&now) {
+            crate::session::save(&self.root, &now);
+            self.saved_session = Some(now);
+        }
     }
 
     /// Show or background this workspace. Native web panes are separate
@@ -844,6 +961,7 @@ impl Shell {
     pub fn set_shown(&mut self, shown: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.shown = shown;
         self.sync_webviews(cx);
+        self.sync_panels(cx);
         if shown && self.settings_open {
             let h = self.settings.read(cx).focus_handle(cx);
             window.focus(&h, cx);
@@ -954,10 +1072,7 @@ impl Shell {
                 let editor = cx.new(|cx| Editor::new(buffer, false, cx));
                 self.add_editor(editor, window, cx);
             }
-            Err(e) => {
-                self.backend = format!("can't open {}: {e}", path.display()).into();
-                cx.notify();
-            }
+            Err(e) => self.set_notice(format!("Can't open {}: {e}", path.display()), cx),
         }
     }
 
@@ -1010,10 +1125,7 @@ impl Shell {
                 let ix = self.tabs.len() - 1;
                 self.activate(ix, window, cx);
             }
-            None => {
-                self.backend = format!("can't open {src}").into();
-                cx.notify();
-            }
+            None => self.set_notice(format!("Can't open {src}"), cx),
         }
     }
 
@@ -1382,7 +1494,10 @@ impl Shell {
         }
     }
 
-    fn set_notice(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+    /// Show a confirmation in the status bar for a few seconds. The rule:
+    /// confirmations ("Pushed", "Enabled x") come here; errors stay inline
+    /// in their panel until the next attempt or a successful refresh.
+    pub(crate) fn set_notice(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         let text = text.into();
         self.notice = Some(text.clone());
         cx.spawn(async move |this, cx| {
@@ -1438,7 +1553,7 @@ impl Shell {
                     return ToolResult::err("missing `code`");
                 };
                 let title = arg("title").unwrap_or_else(|| "Diagram".into());
-                self.open_web(WebContent::Html(mermaid_page(&code)), &title, window, cx);
+                self.open_web(WebContent::Html(mermaid_page(&code, cx.global::<Theme>())), &title, window, cx);
                 ToolResult::ok(shown(&format!("The diagram \"{title}\"")))
             }
             "open_url" => {
@@ -1563,6 +1678,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.active = ix.min(self.tabs.len().saturating_sub(1));
+        self.load_active(cx);
         self.right_visible = true; // Opening anything brings the pane back.
         self.settings_open = false;
         self.sync_webviews(cx);
@@ -1576,9 +1692,36 @@ impl Shell {
         cx.notify();
     }
 
+    /// Read the active tab's file if it was restored unloaded. A file that
+    /// can't be read any more closes its tab.
+    fn load_active(&mut self, cx: &mut Context<Self>) {
+        let Some(Tab::Unloaded(path)) = self.tabs.get(self.active) else {
+            return;
+        };
+        let path = path.clone();
+        match sai_buffer::Buffer::open(&path) {
+            Ok(buffer) => {
+                let editor = cx.new(|cx| Editor::new(buffer, false, cx));
+                cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+                self.tabs[self.active] = Tab::Editor(editor);
+            }
+            Err(e) => {
+                self.tabs.remove(self.active);
+                self.active = self.active.min(self.tabs.len().saturating_sub(1));
+                self.set_notice(format!("Can't open {}: {e}", path.display()), cx);
+                // The tab now in front may be unloaded too.
+                if !self.tabs.is_empty() {
+                    self.load_active(cx);
+                }
+            }
+        }
+    }
+
     fn close_tab_at(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(ix) else { return };
-        if tab.dirty(cx) {
+        if let Tab::Editor(editor) = tab
+            && editor.read(cx).is_dirty()
+        {
             let name = tab.title(cx);
             let answer = window.prompt(
                 PromptLevel::Warning,
@@ -1587,19 +1730,30 @@ impl Shell {
                 &["Save", "Don't Save", "Cancel"],
                 cx,
             );
+            // Tabs can open or close while the prompt is up: find this one
+            // again by its editor, not by `ix`.
+            let editor = editor.downgrade();
             cx.spawn_in(window, async move |this, cx| {
                 let Ok(choice) = answer.await else { return };
-                let _ = this.update_in(cx, |this, window, cx| match choice {
-                    0 => {
-                        if let Some(Tab::Editor(e)) = this.tabs.get(ix) {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    let Some(e) = editor.upgrade() else { return };
+                    let Some(ix) = this
+                        .tabs
+                        .iter()
+                        .position(|t| matches!(t, Tab::Editor(x) if *x == e))
+                    else {
+                        return;
+                    };
+                    match choice {
+                        0 => {
                             e.update(cx, |e, cx| e.save_now(cx));
                             if !e.read(cx).is_dirty() {
                                 this.remove_tab(ix, window, cx);
                             }
                         }
+                        1 => this.remove_tab(ix, window, cx),
+                        _ => {}
                     }
-                    1 => this.remove_tab(ix, window, cx),
-                    _ => {}
                 });
             })
             .detach();
@@ -1689,9 +1843,37 @@ impl Shell {
         cx.notify();
     }
 
-    fn toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_sidebar(&mut self, _: &ToggleSidebar, window: &mut Window, cx: &mut Context<Self>) {
         self.sidebar_visible = !self.sidebar_visible;
+        self.sync_panels(cx);
+        if !self.sidebar_visible && !self.settings_open && self.sidebar_has_focus(window, cx) {
+            // Keep focus out of the hidden sidebar.
+            let handle = self.chat.read(cx).composer_focus(cx);
+            window.focus(&handle, cx);
+        }
         cx.notify();
+    }
+
+    /// Whether keyboard focus is in one of the sidebar's panels.
+    fn sidebar_has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.git.read(cx).focus_handle(cx).contains_focused(window, cx)
+            || self.search.read(cx).focus_handle(cx).contains_focused(window, cx)
+            || self.plugins.read(cx).focus_handle(cx).contains_focused(window, cx)
+    }
+
+    /// Whether the git panel is on screen: it polls `git status` only then.
+    fn sync_panels(&mut self, cx: &mut Context<Self>) {
+        let git_on = self.shown
+            && !self.settings_open
+            && self.sidebar_visible
+            && self.sidebar == SidebarView::Git;
+        self.git.update(cx, |g, cx| {
+            let was = g.visible;
+            g.visible = git_on;
+            if git_on && !was {
+                g.refresh(cx);
+            }
+        });
     }
 
     fn show(&mut self, view: SidebarView, cx: &mut Context<Self>) {
@@ -1707,15 +1889,13 @@ impl Shell {
             self.sidebar = view;
             self.sidebar_visible = true;
         }
-        let git_on = self.sidebar_visible && self.sidebar == SidebarView::Git;
-        self.git.update(cx, |g, cx| {
-            g.visible = git_on;
-            if git_on {
-                g.refresh(cx);
-            }
-        });
+        self.sync_panels(cx);
         if self.sidebar_visible && self.sidebar == SidebarView::Plugins {
             self.plugins.update(cx, |p, cx| p.shown(cx));
+        }
+        // Another window may have added chats to this project.
+        if self.sidebar_visible && self.sidebar == SidebarView::Chats {
+            self.refresh_chats(cx);
         }
         cx.notify();
     }
@@ -1773,6 +1953,7 @@ impl Shell {
         }
         self.settings_open = true;
         self.sync_webviews(cx);
+        self.sync_panels(cx);
         self.settings.update(cx, |p, cx| p.shown(window, cx));
         let h = self.settings.read(cx).focus_handle(cx);
         window.focus(&h, cx);
@@ -1787,6 +1968,7 @@ impl Shell {
     ) {
         self.settings_open = false;
         self.sync_webviews(cx);
+        self.sync_panels(cx);
         let handle = self.chat.read(cx).composer_focus(cx);
         window.focus(&handle, cx);
         cx.notify();
@@ -1802,7 +1984,7 @@ impl Shell {
         let path = file.path.clone();
         match file.ensure_exists() {
             Ok(()) => self.open_file(&path, window, cx),
-            Err(e) => self.backend = format!("can't create settings: {e}").into(),
+            Err(e) => self.set_notice(format!("Can't create settings.toml: {e}"), cx),
         }
         cx.notify();
     }
@@ -2066,7 +2248,7 @@ impl Shell {
         titlebar::draggable(bar)
     }
 
-    fn rail(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn rail(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex_none()
             .w(px(RAIL_W))
@@ -2091,8 +2273,10 @@ impl Shell {
                 } else {
                     (t.surface, t.faint)
                 };
+                let keys = crate::actions::keys_for(window, v.action().as_ref(), cx);
                 div()
                     .id(v.short())
+                    .tooltip(sai_ui::Tooltip::text(v.title(), Some(keys.into())))
                     .w(px(36.))
                     .h(px(34.))
                     .flex()
@@ -2139,8 +2323,10 @@ impl Shell {
                 } else {
                     (t.surface, t.faint)
                 };
+                let keys = crate::actions::keys_for(window, &OpenSettings, cx);
                 div()
                     .id("rail-settings")
+                    .tooltip(sai_ui::Tooltip::text("Settings", Some(keys.into())))
                     .mb(px(8.))
                     .w(px(36.))
                     .h(px(34.))
@@ -2166,7 +2352,8 @@ impl Shell {
         let mono = AppSettings::get(cx).ui.mono_size;
         let body = match self.sidebar {
             SidebarView::Files => self.file_list(t, cx).into_any_element(),
-            SidebarView::Chats => self.chat_list(t, cx).into_any_element(),
+            // Terminal is a rail button for terminal tabs, never a sidebar.
+            SidebarView::Chats | SidebarView::Terminal => self.chat_list(t, cx).into_any_element(),
             SidebarView::Git => div()
                 .flex_1()
                 .min_h(px(0.))
@@ -2181,14 +2368,6 @@ impl Shell {
                 .flex_1()
                 .min_h(px(0.))
                 .child(self.plugins.clone())
-                .into_any_element(),
-            v => div()
-                .p(px(12.))
-                .text_color(t.faint)
-                .child(match v {
-                    SidebarView::Terminal => "Terminals open as tabs (ctrl-`).",
-                    _ => "",
-                })
                 .into_any_element(),
         };
         div()
@@ -2318,12 +2497,28 @@ impl Shell {
             .child(self.chat.clone())
     }
 
+    /// Re-read this project's chat list off the UI thread. A newer refresh
+    /// replaces (cancels) one still running.
+    fn refresh_chats(&mut self, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        let task = cx.background_executor().spawn(async move {
+            sai_chat::log::list(&sai_chat::log::chats_dir())
+                .into_iter()
+                .filter(|c| c.header.project == root)
+                .collect::<Vec<_>>()
+        });
+        self._chats_task = Some(cx.spawn(async move |this, cx| {
+            let chats = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.chats = chats;
+                cx.notify();
+            });
+        }));
+    }
+
     fn chat_list(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.chat.read(cx).chat_id().to_string();
-        let mut chats: Vec<_> = sai_chat::log::list(&sai_chat::log::chats_dir())
-            .into_iter()
-            .filter(|c| c.header.project == self.root)
-            .collect();
+        let mut chats: Vec<&sai_chat::log::ChatSummary> = self.chats.iter().collect();
         {
             let chat = self.chat.read(cx);
             let mut order = self.chat_order.borrow_mut();
@@ -2371,6 +2566,7 @@ impl Shell {
                 let on = c.header.chat_id == current;
                 let status = self.chat.read(cx).chat_status(&c.header.chat_id);
                 let path = c.path.clone();
+                let title = c.title.clone();
                 div()
                     .id(("chat-row", i))
                     .px(px(12.))
@@ -2391,7 +2587,7 @@ impl Shell {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_color(if on { t.fg } else { t.muted })
-                            .child(c.title),
+                            .child(title),
                     )
                     .child(
                         div()
@@ -2512,7 +2708,7 @@ impl Shell {
 
     fn right_pane(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let quick = crate::actions::keys_for(window, &QuickOpen, cx);
-        let active = self.tabs.get(self.active).map(Tab::view);
+        let active = self.tabs.get(self.active).and_then(Tab::view);
         div()
             .flex_1()
             .min_w(px(0.))
@@ -2620,15 +2816,6 @@ impl Shell {
             .font_family(FONT_MONO)
             .text_size(px(10.5))
             .text_color(t.muted)
-            .child(
-                div()
-                    .h_full()
-                    .px(px(10.))
-                    .flex()
-                    .items_center()
-                    .bg(t.accent)
-                    .child(label("Normal", t.accent_ink).font_weight(FontWeight::BOLD)),
-            )
             .children(problem.map(|p| {
                 div()
                     .id("settings-problem")
@@ -2643,7 +2830,11 @@ impl Shell {
             }))
             .children(branch.map(seg))
             .children(
-                note.or_else(|| self.notice.clone())
+                // The newest message wins: a notice lasts a few seconds, the
+                // editor's status until the next keystroke.
+                self.notice
+                    .clone()
+                    .or(note)
                     .or_else(|| {
                         cx.try_global::<crate::account::GithubState>()
                             .and_then(|g| g.status.clone())
@@ -2708,6 +2899,24 @@ impl Shell {
                 }
             })
     }
+}
+
+/// Picker items for quick open, and the paths they stand for.
+fn file_items(files: &[(PathBuf, String)]) -> (Vec<PathBuf>, Vec<Command>) {
+    files
+        .iter()
+        .map(|(path, label)| {
+            (
+                path.clone(),
+                Command {
+                    action: Box::new(QuickOpen),
+                    title: label.clone().into(),
+                    id: "".into(),
+                    keys: None,
+                },
+            )
+        })
+        .unzip()
 }
 
 /// `CommandPalette` is both an action and a view type; alias the action.
@@ -2793,7 +3002,32 @@ impl Render for Shell {
             .on_action(cx.listener(Self::open_settings_file))
             .on_action(cx.listener(Self::reload_settings))
             .on_action(cx.listener(Self::reveal_config))
-            .on_action(cx.listener(Self::open_web_demo))
+            // A developer demo; release builds leave it out of the palette.
+            .when(cfg!(debug_assertions), |d| {
+                d.on_action(cx.listener(Self::open_web_demo))
+            })
+            .on_action(cx.listener(|this, _: &crate::git_panel::Commit, _, cx| {
+                this.git.update(cx, |g, cx| g.commit(cx))
+            }))
+            .on_action(cx.listener(|this, _: &crate::git_panel::Push, _, cx| {
+                this.git.update(cx, |g, cx| g.push(cx))
+            }))
+            .on_action(cx.listener(|this, _: &crate::git_panel::Pull, _, cx| {
+                this.git.update(cx, |g, cx| g.pull(cx))
+            }))
+            .on_action(cx.listener(|this, _: &crate::git_panel::Refresh, _, cx| {
+                this.git.update(cx, |g, cx| g.refresh(cx))
+            }))
+            .on_action(
+                cx.listener(|this, _: &crate::git_panel::GenerateCommitMessage, _, cx| {
+                    this.git.update(cx, |g, cx| g.generate_message(cx))
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::git_panel::CancelGitOperation, _, cx| {
+                    this.git.update(cx, |g, cx| g.cancel(cx))
+                }),
+            )
             .on_mouse_move(cx.listener(Self::on_drag_move))
             .on_mouse_up(
                 MouseButton::Left,
@@ -2816,7 +3050,7 @@ impl Render for Shell {
                     .min_h(px(0.))
                     .flex()
                     .overflow_hidden()
-                    .child(self.rail(&t, cx))
+                    .child(self.rail(&t, window, cx))
                     .when(self.settings_open, |d| {
                         d.child(
                             div()
@@ -2852,14 +3086,20 @@ impl Render for Shell {
                     })
                     .into_any_element(),
                 crate::onboarding::Gate::Needed => crate::onboarding::render(&t, window, cx),
-                crate::onboarding::Gate::Checking => div().flex_1().into_any_element(),
+                crate::onboarding::Gate::Checking => div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(label("checking sign-ins…", t.faint))
+                    .into_any_element(),
             })
             .child(self.status_bar(&t, cx))
             // Grid crosshairs where the title bar meets the vertical hairlines.
             .child(
                 crosshair(&t)
                     .left(titlebar::leading_inset() + px(RAIL_W - 4.5))
-                    .top(px(32. - 4.5)),
+                    .top(px(titlebar::HEIGHT - 4.5)),
             )
             .when(
                 self.sidebar_visible
@@ -2869,7 +3109,7 @@ impl Render for Shell {
                     d.child(
                         crosshair(&t)
                             .left(px(sidebar_x + HANDLE_W / 2. - 4.5))
-                            .top(px(32. - 4.5)),
+                            .top(px(titlebar::HEIGHT - 4.5)),
                     )
                 },
             )
@@ -2925,23 +3165,46 @@ fn url_label(url: &str) -> String {
     format!("{host}{path}").chars().take(40).collect()
 }
 
-/// A self-contained page that renders Mermaid in the app's colours.
-fn mermaid_page(code: &str) -> String {
+/// A page that renders Mermaid in the theme's colours. Mermaid itself
+/// comes from a CDN (bundling it would add megabytes to the binary); with
+/// no network the page says so and shows the diagram's source.
+fn mermaid_page(code: &str, t: &Theme) -> String {
+    use sai_theme::css;
     let escaped = code
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
+    let (bg, fg, muted, accent, red) = (css(t.bg), css(t.fg), css(t.muted), css(t.accent), css(t.red));
+    let (raised, highlight, surface, line) = (css(t.raised), css(t.highlight), css(t.surface), css(t.line));
     format!(
         r##"<!doctype html><html><head><meta charset="utf-8">
-<style>html,body{{margin:0;background:#070a0c;color:#dcdee0;font-family:"IBM Plex Sans",sans-serif}}
-main{{padding:24px;display:flex;justify-content:center}} .err{{color:#e8605b;font-family:monospace;white-space:pre-wrap}}</style>
+<style>html,body{{margin:0;background:{bg};color:{fg};font-family:"IBM Plex Sans",sans-serif}}
+main{{padding:24px;display:flex;flex-direction:column;align-items:center;gap:12px}}
+.note{{color:{muted};font:12px "Lilex",monospace}} .err{{color:{red};font:12px "Lilex",monospace;white-space:pre-wrap}}
+pre.src{{align-self:stretch;margin:0;padding:12px;border:1px solid {line};background:{surface};color:{fg};font:12px "Lilex",monospace;white-space:pre-wrap}}</style>
 <script type="module">
-import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
-mermaid.initialize({{startOnLoad:false,theme:"base",themeVariables:{{
-  background:"#070a0c",primaryColor:"#101316",primaryTextColor:"#dcdee0",primaryBorderColor:"#c8943e",
-  lineColor:"#898d8f",secondaryColor:"#181b1e",tertiaryColor:"#0c0f11",fontFamily:"IBM Plex Sans, sans-serif"}}}});
-try {{ await mermaid.run({{querySelector:".mermaid"}}); }}
-catch (e) {{ document.querySelector("main").innerHTML = '<div class="err">'+String(e)+'</div>'; }}
+const main = document.querySelector("main");
+const pre = document.querySelector("pre.mermaid");
+function fallback(note, cls) {{
+  pre.className = "src";
+  const div = document.createElement("div");
+  div.className = cls;
+  div.textContent = note;
+  main.insertBefore(div, pre);
+}}
+let mermaid;
+try {{
+  mermaid = (await import("https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs")).default;
+}} catch (e) {{
+  fallback("Mermaid couldn't load (it comes from cdn.jsdelivr.net; are you offline?). The diagram's source:", "note");
+}}
+if (mermaid) {{
+  mermaid.initialize({{startOnLoad:false,theme:"base",themeVariables:{{
+    background:"{bg}",primaryColor:"{raised}",primaryTextColor:"{fg}",primaryBorderColor:"{accent}",
+    lineColor:"{muted}",secondaryColor:"{highlight}",tertiaryColor:"{surface}",fontFamily:"IBM Plex Sans, sans-serif"}}}});
+  try {{ await mermaid.run({{nodes:[pre]}}); }}
+  catch (e) {{ fallback(String(e), "err"); }}
+}}
 </script></head><body><main><pre class="mermaid">{escaped}</pre></main></body></html>"##
     )
 }
@@ -2949,6 +3212,14 @@ catch (e) {{ document.querySelector("main").innerHTML = '<div class="err">'+Stri
 #[cfg(test)]
 mod tests {
     use super::{url_label, url_title};
+
+    #[test]
+    fn mermaid_page_takes_theme_colours() {
+        let t = sai_theme::Theme::dark();
+        let page = super::mermaid_page("graph TD; a-->b", &t);
+        assert!(page.contains(&sai_theme::css(t.accent)));
+        assert!(page.contains("a--&gt;b"));
+    }
 
     #[test]
     fn url_title_is_the_host() {

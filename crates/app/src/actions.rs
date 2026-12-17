@@ -163,12 +163,10 @@ fn defaults() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)> {
         ("ctrl-p", Box::new(SelectPrev), Some("CommandPalette")),
         ("ctrl-n", Box::new(SelectNext), Some("CommandPalette")),
         ("escape", Box::new(Dismiss), Some("CommandPalette")),
-        (
-            "escape",
-            Box::new(crate::settings_pane::CloseSettings),
-            Some(crate::settings_pane::CONTEXT),
-        ),
     ];
+    for (keys, action) in crate::settings_pane::key_bindings() {
+        v.push((keys, action, Some(crate::settings_pane::CONTEXT)));
+    }
     for (keys, action) in sai_ui::text_input::key_bindings() {
         v.push((keys, action, Some(sai_ui::text_input::CONTEXT)));
     }
@@ -289,7 +287,10 @@ mod tests {
                     .any(|(k, _, ctx)| k == keys && matches!(*ctx, None | Some("Workspace"))),
                 "{keys} isn't a Workspace binding"
             );
-            assert!(!sai_webview::page_shortcut_blocks().contains(keys), "{keys}");
+            assert!(
+                !sai_webview::page_shortcut_blocks().contains(keys),
+                "{keys}"
+            );
         }
     }
 }

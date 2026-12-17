@@ -207,6 +207,20 @@ impl Theme {
 
 impl gpui::Global for Theme {}
 
+/// `#rrggbb` for a colour, for web pages that follow the theme.
+pub fn css(c: Rgba) -> String {
+    let b = |x: f32| (x.clamp(0., 1.) * 255.).round() as u8;
+    format!("#{:02x}{:02x}{:02x}", b(c.r), b(c.g), b(c.b))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn css_hex() {
+        assert_eq!(super::css(gpui::rgb(0xc8943e)), "#c8943e");
+    }
+}
+
 /// Convenience for places that want `Hsla`.
 pub fn hsla(c: Rgba) -> Hsla {
     c.into()

@@ -23,6 +23,7 @@ pub struct Settings {
     pub webview: Webview,
     pub chat: Chat,
     pub update: Update,
+    pub git: Git,
     /// Extra key bindings, applied after the defaults so they win.
     pub keymap: Vec<KeymapEntry>,
 }
@@ -37,6 +38,21 @@ pub struct Update {
 impl Default for Update {
     fn default() -> Self {
         Self { check: true }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Git {
+    /// The Claude model that writes commit messages.
+    pub commit_model: String,
+}
+
+impl Default for Git {
+    fn default() -> Self {
+        Self {
+            commit_model: "haiku".into(),
+        }
     }
 }
 
@@ -251,6 +267,10 @@ impl Settings {
         }
         self.layout.sidebar_width = self.layout.sidebar_width.clamp(120., 800.);
         self.layout.chat_share = self.layout.chat_share.clamp(0.2, 0.8);
+        self.git.commit_model = self.git.commit_model.trim().to_string();
+        if self.git.commit_model.is_empty() {
+            self.git.commit_model = Git::default().commit_model;
+        }
     }
 }
 
@@ -332,6 +352,9 @@ marquee_background_tasks = false  # scroll background task labels too long for t
 
 [update]
 check = true          # look for new releases on start and every 6 hours
+
+[git]
+commit_model = "haiku"  # the Claude model that writes commit messages
 
 # Extra key bindings. "secondary" means cmd on macOS and ctrl elsewhere.
 # The command palette shows every action's id.

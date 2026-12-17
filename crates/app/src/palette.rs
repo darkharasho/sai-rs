@@ -107,6 +107,27 @@ impl CommandPalette {
         this
     }
 
+    /// Replace the items (they finished loading), keeping what's typed.
+    pub fn set_items(&mut self, commands: Vec<Command>, cx: &mut Context<Self>) {
+        let keep = self.matches.get(self.selected).map(|(i, _)| *i);
+        let title = keep.and_then(|i| self.commands.get(i)).map(|c| c.title.clone());
+        self.commands = commands;
+        self.refilter(cx);
+        // Don't move the selection out from under the user.
+        if let Some(title) = title
+            && let Some(pos) = self
+                .matches
+                .iter()
+                .position(|(i, _)| self.commands[*i].title == title)
+        {
+            self.selected = pos;
+        }
+    }
+
+    pub fn set_placeholder(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.input.update(cx, |i, cx| i.set_placeholder(text.to_string(), cx));
+    }
+
     fn refilter(&mut self, cx: &mut Context<Self>) {
         let q = self.input.read(cx).text().to_string();
         let mut scored: Vec<(i32, usize, Vec<usize>)> = self

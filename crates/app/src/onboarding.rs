@@ -1,5 +1,5 @@
 //! The sign-in gate shown before the workspace: first GitHub (settings
-//! sync), then at least one chat provider. Both are required.
+//! sync, or "local only" to skip it), then at least one chat provider.
 
 use gpui::{
     AnyElement, App, Div, Global, KeyDownEvent, MouseButton, SharedString, Window, div, prelude::*,
@@ -7,7 +7,7 @@ use gpui::{
 };
 use sai_chat::{ProviderKind, auth::AuthStatus};
 use sai_theme::{FONT_MONO, FONT_SANS, Theme};
-use sai_ui::{keycap, label};
+use sai_ui::{Tone, keycap, label};
 
 use crate::{
     account::{GithubState, SignIn},
@@ -17,18 +17,47 @@ use crate::{
     titlebar,
 };
 
+gpui::actions!(
+    onboarding,
+    [
+        /// Keep settings on this machine instead of syncing them via GitHub.
+        UseLocalSettings
+    ]
+);
+
 /// Set once the gate has been passed; it doesn't come back mid-session.
 #[derive(Default)]
 pub struct Onboarding {
     pub passed: bool,
+    /// The user chose to keep settings local (no GitHub sign-in).
+    local_only: bool,
 }
 
 impl Global for Onboarding {}
 
+/// Marks the "local settings only" choice, so it's asked once.
+fn local_only_marker() -> std::path::PathBuf {
+    sai_settings::data_dir().join("github-skipped")
+}
+
 pub fn init(cx: &mut App) {
     // For development and screenshots only.
     let passed = std::env::var_os("SAI_RS_SKIP_SIGNIN").is_some();
-    cx.set_global(Onboarding { passed });
+    let local_only = local_only_marker().exists();
+    cx.set_global(Onboarding { passed, local_only });
+    cx.on_action(|_: &UseLocalSettings, cx| {
+        let path = local_only_marker();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&path, b"");
+        cx.global_mut::<Onboarding>().local_only = true;
+        cx.refresh_windows();
+    });
+}
+
+fn local_only(cx: &App) -> bool {
+    cx.try_global::<Onboarding>().is_some_and(|o| o.local_only)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,8 +70,10 @@ pub enum Gate {
 }
 
 fn github_done(cx: &App) -> bool {
-    cx.try_global::<GithubState>()
-        .is_some_and(|g| g.account.is_some())
+    local_only(cx)
+        || cx
+            .try_global::<GithubState>()
+            .is_some_and(|g| g.account.is_some())
 }
 
 fn any_provider(cx: &App) -> bool {
@@ -91,26 +122,9 @@ fn continue_(cx: &mut App) {
     }
 }
 
-fn button(t: &Theme, id: SharedString, text: &'static str, primary: bool) -> gpui::Stateful<Div> {
-    div()
-        .id(id)
-        .h(px(24.))
-        .px(px(10.))
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .cursor_pointer()
-        .font_family(FONT_MONO)
-        .text_size(px(11.))
-        .when(primary, |d| d.bg(t.accent).text_color(t.accent_ink))
-        .when(!primary, |d| {
-            d.border_1()
-                .border_color(t.line)
-                .text_color(t.muted)
-                .hover(|d| d.bg(t.highlight))
-        })
+fn button(t: &Theme, id: SharedString, text: &'static str, tone: Tone) -> gpui::Stateful<Div> {
+    sai_ui::button(t, id, text, tone)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(text.to_uppercase())
 }
 
 fn action_button(
@@ -121,24 +135,34 @@ fn action_button(
     primary: bool,
     action: Box<dyn gpui::Action>,
 ) -> AnyElement {
-    button(t, id.into(), text, primary)
-        .children(key.map(|k| {
-            if primary {
-                // The usual keycap vanishes on amber; outline it in ink.
-                div()
-                    .px(px(4.))
-                    .border_1()
-                    .border_color(t.accent_ink)
-                    .text_size(px(10.))
-                    .line_height(px(14.))
-                    .child(k)
-                    .into_any_element()
-            } else {
-                keycap(t, k).into_any_element()
-            }
-        }))
-        .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
-        .into_any_element()
+    button(
+        t,
+        id.into(),
+        text,
+        if primary { Tone::Primary } else { Tone::Normal },
+    )
+    .children(key.map(|k| cap(t, k, primary)))
+    .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+    .into_any_element()
+}
+
+/// A keycap for a button; on a primary (amber) button it's outlined in ink,
+/// since the usual keycap vanishes there.
+fn cap(t: &Theme, k: &'static str, primary: bool) -> AnyElement {
+    if primary {
+        div()
+            .px(px(4.))
+            .border_1()
+            .border_color(t.accent_ink)
+            .font_family(FONT_MONO)
+            .text_size(px(9.5))
+            .text_color(t.accent_ink)
+            .line_height(px(14.))
+            .child(k)
+            .into_any_element()
+    } else {
+        keycap(t, k).into_any_element()
+    }
 }
 
 fn step_header(t: &Theme, n: &str, title: &str, done: bool, active: bool) -> Div {
@@ -194,7 +218,8 @@ fn github_step(t: &Theme, cx: &App) -> Div {
     let login = gh.and_then(|g| g.account.as_ref().map(|a| a.login.clone()));
     let pending = gh.and_then(|g| g.pending.clone());
     let status = gh.and_then(|g| g.status.clone());
-    let mut r = row(t).child(dot(if login.is_some() {
+    let local = login.is_none() && pending.is_none() && local_only(cx);
+    let mut r = row(t).child(dot(if login.is_some() || local {
         t.green
     } else if pending.is_some() {
         t.accent
@@ -218,6 +243,9 @@ fn github_step(t: &Theme, cx: &App) -> Div {
                             "Signed in as @{l}. Settings sync to your private sai-rs-config repo."
                         )),
                         (None, Some(_)) => status.unwrap_or_else(|| "Waiting for GitHub…".into()),
+                        (None, None) if local => SharedString::from(
+                            "Settings stay on this machine. Sign in from Settings → Account to sync them.",
+                        ),
                         (None, None) => status
                             .filter(|s| s.contains("failed") || s.contains("expired"))
                             .unwrap_or_else(|| {
@@ -243,24 +271,39 @@ fn github_step(t: &Theme, cx: &App) -> Div {
                     .child(code.user_code.clone()),
             )
             .child(
-                button(t, "gh-open".into(), "Open page", false)
+                button(t, "gh-open".into(), "Open page", Tone::Normal)
                     .on_click(move |_, _, cx| sai_webview::open_url(&uri, cx)),
             );
-    } else if login.is_none() {
-        r = r.child(action_button(
-            t,
-            "gh-sign-in",
-            "Sign in",
-            Some("G"),
-            true,
-            Box::new(SignIn),
-        ));
+    } else if login.is_none() && !local {
+        r = r
+            .child(action_button(
+                t,
+                "gh-local",
+                "Local only",
+                Some("L"),
+                false,
+                Box::new(UseLocalSettings),
+            ))
+            .child(action_button(
+                t,
+                "gh-sign-in",
+                "Sign in",
+                Some("G"),
+                true,
+                Box::new(SignIn),
+            ));
     }
     div()
         .flex()
         .flex_col()
         .gap(px(10.))
-        .child(step_header(t, "01", "GitHub", login.is_some(), true))
+        .child(step_header(
+            t,
+            "01",
+            "GitHub",
+            login.is_some() || local,
+            true,
+        ))
         .child(r)
 }
 
@@ -435,6 +478,7 @@ pub fn on_key(ev: &KeyDownEvent, window: &mut Window, cx: &mut App) {
     }
     let action: Option<Box<dyn gpui::Action>> = match key {
         "g" if !github_done(cx) => Some(Box::new(SignIn)),
+        "l" if !github_done(cx) => Some(Box::new(UseLocalSettings)),
         "1" if github_done(cx) => Some(sign_in_action(ProviderKind::Claude)),
         "2" if github_done(cx) => Some(sign_in_action(ProviderKind::Codex)),
         "3" if github_done(cx) => Some(sign_in_action(ProviderKind::Antigravity)),
@@ -511,12 +555,12 @@ pub fn render(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
                                 .child("Each provider signs in with its own CLI; sai-rs never sees the token."),
                         )
                         .child(if ready {
-                            button(t, "continue".into(), "Continue", true)
-                                .child(keycap(t, "enter"))
+                            button(t, "continue".into(), "Continue", Tone::Primary)
+                                .child(cap(t, "enter", true))
                                 .on_click(|_, _, cx| continue_(cx))
                                 .into_any_element()
                         } else {
-                            button(t, "continue".into(), "Continue", false).opacity(0.45).cursor_default().into_any_element()
+                            button(t, "continue".into(), "Continue", Tone::Disabled).into_any_element()
                         }),
                 ),
         )

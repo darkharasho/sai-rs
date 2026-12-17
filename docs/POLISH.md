@@ -10,7 +10,7 @@ Effort: **S** about an hour, **M** about a day, **L** several days. Tags: `UX` �
 
 These go against the "stable, no lost work" goal. Fix them first.
 
-- [ ] **Quit and window close skip the unsaved-changes prompt.** `Stability` M
+- [x] **Quit and window close skip the unsaved-changes prompt.** `Stability` M
   `main.rs:175` calls `cx.quit()` directly. The title bar ✕ (`titlebar.rs:155`) and restart-to-update (`updater.rs:186`) skip the check too. Only `Host::close` (`host.rs:162`) prompts, and auto save is off by default. Send all four through one check for dirty buffers and running chats, then save the session.
 - [ ] **Auto save overwrites changes made on disk.** `Stability` S
   When a dirty file changes on disk, `editor_view.rs:428` only sets a status line. `schedule_auto_save` (`editor_view/save.rs:84`) then writes over the change, which is often the agent's edit. Set a `conflict` flag that stops auto save until the user picks reload, overwrite or diff.
@@ -56,7 +56,7 @@ These go against the "stable, no lost work" goal. Fix them first.
   Entries are removed only on `End` (`follow_view.rs:368, 412`). Clear it when a turn ends and on `RootChanged`.
 
 ### Perf
-- [ ] **The chat list reads every chat log on every render.** M
+- [x] **The chat list reads every chat log on every render.** M
   `shell.rs:2290` calls `log::list(chats_dir())` from `chat_list()`. That opens every `.jsonl` file for every project and parses up to 200 lines of each. During a turn the 100 ms ticker (`chat_view.rs:1129`) makes this about 10 times a second. Cache the list in `Shell` and refresh it on `StatusChanged` or `TitleChanged`.
 - [x] **Assistant markdown is re-parsed in full on every render.** M
   `assistant_body` (`chat_view.rs:2257`) runs `markdown::blocks` over the whole message, then a second parse per block (`markdown.rs:1025, 1131`). Total work grows with the square of the reply length. Cache blocks per item, keyed by item and text length, and re-parse only the last block while streaming.
@@ -146,15 +146,15 @@ These go against the "stable, no lost work" goal. Fix them first.
 ## Shell, panels and settings
 
 ### Stability
-- [ ] **Git push, pull and "Write message" can hang forever.** M
+- [x] **Git push, pull and "Write message" can hang forever.** M
   `Command::output()` has no timeout (`git_panel.rs:188`, `git/src/lib.rs:209, 347`), and SSH prompts can still block. Add a timeout and a Cancel button, and set `GIT_SSH_COMMAND="ssh -o BatchMode=yes"`.
-- [ ] **Git operations can overlap.** S
+- [x] **Git operations can overlap.** S
   `GitPanel::run` doesn't check `busy`, so double-clicking Push races on `index.lock`. Return early when busy and draw the buttons disabled. `PluginsPanel::run` already does this.
-- [ ] **The close-tab prompt uses a tab index that can go stale.** S
+- [x] **The close-tab prompt uses a tab index that can go stale.** S
   `close_tab_at` (`shell.rs:1546`) uses the index after the async prompt returns. Look the tab up again by entity id.
-- [ ] **Settings sync isn't debounced and can drop edits.** S
+- [x] **Settings sync isn't debounced and can drop edits.** S
   Every change schedules its own sync, and changes made during a sync never get pushed (`account.rs:59, 161`). Keep one pending flag and run again after the current sync finishes.
-- [ ] **Each window overwrites `open-workspaces.json`.** S
+- [x] **Each window overwrites `open-workspaces.json`.** S
   `host.rs:224` writes only that window's shells. Save the union across all windows, and save on close and quit.
 - [ ] **Update downloads fail after 30 s.** S
   The shared client sets `timeout_global(30s)` (`github/src/lib.rs:37`). Give downloads a client with a connect timeout and a stall timeout instead, and stream to a file while hashing.
@@ -166,38 +166,38 @@ These go against the "stable, no lost work" goal. Fix them first.
   `bridge/src/lib.rs:139-164`, `main.rs:186`. Add `set_read_timeout`, `take(4096)` on the hello line, and a status-bar notice when it fails.
 
 ### Perf
-- [ ] **Ctrl+P walks the whole project on the UI thread.** M
+- [x] **Ctrl+P walks the whole project on the UI thread.** M
   `shell.rs:589` walks up to 100k files. Open the picker at once and fill it from a background walk or a cached index.
-- [ ] **Git subprocesses run on the UI thread.** S
+- [x] **Git subprocesses run on the UI thread.** S
   `repo_root()` runs from `GitPanel::new`, `set_cwd` and `set_folders`, and the branch picker runs `git branch` (`git_panel.rs:92-134`, `shell.rs:771`). Switching chats stalls on this.
-- [ ] **The git panel keeps refreshing while hidden.** S
+- [x] **The git panel keeps refreshing while hidden.** S
   Only `show()` updates `visible` (`shell.rs:1677`). `toggle_sidebar` and `set_shown` don't, so hidden workspaces keep running `git status` every 3 s. Work out visibility in one helper.
-- [ ] **Git file rows aren't virtualized.** M
+- [x] **Git file rows aren't virtualized.** M
   `git_panel.rs:478, 624` builds every row on each render. Use `uniform_list`, as the file tree does.
-- [ ] **Startup restores every tab synchronously and shows a blank screen while checking sign-ins.** M
+- [x] **Startup restores every tab synchronously and shows a blank screen while checking sign-ins.** M
   `restore_session` (`shell.rs:441`) and `Gate::Checking` (`:2822`). Load tabs when first activated, and show a "checking sign-ins…" line.
 
 ### UX
-- [ ] **File-open errors overwrite the backend label in the status bar.** S
+- [x] **File-open errors overwrite the backend label in the status bar.** S
   `shell.rs:955, 1011, 1772` write into `self.backend`. Use `set_notice()` instead.
-- [ ] **One rule for errors.** M
+- [x] **One rule for errors.** M
   Today the panels show errors in at least four ways, and a git error is never cleared by a later successful refresh (`git_panel.rs:177`). Proposed rule: errors stay inline in their panel until fixed, and confirmations use the timed status-bar message. Also check how `editor.status` ranks against other status messages (`shell.rs:2613`).
-- [ ] **Git actions are declared but not wired up.** S
+- [x] **Git actions are declared but not wired up.** S
   `Commit`, `Push`, `Pull`, `Refresh` and `GenerateCommitMessage` (`git_panel.rs:17`) have no handlers or bindings, so they don't appear in the palette. Wire them up and add keycaps.
-- [ ] **Hiding the sidebar leaves focus inside it.** S
+- [x] **Hiding the sidebar leaves focus inside it.** S
   `toggle_sidebar` (`shell.rs:1659`). Move focus to the composer, as `toggle_right_pane` already does.
-- [ ] **The rail has no tooltips, and its numbers suggest keys that don't exist.** S
+- [x] **The rail has no tooltips, and its numbers suggest keys that don't exist.** S
   "01 CHT … 04 SRC" (`shell.rs:2061`) looks like Ctrl+1…6, but the real keys are secondary-shift-letter. Add tooltips with keycaps from `keys_for`, or bind secondary-1…6.
-- [ ] **The status bar always shows a "Normal" mode pill.** S
+- [x] **The status bar always shows a "Normal" mode pill.** S
   `shell.rs:2597` shows it, but there is no modal editing. Remove it, or use the slot for something real.
-- [ ] **Number settings only have +/− buttons.** S
+- [x] **Number settings only have +/− buttons.** S
   Moving the sidebar width from 120 to 800 takes about 68 clicks (`settings_pane.rs:151`). Let the field take typed numbers.
-- [ ] **Hard-coded values that should follow settings or the theme.** M
-  - The theme is fixed to `Theme::dark()` (`main.rs:166`); there is no light theme.
-  - The Mermaid page copies theme hex values and loads the library from a CDN, so diagrams fail offline (`shell.rs:2903`). Bundle it and take colors from `Theme`.
+- [x] **Hard-coded values that should follow settings or the theme.** M
+  - The theme is fixed to `Theme::dark()` (`main.rs:166`); there is no light theme. (Left for now: a light theme needs its own palette review.)
+  - The Mermaid page copies theme hex values and loads the library from a CDN, so diagrams fail offline (`shell.rs:2903`). Bundle it and take colors from `Theme`. (Done without bundling, to keep the binary small: colours come from `Theme`, and offline it says so and shows the source.)
   - The commit-message model is hard-coded to `"haiku"` (`git_panel.rs:320`). Add `git.commit_model`.
   - "Open Web Demo" shows up in the release palette (`actions.rs:59`).
-- [ ] **Sign-in blocks the whole editor, GitHub included.** M
+- [ ] **Sign-in blocks the whole editor, GitHub included.** M (GitHub part done: "Local only" skips it. Opening with chat disabled is still open.)
   `onboarding.rs:56`. Offline users can't open a file. Make GitHub optional ("local settings only"), and allow the editor to open with chat disabled until a provider is signed in.
 
 ---
@@ -252,5 +252,5 @@ These go against the "stable, no lost work" goal. Fix them first.
   Move out `handle_tool` → `bridge_tools.rs`, the pickers → `pickers.rs`, worktree tabs, the region renderers → `shell/`, and the Mermaid and URL helpers.
 - [x] **One auto-allow helper for sai-rs tools.** S
   The `mcp__sai-rs__` check appears three times, each slightly different (`chat_view.rs:106, 1907, 1990`).
-- [ ] **Shared widgets in `sai_ui`.** M
-  There are four button implementations at three heights (`git_panel.rs:350`, `plugins_panel.rs:225`, `onboarding.rs:94`, `settings_pane.rs:328`). Selected rows are styled differently in different places. Small leftovers: the crosshair hard-codes `32.` instead of `titlebar::HEIGHT` (`shell.rs:2829`), the hint string "ctrl-`" is hard-coded (`:2156`), and `SidebarView::Terminal` looks unreachable.
+- [x] **Shared widgets in `sai_ui`.** M
+  There are four button implementations at three heights (`git_panel.rs:350`, `plugins_panel.rs:225`, `onboarding.rs:94`, `settings_pane.rs:328`). Selected rows are styled differently in different places. Small leftovers: the crosshair hard-codes `32.` instead of `titlebar::HEIGHT` (`shell.rs:2829`), the hint string "ctrl-`" is hard-coded (`:2156`), and `SidebarView::Terminal` looks unreachable. (Buttons, segments and tooltips now come from `sai_ui`; list-row selection styles were left as they are.)

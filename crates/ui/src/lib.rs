@@ -1,13 +1,17 @@
-//! Building blocks shared across sai-rs views: labels, keycaps, panel
-//! headers, the text field and fuzzy matching.
+//! Building blocks shared across sai-rs views: labels, keycaps, buttons,
+//! panel headers, the text field and fuzzy matching.
 
+pub mod button;
 pub mod card;
 pub mod fuzzy;
 pub mod markdown;
 pub mod selection;
 pub mod text_input;
+pub mod tooltip;
 
+pub use button::{Tone, button, segment, small_button};
 pub use text_input::{InputEvent, TextInput};
+pub use tooltip::Tooltip;
 
 use gpui::{Div, FontWeight, IntoElement, ParentElement, Rgba, SharedString, Styled, div, px};
 use sai_theme::{FONT_MONO, Theme};
