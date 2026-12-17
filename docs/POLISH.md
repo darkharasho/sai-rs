@@ -52,7 +52,7 @@ These go against the "stable, no lost work" goal. Fix them first.
   Codex `respond` returns `Ok` for unknown ids, and Antigravity's `respond` does nothing (`codex.rs:173`, `antigravity.rs:107`). Codex `requestUserInput` is answered with empty answers and never shown (`codex.rs:366`). Return errors for unknown ids and turn `requestUserInput` into a `ChatEvent::Question`.
 - [x] **Antigravity prompts can go over the OS command-line limit.** M (medium confidence)
   The whole prompt is passed as `--print` (`antigravity.rs:65`), and Windows caps a command line at about 32K. Check the length first and show a clear error, or use stdin if agy supports it.
-- [ ] **The follow view's `pending` map only grows.** S
+- [x] **The follow view's `pending` map only grows.** S
   Entries are removed only on `End` (`follow_view.rs:368, 412`). Clear it when a turn ends and on `RootChanged`.
 
 ### Perf
@@ -68,7 +68,7 @@ These go against the "stable, no lost work" goal. Fix them first.
   `TurnDone` and `BackgroundTasks` set `target = Some(0)` (`chat_view.rs:1950`), which re-measures every item and can make the scroll position jump. Splice only the tool items that changed.
 - [x] **Tool output has no size limit.** S/M
   `ToolOutputDelta` keeps appending (`transcript.rs:117`). Each render runs `lines().collect()` over all of it just to show the last 6 lines (`chat_view.rs:3394`). Track the line count and tail as output arrives, cap storage at about 256 KB with a "truncated" marker, and add "open in tab" for the full output.
-- [ ] **Blocking work runs on the UI thread.** M
+- [x] **Blocking work runs on the UI thread.** M
   `log::load` when opening a chat (`chat_view.rs:933`), `git worktree list` on the first send (`:1361` → `worktree.rs:84`), and `Scene::build` doing a full parse of files up to 4 MB in follow mode (`follow_view.rs:457`). Move each to the background executor.
   Done: `log::load` and the worktree claim. Left: `Scene::build` (part of the follow-mode redesign).
 
