@@ -214,7 +214,7 @@ pub fn list(dir: &Path) -> Vec<ChatSummary> {
 
 /// A chat's fallback title: its first message's first line, or the
 /// first attachment's name when the message was only attachments.
-fn title_of(text: &str) -> String {
+pub fn title_of(text: &str) -> String {
     let (body, atts) = crate::attachments::split(text);
     let line = body.lines().find(|l| !l.trim().is_empty());
     match (line, atts.first()) {

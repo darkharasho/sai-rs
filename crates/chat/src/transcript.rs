@@ -283,7 +283,7 @@ impl Transcript {
     /// Short title for the chat list: the first user message's first line.
     pub fn title(&self) -> Option<String> {
         self.items.iter().find_map(|i| match i {
-            Item::User(t) => Some(t.lines().next().unwrap_or("").chars().take(80).collect()),
+            Item::User(t) => Some(crate::log::title_of(t)),
             _ => None,
         })
     }

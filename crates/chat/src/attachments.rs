@@ -198,9 +198,11 @@ fn prepare_image_in(path: &Path, out_dir: &Path) -> Result<PathBuf, String> {
     let stem = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
+        .map(|s| if s.starts_with("pasted-") { "pasted".into() } else { s })
         .unwrap_or_else(|| "image".into());
     // PNG keeps screenshots sharp; photos that stay too big go as JPEG.
     let mut png = Vec::new();
+    let img = image::DynamicImage::ImageRgba8(img.to_rgba8());
     img.write_to(&mut io::Cursor::new(&mut png), image::ImageFormat::Png)
         .map_err(|e| format!("Couldn't convert {name}: {e}"))?;
     let (data, ext) = if png.len() as u64 <= MAX_IMAGE_BYTES {
