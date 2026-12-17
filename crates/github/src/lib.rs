@@ -210,16 +210,11 @@ pub fn load_account() -> Option<Account> {
 
 pub fn save_account(a: &Account) -> io::Result<()> {
     let path = account_path();
-    sai_settings::write_atomic(
+    // Created 0600: the token is never readable by others, even briefly.
+    sai_settings::write_private(
         &path,
         &serde_json::to_vec_pretty(a).map_err(io::Error::other)?,
-    )?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+    )
 }
 
 pub fn sign_out() -> io::Result<()> {

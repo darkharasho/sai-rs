@@ -465,6 +465,18 @@ pub fn set_in(
 /// Write via a temp file in the same directory and rename, so a crash never
 /// leaves a half-written file.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_mode(path, bytes, 0o666)
+}
+
+/// [`write_atomic`] for secrets: on Unix the file is readable only by the
+/// user from the moment it's created, not just after the rename.
+pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_mode(path, bytes, 0o600)
+}
+
+/// `mode` is the Unix permission bits the temp file is created with (less
+/// the umask); ignored elsewhere.
+fn write_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     use std::io::Write;
     let dir = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
@@ -473,12 +485,79 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
         std::process::id()
     ));
-    {
-        let mut f = fs::File::create(&tmp)?;
+    // A leftover from a crashed run: start fresh so `mode` applies.
+    let _ = fs::remove_file(&tmp);
+    let result = (|| {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, mode);
+        #[cfg(not(unix))]
+        let _ = mode;
+        let mut f = opts.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        drop(f);
+        rename_retrying(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    fs::rename(&tmp, path)
+    result
+}
+
+/// `fs::rename`, retried once on Windows, where a virus scanner or the
+/// search indexer briefly holding the target makes it fail.
+fn rename_retrying(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::rename(from, to) {
+        Err(_) if cfg!(windows) => {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            fs::rename(from, to)
+        }
+        r => r,
+    }
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("sai-settings-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn write_atomic_replaces() {
+        let d = scratch("atomic");
+        let p = d.join("a.txt");
+        write_atomic(&p, b"one").unwrap();
+        write_atomic(&p, b"two").unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"two");
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "temp file left behind");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_is_never_group_or_world_readable() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = scratch("private");
+        let p = d.join("token.json");
+        // An existing readable file, and a stale temp file from a crash.
+        fs::write(&p, b"old").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+        let stale = d.join(format!(".token.json.tmp-{}", std::process::id()));
+        fs::write(&stale, b"stale").unwrap();
+        fs::set_permissions(&stale, fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&p, b"secret").unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"secret");
+        assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(!stale.exists());
+        let _ = fs::remove_dir_all(&d);
+    }
 }
 
 #[cfg(test)]
