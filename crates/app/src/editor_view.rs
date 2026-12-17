@@ -393,6 +393,11 @@ impl Editor {
     }
 
     fn empty(buffer: Buffer, bench: bool, cx: &mut Context<Self>) -> Self {
+        OPEN_EDITORS.with(|o| {
+            let mut o = o.borrow_mut();
+            o.retain(|e| e.upgrade().is_some());
+            o.push(cx.weak_entity());
+        });
         let bench = bench.then(|| Bench {
             started: Instant::now(),
             last: Instant::now(),
@@ -2057,6 +2062,67 @@ pub fn sync_settings(cx: &App) {
     let e = &AppSettings::get(cx).editor;
     TAB_SIZE.with(|t| t.set(Some(e.tab_size as usize)));
     LINE_HEIGHT.with(|t| t.set(Some(e.line_height)));
+}
+
+thread_local! {
+    /// Every editor alive, so project-wide edits can go through the open
+    /// buffer instead of writing under it.
+    static OPEN_EDITORS: std::cell::RefCell<Vec<gpui::WeakEntity<Editor>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The open (loaded) editor showing `path`, if any.
+pub fn open_editor_for(path: &Path, cx: &App) -> Option<gpui::Entity<Editor>> {
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    OPEN_EDITORS.with(|o| {
+        o.borrow().iter().filter_map(|e| e.upgrade()).find(|e| {
+            let ed = e.read(cx);
+            !ed.loading
+                && ed.buffer.path().is_some_and(|p| {
+                    p == path || std::fs::canonicalize(p).is_ok_and(|p| p == real)
+                })
+        })
+    })
+}
+
+impl Editor {
+    /// Project replace for a file open here: replace `q`'s matches in the
+    /// buffer as one undo step. A buffer that was clean is saved, so the
+    /// file on disk changes as it would for a closed file; one with
+    /// unsaved edits stays unsaved. Returns how many were replaced.
+    pub fn replace_matches(
+        &mut self,
+        q: &sai_search::Query,
+        with: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<usize, String> {
+        if self.buffer.is_read_only() {
+            return Err("read-only".into());
+        }
+        let text = self.buffer.rope().to_string();
+        let ranges = sai_search::match_ranges(&text, q)?;
+        if ranges.is_empty() {
+            return Ok(0);
+        }
+        let rope = self.buffer.rope();
+        let chars: Vec<Range<usize>> = ranges
+            .iter()
+            .map(|r| rope.byte_to_char(r.start)..rope.byte_to_char(r.end))
+            .collect();
+        let was_clean = !self.buffer.is_dirty();
+        self.replace_ranges(&chars, with);
+        if was_clean {
+            self.write_to_disk(false, false, cx);
+            if self.buffer.is_dirty() {
+                return Err(self
+                    .status
+                    .as_ref()
+                    .map_or("not saved".into(), |s| s.to_string()));
+            }
+        }
+        cx.notify();
+        Ok(chars.len())
+    }
 }
 
 /// Path helper for tabs.

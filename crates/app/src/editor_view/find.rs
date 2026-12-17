@@ -201,24 +201,37 @@ impl Editor {
         self.refresh_matches(true);
         let Some(f) = self.find.as_ref() else { return };
         let with = f.replace.read(cx).text().to_string();
-        let matches = f.matches.clone();
+        // The bar's list stops at LIMIT; replace every match regardless.
+        let matches = if f.matches.len() >= LIMIT {
+            self.buffer
+                .find_all(&f.query_text, f.case_sensitive, usize::MAX)
+        } else {
+            f.matches.clone()
+        };
         if matches.is_empty() {
             return;
         }
-        // One undo step: same cursor before and after every edit.
-        self.buffer.break_undo_group();
-        let keep = self.cursor;
-        for m in matches.iter().rev() {
-            let info = self.buffer.edit(m.clone(), &with, keep, keep);
-            self.note_edit(&info);
-        }
-        let first = matches[0].start;
-        self.cursor = first;
-        self.anchor = first;
-        self.autoscroll = true;
+        self.replace_ranges(&matches, &with);
         self.refresh_matches(true);
         self.status = Some(format!("Replaced {}", matches.len()).into());
         cx.notify();
+    }
+
+    /// Replace each of `ranges` (sorted, not overlapping) with `with` as
+    /// one undo step. Cursors move to the first replacement.
+    pub(crate) fn replace_ranges(&mut self, ranges: &[Range<usize>], with: &str) {
+        let keep = self.cursor;
+        self.buffer.begin_batch();
+        for m in ranges.iter().rev() {
+            let info = self.buffer.edit(m.clone(), with, keep, keep);
+            self.note_edit(&info);
+        }
+        self.buffer.end_batch();
+        self.extra.clear();
+        let first = ranges.first().map_or(keep, |m| m.start);
+        self.cursor = first.min(self.buffer.len_chars());
+        self.anchor = self.cursor;
+        self.autoscroll = true;
     }
 
     pub(super) fn toggle_case(&mut self, cx: &mut Context<Self>) {

@@ -171,7 +171,7 @@ impl SearchPanel {
         let answer = window.prompt(
             PromptLevel::Warning,
             &format!("Replace {} matches in {} files?", self.total, files.len()),
-            Some("Files are changed on disk. Open editors reload them."),
+            Some("Closed files change on disk. Open files change in their editor, as one undo step."),
             &["Replace", "Cancel"],
             cx,
         );
@@ -179,18 +179,51 @@ impl SearchPanel {
             if answer.await != Ok(0) {
                 return;
             }
-            let n = cx
+            // Files open in an editor change through its buffer (one undo
+            // step, nothing written under unsaved edits); the rest on disk.
+            let mut replaced = 0;
+            let mut errors: Vec<String> = Vec::new();
+            let mut closed = Vec::new();
+            let _ = cx.update(|cx| {
+                for f in files {
+                    match crate::editor_view::open_editor_for(&f, cx) {
+                        Some(ed) => match ed.update(cx, |e, cx| e.replace_matches(&q, &with, cx)) {
+                            Ok(n) => replaced += n,
+                            Err(e) => errors.push(format!("{}: {e}", f.display())),
+                        },
+                        None => closed.push(f),
+                    }
+                }
+            });
+            let (n, errs) = cx
                 .background_executor()
                 .spawn(async move {
-                    files
-                        .iter()
-                        .filter_map(|f| sai_search::replace_in_file(f, &q, &with).ok())
-                        .sum::<usize>()
+                    let mut n = 0;
+                    let mut errs = Vec::new();
+                    for f in &closed {
+                        match sai_search::replace_in_file(f, &q, &with) {
+                            Ok(k) => n += k,
+                            Err(e) => errs.push(format!("{}: {e}", f.display())),
+                        }
+                    }
+                    (n, errs)
                 })
                 .await;
+            replaced += n;
+            errors.extend(errs);
             let _ = this.update(cx, |this, cx| {
-                this.error = Some(format!("Replaced {n} matches").into());
+                let mut msg = format!("Replaced {replaced} matches");
+                if let Some(first) = errors.first() {
+                    msg.push_str(&format!(
+                        "; {} file{} failed ({first})",
+                        errors.len(),
+                        if errors.len() == 1 { "" } else { "s" }
+                    ));
+                }
+                // Search again for what's left, then show the outcome
+                // (scheduling clears the line).
                 this.schedule(cx, 0);
+                this.error = Some(msg.into());
             });
         })
         .detach();

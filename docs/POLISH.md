@@ -90,9 +90,9 @@ These go against the "stable, no lost work" goal. Fix them first.
   `Rope::from_reader` and a full tree-sitter parse run on the UI thread (`buffer/src/lib.rs:100`, `shell.rs:949`). Load in the background behind a placeholder tab, sniff for NUL bytes and BOMs, and fall back to lossy, read-only text for invalid UTF-8.
 - [x] **ropey's line breaks may not match git, ripgrep or tree-sitter.** S (check this)
   If ropey's default features treat FF, VT, NEL, U+2028 and U+2029 as line breaks, search hits and gutter marks land on the wrong line. Consider `default-features = false, features = ["simd"]`.
-- [ ] **Replace All stops at 10,000 matches without saying so.** S
+- [x] **Replace All stops at 10,000 matches without saying so.** S
   `find.rs:16, 199` acts on the capped match list. Run it uncapped inside `begin_batch`/`end_batch`.
-- [ ] **Project-wide Replace edits files under dirty editors and hides errors.** M
+- [x] **Project-wide Replace edits files under dirty editors and hides errors.** M
   `search/src/lib.rs:138` writes to disk directly. The next save of an open editor undoes the replacement, per-file errors are `.ok()`'d away, and the temp file drops the extension and isn't fsynced. Send open files through their `Buffer` as one undo step and report failures.
 
 ### Feel
