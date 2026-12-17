@@ -1,8 +1,9 @@
-//! Antigravity over `agy --output-format stream-json --print <prompt>`.
+//! Antigravity over `agy --output-format stream-json --input-format
+//! stream-json --print ""`.
 //!
-//! One process per turn; follow-ups pass `--conversation <id>`. agy 1.5
-//! takes the prompt as `--print`'s value, so it must come right after it.
-//! Print mode can't pause for approvals; the approval mode picks flags at
+//! One process per turn; follow-ups pass `--conversation <id>`. The prompt
+//! goes over stdin as one `{"event":"user"}` line, so it has no
+//! command-line length limit. Print mode can't pause for approvals; the approval mode picks flags at
 //! launch instead. The streamed event schema isn't documented, so parsing
 //! is defensive; the shapes handled are the ones agy 1.5.32 printed (see
 //! the tests).
@@ -16,6 +17,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    thread,
 };
 
 use async_channel::Sender;
@@ -37,37 +39,6 @@ pub struct AgySession {
     current: Option<(Process, Arc<AtomicBool>)>,
 }
 
-/// Longest prompt passed on agy's command line. Windows caps a whole
-/// command line at 32,767 UTF-16 units; Linux caps one argument at 128 KiB.
-const PROMPT_LIMIT: usize = if cfg!(windows) {
-    30_000
-} else if cfg!(target_os = "macos") {
-    500_000
-} else {
-    128 * 1024 - 1
-};
-
-/// The prompt goes on the command line, which has a size limit.
-fn check_prompt(prompt: &str) -> io::Result<()> {
-    // UTF-16 units on Windows, bytes elsewhere.
-    let size = if cfg!(windows) {
-        prompt.encode_utf16().count()
-    } else {
-        prompt.len()
-    };
-    if size <= PROMPT_LIMIT {
-        return Ok(());
-    }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidInput,
-        format!(
-            "This message is too long for Antigravity ({size} characters; the limit is \
-             about {PROMPT_LIMIT}). Shorten it, or save the text to a file and ask \
-             the agent to read it."
-        ),
-    ))
-}
-
 impl AgySession {
     pub fn new(program: PathBuf, opts: StartOptions, events: Sender<ChatEvent>) -> Self {
         let conversation = Arc::new(Mutex::new(opts.resume.clone()));
@@ -80,8 +51,13 @@ impl AgySession {
         }
     }
 
-    pub fn args(opts: &StartOptions, conversation: Option<&str>, prompt: &str) -> Vec<OsString> {
-        let mut a: Vec<OsString> = vec!["--output-format".into(), "stream-json".into()];
+    pub fn args(opts: &StartOptions, conversation: Option<&str>) -> Vec<OsString> {
+        let mut a: Vec<OsString> = vec![
+            "--output-format".into(),
+            "stream-json".into(),
+            "--input-format".into(),
+            "stream-json".into(),
+        ];
         if let Some(c) = conversation {
             a.push("--conversation".into());
             a.push(c.into());
@@ -100,18 +76,18 @@ impl AgySession {
             a.push(d.into());
         }
         a.extend(opts.extra_args.iter().map(Into::into));
+        // Print mode, with the prompt read from stdin.
         a.push("--print".into());
-        a.push(prompt.into());
+        a.push("".into());
         a
     }
 }
 
 impl Session for AgySession {
     fn send(&mut self, text: &str) -> io::Result<()> {
-        check_prompt(text)?;
         self.interrupt();
         let conversation = self.conversation.lock().unwrap().clone();
-        let args = Self::args(&self.opts, conversation.as_deref(), text);
+        let args = Self::args(&self.opts, conversation.as_deref());
         let stopped = Arc::new(AtomicBool::new(false));
         let parser = AgyParser {
             conversation: self.conversation.clone(),
@@ -132,7 +108,16 @@ impl Session for AgySession {
             parser,
             self.events.clone(),
         )?;
-        process.writer.close();
+        // A long prompt fills the pipe before agy reads it: write it off
+        // the UI thread. If agy exits first, its own exit reports why.
+        let writer = process.writer.clone();
+        let message = user_message(text);
+        thread::Builder::new()
+            .name("agy-prompt".into())
+            .spawn(move || {
+                let _ = writer.write_json(&message);
+                writer.close();
+            })?;
         self.current = Some((process, stopped));
         Ok(())
     }
@@ -151,6 +136,14 @@ impl Session for AgySession {
             "Antigravity can't take approvals while it runs",
         ))
     }
+}
+
+/// One turn's prompt for `--input-format stream-json`.
+fn user_message(text: &str) -> Value {
+    serde_json::json!({
+        "event": "user",
+        "message": {"role": "user", "content": text},
+    })
 }
 
 #[derive(Default)]
@@ -602,14 +595,7 @@ mod tests {
     }
 
     #[test]
-    fn overlong_prompts_are_refused() {
-        assert!(check_prompt("hi").is_ok());
-        let e = check_prompt(&"x".repeat(PROMPT_LIMIT + 1)).unwrap_err();
-        assert!(e.to_string().contains("too long"));
-    }
-
-    #[test]
-    fn prompt_follows_print() {
+    fn the_prompt_goes_over_stdin() {
         let opts = StartOptions {
             cwd: ".".into(),
             resume: None,
@@ -619,9 +605,28 @@ mod tests {
             extra_dirs: vec![],
             env: Vec::new(),
         };
-        let a = AgySession::args(&opts, Some("c1"), "hello --flag");
+        let a = AgySession::args(&opts, Some("c1"));
         let n = a.len();
-        assert_eq!(a[n - 2], "--print");
-        assert_eq!(a[n - 1], "hello --flag");
+        assert_eq!(
+            a[..4],
+            [
+                "--output-format",
+                "stream-json",
+                "--input-format",
+                "stream-json"
+            ]
+        );
+        assert_eq!(a[n - 2..], ["--print", ""]);
+        // The shape agy 1.5.32 accepts; it needs `event` and
+        // `message.content`. Prompts over the command-line limit work.
+        let (w, buf) = Writer::capture();
+        w.write_json(&user_message("hi\nthere")).unwrap();
+        let line = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert_eq!(line.matches('\n').count(), 1, "one line: {line:?}");
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"event": "user", "message": {"role": "user", "content": "hi\nthere"}})
+        );
     }
 }
