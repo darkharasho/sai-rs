@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use super::{ApprovalMode, Session, StartOptions};
 use crate::{
-    event::{ChatEvent, Usage},
+    event::{ChatEvent, SubagentActivity, Usage},
     process::{LineParser, Process, Writer},
 };
 
@@ -243,79 +243,138 @@ impl CodexParser {
     }
 
     fn tool_start(&mut self, item: &Value, out: &mut Vec<ChatEvent>) {
-        let id = s(item, "id").unwrap_or_default();
-        let (name, input) = match item.get("type").and_then(Value::as_str) {
-            Some("commandExecution") => (
-                "Bash".to_string(),
-                json!({ "command": s(item, "command").unwrap_or_default() }),
-            ),
-            Some("fileChange") => (
-                "Edit".to_string(),
-                item.get("changes").cloned().unwrap_or(Value::Null),
-            ),
-            Some("mcpToolCall") => (
-                format!(
-                    "mcp__{}__{}",
-                    s(item, "server").unwrap_or_default(),
-                    s(item, "tool").unwrap_or_default()
-                ),
-                item.get("arguments").cloned().unwrap_or(Value::Null),
-            ),
-            Some("webSearch") => (
-                "WebSearch".to_string(),
-                json!({ "query": s(item, "query") }),
-            ),
-            Some("todoList") => (
-                "TodoWrite".to_string(),
-                item.get("items").cloned().unwrap_or(Value::Null),
-            ),
-            _ => return,
+        let Some((id, name, input)) = tool_call(item) else {
+            return;
         };
         self.text_since_tool = false;
         out.push(ChatEvent::ToolStart { id, name, input });
     }
 
     fn tool_end(&mut self, item: &Value, out: &mut Vec<ChatEvent>) {
-        let id = s(item, "id").unwrap_or_default();
-        let status = s(item, "status").unwrap_or_default();
-        let (output, failed) = match item.get("type").and_then(Value::as_str) {
-            Some("commandExecution") => {
-                let code = item.get("exitCode").and_then(Value::as_i64);
-                let mut out = s(item, "aggregatedOutput").unwrap_or_default();
-                if let Some(c) = code
-                    && c != 0
-                {
-                    out.push_str(&format!("\n(exit {c})"));
-                }
-                (out, code.is_some_and(|c| c != 0))
-            }
-            Some("mcpToolCall") => {
-                if let Some(msg) = item.pointer("/error/message").and_then(Value::as_str) {
-                    (msg.to_string(), true)
-                } else {
-                    let text = item
-                        .pointer("/result/content")
-                        .and_then(Value::as_array)
-                        .map(|c| {
-                            c.iter()
-                                .filter_map(|x| x.get("text").and_then(Value::as_str))
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        })
-                        .unwrap_or_default();
-                    (text, false)
-                }
-            }
-            Some("fileChange") | Some("webSearch") | Some("todoList") => (String::new(), false),
-            _ => return,
-        };
-        out.push(ChatEvent::ToolEnd {
-            id,
-            output,
-            is_error: failed || (!status.is_empty() && status != "completed"),
-        });
+        if let Some((id, output, is_error)) = tool_result(item) {
+            out.push(ChatEvent::ToolEnd {
+                id,
+                output,
+                is_error,
+            });
+        }
     }
 
+    /// Traffic from a sub-agent's own thread: its tool calls go to follow
+    /// mode; its text, usage and turn end aren't the chat's.
+    fn subagent_notification(&mut self, method: &str, thread: &str, p: &Value) -> Vec<ChatEvent> {
+        let item = &p["item"];
+        let activity = match method {
+            "item/started" => tool_call(item)
+                .map(|(id, name, input)| SubagentActivity::ToolStart { id, name, input }),
+            "item/completed" => tool_result(item)
+                .map(|(id, _, is_error)| SubagentActivity::ToolEnd { id, is_error }),
+            _ => None,
+        };
+        activity
+            .map(|activity| ChatEvent::Subagent {
+                agent: thread.to_string(),
+                activity,
+            })
+            .into_iter()
+            .collect()
+    }
+}
+
+/// A sub-agent starting or finishing, as the parent thread reports it.
+fn subagent_activity(item: &Value) -> Option<ChatEvent> {
+    let agent = s(item, "agentThreadId")?;
+    let activity = match s(item, "kind").as_deref() {
+        Some("started") => SubagentActivity::Started {
+            kind: String::new(),
+            // `/root/file_lines` → `file lines`
+            description: s(item, "agentPath")
+                .and_then(|p| p.rsplit('/').next().map(|n| n.replace('_', " ")))
+                .unwrap_or_default(),
+            background: false,
+        },
+        Some("completed" | "failed" | "interrupted" | "closed") => SubagentActivity::Done,
+        _ => return None,
+    };
+    Some(ChatEvent::Subagent { agent, activity })
+}
+
+/// A tool item's id, the tool name the rest of sai-rs uses, and its input.
+fn tool_call(item: &Value) -> Option<(String, String, Value)> {
+    let id = s(item, "id").unwrap_or_default();
+    let (name, input) = match item.get("type").and_then(Value::as_str) {
+        Some("commandExecution") => (
+            "Bash".to_string(),
+            json!({ "command": s(item, "command").unwrap_or_default() }),
+        ),
+        Some("fileChange") => (
+            "Edit".to_string(),
+            item.get("changes").cloned().unwrap_or(Value::Null),
+        ),
+        Some("mcpToolCall") => (
+            format!(
+                "mcp__{}__{}",
+                s(item, "server").unwrap_or_default(),
+                s(item, "tool").unwrap_or_default()
+            ),
+            item.get("arguments").cloned().unwrap_or(Value::Null),
+        ),
+        Some("webSearch") => (
+            "WebSearch".to_string(),
+            json!({ "query": s(item, "query") }),
+        ),
+        Some("todoList") => (
+            "TodoWrite".to_string(),
+            item.get("items").cloned().unwrap_or(Value::Null),
+        ),
+        _ => return None,
+    };
+    Some((id, name, input))
+}
+
+/// A finished tool item's id, output and whether it failed.
+fn tool_result(item: &Value) -> Option<(String, String, bool)> {
+    let id = s(item, "id").unwrap_or_default();
+    let status = s(item, "status").unwrap_or_default();
+    let (output, failed) = match item.get("type").and_then(Value::as_str) {
+        Some("commandExecution") => {
+            let code = item.get("exitCode").and_then(Value::as_i64);
+            let mut out = s(item, "aggregatedOutput").unwrap_or_default();
+            if let Some(c) = code
+                && c != 0
+            {
+                out.push_str(&format!("\n(exit {c})"));
+            }
+            (out, code.is_some_and(|c| c != 0))
+        }
+        Some("mcpToolCall") => {
+            if let Some(msg) = item.pointer("/error/message").and_then(Value::as_str) {
+                (msg.to_string(), true)
+            } else {
+                let text = item
+                    .pointer("/result/content")
+                    .and_then(Value::as_array)
+                    .map(|c| {
+                        c.iter()
+                            .filter_map(|x| x.get("text").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                (text, false)
+            }
+        }
+        Some("fileChange") | Some("webSearch") | Some("todoList") => (String::new(), false),
+        _ => return None,
+    };
+    Some((
+        id,
+        output,
+        failed || (!status.is_empty() && status != "completed"),
+    ))
+}
+
+impl CodexParser {
     fn server_request(&mut self, d: &Value, method: &str, out: &mut Vec<ChatEvent>, w: &Writer) {
         let id = d["id"].clone();
         let p = &d["params"];
@@ -466,6 +525,20 @@ impl LineParser for CodexParser {
             (Some(m), true) => self.server_request(&d, &m, out, w),
             (Some(m), false) => {
                 let p = &d["params"];
+                // Sub-agents run in threads of their own on this connection.
+                let main = self.state.lock().unwrap().thread_id.clone();
+                if let (Some(thread), Some(main)) = (s(p, "threadId"), main)
+                    && thread != main
+                {
+                    out.extend(self.subagent_notification(&m, &thread, p));
+                    return;
+                }
+                if m == "item/started"
+                    && p.pointer("/item/type").and_then(Value::as_str) == Some("subAgentActivity")
+                {
+                    out.extend(subagent_activity(&p["item"]));
+                    return;
+                }
                 match m.as_str() {
                     "item/agentMessage/delta" => {
                         let item = s(p, "itemId").unwrap_or_default();
@@ -602,6 +675,65 @@ mod tests {
         };
         assert_eq!(u.context_window, Some(258400));
         assert_eq!(out.len(), 5);
+    }
+
+    /// Shapes captured from codex-cli 0.172 (trimmed): a spawned sub-agent
+    /// runs in its own thread on the same connection. Its command goes to
+    /// follow mode only; its message, usage and turn end aren't the chat's.
+    #[test]
+    fn subagent_thread_is_for_follow_only() {
+        let mut p = CodexParser::default();
+        p.state.lock().unwrap().thread_id = Some("main".into());
+        let w = Writer::closed();
+        let mut out = Vec::new();
+        for l in [
+            r#"{"method":"item/started","params":{"item":{"type":"subAgentActivity","model":"gpt-5.6-terra","reasoningEffort":"medium","id":"call_1","kind":"started","agentThreadId":"sub","agentPath":"/root/file_lines","startedAtMs":1,"completedAtMs":null},"threadId":"main","turnId":"u"}}"#,
+            r#"{"method":"item/completed","params":{"item":{"type":"subAgentActivity","id":"call_1","kind":"started","agentThreadId":"sub","agentPath":"/root/file_lines"},"threadId":"main","turnId":"u"}}"#,
+            r#"{"method":"turn/started","params":{"threadId":"sub","turn":{"id":"su","status":"inProgress"}}}"#,
+            r#"{"method":"item/started","params":{"item":{"type":"collabAgentToolCall","id":"call_2","tool":"wait","status":"inProgress","senderThreadId":"main","receiverThreadIds":[],"agentsStates":{}},"threadId":"main","turnId":"u"}}"#,
+            r#"{"method":"item/started","params":{"item":{"type":"commandExecution","id":"call_3","command":"/bin/bash -lc 'cat f1.txt f2.txt'","cwd":"/tmp/follow-scratch","status":"inProgress"},"threadId":"sub","turnId":"su"}}"#,
+            r#"{"method":"item/completed","params":{"item":{"type":"commandExecution","id":"call_3","command":"/bin/bash -lc 'cat f1.txt f2.txt'","status":"completed","aggregatedOutput":"file1 line 1\n","exitCode":0},"threadId":"sub","turnId":"su"}}"#,
+            r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"sub","tokenUsage":{"last":{"totalTokens":99999,"inputTokens":1,"outputTokens":1},"modelContextWindow":1}}}"#,
+            r#"{"method":"item/agentMessage/delta","params":{"threadId":"sub","turnId":"su","itemId":"m9","delta":"f1: file1 line 1"}}"#,
+            r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m9","text":"f1: file1 line 1"},"threadId":"sub","turnId":"su"}}"#,
+            r#"{"method":"item/started","params":{"item":{"type":"subAgentActivity","id":"subagent-completed-1","kind":"completed","agentThreadId":"sub","agentPath":"/root/file_lines"},"threadId":"main","turnId":"u"}}"#,
+            r#"{"method":"turn/completed","params":{"threadId":"sub","turn":{"id":"su","status":"completed"}}}"#,
+        ] {
+            p.line(l, &mut out, &w);
+        }
+        let sub = |agent: &str, activity| ChatEvent::Subagent {
+            agent: agent.into(),
+            activity,
+        };
+        assert_eq!(
+            out,
+            vec![
+                sub(
+                    "sub",
+                    SubagentActivity::Started {
+                        kind: String::new(),
+                        description: "file lines".into(),
+                        background: false,
+                    }
+                ),
+                sub(
+                    "sub",
+                    SubagentActivity::ToolStart {
+                        id: "call_3".into(),
+                        name: "Bash".into(),
+                        input: json!({"command": "/bin/bash -lc 'cat f1.txt f2.txt'"}),
+                    }
+                ),
+                sub(
+                    "sub",
+                    SubagentActivity::ToolEnd {
+                        id: "call_3".into(),
+                        is_error: false,
+                    }
+                ),
+                sub("sub", SubagentActivity::Done),
+            ]
+        );
     }
 
     #[test]
