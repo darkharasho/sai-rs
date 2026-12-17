@@ -52,6 +52,8 @@ These go against the "stable, no lost work" goal. Fix them first.
   Codex `respond` returns `Ok` for unknown ids, and Antigravity's `respond` does nothing (`codex.rs:173`, `antigravity.rs:107`). Codex `requestUserInput` is answered with empty answers and never shown (`codex.rs:366`). Return errors for unknown ids and turn `requestUserInput` into a `ChatEvent::Question`.
 - [x] **Antigravity prompts can go over the OS command-line limit.** M (medium confidence)
   The whole prompt is passed as `--print` (`antigravity.rs:65`), and Windows caps a command line at about 32K. Check the length first and show a clear error, or use stdin if agy supports it.
+- [x] **Antigravity replies only show once the turn ends, if at all.** S
+  agy 1.5.32 streams replies as `step_update.text_delta` on `agent_response` steps, which the parser never read: the reply only came from the final `result.response`, all at once after every tool card, and was lost whenever a turn had no result (Stop, crash). Tool steps had no id, so a second tool replaced the first card; failed and output-less tools never finished; subagent steps were dropped; usage was the whole conversation's. Read the step frames as they come.
 - [x] **The follow view's `pending` map only grows.** S
   Entries are removed only on `End` (`follow_view.rs:368, 412`). Clear it when a turn ends and on `RootChanged`.
 
