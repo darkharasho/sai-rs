@@ -359,6 +359,20 @@ pub const SECTIONS: &[Section] = &[
         ))],
     },
     Section {
+        title: "GIT",
+        hint: None,
+        fields: &[hint(
+            text(
+                "git",
+                "commit_model",
+                "Commit message model",
+                "haiku",
+                |s| s.git.commit_model.clone(),
+            ),
+            "Claude model for Write message",
+        )],
+    },
+    Section {
         title: "UPDATES",
         hint: None,
         fields: &[toggle("update", "check", "Check for updates", |s| {

@@ -292,6 +292,7 @@ impl Shell {
                         .unwrap_or_else(|| this.root.clone());
                     this.open_diff(root, path.clone(), *staged, *untracked, window, cx);
                 }
+                GitEvent::Notice(text) => this.set_notice(text.clone(), cx),
             },
         ));
         subs.push(cx.subscribe_in(
@@ -428,13 +429,7 @@ impl Shell {
             if let Some(v) = s.sidebar.as_deref().and_then(SidebarView::from_id) {
                 self.sidebar = v;
             }
-            let git_on = self.sidebar_visible && self.sidebar == SidebarView::Git;
-            self.git.update(cx, |g, cx| {
-                g.visible = git_on;
-                if git_on {
-                    g.refresh(cx);
-                }
-            });
+            self.sync_panels(cx);
             if self.sidebar_visible && self.sidebar == SidebarView::Plugins {
                 self.plugins.update(cx, |p, cx| p.shown(cx));
             }
@@ -778,20 +773,40 @@ impl Shell {
             return;
         };
         let current = self.git.read(cx).branch().map(str::to_string);
-        let names: Vec<String> = match sai_git::branches(&root) {
-            Ok(b) => b
-                .into_iter()
-                .filter(|b| Some(b) != current.as_ref())
-                .collect(),
-            Err(e) => {
-                self.set_notice(format!("Can't list branches: {e}"), cx);
-                return;
-            }
-        };
-        if names.is_empty() {
-            self.set_notice("No other local branches", cx);
-            return;
-        }
+        let dir = root.clone();
+        let listing = cx
+            .background_executor()
+            .spawn(async move { sai_git::branches(&dir) });
+        cx.spawn_in(window, async move |this, cx| {
+            let listed = listing.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let names: Vec<String> = match listed {
+                    Ok(b) => b
+                        .into_iter()
+                        .filter(|b| Some(b) != current.as_ref())
+                        .collect(),
+                    Err(e) => {
+                        this.set_notice(format!("Can't list branches: {e}"), cx);
+                        return;
+                    }
+                };
+                if names.is_empty() {
+                    this.set_notice("No other local branches", cx);
+                    return;
+                }
+                this.branch_picker(root, names, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn branch_picker(
+        &mut self,
+        root: PathBuf,
+        names: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let items = names
             .iter()
             .map(|n| Command {
@@ -879,6 +894,7 @@ impl Shell {
     pub fn set_shown(&mut self, shown: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.shown = shown;
         self.sync_webviews(cx);
+        self.sync_panels(cx);
         if shown && self.settings_open {
             let h = self.settings.read(cx).focus_handle(cx);
             window.focus(&h, cx);
@@ -1694,9 +1710,37 @@ impl Shell {
         cx.notify();
     }
 
-    fn toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_sidebar(&mut self, _: &ToggleSidebar, window: &mut Window, cx: &mut Context<Self>) {
         self.sidebar_visible = !self.sidebar_visible;
+        self.sync_panels(cx);
+        if !self.sidebar_visible && !self.settings_open && self.sidebar_has_focus(window, cx) {
+            // Keep focus out of the hidden sidebar.
+            let handle = self.chat.read(cx).composer_focus(cx);
+            window.focus(&handle, cx);
+        }
         cx.notify();
+    }
+
+    /// Whether keyboard focus is in one of the sidebar's panels.
+    fn sidebar_has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.git.read(cx).focus_handle(cx).contains_focused(window, cx)
+            || self.search.read(cx).focus_handle(cx).contains_focused(window, cx)
+            || self.plugins.read(cx).focus_handle(cx).contains_focused(window, cx)
+    }
+
+    /// Whether the git panel is on screen: it polls `git status` only then.
+    fn sync_panels(&mut self, cx: &mut Context<Self>) {
+        let git_on = self.shown
+            && !self.settings_open
+            && self.sidebar_visible
+            && self.sidebar == SidebarView::Git;
+        self.git.update(cx, |g, cx| {
+            let was = g.visible;
+            g.visible = git_on;
+            if git_on && !was {
+                g.refresh(cx);
+            }
+        });
     }
 
     fn show(&mut self, view: SidebarView, cx: &mut Context<Self>) {
@@ -1712,13 +1756,7 @@ impl Shell {
             self.sidebar = view;
             self.sidebar_visible = true;
         }
-        let git_on = self.sidebar_visible && self.sidebar == SidebarView::Git;
-        self.git.update(cx, |g, cx| {
-            g.visible = git_on;
-            if git_on {
-                g.refresh(cx);
-            }
-        });
+        self.sync_panels(cx);
         if self.sidebar_visible && self.sidebar == SidebarView::Plugins {
             self.plugins.update(cx, |p, cx| p.shown(cx));
         }
@@ -1782,6 +1820,7 @@ impl Shell {
         }
         self.settings_open = true;
         self.sync_webviews(cx);
+        self.sync_panels(cx);
         self.settings.update(cx, |p, cx| p.shown(window, cx));
         let h = self.settings.read(cx).focus_handle(cx);
         window.focus(&h, cx);
@@ -1796,6 +1835,7 @@ impl Shell {
     ) {
         self.settings_open = false;
         self.sync_webviews(cx);
+        self.sync_panels(cx);
         let handle = self.chat.read(cx).composer_focus(cx);
         window.focus(&handle, cx);
         cx.notify();
@@ -2820,6 +2860,28 @@ impl Render for Shell {
             .on_action(cx.listener(Self::reload_settings))
             .on_action(cx.listener(Self::reveal_config))
             .on_action(cx.listener(Self::open_web_demo))
+            .on_action(cx.listener(|this, _: &crate::git_panel::Commit, _, cx| {
+                this.git.update(cx, |g, cx| g.commit(cx))
+            }))
+            .on_action(cx.listener(|this, _: &crate::git_panel::Push, _, cx| {
+                this.git.update(cx, |g, cx| g.push(cx))
+            }))
+            .on_action(cx.listener(|this, _: &crate::git_panel::Pull, _, cx| {
+                this.git.update(cx, |g, cx| g.pull(cx))
+            }))
+            .on_action(cx.listener(|this, _: &crate::git_panel::Refresh, _, cx| {
+                this.git.update(cx, |g, cx| g.refresh(cx))
+            }))
+            .on_action(
+                cx.listener(|this, _: &crate::git_panel::GenerateCommitMessage, _, cx| {
+                    this.git.update(cx, |g, cx| g.generate_message(cx))
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::git_panel::CancelGitOperation, _, cx| {
+                    this.git.update(cx, |g, cx| g.cancel(cx))
+                }),
+            )
             .on_mouse_move(cx.listener(Self::on_drag_move))
             .on_mouse_up(
                 MouseButton::Left,

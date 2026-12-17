@@ -143,9 +143,9 @@ These go against the "stable, no lost work" goal. Fix them first.
 ## Shell, panels and settings
 
 ### Stability
-- [ ] **Git push, pull and "Write message" can hang forever.** M
+- [x] **Git push, pull and "Write message" can hang forever.** M
   `Command::output()` has no timeout (`git_panel.rs:188`, `git/src/lib.rs:209, 347`), and SSH prompts can still block. Add a timeout and a Cancel button, and set `GIT_SSH_COMMAND="ssh -o BatchMode=yes"`.
-- [ ] **Git operations can overlap.** S
+- [x] **Git operations can overlap.** S
   `GitPanel::run` doesn't check `busy`, so double-clicking Push races on `index.lock`. Return early when busy and draw the buttons disabled. `PluginsPanel::run` already does this.
 - [ ] **The close-tab prompt uses a tab index that can go stale.** S
   `close_tab_at` (`shell.rs:1546`) uses the index after the async prompt returns. Look the tab up again by entity id.
@@ -165,11 +165,11 @@ These go against the "stable, no lost work" goal. Fix them first.
 ### Perf
 - [ ] **Ctrl+P walks the whole project on the UI thread.** M
   `shell.rs:589` walks up to 100k files. Open the picker at once and fill it from a background walk or a cached index.
-- [ ] **Git subprocesses run on the UI thread.** S
+- [x] **Git subprocesses run on the UI thread.** S
   `repo_root()` runs from `GitPanel::new`, `set_cwd` and `set_folders`, and the branch picker runs `git branch` (`git_panel.rs:92-134`, `shell.rs:771`). Switching chats stalls on this.
-- [ ] **The git panel keeps refreshing while hidden.** S
+- [x] **The git panel keeps refreshing while hidden.** S
   Only `show()` updates `visible` (`shell.rs:1677`). `toggle_sidebar` and `set_shown` don't, so hidden workspaces keep running `git status` every 3 s. Work out visibility in one helper.
-- [ ] **Git file rows aren't virtualized.** M
+- [x] **Git file rows aren't virtualized.** M
   `git_panel.rs:478, 624` builds every row on each render. Use `uniform_list`, as the file tree does.
 - [ ] **Startup restores every tab synchronously and shows a blank screen while checking sign-ins.** M
   `restore_session` (`shell.rs:441`) and `Gate::Checking` (`:2822`). Load tabs when first activated, and show a "checking sign-ins…" line.
@@ -179,9 +179,9 @@ These go against the "stable, no lost work" goal. Fix them first.
   `shell.rs:955, 1011, 1772` write into `self.backend`. Use `set_notice()` instead.
 - [ ] **One rule for errors.** M
   Today the panels show errors in at least four ways, and a git error is never cleared by a later successful refresh (`git_panel.rs:177`). Proposed rule: errors stay inline in their panel until fixed, and confirmations use the timed status-bar message. Also check how `editor.status` ranks against other status messages (`shell.rs:2613`).
-- [ ] **Git actions are declared but not wired up.** S
+- [x] **Git actions are declared but not wired up.** S
   `Commit`, `Push`, `Pull`, `Refresh` and `GenerateCommitMessage` (`git_panel.rs:17`) have no handlers or bindings, so they don't appear in the palette. Wire them up and add keycaps.
-- [ ] **Hiding the sidebar leaves focus inside it.** S
+- [x] **Hiding the sidebar leaves focus inside it.** S
   `toggle_sidebar` (`shell.rs:1659`). Move focus to the composer, as `toggle_right_pane` already does.
 - [ ] **The rail has no tooltips, and its numbers suggest keys that don't exist.** S
   "01 CHT … 04 SRC" (`shell.rs:2061`) looks like Ctrl+1…6, but the real keys are secondary-shift-letter. Add tooltips with keycaps from `keys_for`, or bind secondary-1…6.
