@@ -213,8 +213,9 @@ These go against the "stable, no lost work" goal. Fix them first.
   `wayland_env.rs:100`. Add a deadline, and fall back to 1 or to GPUI's scale.
 - [ ] **Every Linux launch links GTK and WebKitGTK.** L (measure first)
   This costs startup time and memory, and the AppImage won't start without WebKitGTK 4.1. If `LD_DEBUG=statistics` shows real cost, move webviews into a helper process or behind a cargo feature.
-- [ ] **Opening files from the OS.** S/M
+- [x] **Opening files from the OS.** S/M
   `Exec=sai-rs %F` passes several files, but only the first is read (`main.rs:118`). There's no single-instance handoff, so each open starts a new process. `Info.plist` has no `CFBundleDocumentTypes`.
+  Done: every file argument opens, and macOS gets `CFBundleDocumentTypes` plus the open-documents event. Not done: single-instance handoff on Linux and Windows (each open still starts a new process).
 
 ## Webview perf
 

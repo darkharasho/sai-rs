@@ -23,6 +23,7 @@ mod host;
 mod http;
 mod image_view;
 mod onboarding;
+mod open_files;
 mod palette;
 mod plugins_panel;
 mod prompt;
@@ -72,8 +73,9 @@ enum Mode {
     Project,
     /// `sai-rs web`: the embedded web pane demo.
     Web,
-    /// `sai-rs open <file> [--bench]` or `sai-rs <file>`.
-    Open { path: String, bench: bool },
+    /// `sai-rs open <file> [--bench]`, or `sai-rs <file>…` (a file manager
+    /// passes several), or `sai-rs <dir> <file>…`.
+    Open { paths: Vec<PathBuf>, bench: bool },
 }
 
 /// Resident memory in MiB (Linux only; 0 elsewhere).
@@ -127,35 +129,33 @@ fn main() {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cwd = std::env::current_dir().unwrap_or_default();
+    let mut targets = open_files::targets(&args);
     // Launched bare from a desktop entry: reopen last time's workspaces.
     let mut restore = false;
     let (mode, root) = match args.first().map(String::as_str) {
         Some("web") => (Mode::Web, cwd.clone()),
         Some("open") if args.len() > 1 => {
-            let path = args[1].clone();
+            let paths = args[1..]
+                .iter()
+                .filter(|a| !a.starts_with("--"))
+                .map(PathBuf::from)
+                .collect();
             (
                 Mode::Open {
-                    path,
+                    paths,
                     bench: args.iter().any(|a| a == "--bench"),
                 },
                 cwd.clone(),
             )
         }
-        Some(arg) if PathBuf::from(arg).is_dir() => (Mode::Project, PathBuf::from(arg)),
-        Some(arg) if PathBuf::from(arg).is_file() => {
-            let p = PathBuf::from(arg);
-            let root = p
-                .parent()
-                .map(PathBuf::from)
-                .filter(|d| !d.as_os_str().is_empty())
-                .unwrap_or(cwd.clone());
-            (
-                Mode::Open {
-                    path: arg.to_string(),
-                    bench: false,
-                },
-                root,
-            )
+        Some(_) if open_files::root(&targets, &cwd).is_some() => {
+            let root = open_files::root(&targets, &cwd).unwrap_or(cwd.clone());
+            if targets.files.is_empty() {
+                (Mode::Project, root)
+            } else {
+                let paths = std::mem::take(&mut targets.files);
+                (Mode::Open { paths, bench: false }, root)
+            }
         }
         // Launched from a desktop entry (cwd is home or /): reopen the last project.
         None if launched_from_desktop(&cwd) => {
@@ -170,10 +170,21 @@ fn main() {
     };
     let process_start = std::time::Instant::now();
 
-    application()
+    let app = application()
         .with_assets(Assets)
-        .with_quit_mode(QuitMode::LastWindowClosed)
-        .run(move |cx: &mut App| {
+        .with_quit_mode(QuitMode::LastWindowClosed);
+    // macOS hands over files opened from Finder this way, not in argv.
+    let (urls_tx, urls_rx) = async_channel::unbounded::<Vec<String>>();
+    app.on_open_urls(move |urls| {
+        let _ = urls_tx.try_send(urls);
+    });
+    app.run(move |cx: &mut App| {
+            cx.spawn(async move |cx| {
+                while let Ok(urls) = urls_rx.recv().await {
+                    cx.update(|cx| open_files::open_urls(urls, cx));
+                }
+            })
+            .detach();
             cx.text_system()
                 .add_fonts(FONTS.iter().map(|f| Cow::Borrowed(*f)).collect())
                 .expect("bundled fonts load");
@@ -261,21 +272,26 @@ fn main() {
                                 }
                             }
                         }
-                        Mode::Open { path, bench } => {
+                        Mode::Open { paths, bench: false } => {
+                            for path in &paths {
+                                shell.open_file(path, window, cx);
+                            }
+                        }
+                        Mode::Open { paths, bench: true } => {
+                            let Some(path) = paths.first() else { return };
+                            let path = path.display().to_string();
                             let t0 = std::time::Instant::now();
                             match sai_buffer::Buffer::open(&path) {
                                 Ok(buffer) => {
-                                    if bench {
-                                        println!(
-                                            "open: {} MiB, {} lines in {:.0} ms (rss {:.0} MiB, {:.0} ms since start)",
-                                            buffer.len_bytes() / (1024 * 1024),
-                                            buffer.line_count(),
-                                            t0.elapsed().as_secs_f64() * 1e3,
-                                            rss_mib(),
-                                            process_start.elapsed().as_secs_f64() * 1e3,
-                                        );
-                                    }
-                                    let editor = cx.new(|cx| editor_view::Editor::new(buffer, bench, cx));
+                                    println!(
+                                        "open: {} MiB, {} lines in {:.0} ms (rss {:.0} MiB, {:.0} ms since start)",
+                                        buffer.len_bytes() / (1024 * 1024),
+                                        buffer.line_count(),
+                                        t0.elapsed().as_secs_f64() * 1e3,
+                                        rss_mib(),
+                                        process_start.elapsed().as_secs_f64() * 1e3,
+                                    );
+                                    let editor = cx.new(|cx| editor_view::Editor::new(buffer, true, cx));
                                     shell.add_editor(editor, window, cx);
                                 }
                                 Err(e) => eprintln!("can't open {path}: {e}"),
