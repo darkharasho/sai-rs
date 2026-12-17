@@ -36,9 +36,9 @@ These go against the "stable, no lost work" goal. Fix them first.
 ## Chat
 
 ### Stability
-- [ ] **Approval cards stay pending forever after an exit or reload.** S
+- [x] **Approval cards stay pending forever after an exit or reload.** S
   `TurnDone` resolves questions but not approvals, and `Exited` and `log::load` resolve neither (`transcript.rs:233`, `log.rs:160`). Clicking Allow with no session still shows "Allowed". Mark these cards **Expired** when the turn ends, the process exits or the log loads.
-- [ ] **A provider killed by a signal looks like a clean finish.** S
+- [x] **A provider killed by a signal looks like a clean finish.** S
   `transcript.rs:237` treats `code == None` as clean, so an OOM kill or segfault just stops the spinner. Count it as unclean unless sai-rs stopped the process itself.
 - [ ] **The child mutex is held during `wait()`.** S
   The reader thread locks `Mutex<Child>` and blocks in `wait()` (`process.rs:159`). `kill()` needs the same lock on the UI thread (`:177`), so if a CLI closes stdout but keeps running, Stop freezes the UI. `auth.rs:197/220` does the same. Use `try_wait` polling, or signal by pid. Delete the dead `interrupt_signal`.
@@ -46,7 +46,7 @@ These go against the "stable, no lost work" goal. Fix them first.
   `process.rs:75` doesn't create a process group. On Unix, spawn with `process_group(0)` and use `killpg`. On Windows, use a Job Object with `KILL_ON_JOB_CLOSE`. Also reap killed children so they don't stay as zombies (`host/src/lib.rs:114`).
 - [ ] **Skipping an oversized line has no memory limit.** S
   `process.rs:137` skips a line over 64 MB by reading the rest of it into a new `Vec` with no cap. Discard in chunks with `fill_buf`/`consume` and emit a notice.
-- [ ] **The "needs you" status only looks at the last 50 items.** S
+- [x] **The "needs you" status only looks at the last 50 items.** S
   `waiting_on_user` (`chat_view.rs:978`) uses `.rev().take(50)`, but `pending_question` scans everything, so the two disagree in busy turns. Keep a count of pending items on `Transcript`.
 - [ ] **Codex and Antigravity can report a fake "Allowed".** `UX` S
   Codex `respond` returns `Ok` for unknown ids, and Antigravity's `respond` does nothing (`codex.rs:173`, `antigravity.rs:107`). Codex `requestUserInput` is answered with empty answers and never shown (`codex.rs:366`). Return errors for unknown ids and turn `requestUserInput` into a `ChatEvent::Question`.
@@ -64,7 +64,7 @@ These go against the "stable, no lost work" goal. Fix them first.
   Have the 100 ms tick redraw only the live status line, not every visible message.
 - [x] **Every turn end re-measures the whole transcript.** S
   `TurnDone` and `BackgroundTasks` set `target = Some(0)` (`chat_view.rs:1950`), which re-measures every item and can make the scroll position jump. Splice only the tool items that changed.
-- [ ] **Tool output has no size limit.** S/M
+- [x] **Tool output has no size limit.** S/M
   `ToolOutputDelta` keeps appending (`transcript.rs:117`). Each render runs `lines().collect()` over all of it just to show the last 6 lines (`chat_view.rs:3394`). Track the line count and tail as output arrives, cap storage at about 256 KB with a "truncated" marker, and add "open in tab" for the full output.
 - [ ] **Blocking work runs on the UI thread.** M
   `log::load` when opening a chat (`chat_view.rs:933`), `git worktree list` on the first send (`:1361` → `worktree.rs:84`), and `Scene::build` doing a full parse of files up to 4 MB in follow mode (`follow_view.rs:457`). Move each to the background executor.

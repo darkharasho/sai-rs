@@ -14,7 +14,14 @@ pub enum ApprovalState {
     Pending,
     Allowed,
     Denied,
+    /// The turn or the agent ended before it was answered.
+    Expired,
 }
+
+/// Tool output kept per call; past this only the end is kept.
+pub const TOOL_OUTPUT_CAP: usize = 256 << 10;
+const TRUNCATED: &str = "… (earlier output truncated)\n";
+const CUT: &str = "\n… (output truncated)\n";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
@@ -60,9 +67,15 @@ pub struct Transcript {
     pub exited: bool,
     /// The chat's git worktree, from the latest `Worktree` event.
     pub worktree: Option<WorktreeRef>,
+    /// The user asked to stop the current turn (set by the UI).
+    pub stop_requested: bool,
+    /// The last turn ended because the user stopped it.
+    pub turn_stopped: bool,
     /// Set at turn end so the next text starts a new block instead of
     /// extending the previous turn's.
     block_closed: bool,
+    /// Approvals and questions waiting on the user.
+    pending: usize,
 }
 
 impl Transcript {
@@ -78,6 +91,8 @@ impl Transcript {
                 self.items.push(Item::User(text.clone()));
                 self.busy = true;
                 self.exited = false;
+                self.stop_requested = false;
+                self.turn_stopped = false;
             }
             ChatEvent::TextDelta { text } => match self.open_block() {
                 Some(Item::Assistant(s)) => s.push_str(text),
@@ -117,6 +132,7 @@ impl Transcript {
             ChatEvent::ToolOutputDelta { id, text } => {
                 if let Some(Item::Tool { output, .. }) = self.tool_mut(id) {
                     output.push_str(text);
+                    keep_tail(output);
                 }
             }
             ChatEvent::ToolEnd {
@@ -136,7 +152,7 @@ impl Transcript {
                         ..
                     }) => {
                         if !output.is_empty() {
-                            *o = output.clone();
+                            *o = capped(output);
                         }
                         *s = status;
                     }
@@ -144,24 +160,30 @@ impl Transcript {
                         id: id.clone(),
                         name: "tool".into(),
                         input: serde_json::Value::Null,
-                        output: output.clone(),
+                        output: capped(output),
                         status,
                     }),
                 }
             }
             ChatEvent::Approval {
                 id, title, detail, ..
-            } => self.items.push(Item::Approval {
-                id: id.clone(),
-                title: title.clone(),
-                detail: detail.clone(),
-                state: ApprovalState::Pending,
-            }),
+            } => {
+                self.items.push(Item::Approval {
+                    id: id.clone(),
+                    title: title.clone(),
+                    detail: detail.clone(),
+                    state: ApprovalState::Pending,
+                });
+                self.pending += 1;
+            }
             ChatEvent::ApprovalAnswered { id, allow } => {
                 for item in self.items.iter_mut().rev() {
                     if let Item::Approval { id: i, state, .. } = item
                         && i == id
                     {
+                        if *state == ApprovalState::Pending {
+                            self.pending -= 1;
+                        }
                         *state = if *allow {
                             ApprovalState::Allowed
                         } else {
@@ -171,12 +193,15 @@ impl Transcript {
                     }
                 }
             }
-            ChatEvent::Question { id, questions } => self.items.push(Item::Question {
-                id: id.clone(),
-                questions: questions.clone(),
-                answers: None,
-                reply: None,
-            }),
+            ChatEvent::Question { id, questions } => {
+                self.items.push(Item::Question {
+                    id: id.clone(),
+                    questions: questions.clone(),
+                    answers: None,
+                    reply: None,
+                });
+                self.pending += 1;
+            }
             ChatEvent::QuestionAnswered {
                 id,
                 answers: a,
@@ -191,6 +216,9 @@ impl Transcript {
                     } = item
                         && i == id
                     {
+                        if answers.is_none() {
+                            self.pending -= 1;
+                        }
                         *answers = Some(a.clone());
                         *reply = r.clone();
                         break;
@@ -206,18 +234,16 @@ impl Transcript {
             ChatEvent::TurnDone { usage, .. } => {
                 self.busy = false;
                 self.block_closed = true;
+                self.turn_stopped = std::mem::take(&mut self.stop_requested);
                 for item in &mut self.items {
-                    match item {
-                        Item::Tool { status, .. } if *status == ToolStatus::Running => {
-                            *status = ToolStatus::Done;
-                        }
-                        // The turn ended without an answer (stopped).
-                        Item::Question { answers, .. } if answers.is_none() => {
-                            *answers = Some(Vec::new());
-                        }
-                        _ => {}
+                    if let Item::Tool { status, .. } = item
+                        && *status == ToolStatus::Running
+                    {
+                        *status = ToolStatus::Done;
                     }
                 }
+                // The turn ended without an answer (stopped).
+                self.expire_pending();
                 if let Some(u) = usage {
                     self.total_cost_usd += u.cost_usd.unwrap_or(0.);
                     self.last_usage = Some(u.clone());
@@ -237,7 +263,16 @@ impl Transcript {
                 self.busy = false;
                 self.exited = true;
                 self.background.clear();
-                let clean = matches!(code, Some(0) | None) && stderr_tail.trim().is_empty();
+                self.expire_pending();
+                // No exit code means a signal: a crash or an OOM kill,
+                // unless the user's Stop ended it.
+                let stopped = std::mem::take(&mut self.stop_requested);
+                self.turn_stopped = stopped;
+                let clean = match code {
+                    Some(0) => stderr_tail.trim().is_empty(),
+                    None => stopped,
+                    Some(_) => false,
+                };
                 if !clean {
                     let mut msg = format!(
                         "Provider exited ({})",
@@ -251,6 +286,31 @@ impl Transcript {
                 }
             }
         }
+    }
+
+    /// An approval or a question is waiting on the user.
+    pub fn waiting_on_user(&self) -> bool {
+        self.pending > 0
+    }
+
+    /// Mark unanswered approvals and questions as over: nothing can answer
+    /// them any more (the turn or the agent ended, or the chat was reloaded).
+    pub fn expire_pending(&mut self) {
+        if self.pending == 0 {
+            return;
+        }
+        for item in &mut self.items {
+            match item {
+                Item::Approval { state, .. } if *state == ApprovalState::Pending => {
+                    *state = ApprovalState::Expired;
+                }
+                Item::Question { answers, .. } if answers.is_none() => {
+                    *answers = Some(Vec::new());
+                }
+                _ => {}
+            }
+        }
+        self.pending = 0;
     }
 
     /// Running a turn, or has work going in the background.
@@ -287,6 +347,37 @@ impl Transcript {
             _ => None,
         })
     }
+}
+
+/// Index at or after `i` that starts a char.
+fn ceil_char(s: &str, mut i: usize) -> usize {
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+/// Streaming output over the cap: drop the start (down to half the cap,
+/// so this runs rarely), keeping whole lines.
+fn keep_tail(out: &mut String) {
+    if out.len() <= TOOL_OUTPUT_CAP {
+        return;
+    }
+    let mut cut = ceil_char(out, out.len() - TOOL_OUTPUT_CAP / 2);
+    if let Some(nl) = out[cut..].find('\n') {
+        cut += nl + 1;
+    }
+    *out = format!("{TRUNCATED}{}", &out[cut..]);
+}
+
+/// A final result over the cap: its start and end.
+fn capped(out: &str) -> String {
+    if out.len() <= TOOL_OUTPUT_CAP {
+        return out.to_string();
+    }
+    let head = ceil_char(out, TOOL_OUTPUT_CAP / 2);
+    let tail = ceil_char(out, out.len() - TOOL_OUTPUT_CAP / 2);
+    format!("{}{CUT}{}", &out[..head], &out[tail..])
 }
 
 #[cfg(test)]
@@ -389,5 +480,154 @@ mod tests {
         });
         t.apply(&ChatEvent::TextDelta { text: "b".into() });
         assert_eq!(t.items.len(), 3);
+    }
+
+    fn done() -> ChatEvent {
+        ChatEvent::TurnDone {
+            usage: None,
+            stop_reason: None,
+        }
+    }
+
+    fn approval(id: &str) -> ChatEvent {
+        ChatEvent::Approval {
+            id: id.into(),
+            title: "Allow?".into(),
+            detail: String::new(),
+            tool: "Bash".into(),
+        }
+    }
+
+    #[test]
+    fn unanswered_approvals_expire_with_the_turn() {
+        let mut t = Transcript::default();
+        t.apply(&ChatEvent::User { text: "go".into() });
+        t.apply(&approval("a1"));
+        t.apply(&approval("a2"));
+        assert!(t.waiting_on_user());
+        t.apply(&ChatEvent::ApprovalAnswered {
+            id: "a1".into(),
+            allow: true,
+        });
+        assert!(t.waiting_on_user());
+        t.apply(&done());
+        assert!(!t.waiting_on_user());
+        assert!(matches!(
+            t.items[1],
+            Item::Approval {
+                state: ApprovalState::Allowed,
+                ..
+            }
+        ));
+        assert!(matches!(
+            t.items[2],
+            Item::Approval {
+                state: ApprovalState::Expired,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn exit_expires_questions_and_approvals() {
+        let mut t = Transcript::default();
+        t.apply(&ChatEvent::User { text: "go".into() });
+        t.apply(&approval("a1"));
+        t.apply(&ChatEvent::Question {
+            id: "q1".into(),
+            questions: Vec::new(),
+        });
+        assert!(t.waiting_on_user());
+        t.apply(&ChatEvent::Exited {
+            code: Some(0),
+            stderr_tail: String::new(),
+        });
+        assert!(!t.waiting_on_user());
+        assert!(matches!(
+            t.items[2],
+            Item::Question {
+                answers: Some(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn pending_count_survives_many_items() {
+        let mut t = Transcript::default();
+        t.apply(&approval("a1"));
+        for i in 0..100 {
+            t.apply(&ChatEvent::Notice {
+                text: i.to_string(),
+            });
+        }
+        assert!(t.waiting_on_user(), "not only the last 50 items");
+    }
+
+    #[test]
+    fn a_signal_is_a_crash_unless_the_user_stopped() {
+        let killed = ChatEvent::Exited {
+            code: None,
+            stderr_tail: String::new(),
+        };
+        let mut t = Transcript::default();
+        t.apply(&ChatEvent::User { text: "go".into() });
+        t.apply(&killed);
+        assert!(matches!(t.items.last(), Some(Item::Error(e)) if e.contains("signal")));
+        assert!(!t.turn_stopped);
+
+        let mut t = Transcript::default();
+        t.apply(&ChatEvent::User { text: "go".into() });
+        t.stop_requested = true;
+        t.apply(&killed);
+        assert_eq!(t.items.len(), 1, "no error card");
+        assert!(t.turn_stopped);
+    }
+
+    #[test]
+    fn stopped_turns_are_marked() {
+        let mut t = Transcript::default();
+        t.apply(&ChatEvent::User { text: "go".into() });
+        t.stop_requested = true;
+        t.apply(&done());
+        assert!(t.turn_stopped);
+        assert!(!t.stop_requested);
+        t.apply(&ChatEvent::TurnStarted);
+        t.apply(&done());
+        assert!(!t.turn_stopped, "the agent's own next turn wasn't stopped");
+    }
+
+    #[test]
+    fn tool_output_is_capped() {
+        let mut t = Transcript::default();
+        t.apply(&ChatEvent::ToolStart {
+            id: "1".into(),
+            name: "Bash".into(),
+            input: json!({}),
+        });
+        let line = "x".repeat(99) + "\n";
+        for _ in 0..10_000 {
+            t.apply(&ChatEvent::ToolOutputDelta {
+                id: "1".into(),
+                text: line.clone(),
+            });
+        }
+        let Item::Tool { output, .. } = &t.items[0] else {
+            panic!()
+        };
+        assert!(output.len() <= TOOL_OUTPUT_CAP);
+        assert!(output.starts_with(TRUNCATED));
+        assert!(output.ends_with(&line), "keeps the end");
+        let big = "é".repeat(TOOL_OUTPUT_CAP);
+        t.apply(&ChatEvent::ToolEnd {
+            id: "1".into(),
+            output: big,
+            is_error: false,
+        });
+        let Item::Tool { output, .. } = &t.items[0] else {
+            panic!()
+        };
+        assert!(output.len() <= TOOL_OUTPUT_CAP + CUT.len() + 4);
+        assert!(output.contains(CUT));
     }
 }

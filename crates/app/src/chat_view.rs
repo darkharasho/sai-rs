@@ -1103,15 +1103,7 @@ impl ChatView {
     }
 
     fn waiting_on_user(transcript: &Transcript) -> bool {
-        transcript.items.iter().rev().take(50).any(|i| {
-            matches!(
-                i,
-                Item::Approval {
-                    state: ApprovalState::Pending,
-                    ..
-                } | Item::Question { answers: None, .. }
-            )
-        })
+        transcript.waiting_on_user()
     }
 
     /// The question waiting on an answer, if any.
@@ -1402,6 +1394,7 @@ impl ChatView {
                 // Stop the turn; the message goes first once it ends.
                 Some(s) => {
                     s.interrupt();
+                    self.chat.transcript.stop_requested = true;
                     self.chat.queued.insert(0, text);
                     self.push_local(
                         ChatEvent::Notice {
@@ -1848,6 +1841,7 @@ impl ChatView {
             && let Some(s) = self.chat.session.as_mut()
         {
             s.interrupt();
+            self.chat.transcript.stop_requested = true;
             self.push_local(
                 ChatEvent::Notice {
                     text: "Stopped".into(),
@@ -1857,10 +1851,23 @@ impl ChatView {
         }
     }
 
+    /// An answer with no agent to take it: the card can't be answered.
+    fn expire_cards(&mut self, cx: &mut Context<Self>) {
+        self.chat.transcript.expire_pending();
+        self.list.reset(self.chat.transcript.items.len());
+        self.push_local(
+            ChatEvent::Notice {
+                text: "That request expired: the agent isn't running any more.".into(),
+            },
+            cx,
+        );
+    }
+
     fn answer(&mut self, id: String, allow: bool, cx: &mut Context<Self>) {
-        if let Some(s) = self.chat.session.as_mut()
-            && let Err(e) = s.respond(&id, allow)
-        {
+        let Some(s) = self.chat.session.as_mut() else {
+            return self.expire_cards(cx);
+        };
+        if let Err(e) = s.respond(&id, allow) {
             self.push_local(
                 ChatEvent::Error {
                     message: format!("Couldn't answer: {e}"),
@@ -1881,9 +1888,10 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         self.chat.picks.remove(&id);
-        if let Some(s) = self.chat.session.as_mut()
-            && let Err(e) = s.answer_questions(&id, &answers, reply.as_deref())
-        {
+        let Some(s) = self.chat.session.as_mut() else {
+            return self.expire_cards(cx);
+        };
+        if let Err(e) = s.answer_questions(&id, &answers, reply.as_deref()) {
             self.push_local(
                 ChatEvent::Error {
                     message: format!("Couldn't answer: {e}"),
@@ -3600,17 +3608,25 @@ impl ChatView {
                     ToolStatus::Failed => t.red,
                 };
                 let summary = providers::summarize_input(name, input);
-                let lines: Vec<&str> = output.trim_end().lines().collect();
+                // Output is capped (see `TOOL_OUTPUT_CAP`); take the last
+                // lines from the end instead of splitting all of it.
+                let out = output.trim_end();
+                let line_count = if out.is_empty() {
+                    0
+                } else {
+                    out.bytes().filter(|&b| b == b'\n').count() + 1
+                };
                 let show_output = !output.trim().is_empty()
                     && (expanded
                         || *status == ToolStatus::Running
                         || *status == ToolStatus::Failed);
                 let tail: String = if expanded {
-                    output.trim_end().to_string()
+                    out.to_string()
                 } else {
-                    lines[lines.len().saturating_sub(6)..].join("\n")
+                    let start = out.rmatch_indices('\n').nth(5).map_or(0, |(i, _)| i + 1);
+                    out[start..].to_string()
                 };
-                let more = (!expanded && lines.len() > 6).then(|| lines.len() - 6);
+                let more = (!expanded && line_count > 6).then(|| line_count - 6);
                 div()
                     .font_family(FONT_MONO)
                     .text_size(px(11.5))
@@ -3647,12 +3663,12 @@ impl ChatView {
                             .when(in_background, |d| {
                                 d.child(div().flex_none().text_color(t.accent).child("background"))
                             })
-                            .when(!in_background && !show_output && lines.len() > 1, |d| {
+                            .when(!in_background && !show_output && line_count > 1, |d| {
                                 d.child(
                                     div()
                                         .flex_none()
                                         .text_color(t.faint)
-                                        .child(format!("{} lines", lines.len())),
+                                        .child(format!("{line_count} lines")),
                                 )
                             }),
                     )
@@ -3737,10 +3753,10 @@ impl ChatView {
                             )
                     } else {
                         div().child(label(
-                            if *state == ApprovalState::Allowed {
-                                "Allowed"
-                            } else {
-                                "Denied"
+                            match state {
+                                ApprovalState::Allowed => "Allowed",
+                                ApprovalState::Denied => "Denied",
+                                _ => "Expired",
                             },
                             t.faint,
                         ))

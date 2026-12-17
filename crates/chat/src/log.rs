@@ -158,9 +158,11 @@ pub fn load(path: &Path) -> io::Result<(Header, Transcript)> {
             t.apply(&ev);
         }
     }
-    // A chat reloaded from disk is never mid-turn or running anything.
+    // A chat reloaded from disk is never mid-turn or running anything, and
+    // no agent is left to take an answer to an open card.
     t.busy = false;
     t.background.clear();
+    t.expire_pending();
     Ok((header, t))
 }
 
@@ -328,6 +330,32 @@ mod tests {
         }
         let (_, t) = load(&dir.join("w2.jsonl")).unwrap();
         assert_eq!(t.worktree, None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reload_expires_open_cards() {
+        let dir = std::env::temp_dir().join(format!("sai-chatlog-exp-{}", std::process::id()));
+        {
+            let mut log = ChatLog::create(&dir, &test_header("e1")).unwrap();
+            log.record(&ChatEvent::User { text: "hi".into() }).unwrap();
+            log.record(&ChatEvent::Approval {
+                id: "a".into(),
+                title: "Allow?".into(),
+                detail: String::new(),
+                tool: "Bash".into(),
+            })
+            .unwrap();
+        }
+        let (_, t) = load(&dir.join("e1.jsonl")).unwrap();
+        assert!(!t.waiting_on_user());
+        assert!(matches!(
+            t.items[1],
+            Item::Approval {
+                state: crate::ApprovalState::Expired,
+                ..
+            }
+        ));
         fs::remove_dir_all(dir).unwrap();
     }
 }
