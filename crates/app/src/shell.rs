@@ -377,6 +377,12 @@ impl Shell {
             },
         ));
         subs.push(cx.observe(&git, |_, _, cx| cx.notify()));
+        subs.push(cx.subscribe(
+            &plugins,
+            |this, _, ev: &crate::plugins_panel::PluginsNotice, cx| {
+                this.set_notice(ev.0.clone(), cx)
+            },
+        ));
         // Layout settings are only defaults for a project without a saved
         // layout (applied below); re-applying them here would overwrite every
         // open project's layout, and the session save would make that stick.
@@ -1456,6 +1462,9 @@ impl Shell {
         }
     }
 
+    /// Show a confirmation in the status bar for a few seconds. The rule:
+    /// confirmations ("Pushed", "Enabled x") come here; errors stay inline
+    /// in their panel until the next attempt or a successful refresh.
     pub(crate) fn set_notice(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         let text = text.into();
         self.notice = Some(text.clone());

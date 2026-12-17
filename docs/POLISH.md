@@ -177,7 +177,7 @@ These go against the "stable, no lost work" goal. Fix them first.
 ### UX
 - [x] **File-open errors overwrite the backend label in the status bar.** S
   `shell.rs:955, 1011, 1772` write into `self.backend`. Use `set_notice()` instead.
-- [ ] **One rule for errors.** M
+- [x] **One rule for errors.** M
   Today the panels show errors in at least four ways, and a git error is never cleared by a later successful refresh (`git_panel.rs:177`). Proposed rule: errors stay inline in their panel until fixed, and confirmations use the timed status-bar message. Also check how `editor.status` ranks against other status messages (`shell.rs:2613`).
 - [x] **Git actions are declared but not wired up.** S
   `Commit`, `Push`, `Pull`, `Refresh` and `GenerateCommitMessage` (`git_panel.rs:17`) have no handlers or bindings, so they don't appear in the palette. Wire them up and add keycaps.
