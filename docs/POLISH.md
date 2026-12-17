@@ -236,11 +236,12 @@ These go against the "stable, no lost work" goal. Fix them first.
   Add a weston job that runs `scripts/headless-wayland.sh`, an arm64 test job, and a binary-size threshold that fails the build.
 - [x] **Release profile and dependencies.** S
   Try `lto = "fat"`. Remove duplicate crate versions (`sha2` 0.10/0.11, `base64` 0.22/0.23, `dirs` 6/7). Add a `rust-toolchain.toml`, and test the declared `rust-version` in CI.
-- [ ] **Release supply chain.** S
+- [x] **Release supply chain.** S
   Scope `contents: write` to the publish job only and pin actions to commit SHAs (`release.yml:15`). Pin and checksum `appimagetool` (`:80`). Consider signing `SHA256SUMS` with minisign and having the updater verify it.
-- [ ] **RELEASING.md is missing the Flatpak asset from its table.** S
+- [x] **RELEASING.md is missing the Flatpak asset from its table.** S
   Done, but not run in CI yet: the weston selftest step and the arm64 job (pushes to main only, since arm64 runners queue) are unverified until the first run. Size limits: Linux 48 MiB; macOS and Windows a loose 64 MiB until measured.
   Done: fat LTO (43.5 vs 47.3 MB, about 80 s more per warm release build); sha2 0.10 dropped. base64 0.22 (alacritty_terminal) and dirs 6 (zed-font-kit) stay, since our crates aren't their only users. `rust-toolchain.toml` pins 1.100, and CI checks it equals `rust-version`, so every CI build tests the MSRV.
+  Done: `contents: write` only on the publish job, actions pinned to commits, appimagetool 1.9.1 and the type2 runtime pinned and checksummed. Not done: minisign. It needs a signing key kept as a secret, the public key built into the app, and verification in the updater; worth doing, but it's a design change, not a quick fix.
 
 ---
 

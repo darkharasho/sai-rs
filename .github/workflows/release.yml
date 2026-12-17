@@ -10,8 +10,10 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+# Read-only by default; only the publish job can write releases.
+# Actions are pinned to commits (tag in the comment); bump them deliberately.
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -23,7 +25,7 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - id: v
         shell: bash
         run: |
@@ -41,7 +43,7 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: System libraries
         run: |
           sudo apt-get update
@@ -51,8 +53,10 @@ jobs:
             libx11-xcb-dev libxcb1-dev libvulkan-dev \
             libfontconfig-dev libfreetype-dev libasound2-dev libssl-dev \
             libfuse2 desktop-file-utils
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - name: Rust (version from rust-toolchain.toml)
+        shell: bash
+        run: rustup toolchain install --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Built with line tables and not stripped, then split: the shipped
       # binary is stripped like a local release build, and the debug info
       # goes out as its own asset for symbolicating crash reports.
@@ -87,9 +91,16 @@ jobs:
           done
           install -Dm644 assets/logo.svg "$app/usr/share/icons/hicolor/scalable/apps/sai-rs.svg"
           desktop-file-validate "$app/sai-rs.desktop"
-          curl -fsSLo appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          # Pinned releases, checked against their published SHA-256s. The
+          # runtime is passed in so appimagetool doesn't fetch "continuous".
+          curl -fsSLo appimagetool https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          curl -fsSLo runtime-x86_64 https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+          sha256sum -c - <<'SUMS'
+          ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  appimagetool
+          2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  runtime-x86_64
+          SUMS
           chmod +x appimagetool
-          ARCH=x86_64 ./appimagetool --no-appstream "$app" "dist/sai-rs-$VERSION-x86_64.AppImage"
+          ARCH=x86_64 ./appimagetool --no-appstream --runtime-file runtime-x86_64 "$app" "dist/sai-rs-$VERSION-x86_64.AppImage"
       - name: Flatpak bundle
         run: |
           sudo apt-get install -y --no-install-recommends flatpak
@@ -97,7 +108,7 @@ jobs:
           flatpak install --user -y --noninteractive flathub org.gnome.Platform//50
           packaging/flatpak/build.sh target/release/sai-rs "$VERSION" "dist/sai-rs-$VERSION-x86_64.flatpak"
           ls -la dist
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
         with:
           name: linux
           path: dist/*
@@ -109,7 +120,7 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Check the Windows signing secrets are set
         shell: bash
         env:
@@ -120,11 +131,13 @@ jobs:
           for v in AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_CLIENT_SECRET; do
             [ -n "${!v}" ] || { echo "::error::Secret $v is not set (see docs/RELEASING.md)."; exit 1; }
           done
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - name: Rust (version from rust-toolchain.toml)
+        shell: bash
+        run: rustup toolchain install --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --release -p sai-app --locked
       - name: Sign sai-rs.exe
-        uses: Azure/artifact-signing-action@v2
+        uses: Azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -152,7 +165,7 @@ jobs:
           Copy-Item target\release\sai-rs.exe, README.md "pkg\$name\"
           Compress-Archive -Path "pkg\$name" -DestinationPath "dist\$name.zip"
           Get-ChildItem dist
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
         with:
           name: windows
           path: dist/*
@@ -165,7 +178,7 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Check the macOS signing secrets are set
         shell: bash
         env:
@@ -178,10 +191,11 @@ jobs:
           for v in CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID; do
             [ -n "${!v}" ] || { echo "::error::Secret $v is not set (see docs/RELEASING.md)."; exit 1; }
           done
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-apple-darwin,aarch64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
+      - name: Rust (version from rust-toolchain.toml)
+        run: |
+          rustup toolchain install --profile minimal
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build universal binary
         run: |
           cargo build --release -p sai-app --locked --target x86_64-apple-darwin
@@ -204,7 +218,7 @@ jobs:
           done
           iconutil -c icns "$iconset" -o "$app/Contents/Resources/sai-rs.icns"
       - name: Import signing certificate
-        uses: apple-actions/import-codesign-certs@v7
+        uses: apple-actions/import-codesign-certs@288b8ec97b82c66b6f2a6baaf7acc8dfbcbe331c # v7.2.0
         with:
           p12-file-base64: ${{ secrets.CSC_LINK }}
           p12-password: ${{ secrets.CSC_KEY_PASSWORD }}
@@ -243,7 +257,7 @@ jobs:
           xcrun stapler staple "$dmg"
           spctl --assess --type open --context context:primary-signature -v "$dmg"
           ls -la dist
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
         with:
           name: macos
           path: dist/*
@@ -253,19 +267,21 @@ jobs:
     needs: [version, linux, windows, macos]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       TAG: ${{ github.ref_name }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
         with:
           path: dist
           merge-multiple: true
       - name: Checksums
         run: |
           cd dist
-          sha256sum * > SHA256SUMS
+          sha256sum -- * > SHA256SUMS
           cat SHA256SUMS
       - name: Publish release
         run: |
