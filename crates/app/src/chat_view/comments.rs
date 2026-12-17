@@ -107,8 +107,7 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let input =
-            cx.new(|cx| {
+        let input = cx.new(|cx| {
             TextInput::new("Comment…  (Enter to add, Esc to cancel)", cx)
                 .multiline()
                 .max_lines(10)

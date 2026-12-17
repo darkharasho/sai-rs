@@ -198,7 +198,13 @@ fn prepare_image_in(path: &Path, out_dir: &Path) -> Result<PathBuf, String> {
     let stem = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
-        .map(|s| if s.starts_with("pasted-") { "pasted".into() } else { s })
+        .map(|s| {
+            if s.starts_with("pasted-") {
+                "pasted".into()
+            } else {
+                s
+            }
+        })
         .unwrap_or_else(|| "image".into());
     // PNG keeps screenshots sharp; photos that stay too big go as JPEG.
     let mut png = Vec::new();
@@ -299,7 +305,9 @@ mod tests {
         assert_eq!(prepare_image_in(&small, &dir).unwrap(), small);
 
         let big = dir.join("big.bmp");
-        image::RgbImage::new(MAX_IMAGE_SIDE * 2, 100).save(&big).unwrap();
+        image::RgbImage::new(MAX_IMAGE_SIDE * 2, 100)
+            .save(&big)
+            .unwrap();
         let out = prepare_image_in(&big, &dir).unwrap();
         assert_ne!(out, big);
         assert_eq!(media_type(&out), Some("image/png"));

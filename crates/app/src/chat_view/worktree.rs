@@ -220,7 +220,12 @@ impl ChatView {
 
     /// Create the chat's worktree off the UI thread, holding `text` (and
     /// anything typed meanwhile) until it's ready.
-    pub(super) fn prepare_worktree(&mut self, text: String, at: Option<PathBuf>, cx: &mut Context<Self>) {
+    pub(super) fn prepare_worktree(
+        &mut self,
+        text: String,
+        at: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         cx.notify();
         if !self.held.hold(&self.chat.chat_id, text) {
             return; // One prepare per chat; this one waits on it.

@@ -110,7 +110,12 @@ impl Shell {
             })
     }
 
-    pub(super) fn right_pane(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn right_pane(
+        &self,
+        t: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let quick = crate::actions::keys_for(window, &QuickOpen, cx);
         let active = self.tabs.get(self.active).and_then(Tab::view);
         div()

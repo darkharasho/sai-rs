@@ -1532,7 +1532,8 @@ impl ChatView {
                 continue;
             }
             self.chat.log_event(ev);
-            if let Some(activity) = crate::follow_view::ToolActivity::from_event(ev, &self.chat.cwd) {
+            if let Some(activity) = crate::follow_view::ToolActivity::from_event(ev, &self.chat.cwd)
+            {
                 cx.emit(ChatViewEvent::Tool(activity));
             }
             let items = &self.chat.transcript.items;
@@ -1708,9 +1709,11 @@ impl Render for ChatView {
             .on_action(cx.listener(Self::deny_pending))
             .on_action(cx.listener(Self::copy_selection))
             .on_action(cx.listener(Self::select_all_text))
-            .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
-                this.on_drop_paths(paths, window, cx)
-            }))
+            .on_drop(
+                cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
+                    this.on_drop_paths(paths, window, cx)
+                }),
+            )
             .drag_over::<gpui::ExternalPaths>(move |s, _, _, _| s.bg(t.highlight))
             .size_full()
             .flex()

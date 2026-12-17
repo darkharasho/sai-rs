@@ -1018,16 +1018,12 @@ impl FollowView {
                     .text_color(t.fg)
                     .children(pane.scene.as_ref().map(|s| s.label.clone())),
             )
-            .children(
-                pane.scene
-                    .as_ref()
-                    .map(|s| {
-                        div()
-                            .flex_none()
-                            .text_color(t.faint)
-                            .child(format!("{} {}", s.verb(), s.detail()))
-                    }),
-            )
+            .children(pane.scene.as_ref().map(|s| {
+                div()
+                    .flex_none()
+                    .text_color(t.faint)
+                    .child(format!("{} {}", s.verb(), s.detail()))
+            }))
             .when(!pane.queue.is_empty(), |d| {
                 d.child(
                     div()

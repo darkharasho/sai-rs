@@ -179,26 +179,66 @@ pub fn js_string(s: &str) -> String {
 mod tests {
     use super::*;
     use gpui::{point, px, size};
-    #[test] fn local_point_offsets_and_rejects_outside() {
+    #[test]
+    fn local_point_offsets_and_rejects_outside() {
         let b = Bounds::new(point(px(10.), px(40.)), size(px(100.), px(50.)));
         assert_eq!(local_point(b, point(px(15.), px(45.))), Some((5., 5.)));
         assert_eq!(local_point(b, point(px(5.), px(45.))), None);
     }
-    #[test] fn press_kinds() { assert!(matches!(press_kind(1), PressKind::Single)); assert!(matches!(press_kind(2), PressKind::Double)); assert!(matches!(press_kind(5), PressKind::Triple)); }
-    #[test] fn state_bits() {
-        let m = Modifiers { control: true, shift: true, ..Default::default() };
-        assert_eq!(gdk_state(&m, &[MouseButton::Left]), GDK_CONTROL_MASK | GDK_SHIFT_MASK | GDK_BUTTON1_MASK);
-        assert_eq!(gdk_state(&Modifiers { alt: true, ..Default::default() }, &[]), GDK_MOD1_MASK);
+    #[test]
+    fn press_kinds() {
+        assert!(matches!(press_kind(1), PressKind::Single));
+        assert!(matches!(press_kind(2), PressKind::Double));
+        assert!(matches!(press_kind(5), PressKind::Triple));
     }
-    #[test] fn scroll_lines_invert() { assert_eq!(scroll_steps(&ScrollDelta::Lines(point(0., -5.))), (0., 5.)); }
-    #[test] fn scroll_pixels_scaled() { assert_eq!(scroll_steps(&ScrollDelta::Pixels(point(px(0.), px(-80.)))), (0., 2.)); }
-    #[test] fn keyvals() {
-        fn k(s: &'static str) -> Option<u32> { keyval_for(&Keystroke::parse(s).unwrap()) }
-        assert_eq!(k("a"), Some(0x061)); assert_eq!(k("shift-a"), Some(0x041));
-        assert_eq!(k("enter"), Some(0xff0d)); assert_eq!(k("backspace"), Some(0xff08));
-        assert_eq!(k("space"), Some(0x020)); assert_eq!(k("ctrl-b"), Some(0x062));
-        assert_eq!(k("left"), Some(0xff51)); assert_eq!(k("f5"), Some(0xffc2));
-        assert_eq!(k("escape"), Some(0xff1b)); assert_eq!(k("tab"), Some(0xff09));
+    #[test]
+    fn state_bits() {
+        let m = Modifiers {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            gdk_state(&m, &[MouseButton::Left]),
+            GDK_CONTROL_MASK | GDK_SHIFT_MASK | GDK_BUTTON1_MASK
+        );
+        assert_eq!(
+            gdk_state(
+                &Modifiers {
+                    alt: true,
+                    ..Default::default()
+                },
+                &[]
+            ),
+            GDK_MOD1_MASK
+        );
+    }
+    #[test]
+    fn scroll_lines_invert() {
+        assert_eq!(scroll_steps(&ScrollDelta::Lines(point(0., -5.))), (0., 5.));
+    }
+    #[test]
+    fn scroll_pixels_scaled() {
+        assert_eq!(
+            scroll_steps(&ScrollDelta::Pixels(point(px(0.), px(-80.)))),
+            (0., 2.)
+        );
+    }
+    #[test]
+    fn keyvals() {
+        fn k(s: &'static str) -> Option<u32> {
+            keyval_for(&Keystroke::parse(s).unwrap())
+        }
+        assert_eq!(k("a"), Some(0x061));
+        assert_eq!(k("shift-a"), Some(0x041));
+        assert_eq!(k("enter"), Some(0xff0d));
+        assert_eq!(k("backspace"), Some(0xff08));
+        assert_eq!(k("space"), Some(0x020));
+        assert_eq!(k("ctrl-b"), Some(0x062));
+        assert_eq!(k("left"), Some(0xff51));
+        assert_eq!(k("f5"), Some(0xffc2));
+        assert_eq!(k("escape"), Some(0xff1b));
+        assert_eq!(k("tab"), Some(0xff09));
     }
     #[test]
     fn js_strings() {

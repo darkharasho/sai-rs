@@ -41,7 +41,10 @@ pub fn branch_name(chat_id: &str) -> String {
 
 /// Short display label: `SAI/<first 4 chars, uppercase>`.
 pub fn branch_label(chat_id: &str) -> String {
-    format!("SAI/{}", chat_id.chars().take(4).collect::<String>().to_uppercase())
+    format!(
+        "SAI/{}",
+        chat_id.chars().take(4).collect::<String>().to_uppercase()
+    )
 }
 
 /// `path` with symlinks resolved, even when it (or its tail) no longer
@@ -96,7 +99,10 @@ pub fn relocate(path: &Path, wt: &Path, main: &Path) -> Option<PathBuf> {
 fn tab_tag_in(root: &Path, canon_root: Option<&Path>, path: &Path) -> Option<String> {
     let rel = match path.strip_prefix(root) {
         Ok(r) => r.to_path_buf(),
-        Err(_) => canonical(path)?.strip_prefix(canon_root?).ok()?.to_path_buf(),
+        Err(_) => canonical(path)?
+            .strip_prefix(canon_root?)
+            .ok()?
+            .to_path_buf(),
     };
     let mut parts = rel.components();
     parts.next()?; // project key
@@ -200,7 +206,9 @@ fn copy_small(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 fn copy_tree(src: &Path, dst: &Path) {
-    let Ok(rd) = std::fs::read_dir(src) else { return };
+    let Ok(rd) = std::fs::read_dir(src) else {
+        return;
+    };
     for e in rd.flatten() {
         let name = e.file_name();
         let Ok(ft) = e.file_type() else { continue };
@@ -264,7 +272,10 @@ fn exclude_links(main: &Path, lines: &[String]) -> io::Result<()> {
     let file = sai_git::common_dir(main)?.join("info").join("exclude");
     let existing = std::fs::read_to_string(&file).unwrap_or_default();
     let have: HashSet<&str> = existing.lines().map(str::trim).collect();
-    let new: Vec<&String> = lines.iter().filter(|l| !have.contains(l.as_str())).collect();
+    let new: Vec<&String> = lines
+        .iter()
+        .filter(|l| !have.contains(l.as_str()))
+        .collect();
     if new.is_empty() {
         return Ok(());
     }
@@ -321,11 +332,15 @@ pub fn plan(enabled: bool, recorded: Option<&WorktreeRef>, has_user_messages: bo
 /// Unlink seeded dependency links under `dir` (never recursing into them).
 /// Returns how many links couldn't be removed.
 fn unlink_links(dir: &Path) -> usize {
-    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
     let mut left = 0;
     for e in rd.flatten() {
         let path = e.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
         let name = e.file_name();
         let name = name.to_string_lossy();
         let linkish = meta.file_type().is_symlink() || is_junction(&path, &meta);
@@ -513,9 +528,13 @@ fn release(dir: &Path) -> io::Result<()> {
 }
 
 fn prune_idle_in(root: &Path, project: &Path, keep: &HashSet<String>) -> usize {
-    let Some(repo) = repo_root(project) else { return 0 };
+    let Some(repo) = repo_root(project) else {
+        return 0;
+    };
     let Ok(main_head) = head(&repo) else { return 0 };
-    let Ok(rd) = std::fs::read_dir(root.join(project_key(&repo))) else { return 0 };
+    let Ok(rd) = std::fs::read_dir(root.join(project_key(&repo))) else {
+        return 0;
+    };
     let mut removed = 0;
     for e in rd.flatten() {
         let dir = e.path();
@@ -566,11 +585,22 @@ mod tests {
     fn git(dir: &Path, args: &[&str]) {
         let out = Command::new("git")
             .current_dir(dir)
-            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
             .args(args)
             .output()
             .unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     fn tmp(name: &str) -> PathBuf {
@@ -604,8 +634,17 @@ mod tests {
         let p = worktree_path_in(root, repo, "id");
         assert!(p.starts_with(root));
         assert_eq!(p.file_name().unwrap(), "id");
-        let key = p.parent().unwrap().file_name().unwrap().to_string_lossy().into_owned();
-        assert!(key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+        let key = p
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            key.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        );
         assert_eq!(p, worktree_path_in(root, repo, "id"));
         assert!(worktree_path("/x".as_ref(), "id").starts_with(worktrees_root()));
     }
@@ -640,7 +679,10 @@ mod tests {
         assert!(is_under(&wt.join("src/x.rs"), &real.join("key/id")));
         // Missing files (and a deleted worktree) still resolve.
         assert!(is_under(&real.join("key/id/new.rs"), &wt));
-        assert!(is_under(&real.join("key/gone/a.rs"), &link.join("key/gone")));
+        assert!(is_under(
+            &real.join("key/gone/a.rs"),
+            &link.join("key/gone")
+        ));
         assert!(!is_under(&real.join("key/other/x.rs"), &wt));
         assert!(!is_under(Path::new("/tmp/x.rs"), &wt));
         assert_eq!(
@@ -656,25 +698,46 @@ mod tests {
         std::fs::create_dir_all(real.join("key/3f2a1b9c/src")).unwrap();
         let canon = canonical(&link);
         let file = real.join("key/3f2a1b9c/src/x.rs");
-        assert_eq!(tab_tag_in(&link, canon.as_deref(), &file), Some("SAI/3F2A".into()));
-        assert_eq!(tab_tag_in(&link, canon.as_deref(), Path::new("/tmp/x.rs")), None);
+        assert_eq!(
+            tab_tag_in(&link, canon.as_deref(), &file),
+            Some("SAI/3F2A".into())
+        );
+        assert_eq!(
+            tab_tag_in(&link, canon.as_deref(), Path::new("/tmp/x.rs")),
+            None
+        );
         let main = Path::new("/main");
         assert_eq!(
             relocate(&file, &link.join("key/3f2a1b9c"), main),
             Some(main.join("src/x.rs"))
         );
-        assert_eq!(relocate(Path::new("/tmp/x.rs"), &link.join("key/3f2a1b9c"), main), None);
+        assert_eq!(
+            relocate(Path::new("/tmp/x.rs"), &link.join("key/3f2a1b9c"), main),
+            None
+        );
     }
 
     #[test]
     fn lock_classes() {
         let alive = |t: &str| t == "7-1";
         assert_eq!(classify(None, "sai-rs 1-1", alive), Lock::None);
-        assert_eq!(classify(Some("sai-rs 1-1"), "sai-rs 1-1", alive), Lock::Ours);
-        assert_eq!(classify(Some("sai-rs 7-1"), "sai-rs 1-1", alive), Lock::Held);
-        assert_eq!(classify(Some("sai-rs 9-1"), "sai-rs 1-1", alive), Lock::Stale);
+        assert_eq!(
+            classify(Some("sai-rs 1-1"), "sai-rs 1-1", alive),
+            Lock::Ours
+        );
+        assert_eq!(
+            classify(Some("sai-rs 7-1"), "sai-rs 1-1", alive),
+            Lock::Held
+        );
+        assert_eq!(
+            classify(Some("sai-rs 9-1"), "sai-rs 1-1", alive),
+            Lock::Stale
+        );
         assert_eq!(classify(Some(""), "sai-rs 1-1", alive), Lock::Held);
-        assert_eq!(classify(Some("on usb drive"), "sai-rs 1-1", alive), Lock::Held);
+        assert_eq!(
+            classify(Some("on usb drive"), "sai-rs 1-1", alive),
+            Lock::Held
+        );
     }
 
     #[test]
@@ -716,7 +779,10 @@ mod tests {
         assert_eq!(prune_idle_in(&root, &r, &HashSet::new()), 0);
         assert!(w.exists());
         release(&w).unwrap(); // not ours: left alone
-        assert_eq!(worktree_lock_reason(&r, &w).as_deref(), Some("kept on purpose"));
+        assert_eq!(
+            worktree_lock_reason(&r, &w).as_deref(),
+            Some("kept on purpose")
+        );
         assert!(remove_worktree(&r, &w).is_err());
         assert!(w.exists());
     }
@@ -780,7 +846,12 @@ mod tests {
         std::fs::write(r.join("sub/node_modules/p/i.js"), "x").unwrap();
         let w = tmp("survive-wt").join("wt");
         prepare(&r, "v", Some(&w)).unwrap();
-        assert!(std::fs::symlink_metadata(w.join("sub/node_modules")).unwrap().file_type().is_symlink());
+        assert!(
+            std::fs::symlink_metadata(w.join("sub/node_modules"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         let sub = w.join("sub");
         std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o555)).unwrap();
         let res = remove_worktree(&r, &w);
@@ -796,13 +867,22 @@ mod tests {
     #[test]
     fn plan_rules() {
         let dir = tmp("plan");
-        let ex = WorktreeRef { path: dir.clone(), branch: "sai/x".into() };
-        let missing = WorktreeRef { path: dir.join("gone"), branch: "sai/x".into() };
+        let ex = WorktreeRef {
+            path: dir.clone(),
+            branch: "sai/x".into(),
+        };
+        let missing = WorktreeRef {
+            path: dir.join("gone"),
+            branch: "sai/x".into(),
+        };
         assert_eq!(plan(true, None, false), Plan::Create(None));
         assert_eq!(plan(true, None, true), Plan::MainRoot);
         assert_eq!(plan(false, None, false), Plan::MainRoot);
         assert_eq!(plan(false, Some(&ex), true), Plan::Use(dir.clone()));
-        assert_eq!(plan(false, Some(&missing), true), Plan::Create(Some(dir.join("gone"))));
+        assert_eq!(
+            plan(false, Some(&missing), true),
+            Plan::Create(Some(dir.join("gone")))
+        );
     }
 
     #[test]
@@ -824,7 +904,11 @@ mod tests {
     #[test]
     fn seeds_config_and_links_deps() {
         let r = repo("seed");
-        std::fs::write(r.join(".gitignore"), ".env\nnode_modules/\ntarget/\nbig.bin\n*.local.json\n.vscode/\n").unwrap();
+        std::fs::write(
+            r.join(".gitignore"),
+            ".env\nnode_modules/\ntarget/\nbig.bin\n*.local.json\n.vscode/\n",
+        )
+        .unwrap();
         git(&r, &["add", ".gitignore"]);
         git(&r, &["commit", "-qm", "ignore"]);
         std::fs::write(r.join(".env"), "K=1").unwrap();
@@ -839,10 +923,18 @@ mod tests {
         let wt = tmp("seed-wt").join("wt");
         prepare(&r, "id", Some(&wt)).unwrap();
         assert_eq!(std::fs::read_to_string(wt.join(".env")).unwrap(), "K=1");
-        assert!(!std::fs::symlink_metadata(wt.join(".env")).unwrap().file_type().is_symlink());
+        assert!(
+            !std::fs::symlink_metadata(wt.join(".env"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         let m = std::fs::symlink_metadata(wt.join("node_modules")).unwrap();
         assert!(m.file_type().is_symlink());
-        assert_eq!(std::fs::read_link(wt.join("node_modules")).unwrap(), r.join("node_modules"));
+        assert_eq!(
+            std::fs::read_link(wt.join("node_modules")).unwrap(),
+            r.join("node_modules")
+        );
         assert!(!wt.join("target").exists());
         assert!(!wt.join("big.bin").exists());
         assert!(wt.join("sub/app.local.json").exists());
@@ -864,7 +956,11 @@ mod tests {
         assert_eq!(prune_idle_in(&root, &r, &HashSet::new()), 1);
         assert!(!clean.exists());
         assert!(dirty.exists());
-        let branches = Command::new("git").current_dir(&r).args(["branch", "--list", "sai/*"]).output().unwrap();
+        let branches = Command::new("git")
+            .current_dir(&r)
+            .args(["branch", "--list", "sai/*"])
+            .output()
+            .unwrap();
         let b = String::from_utf8_lossy(&branches.stdout).into_owned();
         assert!(!b.contains("sai/clean") && b.contains("sai/dirty"), "{b}");
     }
@@ -887,7 +983,10 @@ mod tests {
         std::fs::write(d.join("Cargo.toml"), "").unwrap();
         assert_eq!(
             build_env(&d),
-            vec![("CARGO_TARGET_DIR".to_string(), d.join("target").to_string_lossy().into_owned())]
+            vec![(
+                "CARGO_TARGET_DIR".to_string(),
+                d.join("target").to_string_lossy().into_owned()
+            )]
         );
     }
 
@@ -902,7 +1001,11 @@ mod tests {
         release(&w).unwrap();
         assert_eq!(prune_idle_in(&root, &r, &HashSet::new()), 1);
         assert!(!w.exists());
-        let b = Command::new("git").current_dir(&r).args(["branch", "--list", "other"]).output().unwrap();
+        let b = Command::new("git")
+            .current_dir(&r)
+            .args(["branch", "--list", "other"])
+            .output()
+            .unwrap();
         assert!(String::from_utf8_lossy(&b.stdout).contains("other"));
     }
 
@@ -945,9 +1048,21 @@ mod tests {
         std::fs::write(r.join("node_modules/p/i.js"), "x").unwrap();
         let wt = tmp("excl-wt").join("wt");
         prepare(&r, "e", Some(&wt)).unwrap();
-        assert!(sai_git::work_since(&wt, &head(&r).unwrap()).unwrap().is_empty());
-        let st = Command::new("git").current_dir(&wt).args(["status", "--porcelain"]).output().unwrap();
-        assert!(st.stdout.is_empty(), "{}", String::from_utf8_lossy(&st.stdout));
+        assert!(
+            sai_git::work_since(&wt, &head(&r).unwrap())
+                .unwrap()
+                .is_empty()
+        );
+        let st = Command::new("git")
+            .current_dir(&wt)
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap();
+        assert!(
+            st.stdout.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&st.stdout)
+        );
         let wt2 = tmp("excl-wt2").join("wt");
         prepare(&r, "e2", Some(&wt2)).unwrap();
         seed_local_files(&r, &wt).unwrap();

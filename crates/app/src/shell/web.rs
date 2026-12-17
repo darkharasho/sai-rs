@@ -7,10 +7,7 @@ pub(super) fn url_title(url: &str) -> String {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host: String = host
-        .chars()
-        .take(40)
-        .collect();
+    let host: String = host.chars().take(40).collect();
     if host.is_empty() { "Web".into() } else { host }
 }
 
@@ -33,8 +30,15 @@ pub(super) fn mermaid_page(code: &str, t: &Theme) -> String {
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
-    let (bg, fg, muted, accent, red) = (css(t.bg), css(t.fg), css(t.muted), css(t.accent), css(t.red));
-    let (raised, highlight, surface, line) = (css(t.raised), css(t.highlight), css(t.surface), css(t.line));
+    let (bg, fg, muted, accent, red) = (
+        css(t.bg),
+        css(t.fg),
+        css(t.muted),
+        css(t.accent),
+        css(t.red),
+    );
+    let (raised, highlight, surface, line) =
+        (css(t.raised), css(t.highlight), css(t.surface), css(t.line));
     format!(
         r##"<!doctype html><html><head><meta charset="utf-8">
 <style>html,body{{margin:0;background:{bg};color:{fg};font-family:"IBM Plex Sans",sans-serif}}

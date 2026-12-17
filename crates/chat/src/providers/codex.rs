@@ -725,10 +725,7 @@ mod tests {
 
     #[test]
     fn attached_images_become_local_images() {
-        assert_eq!(
-            input_items("hi"),
-            json!([{ "type": "text", "text": "hi" }])
-        );
+        assert_eq!(input_items("hi"), json!([{ "type": "text", "text": "hi" }]));
         let dir = std::env::temp_dir().join(format!("sai-codex-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let img = dir.join("a.jpg");

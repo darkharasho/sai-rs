@@ -470,8 +470,7 @@ impl Shell {
             let front = s.active.and_then(|i| s.files.get(i));
             for f in s.files.iter().filter(|f| f.is_file()) {
                 let canvas = f.extension().is_some_and(|e| e == "md")
-                    && f
-                        .parent()
+                    && f.parent()
                         .is_some_and(|d| d.ends_with(Path::new(".sai").join("canvas")));
                 if Some(f) == front || canvas {
                     self.open_file(f, window, cx);
@@ -1317,9 +1316,20 @@ impl Shell {
 
     /// Whether keyboard focus is in one of the sidebar's panels.
     fn sidebar_has_focus(&self, window: &Window, cx: &App) -> bool {
-        self.git.read(cx).focus_handle(cx).contains_focused(window, cx)
-            || self.search.read(cx).focus_handle(cx).contains_focused(window, cx)
-            || self.plugins.read(cx).focus_handle(cx).contains_focused(window, cx)
+        self.git
+            .read(cx)
+            .focus_handle(cx)
+            .contains_focused(window, cx)
+            || self
+                .search
+                .read(cx)
+                .focus_handle(cx)
+                .contains_focused(window, cx)
+            || self
+                .plugins
+                .read(cx)
+                .focus_handle(cx)
+                .contains_focused(window, cx)
     }
 
     /// Whether the git panel is on screen: it polls `git status` only then.

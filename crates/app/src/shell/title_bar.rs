@@ -9,7 +9,12 @@ use crate::{actions::*, file_tree, host::WsState, titlebar};
 use super::{CommandPalette_, RAIL_W, Shell};
 
 impl Shell {
-    pub(super) fn title_bar(&self, t: &Theme, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn title_bar(
+        &self,
+        t: &Theme,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let palette_keys = crate::actions::keys_for(window, &CommandPalette_, cx);
         let project = self
             .root

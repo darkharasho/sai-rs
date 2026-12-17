@@ -137,7 +137,11 @@ pub fn send_focus(toplevel: &gdk::Window, focus_in: bool) {
 
 pub fn send_key(win: &gdk::Window, keyval: u32, state: u32, press: bool) {
     let code = gdk::Keymap::for_display(&win.display())
-        .and_then(|km| km.entries_for_keyval(keyval.into()).first().map(|k| k.keycode()))
+        .and_then(|km| {
+            km.entries_for_keyval(keyval.into())
+                .first()
+                .map(|k| k.keycode())
+        })
         .unwrap_or(0);
     let ty = if press {
         gdk_sys::GDK_KEY_PRESS

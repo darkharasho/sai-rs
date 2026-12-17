@@ -8,8 +8,8 @@ mod account;
 mod actions;
 mod app_settings;
 mod canvas_view;
-mod chat_worktree;
 mod chat_view;
+mod chat_worktree;
 mod crash;
 #[cfg(target_os = "linux")]
 mod desktop_entry;
@@ -155,7 +155,13 @@ fn main() {
                 (Mode::Project, root)
             } else {
                 let paths = std::mem::take(&mut targets.files);
-                (Mode::Open { paths, bench: false }, root)
+                (
+                    Mode::Open {
+                        paths,
+                        bench: false,
+                    },
+                    root,
+                )
             }
         }
         // Launched from a desktop entry (cwd is home or /): reopen the last project.

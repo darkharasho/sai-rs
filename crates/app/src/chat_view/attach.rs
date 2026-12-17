@@ -161,7 +161,8 @@ impl ChatView {
             return text;
         }
         let atts = std::mem::take(&mut self.chat.attachments);
-        if self.chat.provider == ProviderKind::Antigravity && atts.iter().any(Attachment::is_image) {
+        if self.chat.provider == ProviderKind::Antigravity && atts.iter().any(Attachment::is_image)
+        {
             self.push_local(
                 ChatEvent::Notice {
                     text: "Antigravity can't take images: sent their file paths instead".into(),

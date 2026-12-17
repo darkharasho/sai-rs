@@ -73,7 +73,12 @@ impl ChatView {
     }
 
     /// Start following the run a `watch_github_run` call names, once.
-    pub(super) fn ensure_watch(&mut self, id: &str, input: &serde_json::Value, cx: &mut Context<Self>) {
+    pub(super) fn ensure_watch(
+        &mut self,
+        id: &str,
+        input: &serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
         if self.watches.contains_key(id) {
             return;
         }

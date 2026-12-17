@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyWindowHandle, App, AppContext, AsyncApp, Bounds, ClipboardItem, CursorStyle, Entity,
-    Focusable,
-    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, point, px, size,
+    Focusable, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, point,
+    px, size,
 };
 use sai_webview::{TestClipboard, WebContent, WebPane};
 
@@ -223,7 +223,10 @@ impl Run {
             (f32::from(paint.size.height).round() as i32 * gtk_scale) as u32,
         );
         if (w, h) != want {
-            return Err(format!("frame {w}x{h}, want {}x{} ({paint:?})", want.0, want.1));
+            return Err(format!(
+                "frame {w}x{h}, want {}x{} ({paint:?})",
+                want.0, want.1
+            ));
         }
         if (window_scale - gtk_scale as f32).abs() < 0.01 {
             let (l, t, r, b) = sai_webview::snap_to_device(paint, window_scale);

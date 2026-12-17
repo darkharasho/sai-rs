@@ -293,9 +293,12 @@ pub const SECTIONS: &[Section] = &[
                 ],
                 |s| s.chat.notifications.clone(),
             ),
-            toggle("chat", "marquee_background_tasks", "Scroll long background tasks", |s| {
-                s.chat.marquee_background_tasks
-            }),
+            toggle(
+                "chat",
+                "marquee_background_tasks",
+                "Scroll long background tasks",
+                |s| s.chat.marquee_background_tasks,
+            ),
             toggle("chat", "auto_title", "Summarized chat titles", |s| {
                 s.chat.auto_title
             }),

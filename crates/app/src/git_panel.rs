@@ -108,8 +108,7 @@ fn with_repo(extras: &[PathBuf], active: Option<&PathBuf>) -> Vec<PathBuf> {
 
 impl GitPanel {
     pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let message =
-            cx.new(|cx| {
+        let message = cx.new(|cx| {
             TextInput::new("Commit message (Enter to commit)", cx)
                 .multiline()
                 .max_lines(10)

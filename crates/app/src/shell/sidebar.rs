@@ -49,7 +49,12 @@ mod list_order_tests {
 }
 
 impl Shell {
-    pub(super) fn rail(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn rail(
+        &self,
+        t: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         div()
             .flex_none()
             .w(px(RAIL_W))
@@ -148,7 +153,12 @@ impl Shell {
             })
     }
 
-    pub(super) fn sidebar(&mut self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn sidebar(
+        &mut self,
+        t: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let keys = crate::actions::keys_for(window, self.sidebar.action().as_ref(), cx);
         let mono = AppSettings::get(cx).ui.mono_size;
         let body = match self.sidebar {

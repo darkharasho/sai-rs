@@ -89,7 +89,12 @@ impl ChatView {
         cx.notify();
     }
 
-    pub(super) fn render_item(&mut self, ix: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_item(
+        &mut self,
+        ix: usize,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let t = *cx.global::<Theme>();
         let Some(item) = self.chat.transcript.items.get(ix) else {
             return div().into_any_element();

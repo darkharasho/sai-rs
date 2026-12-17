@@ -129,7 +129,12 @@ impl Shell {
 
     /// Open the file picker at once with the last list of files, then fill
     /// it from a fresh walk of the workspace in the background.
-    pub(super) fn quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn quick_open(
+        &mut self,
+        _: &QuickOpen,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.palette.is_some() {
             return;
         }
@@ -144,7 +149,11 @@ impl Shell {
         let (paths, items) = file_items(&cached);
         self.open_picker(
             items,
-            if fresh { "Open file… (listing files)" } else { "Open file…" },
+            if fresh {
+                "Open file… (listing files)"
+            } else {
+                "Open file…"
+            },
             PickerKind::Files(paths),
             window,
             cx,

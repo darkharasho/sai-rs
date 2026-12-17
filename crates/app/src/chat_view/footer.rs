@@ -479,7 +479,12 @@ impl ChatView {
         Some(bar.into_any_element())
     }
 
-    pub(super) fn footer(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn footer(
+        &self,
+        t: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let comments_bar = self.comments_bar(t, cx);
         let worktree_card = self.worktree_card(t, cx);
         let attachment_chips = self.attachment_chips(t, cx);

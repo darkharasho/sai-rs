@@ -51,7 +51,12 @@ impl Shell {
                     return ToolResult::err("missing `code`");
                 };
                 let title = arg("title").unwrap_or_else(|| "Diagram".into());
-                self.open_web(WebContent::Html(mermaid_page(&code, cx.global::<Theme>())), &title, window, cx);
+                self.open_web(
+                    WebContent::Html(mermaid_page(&code, cx.global::<Theme>())),
+                    &title,
+                    window,
+                    cx,
+                );
                 ToolResult::ok(shown(&format!("The diagram \"{title}\"")))
             }
             "open_url" => {
