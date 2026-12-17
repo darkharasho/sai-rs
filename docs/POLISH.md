@@ -207,7 +207,7 @@ These go against the "stable, no lost work" goal. Fix them first.
   GNU tar from Git-for-Windows can't read zip. Call `%SystemRoot%\System32\tar.exe`, or use a zip crate.
 - [x] **WebView2 data probably lands next to the exe.** S (check this)
   `webview/src/lib.rs:656` passes no `WebContext`. Use `data_dir()/webview`.
-- [ ] **Flatpak binary lookup runs a login shell on the UI thread and caches misses forever.** S
+- [x] **Flatpak binary lookup runs a login shell on the UI thread and caches misses forever.** S
   `host/src/lib.rs:128`. Look it up in the background with a timeout, and cache only hits.
 - [ ] **The Wayland scale probe blocks startup with no timeout and falls back to scale 2.** S
   `wayland_env.rs:100`. Add a deadline, and fall back to 1 or to GPUI's scale.

@@ -119,6 +119,8 @@ fn main() {
     // Programs sai-rs starts (shells, agents, the browser) get the
     // environment it was started with, not what it set for its own WebKit.
     sai_host::set_child_env(sai_webview::env_changes());
+    // Flatpak: find the provider CLIs on the host before a chat asks.
+    sai_host::prefetch_on_host(&["claude", "codex", "agy"]);
     titlebar::set_custom(settings.settings.ui.custom_titlebar);
     #[cfg(target_os = "linux")]
     desktop_entry::ensure_installed();

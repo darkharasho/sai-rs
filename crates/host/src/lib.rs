@@ -322,8 +322,19 @@ mod job {
     }
 }
 
+/// How long a host lookup may take (a login shell reads the user's
+/// profile, which can be slow or hang).
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
+/// A miss is retried after this long (the user may install the CLI).
+const MISS_TTL: Duration = Duration::from_secs(30);
+
+type LookupCache = HashMap<String, (Option<PathBuf>, std::time::Instant)>;
+static LOOKUPS: LazyLock<Mutex<LookupCache>> = LazyLock::new(Default::default);
+
 /// Find `name` on the host's PATH (a login shell's, so ~/.profile counts).
-/// `None` outside a sandbox: use `which` there.
+/// `None` outside a sandbox: use `which` there. Hits are cached for good,
+/// misses for a short while; a lookup gives up after a few seconds. Call
+/// [`prefetch_on_host`] at startup so the UI thread finds hits cached.
 pub fn find_on_host(name: &str) -> Option<PathBuf> {
     if !flatpak()
         || !name
@@ -332,26 +343,69 @@ pub fn find_on_host(name: &str) -> Option<PathBuf> {
     {
         return None;
     }
-    static CACHE: LazyLock<Mutex<HashMap<String, Option<PathBuf>>>> =
-        LazyLock::new(Default::default);
-    if let Some(hit) = CACHE.lock().ok()?.get(name) {
+    if let Some((hit, at)) = LOOKUPS.lock().ok()?.get(name)
+        && (hit.is_some() || at.elapsed() < MISS_TTL)
+    {
         return hit.clone();
     }
-    let found = Command::new("flatpak-spawn")
-        .args(["--host", "sh", "-lc", &format!("command -v {name}")])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| s.starts_with('/'))
-        .map(PathBuf::from);
-    if let Ok(mut c) = CACHE.lock() {
-        c.insert(name.to_string(), found.clone());
+    let found = lookup_on_host(name);
+    if let Ok(mut c) = LOOKUPS.lock() {
+        c.insert(name.to_string(), (found.clone(), std::time::Instant::now()));
     }
     found
+}
+
+/// Look up `names` on a background thread, so later [`find_on_host`]
+/// calls are cache hits. Does nothing outside a sandbox.
+pub fn prefetch_on_host(names: &'static [&'static str]) {
+    if !flatpak() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("host-lookup".into())
+        .spawn(move || {
+            for name in names {
+                find_on_host(name);
+            }
+        });
+}
+
+fn lookup_on_host(name: &str) -> Option<PathBuf> {
+    let mut child = Command::new("flatpak-spawn")
+        .args(["--host", "sh", "-lc", &format!("command -v {name}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < LOOKUP_TIMEOUT => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            _ => {
+                // flatpak-spawn passes SIGTERM on to the host shell.
+                #[cfg(unix)]
+                // SAFETY: kill(2) on our unreaped child.
+                unsafe {
+                    libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+                }
+                #[cfg(not(unix))]
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let mut out = String::new();
+    io::Read::read_to_string(&mut child.stdout.take()?, &mut out).ok()?;
+    let path = out.trim();
+    path.starts_with('/').then(|| PathBuf::from(path))
 }
 
 /// The user's login shell on the host, from the passwd database.
