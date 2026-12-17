@@ -300,7 +300,7 @@ pub const SECTIONS: &[Section] = &[
             toggle(
                 "chat",
                 "marquee_background_tasks",
-                "Scroll long background tasks",
+                "Background tasks in one cycling line",
                 |s| s.chat.marquee_background_tasks,
             ),
             toggle("chat", "auto_title", "Summarized chat titles", |s| {

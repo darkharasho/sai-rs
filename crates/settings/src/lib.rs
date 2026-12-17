@@ -151,7 +151,7 @@ pub struct Chat {
     /// agent asks for one: `off`, `unfocused` (only while the window isn't
     /// focused) or `always`.
     pub notifications: String,
-    /// Scroll a background task's label that's too long for its row.
+    /// Show background tasks in one line that cycles through them.
     pub marquee_background_tasks: bool,
     pub claude_args: Vec<String>,
     pub codex_args: Vec<String>,
@@ -350,7 +350,7 @@ auto_title = true     # name chats with a short summary (one Claude Haiku call)
 worktrees = true     # run each chat in its own git worktree
 send_while_busy = "inject"  # queue | inject | interrupt: Enter while the agent works (inject = it reads the message at its next step without stopping; queues where the provider can't). ctrl/cmd-enter interrupts, or injects when this is interrupt
 notifications = "unfocused"  # off | unfocused | always: desktop notifications when a turn ends or a chat needs you
-marquee_background_tasks = false  # scroll background task labels too long for their row
+marquee_background_tasks = false  # show background tasks in one line that cycles through them
 
 [update]
 check = true          # look for new releases on start and every 6 hours

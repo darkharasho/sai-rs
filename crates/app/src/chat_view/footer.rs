@@ -43,68 +43,62 @@ impl Render for LiveLine {
     }
 }
 
-/// Marquee speed (px per second) and the pause at each end.
-const MARQUEE_SPEED: f32 = 25.;
-const MARQUEE_PAUSE: f32 = 1.5;
-/// One marquee step: 1 px at `MARQUEE_SPEED`.
-const MARQUEE_TICK: Duration = Duration::from_millis(40);
+/// How long each background task shows when they cycle in one line.
+const CYCLE: Duration = Duration::from_secs(3);
 
-/// How far (px) a line `overflow` px too wide is scrolled `t` seconds in:
-/// a pause, a steady scroll to the end, a pause, and back.
-fn marquee_offset(overflow: f32, t: f32) -> f32 {
-    if overflow <= 0. {
-        return 0.;
-    }
-    let travel = overflow / MARQUEE_SPEED;
-    let m = t % (2. * (MARQUEE_PAUSE + travel));
-    let x = if m < MARQUEE_PAUSE {
-        0.
-    } else if m < MARQUEE_PAUSE + travel {
-        (m - MARQUEE_PAUSE) * MARQUEE_SPEED
-    } else if m < 2. * MARQUEE_PAUSE + travel {
-        overflow
-    } else {
-        overflow - (m - 2. * MARQUEE_PAUSE - travel) * MARQUEE_SPEED
-    };
-    x.clamp(0., overflow).round()
-}
-
-/// Widths measured at the last paint, per row: (box, text).
-type Widths = std::rc::Rc<std::cell::RefCell<Vec<(f32, f32)>>>;
-
-/// The background task rows above the composer. With
-/// `chat.marquee_background_tasks` on, a label too long for its row
-/// scrolls, driven by a timer that runs only while such a row is drawn.
+/// The background tasks above the composer: a row each, or, with
+/// `chat.marquee_background_tasks` on, one line that cycles through them
+/// (click it to step ahead). The cycling timer runs only while that line is
+/// drawn and more than one task is running.
 pub(super) struct BackgroundRows {
     pub(super) chat: gpui::WeakEntity<ChatView>,
-    pub(super) widths: Widths,
-    /// Last paint, so the timer stops when the rows aren't drawn.
+    /// The task on the cycling line, by id (survives tasks coming and going).
+    pub(super) shown: Option<String>,
+    /// Last paint, so the timer stops when the line isn't drawn.
     pub(super) painted: std::rc::Rc<std::cell::Cell<Option<Instant>>>,
-    pub(super) started: Instant,
     pub(super) timer: Option<Task<()>>,
 }
 
+/// The index after `shown` in `ids`, wrapping; the first when `shown` is
+/// gone or unset.
+fn next_index(ids: &[&str], shown: Option<&str>) -> usize {
+    match shown.and_then(|s| ids.iter().position(|i| *i == s)) {
+        Some(i) => (i + 1) % ids.len().max(1),
+        None => 0,
+    }
+}
+
 impl BackgroundRows {
-    fn overflowing(&self) -> bool {
-        self.widths.borrow().iter().any(|(b, t)| t - b > 1.)
+    fn tasks(&self, cx: &App) -> Vec<sai_chat::BackgroundTask> {
+        self.chat
+            .upgrade()
+            .map(|c| c.read(cx).chat.transcript.background.clone())
+            .unwrap_or_default()
+    }
+
+    fn advance(&mut self, cx: &mut Context<Self>) {
+        let tasks = self.tasks(cx);
+        let ids: Vec<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
+        let i = next_index(&ids, self.shown.as_deref());
+        self.shown = ids.get(i).map(|s| s.to_string());
+        cx.notify();
     }
 
     fn ensure_timer(&mut self, cx: &mut Context<Self>) {
         if self.timer.is_some() {
             return;
         }
-        self.started = Instant::now();
         self.timer = Some(cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(MARQUEE_TICK).await;
+                cx.background_executor().timer(CYCLE).await;
                 let go = this.update(cx, |this, cx| {
                     let drawn = this
                         .painted
                         .get()
-                        .is_some_and(|p| p.elapsed() < Duration::from_millis(500));
+                        .is_some_and(|p| p.elapsed() < CYCLE + Duration::from_millis(500));
                     let on = AppSettings::get(cx).chat.marquee_background_tasks;
-                    if on && drawn && this.overflowing() {
-                        cx.notify();
+                    if on && drawn && this.tasks(cx).len() > 1 {
+                        this.advance(cx);
                         true
                     } else {
                         this.timer = None;
@@ -119,110 +113,83 @@ impl BackgroundRows {
     }
 }
 
+fn task_row(
+    t: &Theme,
+    task: &sai_chat::BackgroundTask,
+    count: Option<(usize, usize)>,
+) -> gpui::Div {
+    let text = if task.description.is_empty() {
+        task.id.clone()
+    } else {
+        task.description.clone()
+    };
+    div()
+        .px(px(12.))
+        .h(px(24.))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .border_b_1()
+        .border_color(t.line)
+        .font_family(FONT_MONO)
+        .text_size(px(11.))
+        .child(label("Background", t.accent))
+        .children(count.map(|(i, n)| {
+            div()
+                .flex_none()
+                .text_color(t.faint)
+                .child(format!("{i}/{n}"))
+        }))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .truncate()
+                .text_color(t.muted)
+                .child(text),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_color(t.faint)
+                .child(task.kind_label()),
+        )
+}
+
 impl Render for BackgroundRows {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.global::<Theme>();
-        let tasks = self
-            .chat
-            .upgrade()
-            .map(|c| c.read(cx).chat.transcript.background.clone())
-            .unwrap_or_default();
-        let marquee = AppSettings::get(cx).chat.marquee_background_tasks;
-        {
-            let mut w = self.widths.borrow_mut();
-            w.resize(tasks.len(), (0., 0.));
+        let tasks = self.tasks(cx);
+        let cycle = AppSettings::get(cx).chat.marquee_background_tasks && tasks.len() > 1;
+        if !cycle {
+            return div()
+                .flex()
+                .flex_col()
+                .children(tasks.iter().map(|task| task_row(&t, task, None)))
+                .into_any_element();
         }
-        if marquee && !tasks.is_empty() {
-            // Stops by itself after one tick when nothing overflows.
-            self.ensure_timer(cx);
-        }
-        let elapsed = self.started.elapsed().as_secs_f32();
+        let i = self
+            .shown
+            .as_deref()
+            .and_then(|s| tasks.iter().position(|task| task.id == s))
+            .unwrap_or(0);
+        self.shown = Some(tasks[i].id.clone());
+        self.ensure_timer(cx);
         let painted = self.painted.clone();
-        div()
-            .flex()
-            .flex_col()
-            .children(tasks.iter().enumerate().map(|(i, task)| {
-                let text = if task.description.is_empty() {
-                    task.id.clone()
-                } else {
-                    task.description.clone()
-                };
-                let (box_w, text_w) = self.widths.borrow().get(i).copied().unwrap_or_default();
-                let offset = if marquee {
-                    marquee_offset(text_w - box_w, elapsed)
-                } else {
-                    0.
-                };
-                let widths = self.widths.clone();
-                let measure_box = canvas(
-                    {
-                        let widths = widths.clone();
-                        move |b, _, _| {
-                            if let Some(w) = widths.borrow_mut().get_mut(i) {
-                                w.0 = f32::from(b.size.width);
-                            }
-                        }
-                    },
+        task_row(&t, &tasks[i], Some((i + 1, tasks.len())))
+            .id("bg-cycle")
+            .cursor_pointer()
+            .hover(|d| d.bg(t.highlight))
+            .on_click(cx.listener(|this, _, _, cx| this.advance(cx)))
+            .child(
+                canvas(
+                    move |_, _, _| painted.set(Some(Instant::now())),
                     |_, _, _, _| {},
                 )
                 .absolute()
-                .top_0()
-                .left_0()
-                .size_full();
-                let painted = painted.clone();
-                let measure_text = canvas(
-                    move |b, _, _| {
-                        if let Some(w) = widths.borrow_mut().get_mut(i) {
-                            w.1 = f32::from(b.size.width);
-                        }
-                        painted.set(Some(Instant::now()));
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full();
-                div()
-                    .px(px(12.))
-                    .h(px(24.))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .border_b_1()
-                    .border_color(t.line)
-                    .font_family(FONT_MONO)
-                    .text_size(px(11.))
-                    .child(label("Background", t.accent))
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .h_full()
-                            .overflow_hidden()
-                            .child(measure_box)
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .bottom_0()
-                                    .left(px(-offset))
-                                    .flex()
-                                    .items_center()
-                                    .whitespace_nowrap()
-                                    .text_color(t.muted)
-                                    .child(text)
-                                    .child(measure_text),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(t.faint)
-                            .child(task.kind_label()),
-                    )
-            }))
+                .size_0(),
+            )
+            .into_any_element()
     }
 }
 
@@ -771,15 +738,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn marquee_pauses_scrolls_and_comes_back() {
-        assert_eq!(marquee_offset(0., 3.), 0., "fits: never moves");
-        let o = 50.; // 2 s of travel at 25 px/s
-        assert_eq!(marquee_offset(o, 0.), 0.);
-        assert_eq!(marquee_offset(o, 1.4), 0., "pause at the start");
-        assert_eq!(marquee_offset(o, 2.5), 25.);
-        assert_eq!(marquee_offset(o, 3.6), o, "pause at the end");
-        assert_eq!(marquee_offset(o, 4.9), o);
-        assert_eq!(marquee_offset(o, 6.0), 25., "on the way back");
-        assert_eq!(marquee_offset(o, 7.0), 0., "one cycle later");
+    fn cycle_steps_through_tasks_by_id() {
+        let ids = ["a", "b", "c"];
+        assert_eq!(next_index(&ids, None), 0);
+        assert_eq!(next_index(&ids, Some("a")), 1);
+        assert_eq!(next_index(&ids, Some("c")), 0, "wraps");
+        assert_eq!(next_index(&ids, Some("gone")), 0, "restarts when it ended");
+        assert_eq!(next_index(&[], Some("a")), 0);
     }
 }

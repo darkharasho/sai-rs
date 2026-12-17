@@ -311,9 +311,8 @@ impl ChatView {
         });
         let bg_rows = cx.new(|_| BackgroundRows {
             chat: me.downgrade(),
-            widths: Default::default(),
+            shown: None,
             painted: Default::default(),
-            started: Instant::now(),
             timer: None,
         });
         Self {
