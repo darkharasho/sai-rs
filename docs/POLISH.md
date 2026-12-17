@@ -149,7 +149,7 @@ These go against the "stable, no lost work" goal. Fix them first.
   `GitPanel::run` doesn't check `busy`, so double-clicking Push races on `index.lock`. Return early when busy and draw the buttons disabled. `PluginsPanel::run` already does this.
 - [x] **The close-tab prompt uses a tab index that can go stale.** S
   `close_tab_at` (`shell.rs:1546`) uses the index after the async prompt returns. Look the tab up again by entity id.
-- [ ] **Settings sync isn't debounced and can drop edits.** S
+- [x] **Settings sync isn't debounced and can drop edits.** S
   Every change schedules its own sync, and changes made during a sync never get pushed (`account.rs:59, 161`). Keep one pending flag and run again after the current sync finishes.
 - [x] **Each window overwrites `open-workspaces.json`.** S
   `host.rs:224` writes only that window's shells. Save the union across all windows, and save on close and quit.
