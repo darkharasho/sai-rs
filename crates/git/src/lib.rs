@@ -719,8 +719,8 @@ mod tests {
             1
         );
         assert_eq!(
-            repo_root(&dir).unwrap().canonicalize().unwrap(),
-            dir.canonicalize().unwrap()
+            dunce::canonicalize(repo_root(&dir).unwrap()).unwrap(),
+            dunce::canonicalize(&dir).unwrap()
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

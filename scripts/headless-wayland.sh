@@ -18,8 +18,10 @@ BIN="$(cd "$(dirname "$0")/.." && pwd)/target/debug/sai-rs"
 [ -e "$XDG_RUNTIME_DIR/$SOCK" ] && { echo "$XDG_RUNTIME_DIR/$SOCK exists; another run is going?"; exit 2; }
 
 rm -rf "$OUT"; mkdir -p "$OUT/config" "$OUT/data"
+# --fake-seat is weston 14+ (Ubuntu 24.04 ships 13).
+FAKE_SEAT=$(weston --help 2>&1 | grep -q -- --fake-seat && echo --fake-seat || true)
 weston --backend=headless --renderer=pixman --socket=$SOCK --width=2000 --height=1400 \
-  --scale="$SCALE" --fake-seat --idle-time=0 --debug >"$OUT/weston.log" 2>&1 &
+  --scale="$SCALE" $FAKE_SEAT --idle-time=0 --debug >"$OUT/weston.log" 2>&1 &
 WP=$!
 # Only ever stop the weston this script started.
 trap 'kill $WP 2>/dev/null; wait $WP 2>/dev/null' EXIT

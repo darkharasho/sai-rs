@@ -71,9 +71,9 @@ pub fn worktree_unlock(repo: &Path, path: &Path) -> io::Result<()> {
 fn same_path(a: &Path, b: &Path) -> bool {
     // A deleted worktree folder can't be canonicalized; resolve its parent.
     fn canon(p: &Path) -> Option<std::path::PathBuf> {
-        p.canonicalize()
+        dunce::canonicalize(p)
             .ok()
-            .or_else(|| Some(p.parent()?.canonicalize().ok()?.join(p.file_name()?)))
+            .or_else(|| Some(dunce::canonicalize(p.parent()?).ok()?.join(p.file_name()?)))
     }
     a == b || matches!((canon(a), canon(b)), (Some(x), Some(y)) if x == y)
 }
@@ -608,7 +608,7 @@ mod tests {
         e.sort();
         assert_eq!(e, [".env", "node_modules/"]);
         worktree_add(&repo, &wt, "sai/abc").unwrap();
-        let canon = |p: PathBuf| p.canonicalize().unwrap();
+        let canon = |p: PathBuf| dunce::canonicalize(p).unwrap();
         assert_eq!(canon(common_dir(&wt).unwrap()), canon(repo.join(".git")));
         assert_eq!(canon(common_dir(&repo).unwrap()), canon(repo.join(".git")));
     }

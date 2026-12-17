@@ -10,6 +10,7 @@ name = "sai-rs"
 path = "src/main.rs"
 
 [dependencies]
+dunce = "1.0"
 gpui.workspace = true
 gpui_platform.workspace = true
 sai-theme.workspace = true

@@ -5084,6 +5084,7 @@ version = "0.2.2"
 dependencies = [
  "anyhow",
  "async-channel",
+ "dunce",
  "gpui",
  "gpui_platform",
  "ignore",
@@ -5146,6 +5147,7 @@ dependencies = [
 name = "sai-git"
 version = "0.2.2"
 dependencies = [
+ "dunce",
  "sai-host",
  "similar",
 ]

@@ -100,10 +100,13 @@ mod tests {
     }
     #[test]
     fn title_is_file_name() {
-        assert_eq!(
-            ImageView::new("/a/b/shot.png", None).unwrap().title(),
-            "shot.png"
-        );
+        // An absolute path on this OS (`/a/b` isn't absolute on Windows).
+        let src = if cfg!(windows) {
+            r"C:\a\b\shot.png"
+        } else {
+            "/a/b/shot.png"
+        };
+        assert_eq!(ImageView::new(src, None).unwrap().title(), "shot.png");
     }
     #[test]
     fn rejects_data_urls() {

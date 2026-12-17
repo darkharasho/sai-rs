@@ -50,7 +50,7 @@ pub fn branch_label(chat_id: &str) -> String {
 /// `path` with symlinks resolved, even when it (or its tail) no longer
 /// exists: the nearest existing ancestor is resolved and the rest appended.
 pub fn canonical(path: &Path) -> Option<PathBuf> {
-    if let Ok(p) = path.canonicalize() {
+    if let Ok(p) = dunce::canonicalize(path) {
         return Some(p);
     }
     let mut tail = Vec::new();
@@ -58,7 +58,7 @@ pub fn canonical(path: &Path) -> Option<PathBuf> {
     loop {
         tail.push(at.file_name()?);
         at = at.parent()?;
-        if let Ok(mut p) = at.canonicalize() {
+        if let Ok(mut p) = dunce::canonicalize(at) {
             p.extend(tail.iter().rev());
             return Some(p);
         }
@@ -607,7 +607,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("sai-wt-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        d.canonicalize().unwrap()
+        dunce::canonicalize(d).unwrap()
     }
 
     fn repo(name: &str) -> PathBuf {

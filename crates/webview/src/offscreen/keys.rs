@@ -356,6 +356,9 @@ mod tests {
     fn ks(s: &'static str) -> Keystroke {
         Keystroke::parse(s).unwrap()
     }
+    // The list is written with ctrl; on macOS `secondary` is cmd, and
+    // offscreen panes only run on Linux anyway.
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn app_keeps_list() {
         for k in [
