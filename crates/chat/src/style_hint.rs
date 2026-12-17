@@ -13,8 +13,14 @@ pub const STYLE_HINT: &str = "Format replies for a narrow chat pane: open with a
 pub fn with_style_hint(kind: ProviderKind, mut args: Vec<String>) -> Vec<String> {
     match kind {
         ProviderKind::Claude => {
-            let at = args.iter().position(|a| a == "--append-system-prompt");
+            const FLAG: &str = "--append-system-prompt";
+            let at = args
+                .iter()
+                .position(|a| a == FLAG || a.starts_with("--append-system-prompt="));
             match at {
+                Some(i) if args[i] != FLAG => {
+                    args[i] = format!("{}\n\n{STYLE_HINT}", args[i]);
+                }
                 Some(i) if i + 1 < args.len() => {
                     args[i + 1] = format!("{}\n\n{STYLE_HINT}", args[i + 1]);
                 }
@@ -25,9 +31,15 @@ pub fn with_style_hint(kind: ProviderKind, mut args: Vec<String>) -> Vec<String>
             }
         }
         ProviderKind::Codex => {
+            const KEY: &str = "developer_instructions=";
             let set = args
                 .windows(2)
-                .any(|w| w[0] == "-c" && w[1].starts_with("developer_instructions="));
+                .any(|w| (w[0] == "-c" || w[0] == "--config") && w[1].starts_with(KEY))
+                || args.iter().any(|a| {
+                    a.strip_prefix("--config=")
+                        .or_else(|| a.strip_prefix("-c="))
+                        .is_some_and(|v| v.starts_with(KEY))
+                });
             if !set {
                 let quoted = serde_json::to_string(STYLE_HINT).unwrap_or_default();
                 args.push("-c".into());
@@ -46,7 +58,14 @@ mod tests {
     #[test]
     fn claude_appends_hint() {
         let a = with_style_hint(ProviderKind::Claude, vec!["--x".into()]);
-        assert_eq!(a, vec!["--x".to_string(), "--append-system-prompt".into(), STYLE_HINT.into()]);
+        assert_eq!(
+            a,
+            vec![
+                "--x".to_string(),
+                "--append-system-prompt".into(),
+                STYLE_HINT.into()
+            ]
+        );
     }
     #[test]
     fn claude_merges_user_append_prompt() {
@@ -54,7 +73,10 @@ mod tests {
             ProviderKind::Claude,
             vec!["--append-system-prompt".into(), "be terse".into()],
         );
-        assert_eq!(a.iter().filter(|s| *s == "--append-system-prompt").count(), 1);
+        assert_eq!(
+            a.iter().filter(|s| *s == "--append-system-prompt").count(),
+            1
+        );
         assert_eq!(a[1], format!("be terse\n\n{STYLE_HINT}"));
     }
     #[test]
@@ -66,6 +88,30 @@ mod tests {
     #[test]
     fn codex_respects_user_instructions() {
         let v = vec!["-c".to_string(), "developer_instructions=\"mine\"".into()];
+        assert_eq!(with_style_hint(ProviderKind::Codex, v.clone()), v);
+    }
+    #[test]
+    fn claude_merges_user_append_prompt_eq_form() {
+        let a = with_style_hint(
+            ProviderKind::Claude,
+            vec!["--append-system-prompt=be terse".into()],
+        );
+        let hits: Vec<_> = a
+            .iter()
+            .filter(|s| s.starts_with("--append-system-prompt"))
+            .collect();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].ends_with(STYLE_HINT));
+        assert!(hits[0].contains("be terse"));
+    }
+    #[test]
+    fn codex_respects_user_config_long_flag() {
+        let v = vec![
+            "--config".to_string(),
+            "developer_instructions=\"mine\"".into(),
+        ];
+        assert_eq!(with_style_hint(ProviderKind::Codex, v.clone()), v);
+        let v = vec!["--config=developer_instructions=\"mine\"".to_string()];
         assert_eq!(with_style_hint(ProviderKind::Codex, v.clone()), v);
     }
     #[test]

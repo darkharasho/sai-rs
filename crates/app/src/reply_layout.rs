@@ -1,5 +1,3 @@
-#![allow(dead_code)] // used by chat_view in the next change
-
 //! Reading layout for an assistant reply: a lead paragraph, a body, then
 //! heading-led sections. Pure logic over `markdown::blocks`; rendering lives
 //! in `chat_view`.
@@ -13,18 +11,17 @@ use sai_ui::markdown::Block;
 pub struct ReplyLayout {
     /// Block index of the lead paragraph.
     pub lead: Option<usize>,
-    /// Blocks after the lead, before the first heading.
+    /// Blocks after the lead, before the first section.
     pub body: Range<usize>,
     pub sections: Vec<Section>,
 }
 
-/// A heading and the blocks under it.
+/// A heading's label and the blocks under it (the heading block itself is
+/// not rendered as prose).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Section {
     /// Heading text, markers and inline markdown stripped.
     pub label: String,
-    /// Block index of the heading itself (not rendered as prose).
-    pub heading: usize,
     pub blocks: Range<usize>,
 }
 
@@ -39,6 +36,21 @@ pub enum Tone {
 
 fn source<'a>(text: &'a str, block: &Block) -> &'a str {
     text[block.range.clone()].trim()
+}
+
+/// Heading check including the indent before the block (block ranges start
+/// after it): at most 3 leading spaces (CommonMark), so an indented
+/// `# x` code block is never a heading.
+fn is_heading_block(text: &str, block: &Block) -> bool {
+    let start = block.range.start;
+    let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+    let prefix = &text[line_start..start];
+    if !prefix.chars().all(|c| c == ' ') {
+        return false;
+    }
+    let raw = text[block.range.clone()].trim_start_matches(['\n', '\r']);
+    let rest = raw.trim_start_matches(' ');
+    prefix.len() + (raw.len() - rest.len()) <= 3 && is_heading(rest.trim())
 }
 
 /// 1-6 `#` followed by whitespace or the end (so `#42` is not a heading).
@@ -61,8 +73,15 @@ fn is_plain_paragraph(src: &str, block: &Block) -> bool {
 }
 
 fn label_of(src: &str) -> String {
-    let words: Vec<String> = src
-        .trim_start_matches('#')
+    let text = src.trim_start_matches('#').trim_end();
+    // Drop a closing ATX sequence: trailing `#` run preceded by whitespace.
+    let body = text.trim_end_matches('#');
+    let text = if body.ends_with(char::is_whitespace) || body.is_empty() {
+        body
+    } else {
+        text
+    };
+    let words: Vec<String> = text
         .replace(['*', '`'], "")
         .split_whitespace()
         .map(|w| w.trim_matches('_').to_string())
@@ -73,8 +92,12 @@ fn label_of(src: &str) -> String {
 
 /// Group `blocks` (from `markdown::blocks(text)`) into lead, body and sections.
 pub fn layout(text: &str, blocks: &[Block]) -> ReplyLayout {
+    // A heading with no text yet (a streaming `## `) stays a flow block.
     let headings: Vec<usize> = (0..blocks.len())
-        .filter(|&i| is_heading(source(text, &blocks[i])))
+        .filter(|&i| {
+            let src = source(text, &blocks[i]);
+            is_heading_block(text, &blocks[i]) && !label_of(src).is_empty()
+        })
         .collect();
     let lead = blocks
         .first()
@@ -87,7 +110,6 @@ pub fn layout(text: &str, blocks: &[Block]) -> ReplyLayout {
         .enumerate()
         .map(|(n, &h)| Section {
             label: label_of(source(text, &blocks[h])),
-            heading: h,
             blocks: h + 1..headings.get(n + 1).copied().unwrap_or(blocks.len()),
         })
         .collect();
@@ -203,6 +225,15 @@ mod tests {
     }
 
     #[test]
+    fn empty_heading_is_not_a_section() {
+        let t = "Lead.\n\n## ";
+        let l = layout(t, &blocks(t));
+        assert!(l.sections.is_empty());
+        assert_eq!(l.lead, Some(0));
+        assert_eq!(l.body, 1..2);
+    }
+
+    #[test]
     fn label_strips_inline_markdown() {
         let t = "x\n\n### **Tests** `ok`\n\ny";
         assert_eq!(layout(t, &blocks(t)).sections[0].label, "Tests ok");
@@ -216,6 +247,20 @@ mod tests {
         assert_eq!(l.lead, Some(0));
         assert!(is_heading("##"));
         assert!(!is_heading("####### seven"));
+    }
+
+    #[test]
+    fn indented_hash_code_is_not_heading() {
+        let t = "Lead.\n\n    # install deps\n    npm i";
+        assert!(layout(t, &blocks(t)).sections.is_empty());
+    }
+
+    #[test]
+    fn label_strips_closing_hashes() {
+        let t = "x\n\n## Cause ##\n\ny\n\n## C# notes\n\nz\n\n### Tests ###  \n\nw";
+        let l = layout(t, &blocks(t));
+        let labels: Vec<_> = l.sections.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, ["Cause", "C# notes", "Tests"]);
     }
 
     #[test]
