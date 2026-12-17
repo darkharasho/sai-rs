@@ -1049,7 +1049,19 @@ impl Shell {
             Some(ix) => self.activate(ix, window, cx),
             None => {
                 let root = self.active_root.clone();
-                let view = cx.new(|_| FollowView::new(root));
+                let view = cx.new(|_| FollowView::new(root.clone()));
+                // Debug builds: `SAI_RS_FOLLOW_READ=file` plays a Read of it,
+                // for checking the tab headless without an agent.
+                #[cfg(debug_assertions)]
+                if let Some(file) = std::env::var_os("SAI_RS_FOLLOW_READ") {
+                    let ev = crate::follow_view::ToolActivity::Start {
+                        id: "debug".into(),
+                        name: "Read".into(),
+                        input: serde_json::json!({ "file_path": file.to_string_lossy() }),
+                        cwd: root,
+                    };
+                    view.update(cx, |v, cx| v.on_tool(&ev, cx));
+                }
                 self.tabs.push(Tab::Follow(view));
                 let ix = self.tabs.len() - 1;
                 self.activate(ix, window, cx);

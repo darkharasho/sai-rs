@@ -22,10 +22,15 @@ use serde_json::Value;
 
 use crate::{
     app_settings::AppSettings,
-    editor_view::{Editor, expand_tabs},
+    editor_view::{
+        Editor, expand_tabs,
+        wrap::{MAX_WRAP_LINES, Row, wrap_line},
+    },
     follow::{self, Action, Step},
 };
 
+/// Space between the gutter and the text.
+const TEXT_PAD: f32 = 14.;
 /// Files bigger than this are skipped.
 const MAX_BYTES: u64 = 4 << 20;
 /// Not drawn for this long means the tab is hidden: a backlog would be stale.
@@ -74,12 +79,24 @@ struct Scene {
     path: PathBuf,
     /// `path` as shown in the header: from the project folder, else `~/…`.
     label: String,
+    wrap: WrapRows,
     buffer: Buffer,
     syntax: Option<Syntax>,
     syntax_version: u64,
     kind: Kind,
     /// Playback time (runs faster with a backlog).
     elapsed: Duration,
+}
+
+/// Display rows while soft wrap is on, like the editor's. Empty (rows are
+/// lines) when it's off or the file is too long to wrap.
+#[derive(Default)]
+struct WrapRows {
+    /// (buffer version, columns, tab size) the rows were built for.
+    key: Option<(u64, usize, usize)>,
+    rows: Vec<Row>,
+    /// Index of each line's first row.
+    first_row: Vec<usize>,
 }
 
 fn line_count(text: &str) -> usize {
@@ -130,6 +147,7 @@ impl Scene {
         Self {
             path: step.path,
             label,
+            wrap: WrapRows::default(),
             syntax_version: buffer.version(),
             buffer,
             syntax,
@@ -218,6 +236,74 @@ impl Scene {
             }
             _ => self.buffer.line_count(),
         }
+    }
+
+    /// Wrap rows to `cols` columns (`None`: wrap is off). Rebuilt only when
+    /// the text, width or tab size changed.
+    fn layout(&mut self, cols: Option<usize>, tab: usize) {
+        let Some(cols) = cols.filter(|_| self.buffer.line_count() <= MAX_WRAP_LINES) else {
+            self.wrap = WrapRows::default();
+            return;
+        };
+        let key = (self.buffer.version(), cols.max(8), tab);
+        if self.wrap.key == Some(key) {
+            return;
+        }
+        let n = self.buffer.line_count();
+        let mut rows = Vec::with_capacity(n);
+        let mut first_row = Vec::with_capacity(n);
+        for line in 0..n {
+            let (disp, _) = expand_tabs(&self.buffer.display_line(line), tab);
+            first_row.push(rows.len());
+            let spans = wrap_line(&disp, key.1);
+            let last = spans.len() - 1;
+            rows.extend(spans.into_iter().enumerate().map(|(i, r)| Row {
+                line,
+                start: r.start,
+                end: r.end,
+                last: i == last,
+            }));
+        }
+        self.wrap = WrapRows {
+            key: Some(key),
+            rows,
+            first_row,
+        };
+    }
+
+    /// Display rows shown: `rows()` lines, split by wrapping.
+    fn display_rows(&self) -> usize {
+        let lines = self.rows();
+        if self.wrap.key.is_none() {
+            return lines;
+        }
+        let all = self.wrap.rows.len();
+        self.wrap.first_row.get(lines).copied().unwrap_or(all)
+    }
+
+    fn row(&self, r: usize) -> Row {
+        if let Some(row) = self.wrap.rows.get(r).filter(|_| self.wrap.key.is_some()) {
+            return *row;
+        }
+        Row {
+            line: r,
+            start: 0,
+            end: usize::MAX,
+            last: true,
+        }
+    }
+
+    /// The display row of a (fractional) line: a wrapped line's fraction
+    /// spreads over its rows, so a sweep moves through them evenly.
+    fn line_to_row(&self, line: f32) -> f32 {
+        if self.wrap.key.is_none() {
+            return line;
+        }
+        let l = line.max(0.).floor() as usize;
+        let all = self.wrap.rows.len();
+        let a = self.wrap.first_row.get(l).copied().unwrap_or(all) as f32;
+        let b = self.wrap.first_row.get(l + 1).copied().unwrap_or(all) as f32;
+        a + (b - a) * (line - l as f32)
     }
 
     /// The lines an edit covers right now: the old text before it goes,
@@ -395,7 +481,13 @@ impl FollowView {
     }
 
     /// Advance playback and slide the view toward the focus line.
-    fn tick(&mut self, row_h: f32, window: &mut Window, cx: &mut Context<Self>) {
+    fn tick(
+        &mut self,
+        row_h: f32,
+        wrap: (Option<usize>, usize),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let now = Instant::now();
         let dt = self
             .last_frame
@@ -420,6 +512,9 @@ impl FollowView {
         if self.scene.as_ref().is_some_and(Scene::done) && !self.queue.is_empty() {
             self.next(cx);
         }
+        if let Some(scene) = self.scene.as_mut() {
+            scene.layout(wrap.0, wrap.1);
+        }
 
         // Follow: the user scrolling (offset moved off ours) pauses it.
         let handle = self.scroll.0.borrow().base_handle.clone();
@@ -429,8 +524,9 @@ impl FollowView {
         }
         if let (Some(scene), false) = (self.scene.as_ref(), self.manual) {
             let view_h = f32::from(handle.bounds().size.height).max(row_h);
-            let max = (scene.rows() as f32 * row_h - view_h).max(0.);
-            let target = ((scene.focus_line() * row_h) - view_h * FOCUS_AT).clamp(0., max);
+            let max = (scene.display_rows() as f32 * row_h - view_h).max(0.);
+            let focus = scene.line_to_row(scene.focus_line());
+            let target = (focus * row_h - view_h * FOCUS_AT).clamp(0., max);
             let y = if self.scroll_y.is_nan() {
                 target
             } else {
@@ -505,7 +601,23 @@ impl Render for FollowView {
             cfg.font_family.clone().into()
         };
         self.last_render = Some(Instant::now());
-        self.tick(row_h, window, cx);
+        let mono = font(font_name.clone());
+        let tab = (cfg.tab_size as usize).max(1);
+        let char_w = window
+            .text_system()
+            .advance(window.text_system().resolve_font(&mono), px(font_size), 'm')
+            .map(|s| f32::from(s.width))
+            .unwrap_or(font_size * 0.6);
+        let gutter_w = self.scene.as_ref().map_or(0., |s| {
+            (s.buffer.line_count().to_string().len().max(3) as f32) * font_size * 0.62 + 22.
+        });
+        // Soft wrap: fit rows to the text area (one frame behind a resize).
+        let cols = cfg.soft_wrap.then(|| {
+            let w = f32::from(self.scroll.0.borrow().base_handle.bounds().size.width);
+            let w = if w > 0. { w } else { 600. };
+            ((w - gutter_w - TEXT_PAD - 2. * char_w) / char_w).max(8.) as usize
+        });
+        self.tick(row_h, (cols, tab), window, cx);
 
         let header = div()
             .flex_none()
@@ -601,7 +713,7 @@ impl Render for FollowView {
             );
         };
 
-        let rows = scene.rows();
+        let rows = scene.display_rows();
         let playing = !scene.done();
         let focus = scene.focus_line().round() as usize;
         let edit = scene.edit_lines();
@@ -644,15 +756,6 @@ impl Render for FollowView {
             }
             l
         };
-        let gutter_w =
-            (scene.buffer.line_count().to_string().len().max(3) as f32) * font_size * 0.62 + 22.;
-        let mono = font(font_name);
-        let tab = cfg.tab_size as usize;
-        let char_w = window
-            .text_system()
-            .advance(window.text_system().resolve_font(&mono), px(font_size), 'm')
-            .map(|s| f32::from(s.width))
-            .unwrap_or(font_size * 0.6);
         root.child(
             uniform_list(
                 "follow-lines",
@@ -661,23 +764,27 @@ impl Render for FollowView {
                     let Some(scene) = this.scene.as_mut() else {
                         return Vec::new();
                     };
+                    if range.is_empty() {
+                        return Vec::new();
+                    }
+                    // Highlight the lines these rows show.
+                    let lo = scene.row(range.start).line;
+                    let hi = scene.row(range.end - 1).line + 1;
                     let spans = match scene.syntax.as_mut() {
-                        Some(s) => s.highlight_lines(scene.buffer.rope(), range.clone()),
-                        None => vec![Vec::new(); range.len()],
+                        Some(s) => s.highlight_lines(scene.buffer.rope(), lo..hi),
+                        None => vec![Vec::new(); hi - lo],
                     };
                     range
-                        .clone()
-                        .map(|ix| {
-                            let raw = scene.buffer.display_line(ix).into_owned();
-                            let sp = spans
-                                .get(ix - range.start)
-                                .map(Vec::as_slice)
-                                .unwrap_or(&[]);
+                        .map(|r| {
+                            let row = scene.row(r);
+                            let raw = scene.buffer.display_line(row.line).into_owned();
+                            let sp = spans.get(row.line - lo).map(Vec::as_slice).unwrap_or(&[]);
                             render_row(
-                                ix,
+                                r,
+                                row,
                                 &raw,
                                 sp,
-                                &look(ix),
+                                &look(row.line),
                                 &t,
                                 &mono,
                                 tab,
@@ -698,6 +805,7 @@ impl Render for FollowView {
 #[allow(clippy::too_many_arguments)]
 fn render_row(
     ix: usize,
+    row: Row,
     raw: &str,
     spans: &[Span],
     look: &RowLook,
@@ -741,12 +849,22 @@ fn render_row(
             }),
         }
     }
-    let caret_x = look.caret.map(|c| {
-        map.get(c)
-            .copied()
-            .unwrap_or(map.last().copied().unwrap_or(0)) as f32
-            * char_w
-    });
+    // A wrapped row shows only its span of the line.
+    let (disp, runs) = if row.end == usize::MAX {
+        (disp, runs)
+    } else {
+        slice_row(&disp, runs, row.start..row.end)
+    };
+    let caret_x = look
+        .caret
+        .map(|c| {
+            map.get(c)
+                .copied()
+                .unwrap_or(map.last().copied().unwrap_or(0))
+        })
+        .filter(|&c| c >= row.start && (c < row.end || row.last))
+        .map(|c| (c - row.start) as f32 * char_w);
+    let first_piece = row.start == 0;
     div()
         .id(ix)
         .h(px(row_h))
@@ -775,7 +893,9 @@ fn render_row(
                             .bg(t.accent),
                     )
                 })
-                .child(SharedString::from((ix + 1).to_string())),
+                .when(first_piece, |d| {
+                    d.child(SharedString::from((row.line + 1).to_string()))
+                }),
         )
         .child(
             div()
@@ -783,7 +903,7 @@ fn render_row(
                 .h_full()
                 .relative()
                 .overflow_hidden()
-                .pl(px(14.))
+                .pl(px(TEXT_PAD))
                 .whitespace_nowrap()
                 .child(StyledText::new(SharedString::from(disp)).with_runs(runs))
                 .children(caret_x.map(|x| {
@@ -791,7 +911,7 @@ fn render_row(
                         .absolute()
                         .top(px(1.))
                         .h(px(row_h - 2.))
-                        .left(px(14. + x - 1.))
+                        .left(px(TEXT_PAD + x - 1.))
                         .w(px(2.))
                         .bg(t.accent)
                 })),
@@ -799,10 +919,47 @@ fn render_row(
         .into_any_element()
 }
 
+/// Display columns `cols` of a row's text, with its colour runs cut to match.
+fn slice_row(disp: &str, runs: Vec<TextRun>, cols: Range<usize>) -> (String, Vec<TextRun>) {
+    let byte = |col: usize| disp.char_indices().nth(col).map_or(disp.len(), |(b, _)| b);
+    let (b0, b1) = (byte(cols.start), byte(cols.end));
+    let mut out = Vec::new();
+    let mut at = 0;
+    for run in runs {
+        let (s, e) = (at.max(b0), (at + run.len).min(b1));
+        if s < e {
+            out.push(TextRun { len: e - s, ..run });
+        }
+        at += run.len;
+    }
+    (disp[b0..b1].to_string(), out)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::short_path;
+    use super::{short_path, slice_row};
+    use gpui::{TextRun, font, hsla};
     use std::path::Path;
+
+    #[test]
+    fn slice_row_cuts_text_and_runs() {
+        let run = |len, l| TextRun {
+            len,
+            font: font("Lilex"),
+            color: hsla(0., 0., l, 1.),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        // "let x" in one colour, " = 1;" in another; take columns 3..7.
+        let (text, runs) = slice_row("let x = 1;", vec![run(5, 0.1), run(5, 0.9)], 3..7);
+        assert_eq!(text, " x =");
+        assert_eq!(runs.iter().map(|r| r.len).collect::<Vec<_>>(), vec![2, 2]);
+        // Multi-byte text: columns are chars, runs are bytes.
+        let (text, runs) = slice_row("héllo", vec![run(6, 0.5)], 1..3);
+        assert_eq!(text, "él");
+        assert_eq!(runs[0].len, 3);
+    }
 
     #[test]
     fn short_path_is_from_the_project_folder() {

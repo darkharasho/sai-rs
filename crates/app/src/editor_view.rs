@@ -31,7 +31,7 @@ mod find;
 mod marks;
 mod multi;
 mod save;
-mod wrap;
+pub(crate) mod wrap;
 
 actions!(
     editor,
