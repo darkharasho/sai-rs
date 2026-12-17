@@ -10,7 +10,7 @@ use gpui::{
 };
 use sai_chat::plugins::{self, Available, Catalog, Installed};
 use sai_theme::{FONT_MONO, Theme};
-use sai_ui::{InputEvent, TextInput, label};
+use sai_ui::{InputEvent, TextInput, Tone, label, small_button};
 
 pub struct PluginsPanel {
     project: PathBuf,
@@ -222,28 +222,6 @@ impl PluginsPanel {
     }
 }
 
-fn small_button(
-    t: &Theme,
-    id: (&'static str, usize),
-    text: &'static str,
-    primary: bool,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .h(px(18.))
-        .px(px(6.))
-        .flex()
-        .items_center()
-        .cursor_pointer()
-        .when(primary, |d| d.bg(t.accent))
-        .when(!primary, |d| {
-            d.border_1()
-                .border_color(t.line)
-                .hover(|d| d.bg(t.highlight))
-        })
-        .child(label(text, if primary { t.accent_ink } else { t.muted }))
-}
-
 impl Focusable for PluginsPanel {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.filter.focus_handle(cx)
@@ -423,7 +401,7 @@ impl Render for PluginsPanel {
                                                                         &t,
                                                                         ("plugin-update", ix),
                                                                         "Update",
-                                                                        false,
+                                                                        Tone::Normal,
                                                                     )
                                                                     .on_click(move |_, _, cx| {
                                                                         let _ = e2.update(
@@ -439,7 +417,7 @@ impl Render for PluginsPanel {
                                                                         &t,
                                                                         ("plugin-remove", ix),
                                                                         "×",
-                                                                        false,
+                                                                        Tone::Normal,
                                                                     )
                                                                     .on_click(
                                                                         move |_, window, cx| {
@@ -465,7 +443,11 @@ impl Render for PluginsPanel {
                                                                 } else {
                                                                     "Off"
                                                                 },
-                                                                p.enabled,
+                                                                if p.enabled {
+                                                                    Tone::Primary
+                                                                } else {
+                                                                    Tone::Normal
+                                                                },
                                                             )
                                                             .on_click(move |_, _, cx| {
                                                                 let _ = e1
@@ -546,7 +528,7 @@ impl Render for PluginsPanel {
                                                                         &t,
                                                                         ("plugin-install", ix),
                                                                         "Install",
-                                                                        true,
+                                                                        Tone::Primary,
                                                                     )
                                                                     .on_click(move |_, _, cx| {
                                                                         let a = a.clone();

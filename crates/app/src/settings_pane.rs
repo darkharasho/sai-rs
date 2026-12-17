@@ -10,7 +10,7 @@ use gpui::{
 };
 use sai_settings::SettingValue;
 use sai_theme::{FONT_MONO, Theme};
-use sai_ui::{InputEvent, TextInput, keycap, label};
+use sai_ui::{InputEvent, TextInput, Tone, button, keycap, label, segment};
 
 use crate::{actions::OpenSettingsFile, app_settings::AppSettings};
 use fields::{Field, Kind, SECTIONS, Section, current, join_args, parse_args, parse_number, step};
@@ -401,7 +401,7 @@ impl SettingsPane {
         let code = gh.and_then(|g| g.pending.as_ref().map(|p| p.user_code.clone()));
         let status = gh.and_then(|g| g.status.clone());
         let button = |id: &'static str, text: &'static str, action: Box<dyn gpui::Action>| {
-            seg(t, id.into(), text, false)
+            button(t, id, text, Tone::Normal)
                 .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
         };
         let line = match (&login, &code) {
@@ -445,37 +445,17 @@ impl SettingsPane {
     }
 }
 
-/// One cell of a segmented control; `on` is drawn inverted.
 fn seg(t: &Theme, id: SharedString, text: &str, on: bool) -> Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .h(px(22.))
-        .px(px(8.))
-        .flex()
-        .items_center()
-        .border_1()
-        .border_color(t.line)
-        .cursor_pointer()
-        .when(on, |d| d.bg(t.fg))
-        .when(!on, |d| d.hover(|d| d.bg(t.highlight)))
-        .child(label(text.to_string(), if on { t.bg } else { t.muted }))
+    segment(t, id, text.to_string(), on)
 }
 
 /// Like [`seg`], but "on" uses the accent (toggle ON).
 fn seg_accent(t: &Theme, id: SharedString, text: &str, on: bool) -> Stateful<gpui::Div> {
-    if !on {
-        return seg(t, id, text, false);
+    if on {
+        button(t, id, text.to_string(), Tone::Primary)
+    } else {
+        seg(t, id, text, false)
     }
-    div()
-        .id(id)
-        .h(px(22.))
-        .px(px(8.))
-        .flex()
-        .items_center()
-        .border_1()
-        .border_color(t.accent)
-        .bg(t.accent)
-        .child(label(text.to_string(), t.accent_ink))
 }
 
 impl Focusable for SettingsPane {
