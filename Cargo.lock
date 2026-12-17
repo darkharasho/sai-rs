@@ -5302,6 +5302,7 @@ dependencies = [
  "image",
  "raw-window-handle",
  "sai-host",
+ "sai-settings",
  "sai-theme",
  "sai-ui",
  "wayland-client",

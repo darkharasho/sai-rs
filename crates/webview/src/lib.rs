@@ -653,18 +653,21 @@ impl WebPane {
         if let Err(e) = ensure_platform(cx) {
             return State::Unsupported(e.into());
         }
-        let builder = WebViewBuilder::new()
-            .with_bounds(rect(bounds))
-            .with_on_page_load_handler(move |event, url| {
-                if let wry::PageLoadEvent::Started = event {
-                    let _ = nav.try_send(url);
-                }
-            });
-        let builder = match content {
-            WebContent::Url(u) => builder.with_url(u),
-            WebContent::Html(h) => builder.with_html(h),
-        };
-        match builder.build_as_child(&ParentHandle(raw)) {
+        let built = with_builder(|builder| {
+            let builder = builder
+                .with_bounds(rect(bounds))
+                .with_on_page_load_handler(move |event, url| {
+                    if let wry::PageLoadEvent::Started = event {
+                        let _ = nav.try_send(url);
+                    }
+                });
+            let builder = match content {
+                WebContent::Url(u) => builder.with_url(u),
+                WebContent::Html(h) => builder.with_html(h),
+            };
+            builder.build_as_child(&ParentHandle(raw))
+        });
+        match built {
             Ok(webview) => State::Live {
                 webview: Box::new(webview),
                 last: Some(bounds),
@@ -805,6 +808,25 @@ impl WebPane {
             }
         });
     }
+}
+
+/// A builder for a native webview. On Windows it carries a shared context
+/// whose data lives in `<local data dir>/sai-rs/webview`: without one,
+/// WebView2 keeps cookies and cache next to the exe (`sai-rs.exe.WebView2`),
+/// which fails under Program Files. Every pane shares the one context, as
+/// WebView2 requires for one data directory.
+fn with_builder<R>(f: impl FnOnce(WebViewBuilder<'_>) -> R) -> R {
+    #[cfg(windows)]
+    {
+        thread_local! {
+            static CONTEXT: std::cell::RefCell<wry::WebContext> = std::cell::RefCell::new(
+                wry::WebContext::new(Some(sai_settings::data_local_dir().join("webview"))),
+            );
+        }
+        CONTEXT.with_borrow_mut(|ctx| f(WebViewBuilder::new_with_web_context(ctx)))
+    }
+    #[cfg(not(windows))]
+    f(WebViewBuilder::new())
 }
 
 /// The GPUI window's handle as wry wants it. GPUI's X11 backend reports an XCB

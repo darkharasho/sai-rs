@@ -205,7 +205,7 @@ These go against the "stable, no lost work" goal. Fix them first.
   It's missing for the commit-message `claude` call, `title.rs:73, 87`, `gh auth token` (`runs.rs:108`) and updater `tar` (`update.rs:320`). Routing `gh` through `sai_host` also makes it work inside the Flatpak.
 - [x] **The Windows updater runs whatever `tar` is first on PATH.** S
   GNU tar from Git-for-Windows can't read zip. Call `%SystemRoot%\System32\tar.exe`, or use a zip crate.
-- [ ] **WebView2 data probably lands next to the exe.** S (check this)
+- [x] **WebView2 data probably lands next to the exe.** S (check this)
   `webview/src/lib.rs:656` passes no `WebContext`. Use `data_dir()/webview`.
 - [ ] **Flatpak binary lookup runs a login shell on the UI thread and caches misses forever.** S
   `host/src/lib.rs:128`. Look it up in the background with a timeout, and cache only hits.
