@@ -47,6 +47,18 @@ pub enum GitEvent {
 
 impl EventEmitter<GitEvent> for GitPanel {}
 
+/// Why "Write message" can't run (it uses the claude CLI), once the
+/// sign-in check says so; `None` while it may work.
+fn message_unavailable(cx: &App) -> Option<&'static str> {
+    use sai_chat::{ProviderKind, auth::AuthStatus};
+    let auth = cx.try_global::<crate::provider_auth::ProviderAuth>()?;
+    match auth.status(ProviderKind::Claude)? {
+        AuthStatus::Missing => Some("Commit messages need the claude CLI"),
+        AuthStatus::SignedOut => Some("Sign in to Claude to write commit messages"),
+        _ => None,
+    }
+}
+
 pub struct GitPanel {
     focus: FocusHandle,
     cwd: PathBuf,
@@ -63,6 +75,9 @@ pub struct GitPanel {
     error: Option<SharedString>,
     /// `git status` failing; stays until it works again.
     status_error: Option<SharedString>,
+    /// A short reason something is off (not a failure); cleared by the
+    /// next operation.
+    note: Option<SharedString>,
     /// Bumped whenever the folders change, so a slower repo lookup that
     /// finishes late is dropped.
     roots_gen: u64,
@@ -142,6 +157,7 @@ impl GitPanel {
             busy: None,
             error: None,
             status_error: None,
+            note: None,
             roots_gen: 0,
             visible: false,
             _poll: poll,
@@ -282,6 +298,7 @@ impl GitPanel {
         let cancel = Arc::new(AtomicBool::new(false));
         self.busy = Some((what.into(), cancel.clone()));
         self.error = None;
+        self.note = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -405,11 +422,18 @@ impl GitPanel {
         if self.busy.is_some() {
             return;
         }
-        let Some(claude) = sai_chat::process::find_binary("claude") else {
-            self.error = Some("Commit messages need the claude CLI".into());
+        let reason = message_unavailable(cx);
+        let claude = sai_chat::process::find_binary("claude");
+        let Some(claude) = claude.filter(|_| reason.is_none()) else {
+            self.note = Some(
+                reason
+                    .unwrap_or("Commit messages need the claude CLI")
+                    .into(),
+            );
             cx.notify();
             return;
         };
+        self.note = None;
         let model = crate::app_settings::AppSettings::get(cx)
             .git
             .commit_model
@@ -684,6 +708,8 @@ impl Render for GitPanel {
                 }))
         });
         let error = self.status_error.clone().or_else(|| self.error.clone());
+        let note = self.note.clone().filter(|_| error.is_none());
+        let no_message = message_unavailable(cx);
         div()
             .key_context("GitPanel")
             .track_focus(&self.focus)
@@ -758,14 +784,25 @@ impl Render for GitPanel {
                                         d.on_click(cx.listener(|this, _, _, cx| this.commit(cx)))
                                     }),
                             )
-                            .child(button(&t, "gen", "Write message", tone(Tone::Normal)).when(
-                                busy.is_none(),
-                                |d| {
-                                    d.on_click(
-                                        cx.listener(|this, _, _, cx| this.generate_message(cx)),
-                                    )
-                                },
-                            )),
+                            .child(
+                                button(
+                                    &t,
+                                    "gen",
+                                    "Write message",
+                                    tone(Tone::Normal.unless(no_message.is_some())),
+                                )
+                                .when_some(no_message, |d, why| {
+                                    d.tooltip(sai_ui::Tooltip::text(why, None))
+                                })
+                                .when(
+                                    busy.is_none() && no_message.is_none(),
+                                    |d| {
+                                        d.on_click(
+                                            cx.listener(|this, _, _, cx| this.generate_message(cx)),
+                                        )
+                                    },
+                                ),
+                            ),
                     )
                     .children(busy.clone().map(|b| {
                         div()
@@ -778,7 +815,8 @@ impl Render for GitPanel {
                                     .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                             )
                     }))
-                    .children(error.map(|e| div().text_size(px(11.)).text_color(t.red).child(e))),
+                    .children(error.map(|e| div().text_size(px(11.)).text_color(t.red).child(e)))
+                    .children(note.map(|n| div().text_size(px(11.)).text_color(t.faint).child(n))),
             )
             .child(
                 uniform_list(

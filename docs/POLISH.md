@@ -197,8 +197,9 @@ These go against the "stable, no lost work" goal. Fix them first.
   - The Mermaid page copies theme hex values and loads the library from a CDN, so diagrams fail offline (`shell.rs:2903`). Bundle it and take colors from `Theme`. (Done without bundling, to keep the binary small: colours come from `Theme`, and offline it says so and shows the source.)
   - The commit-message model is hard-coded to `"haiku"` (`git_panel.rs:320`). Add `git.commit_model`.
   - "Open Web Demo" shows up in the release palette (`actions.rs:59`).
-- [ ] **Sign-in blocks the whole editor, GitHub included.** M (GitHub part done: "Local only" skips it. Opening with chat disabled is still open.)
+- [x] **Sign-in blocks the whole editor, GitHub included.** M
   `onboarding.rs:56`. Offline users can't open a file. Make GitHub optional ("local settings only"), and allow the editor to open with chat disabled until a provider is signed in.
+  Done: "Local only" skips GitHub and "Continue without chat" skips the providers. Passing the screen once is remembered (`onboarded`), so later launches open the editor at once and never wait on the sign-in checks. With no provider signed in, the chat pane shows which CLIs were found with a Sign in button each, and the composer comes back once one signs in. "Write message" in git is disabled with a reason, and the follow tab says chat is off.
 
 ---
 

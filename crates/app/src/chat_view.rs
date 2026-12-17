@@ -70,6 +70,8 @@ pub struct ChatView {
     /// The workspace's other folders, passed to the agent as extra dirs.
     extra_dirs: Vec<PathBuf>,
     composer: Entity<TextInput>,
+    /// The sign-in panel was showing in place of the composer.
+    showed_no_provider: bool,
     list: ListState,
     /// This window's id, so agent tool calls open tabs here.
     window_id: u64,
@@ -281,18 +283,31 @@ impl ChatView {
             }),
             // Sign-in state arrives after start-up; move a fresh chat off a
             // signed-out provider unless the user picked it.
-            cx.observe_global::<crate::provider_auth::ProviderAuth>(|this, cx| {
-                if this.chat.transcript.items.is_empty()
-                    && this.chat.session.is_none()
-                    && !this.chat.provider_pinned
-                {
-                    let p = default_provider(cx);
-                    if p != this.chat.provider {
-                        this.chat.provider = p;
+            cx.observe_global_in::<crate::provider_auth::ProviderAuth>(
+                window,
+                |this, window, cx| {
+                    if this.chat.transcript.items.is_empty()
+                        && this.chat.session.is_none()
+                        && !this.chat.provider_pinned
+                    {
+                        let p = default_provider(cx);
+                        if p != this.chat.provider {
+                            this.chat.provider = p;
+                            cx.notify();
+                        }
+                    }
+                    // Signed in from the chat pane: the composer is back, so
+                    // hand it the focus the panel was holding.
+                    if this.showed_no_provider && !this.chat_off(cx) {
+                        this.showed_no_provider = false;
+                        if this.focus.is_focused(window) {
+                            let h = this.composer.focus_handle(cx);
+                            window.focus(&h, cx);
+                        }
                         cx.notify();
                     }
-                }
-            }),
+                },
+            ),
         ];
         let mut subs = subs;
         subs.push(cx.observe_window_activation(window, |this, window, _| {
@@ -352,16 +367,26 @@ impl ChatView {
             live,
             bg_rows,
             md_blocks: HashMap::new(),
+            showed_no_provider: false,
         }
     }
 
+    /// The composer's focus, or the pane's while chat is off (the
+    /// composer isn't drawn then).
     pub fn composer_focus(&self, cx: &App) -> FocusHandle {
-        self.composer.focus_handle(cx)
+        if self.chat_off(cx) {
+            self.focus.clone()
+        } else {
+            self.composer.focus_handle(cx)
+        }
     }
 
     /// Focus the composer and type `text` into it (typing while focus is
     /// somewhere that doesn't take text).
     pub fn type_into_composer(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chat_off(cx) {
+            return;
+        }
         let handle = self.composer.focus_handle(cx);
         window.focus(&handle, cx);
         self.composer.update(cx, |c, cx| c.insert(text, cx));
@@ -1758,7 +1783,7 @@ impl ChatView {
 
 impl Focusable for ChatView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.composer.focus_handle(cx)
+        self.composer_focus(cx)
     }
 }
 
@@ -1771,6 +1796,8 @@ impl Render for ChatView {
             crate::actions::keys_for(window, &DenyPending, cx),
         );
         let empty = self.chat.transcript.items.is_empty();
+        let off = self.chat_off(cx);
+        self.showed_no_provider |= off;
         if self
             .title
             .as_ref()
@@ -1833,7 +1860,13 @@ impl Render for ChatView {
                     .flex()
                     .flex_col()
                     .gap(px(10.))
-                    .child(self.key_hints(&t, window, cx))
+                    .map(|d| {
+                        if off {
+                            d.child(self.no_provider(&t, window, cx))
+                        } else {
+                            d.child(self.key_hints(&t, window, cx))
+                        }
+                    })
                     .child(
                         div()
                             .font_family(FONT_MONO)
@@ -1864,7 +1897,19 @@ impl Render for ChatView {
             })
             .children(self.injected_rows(&t, cx))
             .child(self.live.clone())
-            .child(self.footer(&t, window, cx))
+            .map(|d| match (off, empty) {
+                (false, _) => d.child(self.footer(&t, window, cx)),
+                // The panel is in the empty transcript's place already.
+                (true, true) => d,
+                (true, false) => d.child(
+                    div()
+                        .flex_none()
+                        .p(px(12.))
+                        .border_t_1()
+                        .border_color(t.line)
+                        .child(self.no_provider(&t, window, cx)),
+                ),
+            })
             .child(self.drag_tracker(cx))
             .children(self.context_menu(&t, cx))
             .on_mouse_down(MouseButton::Left, |_, _, _| {})
@@ -1907,6 +1952,7 @@ mod cards;
 mod comments;
 mod footer;
 mod messages;
+mod no_provider;
 mod state;
 mod watch;
 mod worktree;

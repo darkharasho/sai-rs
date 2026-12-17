@@ -55,6 +55,39 @@ impl ProviderAuth {
     pub fn pending_for(&self, kind: ProviderKind) -> Option<&PendingLogin> {
         self.pending.as_ref().filter(|p| p.kind == kind)
     }
+
+    pub fn any_signed_in(&self) -> bool {
+        ProviderKind::ALL
+            .iter()
+            .any(|k| self.status(*k).is_some_and(AuthStatus::signed_in))
+    }
+
+    /// Every CLI has answered at least once.
+    pub fn all_checked(&self) -> bool {
+        ProviderKind::ALL.iter().all(|k| self.status(*k).is_some())
+    }
+
+    /// Whether chat can run: `Some(true)` once any provider is signed in,
+    /// `Some(false)` once every CLI has answered and none is, `None` while
+    /// still checking.
+    pub fn chat_ready(&self) -> Option<bool> {
+        if self.any_signed_in() {
+            Some(true)
+        } else {
+            self.all_checked().then_some(false)
+        }
+    }
+
+    /// The user started, finished or cancelled a sign-in this session.
+    pub fn touched(&self) -> bool {
+        self.pending.is_some() || !self.message.is_empty()
+    }
+}
+
+/// `chat_ready` for the app's sign-in state (`None` before it exists).
+pub fn chat_ready(cx: &App) -> Option<bool> {
+    cx.try_global::<ProviderAuth>()
+        .and_then(ProviderAuth::chat_ready)
 }
 
 fn update(cx: &mut App, f: impl FnOnce(&mut ProviderAuth)) {
@@ -244,4 +277,36 @@ fn sign_out(kind: ProviderKind, cx: &mut App) {
         });
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_is_off_only_once_every_cli_answered() {
+        let mut a = ProviderAuth::default();
+        assert_eq!(a.chat_ready(), None);
+        a.status.insert(ProviderKind::Claude, AuthStatus::SignedOut);
+        a.status.insert(ProviderKind::Codex, AuthStatus::Missing);
+        assert_eq!(a.chat_ready(), None, "Antigravity hasn't answered yet");
+        a.status
+            .insert(ProviderKind::Antigravity, AuthStatus::Unknown("x".into()));
+        assert_eq!(a.chat_ready(), Some(false));
+        a.status
+            .insert(ProviderKind::Codex, AuthStatus::SignedIn { method: None });
+        assert_eq!(a.chat_ready(), Some(true));
+    }
+
+    #[test]
+    fn a_signed_in_provider_turns_chat_on_before_the_rest_answer() {
+        let mut a = ProviderAuth::default();
+        a.status
+            .insert(ProviderKind::Claude, AuthStatus::SignedIn { method: None });
+        assert_eq!(a.chat_ready(), Some(true));
+        assert!(!a.touched());
+        a.message
+            .insert(ProviderKind::Codex, "Sign-in cancelled".into());
+        assert!(a.touched());
+    }
 }

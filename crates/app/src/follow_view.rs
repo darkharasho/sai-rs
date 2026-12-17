@@ -1048,7 +1048,9 @@ impl FollowView {
         let pane = &mut self.panes[ix];
         let serial = pane.serial;
         let Some(scene) = pane.scene.as_mut() else {
+            let chat_off = crate::provider_auth::chat_ready(cx) == Some(false);
             let note = match &pane.agent {
+                None if chat_off => "Chat is off: sign in to a provider in the chat pane",
                 None => "Waiting for the agent to open a file…",
                 Some(_) => "Waiting…",
             };
