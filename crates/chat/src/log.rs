@@ -337,9 +337,10 @@ mod tests {
     fn attachments_survive_reload() {
         use crate::attachments::{self, Attachment};
         let dir = std::env::temp_dir().join(format!("sai-chatlog-att-{}", std::process::id()));
+        // Absolute on every OS (`/tmp/x` isn't on Windows).
         let atts = vec![
-            Attachment::new("/tmp/pasted-1.png".into()),
-            Attachment::new("/home/u/notes.md".into()),
+            Attachment::new(dir.join("pasted-1.png")),
+            Attachment::new(dir.join("notes.md")),
         ];
         {
             let mut log = ChatLog::create(&dir, &test_header("a1")).unwrap();
