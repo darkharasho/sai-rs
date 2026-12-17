@@ -5116,6 +5116,7 @@ dependencies = [
  "sai-webview",
  "serde",
  "serde_json",
+ "similar",
  "unicode-width",
  "uuid",
  "windows-sys 0.61.2",

@@ -980,6 +980,38 @@ impl Shell {
                         }
                     }
                 }
+                // `SAI_RS_FOLLOW_BASH=cmd` runs a shell command as an agent's
+                // Bash call would, so edits it makes play.
+                #[cfg(debug_assertions)]
+                if let Some(cmd) = std::env::var_os("SAI_RS_FOLLOW_BASH") {
+                    use crate::follow_view::ToolActivity;
+                    let cmd = cmd.to_string_lossy().into_owned();
+                    let start = ToolActivity::Start {
+                        id: "debug-bash".into(),
+                        name: "Bash".into(),
+                        input: serde_json::json!({ "command": cmd }),
+                        cwd: self.active_root.clone(),
+                        agent: None,
+                    };
+                    view.update(cx, |v, cx| v.on_tool(&start, cx));
+                    let (view, dir) = (view.clone(), self.active_root.clone());
+                    cx.spawn(async move |_, cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(1500))
+                            .await;
+                        let ok = std::process::Command::new("sh")
+                            .args(["-c", &cmd])
+                            .current_dir(dir)
+                            .status()
+                            .is_ok_and(|s| s.success());
+                        let end = ToolActivity::End {
+                            id: "debug-bash".into(),
+                            is_error: !ok,
+                        };
+                        view.update(cx, |v, cx| v.on_tool(&end, cx));
+                    })
+                    .detach();
+                }
                 self.tabs.push(Tab::Follow(view));
                 let ix = self.tabs.len() - 1;
                 self.activate(ix, window, cx);

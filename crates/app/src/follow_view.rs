@@ -203,6 +203,23 @@ impl Scene {
                 // Can't place it (changed again since): show the file.
                 None => read(text, &follow::Lines::All, true),
             },
+            // `text` is the patch's own `before`.
+            Action::Patch {
+                at, old_chars, new, ..
+            } => {
+                let at = (*at).min(text.chars().count());
+                let new: Vec<char> = new.chars().collect();
+                let dur = follow::type_duration(new.len());
+                let kind = Kind::Edit {
+                    at,
+                    old_chars: *old_chars,
+                    new,
+                    typed: 0,
+                    removed: false,
+                    dur,
+                };
+                (text, kind)
+            }
             Action::Write => {
                 let total = line_count(&text);
                 let dur = follow::write_duration(total);
@@ -489,14 +506,60 @@ impl Pane {
     }
 }
 
+/// A tool call that started and hasn't ended.
+struct Pending {
+    agent: Option<String>,
+    name: String,
+    input: Value,
+    cwd: PathBuf,
+    /// Files the call may change, as they were before it ran (`None`: absent).
+    snapshot: Vec<(PathBuf, Option<String>)>,
+}
+
+/// Read the files a tool call may change. Runs on the UI thread as the call
+/// starts, so it wins the race with the tool itself; sizes are capped.
+fn take_snapshot(paths: Vec<PathBuf>) -> Vec<(PathBuf, Option<String>)> {
+    let mut budget = 4 * follow::MAX_SNAPSHOT_BYTES;
+    paths
+        .into_iter()
+        .filter_map(|p| match std::fs::metadata(&p) {
+            Ok(m) if m.is_file() && m.len() <= follow::MAX_SNAPSHOT_BYTES && m.len() <= budget => {
+                budget -= m.len();
+                let text = std::fs::read_to_string(&p).ok()?;
+                (!text.contains('\0')).then_some((p, Some(text)))
+            }
+            Ok(_) => None,
+            Err(_) => Some((p, None)),
+        })
+        .collect()
+}
+
+/// What changed in the snapshotted files: hunks typed in place for edited
+/// files, a reveal for new ones.
+fn snapshot_steps(snapshot: Vec<(PathBuf, Option<String>)>) -> Vec<Step> {
+    let mut out = Vec::new();
+    for (path, before) in snapshot {
+        let Some(after) = read_text(&path) else {
+            continue;
+        };
+        match before {
+            Some(before) => out.extend(follow::diff_steps(&path, &before, &after)),
+            None => out.push(Step {
+                path,
+                action: Action::Write,
+            }),
+        }
+    }
+    out
+}
+
 pub struct FollowView {
     /// Main agent first, then subagents in the order they began file work.
     panes: Vec<Pane>,
     next_serial: usize,
     agents: HashMap<String, AgentInfo>,
-    /// Tool calls that started, kept until they end (edits play then):
-    /// (agent, name, input, cwd).
-    pending: HashMap<String, (Option<String>, String, Value, PathBuf)>,
+    /// Tool calls that started, kept until they end (edits play then).
+    pending: HashMap<String, Pending>,
     /// The chat's turn is running.
     main_running: bool,
     /// The project folder, for short paths in the header.
@@ -541,28 +604,54 @@ impl FollowView {
                 cwd,
                 agent,
             } => {
-                // Some providers resend a call as it updates: play it once.
-                let seen = self
-                    .pending
-                    .insert(
-                        id.clone(),
-                        (agent.clone(), name.clone(), input.clone(), cwd.clone()),
-                    )
-                    .is_some();
                 if agent.is_none() {
                     self.main_running = true;
                 }
-                if seen {
+                // Some providers resend a call as it updates: play it once.
+                if self.pending.contains_key(id) {
                     return;
                 }
+                let snapshot = take_snapshot(follow::write_candidates(name, input, cwd));
+                self.pending.insert(
+                    id.clone(),
+                    Pending {
+                        agent: agent.clone(),
+                        name: name.clone(),
+                        input: input.clone(),
+                        cwd: cwd.clone(),
+                        snapshot,
+                    },
+                );
                 (agent.clone(), follow::on_start(name, input, cwd))
             }
-            ToolActivity::End { id, is_error } => match self.pending.remove(id) {
-                Some((agent, name, input, cwd)) if !is_error => {
-                    (agent, follow::on_end(&name, &input, &cwd))
-                }
-                _ => return,
-            },
+            ToolActivity::End { id, is_error } => {
+                let Some(p) = self.pending.remove(id) else {
+                    return;
+                };
+                // Diff off the UI thread; fall back to the call's own
+                // arguments if nothing on disk moved (it ran before the
+                // snapshot, or wrote somewhere unnamed).
+                let is_error = *is_error;
+                cx.spawn(async move |this, cx| {
+                    let Pending {
+                        agent,
+                        name,
+                        input,
+                        cwd,
+                        snapshot,
+                    } = p;
+                    let mut steps = cx
+                        .background_executor()
+                        .spawn(async move { snapshot_steps(snapshot) })
+                        .await;
+                    if steps.is_empty() && !is_error {
+                        steps = follow::on_end(&name, &input, &cwd);
+                    }
+                    let _ = this.update(cx, |this, cx| this.enqueue(agent, steps, cx));
+                })
+                .detach();
+                return;
+            }
             ToolActivity::AgentStarted {
                 agent,
                 kind,
@@ -601,8 +690,8 @@ impl FollowView {
                         self.agent_done(a);
                     }
                     let agents = &self.agents;
-                    self.pending.retain(|_, (agent, ..)| {
-                        agent
+                    self.pending.retain(|_, p| {
+                        p.agent
                             .as_ref()
                             .is_some_and(|a| agents.get(a).is_some_and(|a| !a.done))
                     });
@@ -621,6 +710,11 @@ impl FollowView {
                 return;
             }
         };
+        self.enqueue(agent, steps, cx);
+    }
+
+    /// Queue `steps` on `agent`'s pane (made when it first does file work).
+    fn enqueue(&mut self, agent: Option<String>, steps: Vec<Step>, cx: &mut Context<Self>) {
         if steps.is_empty() {
             return;
         }
@@ -690,7 +784,11 @@ impl FollowView {
             let scene = cx
                 .background_executor()
                 .spawn(async move {
-                    let text = read_text(&step.path)?;
+                    // A patch carries the text it lands in.
+                    let text = match &step.action {
+                        Action::Patch { before, .. } => before.to_string(),
+                        _ => read_text(&step.path)?,
+                    };
                     let label = short_path(&root, &step.path);
                     Some(Scene::build(step, text, label))
                 })
