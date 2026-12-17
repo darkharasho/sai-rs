@@ -1430,7 +1430,13 @@ impl ChatView {
         ) {
             Plan::Use(path) => {
                 // Keep a background prune (here or in another sai-rs) off it.
-                let _ = chat_worktree::claim_once(&path);
+                // Claiming runs git: keep it off the UI thread.
+                let claim = path.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        let _ = chat_worktree::claim_once(&claim);
+                    })
+                    .detach();
                 let cwd = chat_worktree::cwd_in(&self.chat.project, &path);
                 self.set_cwd(cwd, cx);
             }

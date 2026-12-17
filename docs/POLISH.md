@@ -68,6 +68,7 @@ These go against the "stable, no lost work" goal. Fix them first.
   `ToolOutputDelta` keeps appending (`transcript.rs:117`). Each render runs `lines().collect()` over all of it just to show the last 6 lines (`chat_view.rs:3394`). Track the line count and tail as output arrives, cap storage at about 256 KB with a "truncated" marker, and add "open in tab" for the full output.
 - [ ] **Blocking work runs on the UI thread.** M
   `log::load` when opening a chat (`chat_view.rs:933`), `git worktree list` on the first send (`:1361` → `worktree.rs:84`), and `Scene::build` doing a full parse of files up to 4 MB in follow mode (`follow_view.rs:457`). Move each to the background executor.
+  Done: `log::load` and the worktree claim. Left: `Scene::build` (part of the follow-mode redesign).
 
 ### UX
 - [x] **Approvals have no keyboard controls.** S
