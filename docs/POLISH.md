@@ -120,11 +120,11 @@ These go against the "stable, no lost work" goal. Fix them first.
   The cache key includes the buffer version (`editor_view/wrap.rs:63`). Rebuild only the lines that changed, and do a full rebuild only when the width or tab size changes.
 - [ ] **The find bar rescans the whole file on every edit.** S/M
   `find.rs:107` also clones the query each frame and folds case for ASCII only. Debounce the search, rescan only the touched lines, and compare the key without cloning.
-- [ ] **Git marks and blame copy the whole buffer on the UI thread.** S
+- [x] **Git marks and blame copy the whole buffer on the UI thread.** S
   `rope().to_string()` (`editor_view/marks.rs:58, 108`). Send `rope().clone()`, which shares structure, to the background task and convert it there.
 - [x] **Syntax reparse runs inside `render`.** M
   `editor_view.rs:622`. Parse on a background thread (a tree-sitter `Tree` is `Send`) and show the last highlights until it finishes. Also check whether `set_match_limit(256)` drops highlights.
-- [ ] **The diff view runs git on the UI thread and clones every hunk each frame.** S/M
+- [x] **The diff view runs git on the UI thread and clones every hunk each frame.** S/M
   `diff_view.rs:94, 159`. Load in the background and cache the rows. Later, add word-level change highlighting, delta style.
 
 ---

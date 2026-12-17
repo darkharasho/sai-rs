@@ -53,15 +53,17 @@ impl Editor {
                 .timer(Duration::from_millis(250))
                 .await;
             let Ok(Some((head, text, version))) = this.update(cx, |this, _| {
+                // A rope clone shares its chunks; the copy to a string
+                // happens off the UI thread.
                 this.head
                     .clone()
-                    .map(|h| (h, this.buffer.rope().to_string(), this.buffer.version()))
+                    .map(|h| (h, this.buffer.rope().clone(), this.buffer.version()))
             }) else {
                 return;
             };
             let marks = cx
                 .background_executor()
-                .spawn(async move { sai_git::line_marks(&head, &text) })
+                .spawn(async move { sai_git::line_marks(&head, &text.to_string()) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.marks = marks;
@@ -105,12 +107,13 @@ impl Editor {
             cx.background_executor()
                 .timer(Duration::from_millis(350))
                 .await;
-            let Ok(text) = this.update(cx, |this, _| this.buffer.rope().to_string()) else {
+            let Ok(rope) = this.update(cx, |this, _| this.buffer.rope().clone()) else {
                 return;
             };
             let r = cx
                 .background_executor()
                 .spawn(async move {
+                    let text = rope.to_string();
                     let dir = path.parent()?.to_path_buf();
                     let root = sai_git::repo_root(&dir)?;
                     let real = std::fs::canonicalize(&path).unwrap_or(path.clone());

@@ -1118,15 +1118,12 @@ impl Shell {
                 && d.read(cx).base().is_none()
                 && d.read(cx).title().ends_with("(staged)") == staged
             {
-                d.update(cx, |d, cx| {
-                    d.reload();
-                    cx.notify();
-                });
+                d.update(cx, |d, cx| d.reload(cx));
                 self.activate(ix, window, cx);
                 return;
             }
         }
-        let view = cx.new(|_| DiffView::new(root, path, staged, untracked));
+        let view = cx.new(|cx| DiffView::new(root, path, staged, untracked, cx));
         // Staging a hunk changes the git panel's lists.
         cx.subscribe(&view, |this, _, _: &crate::diff_view::DiffEvent, cx| {
             this.git.update(cx, |g, cx| g.refresh(cx));
@@ -1151,15 +1148,12 @@ impl Shell {
                 && d.read(cx).path == path
                 && d.read(cx).base().is_some()
             {
-                d.update(cx, |d, cx| {
-                    d.set_base(base);
-                    cx.notify();
-                });
+                d.update(cx, |d, cx| d.set_base(base, cx));
                 self.activate(ix, window, cx);
                 return;
             }
         }
-        let view = cx.new(|_| DiffView::against(root, path, base));
+        let view = cx.new(|cx| DiffView::against(root, path, base, cx));
         self.tabs.push(Tab::Diff(view));
         let ix = self.tabs.len() - 1;
         self.activate(ix, window, cx);
