@@ -209,7 +209,7 @@ These go against the "stable, no lost work" goal. Fix them first.
   `webview/src/lib.rs:656` passes no `WebContext`. Use `data_dir()/webview`.
 - [x] **Flatpak binary lookup runs a login shell on the UI thread and caches misses forever.** S
   `host/src/lib.rs:128`. Look it up in the background with a timeout, and cache only hits.
-- [ ] **The Wayland scale probe blocks startup with no timeout and falls back to scale 2.** S
+- [x] **The Wayland scale probe blocks startup with no timeout and falls back to scale 2.** S
   `wayland_env.rs:100`. Add a deadline, and fall back to 1 or to GPUI's scale.
 - [ ] **Every Linux launch links GTK and WebKitGTK.** L (measure first)
   This costs startup time and memory, and the AppImage won't start without WebKitGTK 4.1. If `LD_DEBUG=statistics` shows real cost, move webviews into a helper process or behind a cargo feature.

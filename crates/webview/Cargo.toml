@@ -17,6 +17,7 @@ raw-window-handle = "0.6"
 sai-host.workspace = true
 gtk = "0.19"
 wayland-client = "0.31"
+libc = "0.2"
 gdk = "0.19"
 gdk-sys = "0.19"
 gtk-sys = "0.19"

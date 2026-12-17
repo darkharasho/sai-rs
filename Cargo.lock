@@ -5300,6 +5300,7 @@ dependencies = [
  "gtk",
  "gtk-sys",
  "image",
+ "libc",
  "raw-window-handle",
  "sai-host",
  "sai-settings",
