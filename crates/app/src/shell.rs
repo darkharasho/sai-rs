@@ -106,9 +106,14 @@ impl Tab {
         true
     }
 
-    /// Whether this is a web tab whose page has keyboard focus.
-    fn page_focused(&self, window: &Window, cx: &App) -> bool {
-        matches!(self, Tab::Web { view, .. } if view.read(cx).page_focused(window))
+    /// Whether keyboard focus is in this tab: its editor, terminal or page.
+    fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        match self {
+            Tab::Editor(e) => e.read(cx).focus_handle(cx).contains_focused(window, cx),
+            Tab::Terminal(t) => t.read(cx).focus_handle(cx).contains_focused(window, cx),
+            Tab::Web { view, .. } => view.read(cx).page_focused(window),
+            _ => false,
+        }
     }
 }
 
@@ -1493,21 +1498,22 @@ impl Shell {
     }
 
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let page_had_focus = self
+        let had_focus = self
             .tabs
             .get(self.active)
-            .is_some_and(|t| t.page_focused(window, cx));
-        self.switch_to(ix, page_had_focus, window, cx);
+            .is_some_and(|t| t.has_focus(window, cx));
+        self.switch_to(ix, had_focus, window, cx);
     }
 
-    /// Show tab `ix` and focus it. If it takes no focus and a web page that's
-    /// now hidden or gone had it (`page_had_focus`), focus the workspace, so
-    /// app keys keep working: a hidden page's focus is outside every key
-    /// context.
+    /// Show tab `ix` and focus it. If it takes no focus (follow, image, diff,
+    /// canvas) and a tab that's now hidden or gone had it (`had_focus`), focus
+    /// the workspace: a hidden tab's focus is outside every key context, so
+    /// app keys would stop working and typing would go nowhere instead of to
+    /// the chat composer.
     fn switch_to(
         &mut self,
         ix: usize,
-        page_had_focus: bool,
+        had_focus: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1519,7 +1525,7 @@ impl Shell {
             .tabs
             .get(self.active)
             .is_some_and(|t| t.focus(window, cx));
-        if !took && page_had_focus {
+        if !took && had_focus {
             window.focus(&self.focus, cx);
         }
         cx.notify();
@@ -1558,10 +1564,7 @@ impl Shell {
     }
 
     fn remove_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let page_had_focus = self
-            .tabs
-            .get(ix)
-            .is_some_and(|t| t.page_focused(window, cx));
+        let had_focus = self.tabs.get(ix).is_some_and(|t| t.has_focus(window, cx));
         let page_dialog = matches!(
             self.tabs.get(ix),
             Some(Tab::Web { view, .. }) if view.read(cx).dialog_pending()
@@ -1588,8 +1591,8 @@ impl Shell {
             window.focus(&self.focus, cx);
         } else {
             let a = self.active;
-            // A closed page's focus goes with it.
-            self.switch_to(a, page_had_focus, window, cx);
+            // A closed tab's focus goes with it.
+            self.switch_to(a, had_focus, window, cx);
         }
         cx.notify();
     }
