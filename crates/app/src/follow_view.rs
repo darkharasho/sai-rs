@@ -72,6 +72,8 @@ enum Kind {
 
 struct Scene {
     path: PathBuf,
+    /// `path` as shown in the header: from the project folder, else `~/…`.
+    label: String,
     buffer: Buffer,
     syntax: Option<Syntax>,
     syntax_version: u64,
@@ -85,7 +87,7 @@ fn line_count(text: &str) -> usize {
 }
 
 impl Scene {
-    fn build(step: Step, text: String) -> Self {
+    fn build(step: Step, text: String, label: String) -> Self {
         let read = |text: String, lines: &follow::Lines, touched: bool| {
             let r = lines.resolve(line_count(&text));
             let kind = Kind::Read {
@@ -127,6 +129,7 @@ impl Scene {
             sai_syntax::language_for(&step.path).and_then(|c| Syntax::new(c, buffer.rope()));
         Self {
             path: step.path,
+            label,
             syntax_version: buffer.version(),
             buffer,
             syntax,
@@ -355,16 +358,17 @@ impl FollowView {
             return;
         };
         let path = step.path.clone();
+        let root = self.root.clone();
         self.loading = Some(cx.spawn(async move |this, cx| {
             let text = cx
                 .background_executor()
-                .spawn(async move { read_text(&path) })
+                .spawn(async move { read_text(&path).map(|t| (t, short_path(&root, &path))) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.loading = None;
                 match text {
-                    Some(text) => {
-                        let scene = Scene::build(step, text);
+                    Some((text, label)) => {
+                        let scene = Scene::build(step, text, label);
                         let same_file = this.scene.as_ref().is_some_and(|s| s.path == scene.path);
                         this.scene = Some(scene);
                         this.manual = false;
@@ -446,13 +450,25 @@ impl FollowView {
             self.last_frame = None;
         }
     }
+}
 
-    fn short_path(&self, p: &Path) -> String {
-        p.strip_prefix(&self.root)
-            .unwrap_or(p)
-            .to_string_lossy()
-            .into_owned()
+/// `p` relative to the project folder `root`, else with `~` for home. Either
+/// side may be spelled through a symlink (/home -> /var/home on Fedora
+/// Atomic), so the real paths are tried too. Touches the disk: call it off
+/// the UI thread.
+fn short_path(root: &Path, p: &Path) -> String {
+    let real = |x: &Path| std::fs::canonicalize(x).unwrap_or_else(|_| x.to_path_buf());
+    let (root_real, p_real) = (real(root), real(p));
+    for r in [root, root_real.as_path()] {
+        for q in [p, p_real.as_path()] {
+            if let Ok(rest) = q.strip_prefix(r)
+                && !rest.as_os_str().is_empty()
+            {
+                return rest.to_string_lossy().into_owned();
+            }
+        }
     }
+    crate::workspace::display_path(p)
 }
 
 fn read_text(path: &Path) -> Option<String> {
@@ -527,7 +543,7 @@ impl Render for FollowView {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_color(t.fg)
-                    .child(self.short_path(&s.path))
+                    .child(s.label.clone())
             }))
             .children(
                 self.scene
@@ -781,4 +797,36 @@ fn render_row(
                 })),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short_path;
+    use std::path::Path;
+
+    #[test]
+    fn short_path_is_from_the_project_folder() {
+        let root = Path::new("/repo");
+        assert_eq!(short_path(root, Path::new("/repo/src/a.rs")), "src/a.rs");
+        assert_eq!(
+            short_path(root, Path::new("/elsewhere/b.rs")),
+            "/elsewhere/b.rs"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn short_path_sees_through_symlinks() {
+        let base = std::env::temp_dir().join(format!("sai-follow-{}", std::process::id()));
+        let real = base.join("real");
+        std::fs::create_dir_all(real.join("src")).unwrap();
+        std::fs::write(real.join("src/a.rs"), "").unwrap();
+        let link = base.join("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // Root through the link, path through the real folder, and back.
+        assert_eq!(short_path(&link, &real.join("src/a.rs")), "src/a.rs");
+        assert_eq!(short_path(&real, &link.join("src/a.rs")), "src/a.rs");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 }
