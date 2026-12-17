@@ -174,9 +174,11 @@ impl ChatState {
             || self.draft.is_some()
     }
 
-    /// End the agent process (the transcript and unsent work stay).
+    /// End the agent process (the transcript and unsent work stay; queued
+    /// messages go back to the composer).
     fn stop_session(&mut self) {
-        self.queued.clear();
+        let queued = std::mem::take(&mut self.queued);
+        self.restore_unsent(queued);
         self.session = None;
         self.events = None;
         self.turn_started = None;
@@ -1392,8 +1394,12 @@ impl ChatView {
         }));
     }
 
+    /// Stop the shown chat's agent. Queued messages stay queued (shown
+    /// above the composer) and go out after the next turn.
     fn stop_session(&mut self) {
+        let queued = std::mem::take(&mut self.chat.queued);
         self.chat.stop_session();
+        self.chat.queued = queued;
         self._ticker = None;
     }
 
@@ -5181,5 +5187,16 @@ mod tests {
         assert_eq!(marquee_offset(o, 4.9), o);
         assert_eq!(marquee_offset(o, 6.0), 25., "on the way back");
         assert_eq!(marquee_offset(o, 7.0), 0., "one cycle later");
+    }
+
+    #[test]
+    fn stopping_a_chat_out_of_view_keeps_its_queue() {
+        let fake = Fake::default();
+        let mut p = parked(&fake);
+        p.queued = vec!["later".into()];
+        p.stop_session();
+        assert!(p.session.is_none());
+        assert_eq!(p.composer, "later");
+        assert!(p.has_unsent());
     }
 }

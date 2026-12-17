@@ -247,7 +247,7 @@ These go against the "stable, no lost work" goal. Fix them first.
 - [x] **Extract a `ChatState` struct.** M
   `Parked` copies `ChatView`'s fields one by one in four places and has already missed some (`chat_view.rs:74, 897, 933, 1046`). Swap the struct with `mem::replace`. This fixes the per-chat state item in P0.
 - [ ] **Split `chat_view.rs` (4,250 lines).** M/L
-  Move cards, footer, watch, comments and worktree code into `chat_view/*`. `watch_card` calls `ensure_watch` during render (`:2732`), which starts polling tasks from inside render. Start watches from `on_events` and on load instead.
+  Move cards, footer, watch, comments and worktree code into `chat_view/*`. `watch_card` calls `ensure_watch` during render (`:2732`), which starts polling tasks from inside render. Start watches from `on_events` and on load instead. (Done in polish/chat: watches start from events and when a chat is shown.)
 - [ ] **Split `shell.rs` (2,966 lines).** L
   Move out `handle_tool` → `bridge_tools.rs`, the pickers → `pickers.rs`, worktree tabs, the region renderers → `shell/`, and the Mermaid and URL helpers.
 - [x] **One auto-allow helper for sai-rs tools.** S
