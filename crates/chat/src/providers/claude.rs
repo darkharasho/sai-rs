@@ -6,9 +6,15 @@
 //! with subtype `can_use_tool`, we answer with a `control_response`.
 //! Interrupts are a `control_request` with subtype `interrupt`, so the
 //! process (and its context) survives a stop.
+//!
+//! A user line written while a turn runs is taken into that same turn at
+//! its next tool result; if the turn ends first, Claude answers it in a
+//! turn of its own (even after an interrupt). `--replay-user-messages`
+//! echoes each user line (`isReplay: true`) when Claude takes it in, which
+//! is how an injected message is seen to land.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::OsString,
     io,
     path::Path,
@@ -18,7 +24,7 @@ use std::{
 use async_channel::Sender;
 use serde_json::{Value, json};
 
-use super::{ApprovalMode, Session, StartOptions, summarize_input};
+use super::{ApprovalMode, Injected, Session, StartOptions, summarize_input};
 use crate::{
     attachments,
     event::{BackgroundTask, ChatEvent, Question, SubagentActivity, Usage},
@@ -26,6 +32,42 @@ use crate::{
 };
 
 type PendingInputs = Arc<Mutex<HashMap<String, Value>>>;
+
+/// User lines written and not replayed yet, oldest first: the text, and
+/// whether it was injected into a running turn.
+type Written = Arc<Mutex<VecDeque<(String, bool)>>>;
+/// Replays that never come (a slash command, say) mustn't grow it forever.
+const WRITTEN_MAX: usize = 64;
+
+/// Write a user line and remember it until Claude replays it.
+fn write_user(writer: &Writer, written: &Written, text: &str, injected: bool) -> io::Result<()> {
+    {
+        let mut w = written.lock().unwrap();
+        if w.len() == WRITTEN_MAX {
+            w.pop_front();
+        }
+        w.push_back((text.to_string(), injected));
+    }
+    let res = writer.write_json(&user_message(text));
+    if res.is_err() {
+        written.lock().unwrap().pop_back();
+    }
+    res
+}
+
+/// The text of a replayed user line: a string, or its text blocks.
+fn replay_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
 
 /// The stream-json line for a user turn. Attached images also go as
 /// base64 image blocks (the text keeps their paths too); an image that
@@ -57,6 +99,7 @@ fn user_message(text: &str) -> Value {
 pub struct ClaudeSession {
     process: Process,
     pending: PendingInputs,
+    written: Written,
 }
 
 pub fn args(opts: &StartOptions) -> Vec<OsString> {
@@ -68,6 +111,7 @@ pub fn args(opts: &StartOptions) -> Vec<OsString> {
         "stream-json",
         "--verbose",
         "--include-partial-messages",
+        "--replay-user-messages",
         "--permission-prompt-tool",
         "stdio",
         "--permission-mode",
@@ -109,15 +153,21 @@ impl ClaudeSession {
         events: Sender<ChatEvent>,
     ) -> io::Result<Self> {
         let pending = PendingInputs::default();
+        let written = Written::default();
         let parser = ClaudeParser {
             pending: pending.clone(),
+            written: written.clone(),
             ..Default::default()
         };
         // Lets the TodoWrite-style task tools appear on newer CLIs (as sai does).
         let mut env = vec![("CLAUDE_CODE_ENABLE_TODO_TOOLS", "1")];
         env.extend(opts.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         let process = Process::spawn(program, &args(&opts), &opts.cwd, &env, parser, events)?;
-        Ok(Self { process, pending })
+        Ok(Self {
+            process,
+            pending,
+            written,
+        })
     }
 
     fn control_request(writer: &Writer, request: Value) -> io::Result<()> {
@@ -131,7 +181,12 @@ impl ClaudeSession {
 
 impl Session for ClaudeSession {
     fn send(&mut self, text: &str) -> io::Result<()> {
-        self.process.writer.write_json(&user_message(text))
+        write_user(&self.process.writer, &self.written, text, false)
+    }
+
+    fn inject(&mut self, text: &str) -> io::Result<Injected> {
+        write_user(&self.process.writer, &self.written, text, true)?;
+        Ok(Injected::Sent)
     }
 
     fn interrupt(&mut self) {
@@ -219,6 +274,7 @@ fn question_input(mut input: Value, answers: &[String], reply: Option<&str>) -> 
 #[derive(Default)]
 pub struct ClaudeParser {
     pending: PendingInputs,
+    written: Written,
     session_sent: bool,
     model: Option<String>,
     /// `total_cost_usd` is cumulative per process; turn cost is the difference.
@@ -378,6 +434,22 @@ impl ClaudeParser {
     }
 }
 
+impl ClaudeParser {
+    /// Claude took in a user line. Lines are taken in the order written;
+    /// an injected one is now in the turn.
+    fn replayed(&mut self, text: String, out: &mut Vec<ChatEvent>) {
+        let mut w = self.written.lock().unwrap();
+        let Some(i) = w.iter().position(|(t, _)| *t == text) else {
+            return;
+        };
+        let injected = w[i].1;
+        w.drain(..=i);
+        if injected {
+            out.push(ChatEvent::InjectDelivered { text });
+        }
+    }
+}
+
 impl LineParser for ClaudeParser {
     fn line(&mut self, line: &str, out: &mut Vec<ChatEvent>, _writer: &Writer) {
         let Ok(d) = serde_json::from_str::<Value>(line) else {
@@ -408,6 +480,10 @@ impl LineParser for ClaudeParser {
         if ty == "system" {
             self.subagent_event(subtype, &d, out);
             self.background_event(subtype, &d, out);
+        }
+        if ty == "user" && d.get("isReplay").and_then(Value::as_bool) == Some(true) {
+            self.replayed(replay_text(&d["message"]["content"]), out);
+            return;
         }
         // Subagent traffic carries a parent tool id; the parent's tool card
         // stands for it. Only follow mode sees its tool calls.
@@ -607,6 +683,93 @@ mod tests {
         assert_eq!(blocks[1]["source"]["media_type"], "image/png");
         assert_eq!(blocks[1]["source"]["data"], "iVBORw==");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn lines(buf: &Mutex<Vec<u8>>) -> Vec<Value> {
+        String::from_utf8(buf.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn args_ask_for_replays() {
+        let opts = StartOptions {
+            cwd: ".".into(),
+            resume: None,
+            model: None,
+            approvals: ApprovalMode::Ask,
+            extra_args: vec![],
+            extra_dirs: vec![],
+            env: vec![],
+        };
+        assert!(args(&opts).iter().any(|a| a == "--replay-user-messages"));
+    }
+
+    /// An injected message is the same stdin line as a normal one; only its
+    /// replay tells the two apart.
+    #[test]
+    fn inject_writes_a_user_line_and_its_replay_delivers_it() {
+        let (w, buf) = Writer::capture();
+        let written = Written::default();
+        write_user(&w, &written, "run it", false).unwrap();
+        write_user(&w, &written, "also say BANANA", true).unwrap();
+        assert_eq!(
+            lines(&buf),
+            [
+                json!({"type":"user","message":{"role":"user","content":"run it"}}),
+                json!({"type":"user","message":{"role":"user","content":"also say BANANA"}}),
+            ]
+        );
+        let mut p = ClaudeParser {
+            written: written.clone(),
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        // Shapes captured from claude 2.1.325 with --replay-user-messages.
+        for l in [
+            r#"{"type":"user","message":{"role":"user","content":"run it"},"session_id":"s","parent_tool_use_id":null,"uuid":"u1","timestamp":"t","isReplay":true}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"t1","type":"tool_result","content":"done","is_error":false}]},"parent_tool_use_id":null,"session_id":"s"}"#,
+            r#"{"type":"user","message":{"role":"user","content":"also say BANANA"},"session_id":"s","parent_tool_use_id":null,"uuid":"u2","timestamp":"t","isReplay":true}"#,
+        ] {
+            p.line(l, &mut out, &w);
+        }
+        assert!(matches!(&out[0], ChatEvent::ToolEnd { id, .. } if id == "t1"));
+        assert_eq!(
+            out[1],
+            ChatEvent::InjectDelivered {
+                text: "also say BANANA".into()
+            }
+        );
+        assert_eq!(out.len(), 2, "a normal message's replay adds nothing");
+        assert!(written.lock().unwrap().is_empty());
+    }
+
+    /// The same words sent, then injected: the first replay is the sent one.
+    #[test]
+    fn replays_match_in_the_order_written() {
+        let (w, _) = Writer::capture();
+        let written = Written::default();
+        write_user(&w, &written, "yes", false).unwrap();
+        write_user(&w, &written, "yes", true).unwrap();
+        let mut p = ClaudeParser {
+            written,
+            ..Default::default()
+        };
+        let replay = r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"yes"},{"type":"image","source":{}}]},"parent_tool_use_id":null,"isReplay":true}"#;
+        let mut out = Vec::new();
+        p.line(replay, &mut out, &w);
+        assert!(out.is_empty());
+        p.line(replay, &mut out, &w);
+        assert_eq!(out, [ChatEvent::InjectDelivered { text: "yes".into() }]);
+    }
+
+    #[test]
+    fn a_failed_write_is_forgotten() {
+        let written = Written::default();
+        assert!(write_user(&Writer::closed(), &written, "x", true).is_err());
+        assert!(written.lock().unwrap().is_empty());
     }
 
     fn parse(lines: &[&str]) -> Vec<ChatEvent> {

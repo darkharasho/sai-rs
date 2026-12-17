@@ -164,6 +164,7 @@ pub fn load(path: &Path) -> io::Result<(Header, Transcript)> {
     t.busy = false;
     t.background.clear();
     t.expire_pending();
+    t.settle_injected();
     Ok((header, t))
 }
 
@@ -371,6 +372,36 @@ mod tests {
         let (_, t) = load(&dir.join("w2.jsonl")).unwrap();
         assert_eq!(t.worktree, None);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn injected_messages_survive_reload_where_they_landed() {
+        let dir = std::env::temp_dir().join(format!("sai-log-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("i.jsonl");
+        {
+            let mut log = ChatLog::create(&dir, &test_header("i")).unwrap();
+            for ev in [
+                ChatEvent::User { text: "go".into() },
+                ChatEvent::Injected { text: "a".into() },
+                ChatEvent::Injected { text: "b".into() },
+                ChatEvent::Text { text: "ran".into() },
+                ChatEvent::InjectDelivered { text: "a".into() },
+                ChatEvent::Text { text: "ok".into() },
+            ] {
+                log.record(&ev).unwrap();
+            }
+        }
+        let (_, t) = load(&path).unwrap();
+        let users: Vec<&Item> = t
+            .items
+            .iter()
+            .filter(|i| matches!(i, Item::User(_)))
+            .collect();
+        assert_eq!(users.len(), 3, "the one never seen taken in shows too");
+        assert_eq!(t.items[2], Item::User("a".into()));
+        assert_eq!(t.items.last(), Some(&Item::User("b".into())));
+        assert!(t.injected.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

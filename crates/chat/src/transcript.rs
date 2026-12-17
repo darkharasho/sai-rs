@@ -76,6 +76,14 @@ pub struct Transcript {
     block_closed: bool,
     /// Approvals and questions waiting on the user.
     pending: usize,
+    /// Messages injected into the running turn that the agent hasn't taken
+    /// in yet, oldest first. Not in `items` until it does: they land where
+    /// the agent read them.
+    pub injected: Vec<String>,
+    /// A turn ended with injected messages still waiting. The chat stays
+    /// busy through the next turn end, which is where Claude takes them
+    /// (Codex's refusal comes as `InjectFailed` before then).
+    inject_grace: bool,
 }
 
 impl Transcript {
@@ -93,6 +101,26 @@ impl Transcript {
                 self.exited = false;
                 self.stop_requested = false;
                 self.turn_stopped = false;
+            }
+            ChatEvent::Injected { text } => self.injected.push(text.clone()),
+            ChatEvent::InjectDelivered { text } => {
+                if let Some(i) = self.injected.iter().position(|t| t == text) {
+                    self.injected.remove(i);
+                    self.items.push(Item::User(text.clone()));
+                    self.inject_grace = false;
+                    if !self.exited {
+                        self.busy = true;
+                    }
+                }
+            }
+            ChatEvent::InjectFailed { text } => {
+                if let Some(i) = self.injected.iter().position(|t| t == text) {
+                    self.injected.remove(i);
+                }
+                if self.injected.is_empty() && std::mem::take(&mut self.inject_grace) {
+                    // Only the injected message kept the turn going.
+                    self.busy = false;
+                }
             }
             ChatEvent::TextDelta { text } => match self.open_block() {
                 Some(Item::Assistant(s)) => s.push_str(text),
@@ -250,6 +278,17 @@ impl Transcript {
                     self.total_cost_usd += u.cost_usd.unwrap_or(0.);
                     self.last_usage = Some(u.clone());
                 }
+                if !self.injected.is_empty() {
+                    if std::mem::take(&mut self.inject_grace) {
+                        // A second turn end and still not seen: the agent
+                        // read them without saying so.
+                        self.settle_injected();
+                    } else {
+                        // Claude takes them in a turn of its own next.
+                        self.inject_grace = true;
+                        self.busy = true;
+                    }
+                }
             }
             ChatEvent::Notice { text } => self.items.push(Item::Notice(text.clone())),
             ChatEvent::Error { message } => {
@@ -262,7 +301,10 @@ impl Transcript {
                 });
             }
             ChatEvent::Exited { code, stderr_tail } => {
+                // Injected messages stay in `injected` for the app to put
+                // back in the message box.
                 self.busy = false;
+                self.inject_grace = false;
                 self.exited = true;
                 self.background.clear();
                 self.expire_pending();
@@ -281,6 +323,15 @@ impl Transcript {
                 }
             }
         }
+    }
+
+    /// Injected messages still waiting become plain user messages (a
+    /// reloaded chat, or a turn that took them without saying so).
+    pub fn settle_injected(&mut self) {
+        for text in std::mem::take(&mut self.injected) {
+            self.items.push(Item::User(text));
+        }
+        self.inject_grace = false;
     }
 
     /// An approval or a question is waiting on the user.
@@ -398,6 +449,111 @@ mod tests {
             stop_reason: None,
         });
         assert!(!t.busy);
+    }
+
+    /// An injected message waits outside the items and lands where the
+    /// agent read it, after the work it didn't see.
+    #[test]
+    fn injected_messages_land_where_they_are_taken_in() {
+        let mut t = Transcript::default();
+        t.apply(&ChatEvent::User { text: "go".into() });
+        t.apply(&ChatEvent::TextDelta {
+            text: "Runn".into(),
+        });
+        t.apply(&ChatEvent::Injected {
+            text: "also".into(),
+        });
+        assert_eq!(t.injected, ["also"]);
+        t.apply(&ChatEvent::TextDelta { text: "ing".into() });
+        t.apply(&ChatEvent::ToolStart {
+            id: "1".into(),
+            name: "Bash".into(),
+            input: json!({}),
+        });
+        assert_eq!(t.items[1], Item::Assistant("Running".into()));
+        t.apply(&ChatEvent::InjectDelivered {
+            text: "also".into(),
+        });
+        assert!(t.injected.is_empty());
+        assert_eq!(t.items[3], Item::User("also".into()));
+        t.apply(&ChatEvent::TextDelta { text: "ok".into() });
+        assert_eq!(t.items[4], Item::Assistant("ok".into()));
+        t.apply(&done());
+        assert!(!t.busy);
+    }
+
+    /// Claude ends the turn before a tool boundary, then takes the message
+    /// in a turn of its own: the chat stays busy across both.
+    #[test]
+    fn a_turn_ending_first_keeps_the_chat_busy_for_the_next() {
+        let mut t = Transcript::default();
+        t.apply(&ChatEvent::User { text: "go".into() });
+        t.apply(&ChatEvent::Injected {
+            text: "more".into(),
+        });
+        t.apply(&done());
+        assert!(t.busy, "the injected message is answered next");
+        t.apply(&ChatEvent::TurnStarted);
+        t.apply(&ChatEvent::InjectDelivered {
+            text: "more".into(),
+        });
+        assert_eq!(t.items.last(), Some(&Item::User("more".into())));
+        t.apply(&done());
+        assert!(!t.busy);
+    }
+
+    /// Never seen taken in: after a second turn end it reads as sent.
+    #[test]
+    fn injected_messages_settle_after_a_second_turn_end() {
+        let mut t = Transcript::default();
+        t.apply(&ChatEvent::User { text: "go".into() });
+        t.apply(&ChatEvent::Injected {
+            text: "more".into(),
+        });
+        t.apply(&done());
+        t.apply(&done());
+        assert!(!t.busy);
+        assert!(t.injected.is_empty());
+        assert_eq!(t.items.last(), Some(&Item::User("more".into())));
+    }
+
+    /// Codex refuses a steer that comes after its turn: the app takes the
+    /// message back, and the chat isn't held busy for it.
+    #[test]
+    fn a_refused_inject_releases_the_turn() {
+        let mut t = Transcript::default();
+        t.apply(&ChatEvent::User { text: "go".into() });
+        t.apply(&ChatEvent::Injected {
+            text: "late".into(),
+        });
+        t.apply(&done());
+        assert!(t.busy);
+        t.apply(&ChatEvent::InjectFailed {
+            text: "late".into(),
+        });
+        assert!(!t.busy);
+        assert!(t.injected.is_empty());
+        assert_eq!(t.items.len(), 1);
+        // Refused mid-turn: the turn itself goes on.
+        t.apply(&ChatEvent::User { text: "go".into() });
+        t.apply(&ChatEvent::Injected { text: "x".into() });
+        t.apply(&ChatEvent::InjectFailed { text: "x".into() });
+        assert!(t.busy);
+    }
+
+    #[test]
+    fn exit_leaves_injected_messages_for_the_app() {
+        let mut t = Transcript::default();
+        t.apply(&ChatEvent::User { text: "go".into() });
+        t.apply(&ChatEvent::Injected {
+            text: "more".into(),
+        });
+        t.apply(&ChatEvent::Exited {
+            code: Some(1),
+            stderr_tail: String::new(),
+        });
+        assert!(!t.busy);
+        assert_eq!(t.injected, ["more"]);
     }
 
     #[test]

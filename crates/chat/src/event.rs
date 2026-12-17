@@ -115,6 +115,21 @@ pub enum ChatEvent {
     User {
         text: String,
     },
+    /// The user added a message to the running turn (logged). It waits in
+    /// [`crate::Transcript::injected`] until the agent takes it in.
+    Injected {
+        text: String,
+    },
+    /// The agent took in an injected message (Claude's replay of it, Codex's
+    /// user message item for the steer). From here on it's a user message.
+    InjectDelivered {
+        text: String,
+    },
+    /// The running turn won't take an injected message (it ended first).
+    /// The app sends it as a normal message instead.
+    InjectFailed {
+        text: String,
+    },
     /// Streamed assistant text. Appends to the current assistant block.
     TextDelta {
         text: String,

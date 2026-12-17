@@ -21,12 +21,38 @@ use crate::event::ChatEvent;
 
 /// Shared, thread-safe handle for writing JSON lines to the child's stdin.
 #[derive(Clone)]
-pub struct Writer(Arc<Mutex<Option<ChildStdin>>>);
+pub struct Writer(Arc<Mutex<Option<Box<dyn Write + Send>>>>);
 
 impl Writer {
+    fn new(stdin: Option<ChildStdin>) -> Self {
+        Writer(Arc::new(Mutex::new(
+            stdin.map(|s| Box::new(s) as Box<dyn Write + Send>),
+        )))
+    }
+
     /// A writer with no process behind it (tests, finished sessions).
     pub fn closed() -> Self {
         Writer(Arc::new(Mutex::new(None)))
+    }
+
+    /// A writer that keeps what's written, for tests that check the exact
+    /// lines a provider sends.
+    #[cfg(test)]
+    pub(crate) fn capture() -> (Self, Arc<Mutex<Vec<u8>>>) {
+        #[derive(Clone)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let w = Writer(Arc::new(Mutex::new(Some(Box::new(Sink(buf.clone()))))));
+        (w, buf)
     }
 
     pub fn write_json(&self, value: &serde_json::Value) -> io::Result<()> {
@@ -90,7 +116,7 @@ impl Process {
                 c.stderr.take().expect("piped stderr"),
             )
         });
-        let writer = Writer(Arc::new(Mutex::new(stdin)));
+        let writer = Writer::new(stdin);
 
         let tail = Arc::new(Mutex::new(VecDeque::<String>::new()));
         let stderr_thread = {

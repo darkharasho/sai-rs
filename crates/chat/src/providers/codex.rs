@@ -6,6 +6,11 @@
 //! server requests (`item/*/requestApproval`) and are answered with
 //! `{"decision": "accept" | "decline"}`. Field names were checked against
 //! codex-cli 0.172 (note `approvalPolicy` is kebab-case: `on-request`).
+//!
+//! An injected message is a `turn/steer` on the active turn. Codex takes it
+//! at its next step and reports it as a `userMessage` item carrying our
+//! `clientUserMessageId`, always before `turn/completed`; a steer that
+//! arrives after the turn ended fails ("no active turn to steer").
 
 use std::{
     collections::{HashMap, HashSet},
@@ -17,18 +22,20 @@ use std::{
 use async_channel::Sender;
 use serde_json::{Value, json};
 
-use super::{ApprovalMode, Session, StartOptions};
+use super::{ApprovalMode, Injected, Session, StartOptions};
 use crate::{
     attachments,
     event::{ChatEvent, SubagentActivity, Usage},
     process::{LineParser, Process, Writer},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Pending {
     Initialize,
     Thread,
     Turn,
+    /// A `turn/steer`, by its client message id.
+    Steer(String),
     Other,
 }
 
@@ -72,9 +79,49 @@ struct State {
     queued: Vec<String>,
     interrupt_queued: bool,
     approvals: HashMap<String, (Value, ApprovalKind)>,
+    /// Steered messages not in the turn yet, oldest first.
+    steers: Vec<Steer>,
+}
+
+struct Steer {
+    /// Our `clientUserMessageId`.
+    id: String,
+    text: String,
+    /// Codex accepted the steer.
+    accepted: bool,
 }
 
 impl State {
+    fn take_steer(&mut self, id: &str) -> Option<String> {
+        let i = self.steers.iter().position(|s| s.id == id)?;
+        Some(self.steers.remove(i).text)
+    }
+}
+
+impl State {
+    /// Add `text` to the active turn, if there is one.
+    fn steer(&mut self, w: &Writer, text: &str, client_id: &str) -> io::Result<Injected> {
+        let (Some(thread), Some(turn)) = (self.thread_id.clone(), self.turn_id.clone()) else {
+            return Ok(Injected::Queue);
+        };
+        let params = json!({
+            "threadId": thread,
+            "expectedTurnId": turn,
+            "input": input_items(text),
+            "clientUserMessageId": client_id,
+        });
+        self.steers.push(Steer {
+            id: client_id.to_string(),
+            text: text.to_string(),
+            accepted: false,
+        });
+        if let Err(e) = self.request(w, "turn/steer", params, Pending::Steer(client_id.into())) {
+            self.take_steer(client_id);
+            return Err(e);
+        }
+        Ok(Injected::Sent)
+    }
+
     fn request(
         &mut self,
         w: &Writer,
@@ -166,6 +213,7 @@ impl CodexSession {
             queued: Vec::new(),
             interrupt_queued: false,
             approvals: HashMap::new(),
+            steers: Vec::new(),
         }));
         let parser = CodexParser {
             state: state.clone(),
@@ -190,6 +238,14 @@ impl Session for CodexSession {
             return Ok(());
         }
         s.start_turn(&self.process.writer, text)
+    }
+
+    fn inject(&mut self, text: &str) -> io::Result<Injected> {
+        let id = format!("sai-{}", uuid::Uuid::new_v4());
+        self.state
+            .lock()
+            .unwrap()
+            .steer(&self.process.writer, text, &id)
     }
 
     fn interrupt(&mut self) {
@@ -280,6 +336,7 @@ impl Default for State {
             queued: Vec::new(),
             interrupt_queued: false,
             approvals: HashMap::new(),
+            steers: Vec::new(),
         }
     }
 }
@@ -539,6 +596,13 @@ impl CodexParser {
             return;
         };
         if let Some(err) = d.get("error") {
+            if let Pending::Steer(id) = &kind {
+                // The turn ended first: the app sends it as a new message.
+                if let Some(text) = st.take_steer(id) {
+                    out.push(ChatEvent::InjectFailed { text });
+                }
+                return;
+            }
             let msg = err
                 .get("message")
                 .and_then(Value::as_str)
@@ -601,6 +665,11 @@ impl CodexParser {
                     );
                 }
             }
+            Pending::Steer(id) => {
+                if let Some(s) = st.steers.iter_mut().find(|s| s.id == id) {
+                    s.accepted = true;
+                }
+            }
             Pending::Other => {}
         }
     }
@@ -652,6 +721,17 @@ impl LineParser for CodexParser {
                             out.push(ChatEvent::ToolOutputDelta { id, text: t });
                         }
                     }
+                    "item/started"
+                        if p.pointer("/item/type").and_then(Value::as_str)
+                            == Some("userMessage") =>
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        if let Some(id) = s(&p["item"], "clientId")
+                            && let Some(text) = st.take_steer(&id)
+                        {
+                            out.push(ChatEvent::InjectDelivered { text });
+                        }
+                    }
                     "item/started" => self.tool_start(&p["item"], out),
                     "item/completed" => {
                         let item = &p["item"];
@@ -693,7 +773,21 @@ impl LineParser for CodexParser {
                                 message: msg.to_string(),
                             });
                         }
-                        self.state.lock().unwrap().turn_id = None;
+                        let mut st = self.state.lock().unwrap();
+                        st.turn_id = None;
+                        // Accepted but never taken in (Codex always reports
+                        // it before the turn ends): send it anew.
+                        let (dropped, waiting): (Vec<Steer>, Vec<Steer>) =
+                            std::mem::take(&mut st.steers)
+                                .into_iter()
+                                .partition(|s| s.accepted);
+                        st.steers = waiting;
+                        out.extend(
+                            dropped
+                                .into_iter()
+                                .map(|s| ChatEvent::InjectFailed { text: s.text }),
+                        );
+                        drop(st);
                         self.last_text_item = None;
                         self.text_since_tool = false;
                         out.push(ChatEvent::TurnDone {
@@ -851,6 +945,123 @@ mod tests {
                 sub("sub", SubagentActivity::Done),
             ]
         );
+    }
+
+    fn lines(buf: &Mutex<Vec<u8>>) -> Vec<Value> {
+        String::from_utf8(buf.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn parser_in_turn() -> CodexParser {
+        let p = CodexParser::default();
+        {
+            let mut st = p.state.lock().unwrap();
+            st.thread_id = Some("th".into());
+            st.turn_id = Some("tu".into());
+            st.next_id = 5;
+        }
+        p
+    }
+
+    #[test]
+    fn no_active_turn_means_queue() {
+        let p = CodexParser::default();
+        let (w, buf) = Writer::capture();
+        let r = p.state.lock().unwrap().steer(&w, "x", "c1").unwrap();
+        assert_eq!(r, Injected::Queue);
+        assert!(buf.lock().unwrap().is_empty());
+    }
+
+    /// Request and notification shapes from codex-cli 0.172.
+    #[test]
+    fn inject_steers_the_active_turn_and_lands_with_its_client_id() {
+        let mut p = parser_in_turn();
+        let (w, buf) = Writer::capture();
+        let r = p
+            .state
+            .lock()
+            .unwrap()
+            .steer(&w, "say BANANA", "c1")
+            .unwrap();
+        assert_eq!(r, Injected::Sent);
+        assert_eq!(
+            lines(&buf),
+            [json!({
+                "id": 5,
+                "method": "turn/steer",
+                "params": {
+                    "threadId": "th",
+                    "expectedTurnId": "tu",
+                    "input": [{ "type": "text", "text": "say BANANA" }],
+                    "clientUserMessageId": "c1",
+                },
+            })]
+        );
+        let mut out = Vec::new();
+        for l in [
+            r#"{"id":5,"result":{"turnId":"tu"}}"#,
+            r#"{"method":"item/started","params":{"item":{"type":"userMessage","id":"m","clientId":null,"content":[{"type":"text","text":"other"}]},"threadId":"th","turnId":"tu"}}"#,
+            r#"{"method":"item/started","params":{"item":{"type":"userMessage","id":"m2","clientId":"c1","content":[{"type":"text","text":"say BANANA","text_elements":[]}]},"threadId":"th","turnId":"tu"}}"#,
+            r#"{"method":"item/completed","params":{"item":{"type":"userMessage","id":"m2","clientId":"c1","content":[{"type":"text","text":"say BANANA","text_elements":[]}]},"threadId":"th","turnId":"tu"}}"#,
+            r#"{"method":"turn/completed","params":{"threadId":"th","turn":{"id":"tu","status":"completed"}}}"#,
+        ] {
+            p.line(l, &mut out, &w);
+        }
+        assert_eq!(
+            out[0],
+            ChatEvent::InjectDelivered {
+                text: "say BANANA".into()
+            }
+        );
+        assert!(matches!(out[1], ChatEvent::TurnDone { .. }));
+        assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn steer_after_the_turn_ended_fails_back_to_the_app() {
+        let mut p = parser_in_turn();
+        let (w, _) = Writer::capture();
+        p.state.lock().unwrap().steer(&w, "late", "c1").unwrap();
+        let mut out = Vec::new();
+        p.line(
+            r#"{"id":5,"error":{"code":-32600,"message":"no active turn to steer"}}"#,
+            &mut out,
+            &w,
+        );
+        assert_eq!(
+            out,
+            [ChatEvent::InjectFailed {
+                text: "late".into()
+            }]
+        );
+    }
+
+    /// Accepted but not taken in when the turn ends (interrupted, say).
+    #[test]
+    fn accepted_steers_left_at_turn_end_fail_back() {
+        let mut p = parser_in_turn();
+        let (w, _) = Writer::capture();
+        p.state.lock().unwrap().steer(&w, "one", "c1").unwrap();
+        p.state.lock().unwrap().steer(&w, "two", "c2").unwrap();
+        let mut out = Vec::new();
+        p.line(r#"{"id":5,"result":{"turnId":"tu"}}"#, &mut out, &w);
+        p.line(
+            r#"{"method":"turn/completed","params":{"threadId":"th","turn":{"id":"tu","status":"interrupted"}}}"#,
+            &mut out,
+            &w,
+        );
+        assert_eq!(out[0], ChatEvent::InjectFailed { text: "one".into() });
+        assert!(matches!(out[1], ChatEvent::TurnDone { .. }));
+        assert_eq!(out.len(), 2, "two's answer is still to come");
+        p.line(
+            r#"{"id":6,"error":{"code":-32600,"message":"no active turn to steer"}}"#,
+            &mut out,
+            &w,
+        );
+        assert_eq!(out[2], ChatEvent::InjectFailed { text: "two".into() });
     }
 
     #[test]
