@@ -5136,6 +5136,7 @@ dependencies = [
  "gpui_platform",
  "ignore",
  "image",
+ "libc",
  "sai-bridge",
  "sai-buffer",
  "sai-chat",
@@ -5152,6 +5153,7 @@ dependencies = [
  "serde",
  "serde_json",
  "uuid",
+ "windows-sys 0.61.2",
  "winresource",
 ]
 

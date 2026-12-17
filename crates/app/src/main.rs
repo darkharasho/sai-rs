@@ -10,6 +10,7 @@ mod app_settings;
 mod canvas_view;
 mod chat_worktree;
 mod chat_view;
+mod crash;
 #[cfg(target_os = "linux")]
 mod desktop_entry;
 mod diff_view;
@@ -105,6 +106,7 @@ fn main() {
         }
         return;
     }
+    crash::init();
     let settings = sai_settings::SettingsFile::load_default();
 
     // Must happen before GPUI or GTK start any threads.
@@ -193,11 +195,12 @@ fn main() {
             });
 
             // Agent tool calls go to the window whose chat made them.
-            let mut bridge_error = None;
+            // Shown in the first window's status bar.
+            let mut notices: Vec<String> = crash::unseen_report_notice().into_iter().collect();
             match sai_bridge::serve() {
                 Err(e) => {
                     eprintln!("sai-rs: MCP bridge failed to start: {e}");
-                    bridge_error = Some(format!(
+                    notices.push(format!(
                         "Agent tools (canvases, previews) are off: the MCP bridge didn't start ({e})"
                     ));
                 }
@@ -225,7 +228,8 @@ fn main() {
                 root,
                 move |shell, window, cx| {
                     shell.backend = backend;
-                    if let Some(message) = bridge_error {
+                    if !notices.is_empty() {
+                        let message = notices.join(" · ");
                         // Shown like an agent's `notify` call.
                         let (reply, _) = async_channel::bounded(1);
                         let notice = sai_bridge::ToolCall {
