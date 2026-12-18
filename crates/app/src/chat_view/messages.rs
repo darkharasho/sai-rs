@@ -25,7 +25,8 @@ pub(super) struct BlockCache {
     /// Length and hash of the text they were parsed from.
     len: usize,
     hash: u64,
-    /// Hash of the text before the last block.
+    /// Hash of the text before `markdown::extend_from` (the block before
+    /// the last), which a reparse keeps.
     stem: u64,
     blocks: std::rc::Rc<Vec<markdown::Block>>,
 }
@@ -148,15 +149,14 @@ impl ChatView {
             // Grew without changing what came before its last block.
             Some(c)
                 if c.len < text.len()
-                    && c.blocks
-                        .last()
-                        .is_some_and(|b| c.stem == prefix_hash(b.range.start)) =>
+                    && !c.blocks.is_empty()
+                    && c.stem == prefix_hash(markdown::extend_from(&c.blocks)) =>
             {
                 markdown::blocks_extend(text, &c.blocks)
             }
             _ => markdown::blocks(text),
         };
-        let stem = prefix_hash(blocks.last().map_or(0, |b| b.range.start));
+        let stem = prefix_hash(markdown::extend_from(&blocks));
         let blocks = std::rc::Rc::new(blocks);
         self.md_blocks.insert(
             ix,

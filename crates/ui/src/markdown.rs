@@ -1075,17 +1075,26 @@ pub fn blocks(text: &str) -> Vec<Block> {
     out
 }
 
+/// Where [`blocks_extend`] starts parsing again: the start of the block
+/// before the last one. A line added to the end can join the last block
+/// to the one before it: a table row after a lone `|` the parser had ended
+/// the table on, or a setext underline after a paragraph.
+pub fn extend_from(old: &[Block]) -> usize {
+    old.len().checked_sub(2).map_or(0, |i| old[i].range.start)
+}
+
 /// [`blocks`] of `text`, which grew from a text whose blocks were `old`:
-/// everything before the last old block is kept, and only the text from
-/// there on is parsed again (a streaming reply appends to its last block,
-/// or starts new ones after it). The caller makes sure the start of `text`
-/// up to that block didn't change.
+/// the blocks before [`extend_from`] are kept, and only the text from there
+/// on is parsed again (a streaming reply appends to its last block, or
+/// starts new ones after it). The caller makes sure the start of `text` up
+/// to that point didn't change.
 pub fn blocks_extend(text: &str, old: &[Block]) -> Vec<Block> {
-    let Some(last) = old.last().filter(|b| b.range.start <= text.len()) else {
+    let from = extend_from(old);
+    if old.is_empty() || from > text.len() {
         return blocks(text);
-    };
-    let from = last.range.start;
-    let mut out = old[..old.len() - 1].to_vec();
+    }
+    let keep = old.len().saturating_sub(2);
+    let mut out = old[..keep].to_vec();
     out.extend(blocks(&text[from..]).into_iter().map(|b| Block {
         range: b.range.start + from..b.range.end + from,
         list_item: b.list_item,
@@ -1412,12 +1421,14 @@ mod tests {
             "Intro paragraph.\n\n- one\n- two\n\n```rust\nfn main() {}\n```\n\n## Done\n\nThe end.",
             "1. first\n2. second\n\n   more of second\n3. third\n\n---\n\nTitle\n=====\n\ntext",
             "> quote\n> more\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nafter",
+            "Points:\n\n| Pull | Pts |\n|---|---|\n| Common / Uncommon | 1 |\n| Rare, Holo Rare, Reverse Holo | 2–3 |\n| Poké Ball pattern | 5 |\n| Double Rare | 5–6 |\n\nDone.",
         ];
-        for text in texts {
+        // Every chunk size, so each text is cut at every point.
+        for (text, step) in texts.iter().flat_map(|t| (1..=9).map(move |s| (*t, s))) {
             let mut old: Vec<Block> = Vec::new();
             let mut cut = 0;
             while cut < text.len() {
-                cut = (cut + 7).min(text.len());
+                cut = (cut + step).min(text.len());
                 while !text.is_char_boundary(cut) {
                     cut += 1;
                 }
