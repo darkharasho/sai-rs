@@ -39,7 +39,17 @@ use state::{BusySend, ChatState, Held, WITH_INJECTED, auto_allowed, notification
 use watch::{Watch, is_watch};
 pub use worktree::WorktreeAction;
 
-gpui::actions!(chat, [StopTurn, CycleProvider, AllowPending, DenyPending]);
+gpui::actions!(
+    chat,
+    [
+        StopTurn,
+        CycleProvider,
+        AllowPending,
+        DenyPending,
+        PrevQuestion,
+        NextQuestion
+    ]
+);
 
 /// A chat's state, as shown in the chat list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,6 +119,8 @@ pub struct ChatView {
     /// The transcript list, a cached view (see `TranscriptPane`).
     pane: Entity<TranscriptPane>,
     live: Entity<LiveLine>,
+    /// Dashes down the transcript's edge, one per question.
+    rail: Entity<rail::QuestionRail>,
     bg_rows: Entity<BackgroundRows>,
     /// Parsed markdown blocks per assistant item of the shown chat.
     md_blocks: HashMap<usize, BlockCache>,
@@ -330,6 +342,11 @@ impl ChatView {
             // Every change to the chat view redraws the transcript.
             _observe: cx.observe(&me, |_, _, cx| cx.notify()),
         });
+        let rail = {
+            let (me, pane, list) = (me.downgrade(), pane.downgrade(), list.clone());
+            cx.new(|_| rail::QuestionRail::new(me, pane, list))
+        };
+        rail::follow_scroll(&list, &rail);
         let live = cx.new(|_| LiveLine {
             chat: me.downgrade(),
         });
@@ -365,6 +382,7 @@ impl ChatView {
             window_active: window.is_window_active(),
             pane,
             live,
+            rail,
             bg_rows,
             md_blocks: HashMap::new(),
             showed_no_provider: false,
@@ -1821,6 +1839,12 @@ impl Render for ChatView {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::stop_turn))
             .on_action(cx.listener(Self::cycle_provider))
+            .on_action(cx.listener(|this, _: &PrevQuestion, _, cx| {
+                this.rail.update(cx, |r, cx| r.step(true, cx))
+            }))
+            .on_action(cx.listener(|this, _: &NextQuestion, _, cx| {
+                this.rail.update(cx, |r, cx| r.step(false, cx))
+            }))
             .on_action(cx.listener(Self::allow_pending))
             .on_action(cx.listener(Self::deny_pending))
             .on_action(cx.listener(Self::copy_selection))
@@ -1892,10 +1916,12 @@ impl Render for ChatView {
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::sel_mouse_down))
                     .on_mouse_down(MouseButton::Right, cx.listener(Self::open_menu))
+                    .relative()
                     .child(
                         gpui::AnyView::from(self.pane.clone())
                             .cached(gpui::StyleRefinement::default().flex_1().min_h_0()),
                     )
+                    .child(self.rail.clone())
                     .into_any_element()
             })
             .children(self.injected_rows(&t, cx))
@@ -1947,6 +1973,7 @@ impl Render for TranscriptPane {
         })
         .size_full()
         .pb(px(16.))
+        .pr(px(rail::RAIL_W))
     }
 }
 
@@ -1956,6 +1983,7 @@ mod comments;
 mod footer;
 mod messages;
 mod no_provider;
+mod rail;
 mod state;
 mod watch;
 mod worktree;

@@ -233,14 +233,19 @@ impl ChatView {
                 _ => (None, self.item_body(ix, cx)),
             }
         };
+        let font_size = AppSettings::get(cx).ui.font_size;
         let row = div()
             .w_full()
             .px(px(22.))
             .when(user, |d| {
-                d.bg(t.raised)
+                // The band ends with the text (`user_body`'s width), not
+                // the pane.
+                d.max_w(px(GUTTER + 44. + font_size * 34.))
+                    .bg(t.raised)
                     .py(px(10.))
                     .border_color(t.line)
                     .border_b_1()
+                    .border_r_1()
                     .when(ix > 0, |d| d.border_t_1())
             })
             .when(!user, |d| d.pt(px(if ix == 0 { 18. } else { 12. })))
