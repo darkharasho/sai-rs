@@ -4,7 +4,7 @@
 use gpui::{AnyElement, Context, SharedString, div, prelude::*, px};
 use sai_chat::Item;
 use sai_theme::{FONT_MONO, FONT_SANS, Theme};
-use sai_ui::{label, markdown, selection};
+use sai_ui::{label, markdown};
 
 use super::{ChatView, ChatViewEvent};
 use crate::reply_layout;
@@ -105,24 +105,29 @@ impl ChatView {
                         .child(c.text)
                 }))
             })
+            // Markdown like the replies: links (bare URLs too) and file
+            // paths open on click, the text stays selectable.
             .when(!rest.trim().is_empty(), |d| {
-                let text: SharedString = rest.to_string().into();
-                let key = (ix, 0, 0);
-                let range = self.sel.borrow().range_for(key, text.len());
-                let styled = gpui::StyledText::new(text.clone()).with_highlights(range.map(|r| {
-                    (
-                        r,
-                        gpui::HighlightStyle {
-                            background_color: Some(markdown::selection_color(t)),
-                            ..Default::default()
-                        },
-                    )
-                }));
-                let layout = styled.layout().clone();
-                self.sel
-                    .borrow_mut()
-                    .register(key, text, Some(layout), "\n\n");
-                d.child(selection::track(&self.sel, key, styled))
+                let me = cx.entity().downgrade();
+                let on_link: markdown::LinkHandler = std::rc::Rc::new(move |target, _, cx| {
+                    let _ = me.update(cx, |this, cx| this.open_link(target, cx));
+                });
+                d.child(markdown::render_linked(
+                    rest.trim(),
+                    format!("u{ix}"),
+                    font_size,
+                    t,
+                    markdown::Hooks {
+                        on_link: Some(on_link),
+                        base_dir: Some(self.chat.cwd.clone()),
+                        select: Some(markdown::Select {
+                            reg: self.sel.clone(),
+                            item: ix,
+                            block: 0,
+                        }),
+                        ..Default::default()
+                    },
+                ))
             })
             .when(!attached.is_empty(), |d| {
                 d.child(self.sent_attachments(ix, attached, t, cx))
