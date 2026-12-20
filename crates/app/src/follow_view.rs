@@ -4,10 +4,11 @@
 //! typed in). Steps come from [`crate::follow`].
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ops::Range,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    sync::Arc,
+    time::{Duration, Instant, SystemTime},
 };
 
 use gpui::{
@@ -170,6 +171,9 @@ struct Term {
     dur: Duration,
     /// Lines of the command once typed (output starts below them).
     cmd_lines: usize,
+    /// Shell highlighting of the whole command, per line, worked out once:
+    /// a part-typed line takes the spans of its typed columns.
+    cmd_spans: Vec<Vec<Span>>,
     /// Output received but not shown yet.
     pending: String,
     /// Output lines shown, and ones cut for length.
@@ -224,14 +228,29 @@ fn line_count(text: &str) -> usize {
 }
 
 impl Scene {
-    /// A terminal for a shell call (no file behind it).
-    fn shell(path: PathBuf, id: String, command: &str) -> Self {
+    /// A terminal for a shell call (no file behind it), headed by the
+    /// call's own description when it gave one.
+    fn shell(path: PathBuf, id: String, command: &str, title: &str) -> Self {
+        let command = follow::format_command(command, &path);
         let first = command.lines().next().unwrap_or("").trim();
-        let mut label: String = first.chars().take(80).collect();
-        if label.len() < first.len() || command.trim_end().contains('\n') {
-            label.push('…');
-        }
-        let cmd: Vec<char> = command.trim_end().chars().collect();
+        let label = if title.trim().is_empty() {
+            let mut label: String = first.chars().take(80).collect();
+            if label.len() < first.len() || command.contains('\n') {
+                label.push('…');
+            }
+            label
+        } else {
+            title.trim().to_string()
+        };
+        let cmd: Vec<char> = command.chars().collect();
+        let cmd_lines = cmd.iter().filter(|c| **c == '\n').count() + 1;
+        let cmd_spans = sai_syntax::language_for(Path::new("command.sh"))
+            .and_then(|config| {
+                let text = Buffer::from_text(&command);
+                let mut syntax = Syntax::new(config, text.rope())?;
+                Some(syntax.highlight_lines(text.rope(), 0..cmd_lines))
+            })
+            .unwrap_or_default();
         let buffer = Buffer::from_text("");
         Self {
             path,
@@ -243,7 +262,8 @@ impl Scene {
             kind: Kind::Term(Term {
                 id,
                 dur: follow::type_duration(cmd.len()),
-                cmd_lines: cmd.iter().filter(|c| **c == '\n').count() + 1,
+                cmd_lines,
+                cmd_spans,
                 cmd,
                 typed: 0,
                 pending: String::new(),
@@ -362,8 +382,8 @@ impl Scene {
     }
 
     fn build(step: Step, text: String, label: String) -> Self {
-        if let Action::Shell { id, command } = &step.action {
-            return Self::shell(step.path.clone(), id.clone(), command);
+        if let Action::Shell { id, command, title } = &step.action {
+            return Self::shell(step.path.clone(), id.clone(), command, title);
         }
         let read = |text: String, lines: &follow::Lines, touched: bool| {
             let r = lines.resolve(line_count(&text));
@@ -727,7 +747,14 @@ struct Pending {
     cwd: PathBuf,
     /// Files the call may change, as they were before it ran (`None`: absent).
     snapshot: Vec<(PathBuf, Option<String>)>,
+    /// When it started, less some slack: files written since then are its
+    /// (a shell command changes files it never names).
+    since: SystemTime,
 }
+
+/// How far before a call's start event a write still counts as the call's:
+/// the event can arrive after the command has begun.
+const SCAN_SLACK: Duration = Duration::from_secs(2);
 
 /// Read the files a tool call may change. Runs on the UI thread as the call
 /// starts, so it wins the race with the tool itself; sizes are capped.
@@ -735,6 +762,7 @@ fn take_snapshot(paths: Vec<PathBuf>) -> Vec<(PathBuf, Option<String>)> {
     let mut budget = 4 * follow::MAX_SNAPSHOT_BYTES;
     paths
         .into_iter()
+        .map(|p| follow::real_path(&p))
         .filter_map(|p| match std::fs::metadata(&p) {
             Ok(m) if m.is_file() && m.len() <= follow::MAX_SNAPSHOT_BYTES && m.len() <= budget => {
                 budget -= m.len();
@@ -747,23 +775,91 @@ fn take_snapshot(paths: Vec<PathBuf>) -> Vec<(PathBuf, Option<String>)> {
         .collect()
 }
 
-/// What changed in the snapshotted files: hunks typed in place for edited
-/// files, a reveal for new ones.
-fn snapshot_steps(snapshot: Vec<(PathBuf, Option<String>)>) -> Vec<Step> {
-    let mut out = Vec::new();
-    for (path, before) in snapshot {
-        let Some(after) = read_text(&path) else {
-            continue;
-        };
+/// Looking for files a shell command changed without naming them.
+struct Scan {
+    roots: Vec<PathBuf>,
+    since: SystemTime,
+    /// The last text seen of each file the agent changed.
+    known: HashMap<PathBuf, Arc<str>>,
+}
+
+/// What a finished call changed: hunks typed in place for edited files, a
+/// reveal for new ones. The snapshotted files diff against their snapshot;
+/// with a `scan`, any other file written since the call began diffs against
+/// its last seen text, else its committed one. Also returns each changed
+/// file's new text, to remember.
+fn changes(
+    snapshot: Vec<(PathBuf, Option<String>)>,
+    scan: Option<Scan>,
+) -> (Vec<Step>, Vec<(PathBuf, Arc<str>)>) {
+    let mut steps = Vec::new();
+    let mut seen = Vec::new();
+    let named: HashSet<PathBuf> = snapshot.iter().map(|(p, _)| p.clone()).collect();
+    let mut found = |path: PathBuf, before: Option<String>, after: String| {
         match before {
-            Some(before) => out.extend(follow::diff_steps(&path, &before, &after)),
-            None => out.push(Step {
-                path,
+            Some(before) if before == after => return,
+            Some(before) => steps.extend(follow::diff_steps(&path, &before, &after)),
+            None => steps.push(Step {
+                path: path.clone(),
                 action: Action::Write,
             }),
         }
+        seen.push((path, Arc::from(after)));
+    };
+    for (path, before) in snapshot {
+        if let Some(after) = read_text(&path) {
+            found(path, before, after);
+        }
     }
-    out
+    if let Some(scan) = scan {
+        for path in follow::modified_since(&scan.roots, scan.since) {
+            if named.contains(&path) {
+                continue;
+            }
+            let Some(after) = read_text(&path) else {
+                continue;
+            };
+            let before = match scan.known.get(&path) {
+                Some(t) => Some(t.to_string()),
+                None => sai_git::head_text(&path),
+            };
+            found(path, before, after);
+        }
+    }
+    (steps, seen)
+}
+
+/// The text of the project's uncommitted files: what a file changed without
+/// being named diffs against when the agent hasn't touched it yet (a clean
+/// file diffs against HEAD). Bounded like the snapshots.
+fn dirty_texts(root: &Path) -> Vec<(PathBuf, Arc<str>)> {
+    let Some(repo) = sai_git::repo_root(root) else {
+        return Vec::new();
+    };
+    let Ok(status) = sai_git::status(&repo) else {
+        return Vec::new();
+    };
+    let mut budget = 4 * follow::MAX_SNAPSHOT_BYTES;
+    status
+        .files
+        .iter()
+        .filter(|f| {
+            ![&f.staged, &f.unstaged]
+                .iter()
+                .any(|c| matches!(c, Some(sai_git::Change::Deleted)))
+        })
+        .take(200)
+        .filter_map(|f| {
+            let path = follow::real_path(&repo.join(&f.path));
+            let len = std::fs::metadata(&path).ok()?.len();
+            if len > follow::MAX_SNAPSHOT_BYTES || len > budget {
+                return None;
+            }
+            let text = read_text(&path)?;
+            budget -= len;
+            Some((path, Arc::from(text)))
+        })
+        .collect()
 }
 
 /// A shell call's output so far.
@@ -784,6 +880,8 @@ pub struct FollowView {
     pending: HashMap<String, Pending>,
     /// Output of shell calls shown as terminals, until their scene takes it.
     feeds: HashMap<String, Feed>,
+    /// Last seen text of files the agent changed (see [`changes`]).
+    known: follow::Known,
     /// The chat's turn is running.
     main_running: bool,
     /// The project folder, for short paths in the header.
@@ -800,6 +898,7 @@ impl FollowView {
             agents: HashMap::new(),
             pending: HashMap::new(),
             feeds: HashMap::new(),
+            known: follow::Known::default(),
             main_running: false,
             root,
             last_frame: None,
@@ -817,6 +916,7 @@ impl FollowView {
         self.agents.clear();
         self.pending.clear();
         self.feeds.clear();
+        self.known.clear();
         self.main_running = false;
         cx.notify();
     }
@@ -846,6 +946,7 @@ impl FollowView {
                         input: input.clone(),
                         cwd: cwd.clone(),
                         snapshot,
+                        since: SystemTime::now() - SCAN_SLACK,
                     },
                 );
                 let mut steps = follow::on_start(name, input, cwd);
@@ -859,6 +960,11 @@ impl FollowView {
                         action: Action::Shell {
                             id: id.clone(),
                             command: command.to_string(),
+                            title: input
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
                         },
                     });
                 }
@@ -891,6 +997,19 @@ impl FollowView {
                 // arguments if nothing on disk moved (it ran before the
                 // snapshot, or wrote somewhere unnamed).
                 let is_error = *is_error;
+                let scan = follow::shell_command(&p.name, &p.input).map(|cmd| {
+                    let mut roots = vec![self.root.clone()];
+                    for d in std::iter::once(p.cwd.clone()).chain(follow::shell_dirs(cmd, &p.cwd)) {
+                        if !roots.iter().any(|r| d.starts_with(r)) {
+                            roots.push(d);
+                        }
+                    }
+                    Scan {
+                        roots,
+                        since: p.since,
+                        known: self.known.snapshot(),
+                    }
+                });
                 cx.spawn(async move |this, cx| {
                     let Pending {
                         agent,
@@ -898,15 +1017,29 @@ impl FollowView {
                         input,
                         cwd,
                         snapshot,
+                        ..
                     } = p;
-                    let mut steps = cx
+                    let (mut steps, seen) = cx
                         .background_executor()
-                        .spawn(async move { snapshot_steps(snapshot) })
+                        .spawn(async move { changes(snapshot, scan) })
                         .await;
-                    if steps.is_empty() && !is_error {
+                    if seen.is_empty() && !is_error {
                         steps = follow::on_end(&name, &input, &cwd);
                     }
-                    let _ = this.update(cx, |this, cx| this.enqueue(agent, steps, cx));
+                    let _ = this.update(cx, |this, cx| {
+                        // Calls that overlap find each other's changes:
+                        // play each one once.
+                        let played: HashSet<PathBuf> = seen
+                            .iter()
+                            .filter(|(p, t)| this.known.get(p) == Some(t))
+                            .map(|(p, _)| p.clone())
+                            .collect();
+                        steps.retain(|s| !played.contains(&s.path));
+                        for (p, t) in seen {
+                            this.known.insert(p, t);
+                        }
+                        this.enqueue(agent, steps, cx)
+                    });
                 })
                 .detach();
                 return;
@@ -936,6 +1069,9 @@ impl FollowView {
             }
             ToolActivity::Turn { running } => {
                 self.main_running = *running;
+                if *running {
+                    self.refresh_known(cx);
+                }
                 if !running {
                     // Foreground agents end with the turn; background ones
                     // carry on (their calls stay pending).
@@ -972,6 +1108,28 @@ impl FollowView {
             }
         };
         self.enqueue(agent, steps, cx);
+    }
+
+    /// A turn began: start over with the uncommitted files as they are now
+    /// (the user may have changed them since), each kept unless a call
+    /// already recorded a newer copy.
+    fn refresh_known(&mut self, cx: &mut Context<Self>) {
+        self.known.clear();
+        let root = self.root.clone();
+        cx.spawn(async move |this, cx| {
+            let files = cx
+                .background_executor()
+                .spawn(async move { dirty_texts(&root) })
+                .await;
+            let _ = this.update(cx, |this, _| {
+                for (p, t) in files {
+                    if this.known.get(&p).is_none() {
+                        this.known.insert(p, t);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// Shell calls that will never report an end (the turn or the provider
@@ -1567,27 +1725,36 @@ impl FollowView {
                 // Highlight the lines these rows show.
                 let lo = scene.row(range.start).line;
                 let hi = scene.row(range.end - 1).line + 1;
-                let spans = match scene.syntax.as_mut() {
-                    Some(s) => s.highlight_lines(scene.buffer.rope(), lo..hi),
-                    None => vec![Vec::new(); hi - lo],
+                // A terminal: the command highlighted as shell, the output
+                // tinted where a line reads as an error, warning or pass.
+                let cmd_lines = match &scene.kind {
+                    Kind::Term(term) => Some(term.cmd_lines),
+                    _ => None,
+                };
+                let spans = match (&scene.kind, scene.syntax.as_mut()) {
+                    (Kind::Term(term), _) => (lo..hi)
+                        .map(|l| term.cmd_spans.get(l).cloned().unwrap_or_default())
+                        .collect(),
+                    (_, Some(s)) => s.highlight_lines(scene.buffer.rope(), lo..hi),
+                    _ => vec![Vec::new(); hi - lo],
                 };
                 range
                     .map(|r| {
                         let row = scene.row(r);
                         let raw = scene.buffer.display_line(row.line).into_owned();
                         let sp = spans.get(row.line - lo).map(Vec::as_slice).unwrap_or(&[]);
+                        let mut look = row_look(row.line);
+                        if cmd_lines.is_some_and(|n| row.line >= n)
+                            && let Some(tone) = follow::output_tone(&raw)
+                        {
+                            look.fg = Some(match tone {
+                                follow::Tone::Error => t.red,
+                                follow::Tone::Warn => t.yellow,
+                                follow::Tone::Good => t.green,
+                            });
+                        }
                         render_row(
-                            r,
-                            row,
-                            &raw,
-                            sp,
-                            &row_look(row.line),
-                            &t,
-                            &mono,
-                            tab,
-                            char_w,
-                            row_h,
-                            gutter_w,
+                            r, row, &raw, sp, &look, &t, &mono, tab, char_w, row_h, gutter_w,
                         )
                     })
                     .collect::<Vec<_>>()
@@ -1860,8 +2027,33 @@ mod tests {
     }
 
     #[test]
+    fn terminal_formats_and_highlights_the_command() {
+        let mut s = Scene::shell(
+            "/r".into(),
+            "t3".into(),
+            "cd /r && grep -rn \"needle\" crates --include=*.rs | grep -v target | sort -u | head -30",
+            "Find the needle",
+        );
+        assert_eq!(s.label, "Find the needle");
+        play(&mut s, 2.);
+        assert_eq!(
+            s.buffer.rope().to_string(),
+            "grep -rn \"needle\" crates --include=*.rs |\n  grep -v target |\n  sort -u |\n  head -30"
+        );
+        let Kind::Term(term) = &s.kind else {
+            panic!("a terminal")
+        };
+        assert_eq!(term.cmd_lines, 4);
+        assert!(
+            term.cmd_spans[0].iter().any(|sp| sp.cols.start == 9),
+            "the quoted string is highlighted: {:?}",
+            term.cmd_spans[0]
+        );
+    }
+
+    #[test]
     fn terminal_types_the_command_then_scrolls_output_in() {
-        let mut s = Scene::shell("/r".into(), "t1".into(), "cargo test\n");
+        let mut s = Scene::shell("/r".into(), "t1".into(), "cargo test\n", "");
         assert_eq!(s.verb(), "Running");
         play(&mut s, 1.);
         assert_eq!(s.buffer.rope().to_string(), "cargo test");
@@ -1888,7 +2080,7 @@ mod tests {
 
     #[test]
     fn terminal_keeps_only_the_newest_output() {
-        let mut s = Scene::shell("/r".into(), "t2".into(), "yes");
+        let mut s = Scene::shell("/r".into(), "t2".into(), "yes", "");
         let lines: String = (0..crate::follow::MAX_OUTPUT_LINES + 50)
             .map(|i| format!("{i}\n"))
             .collect();

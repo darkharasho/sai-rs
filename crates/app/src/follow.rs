@@ -58,6 +58,8 @@ pub enum Action {
     Shell {
         id: String,
         command: String,
+        /// The call's description of itself (Claude's Bash), if any.
+        title: String,
     },
     /// Lines changed, known from a diff (or not at all).
     Touched(Lines),
@@ -362,6 +364,37 @@ fn skip_path(p: &Path, cwd: &Path) -> bool {
             p.extension().and_then(|e| e.to_str()),
             Some("log" | "out" | "lock" | "tmp")
         )
+}
+
+/// Folders a shell command `cd`s into, as a scan for what it changed
+/// should cover them too (the chat's folder may be a worktree while the
+/// command works in the main checkout). Leaves out `/`, home and anything
+/// above `cwd`: walking those would take long and find unrelated files.
+pub fn shell_dirs(cmd: &str, cwd: &Path) -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut dir = cwd.to_path_buf();
+    let mut out: Vec<PathBuf> = Vec::new();
+    for seg in split_segments(cmd) {
+        let w = words(&seg);
+        if w.first().map(String::as_str) != Some("cd") {
+            continue;
+        }
+        let Some(d) = w.get(1) else { continue };
+        dir = match d.strip_prefix("~/") {
+            Some(rest) => match &home {
+                Some(h) => h.join(rest),
+                None => continue,
+            },
+            None => resolve(&dir, d),
+        };
+        let broad = dir.parent().is_none()
+            || home.as_ref().is_some_and(|h| same_dir(h, &dir))
+            || cwd.starts_with(&dir);
+        if !broad && dir.is_dir() && !out.contains(&dir) {
+            out.push(dir.clone());
+        }
+    }
+    out
 }
 
 /// Path-like words in a shell command, resolved from the cwd and any `cd`.
@@ -760,6 +793,306 @@ pub fn trim_queue(q: &mut std::collections::VecDeque<Step>) {
     }
 }
 
+// ---- unnamed changes ------------------------------------------------------
+
+/// `p` with symlinks resolved (its folder, when the file doesn't exist), so
+/// paths named by a tool and paths found on disk compare equal.
+pub fn real_path(p: &Path) -> PathBuf {
+    if let Ok(r) = std::fs::canonicalize(p) {
+        return r;
+    }
+    match (p.parent().map(std::fs::canonicalize), p.file_name()) {
+        (Some(Ok(dir)), Some(name)) => dir.join(name),
+        _ => p.to_path_buf(),
+    }
+}
+
+/// Most entries walked when looking for files a command changed.
+pub const MAX_SCAN: usize = 50_000;
+
+/// Files under `roots` written at or after `since`, newest first: what a
+/// command changed without naming it (`cargo fmt`, `git checkout`, a script
+/// picking its own outputs). Ignored files and the paths [`skip_path`] rules
+/// out are left out, and the walk stops after [`MAX_SCAN`] entries.
+pub fn modified_since(roots: &[PathBuf], since: std::time::SystemTime) -> Vec<PathBuf> {
+    let mut hits: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    let mut walked = 0;
+    for root in roots {
+        let walk = ignore::WalkBuilder::new(root)
+            .hidden(false)
+            .filter_entry(|e| e.file_name() != ".git")
+            .build();
+        for e in walk.flatten() {
+            walked += 1;
+            if walked > MAX_SCAN {
+                break;
+            }
+            if !e.file_type().is_some_and(|t| t.is_file()) {
+                continue;
+            }
+            let Ok(meta) = e.metadata() else { continue };
+            let Ok(at) = meta.modified() else { continue };
+            if at >= since && meta.len() <= MAX_SNAPSHOT_BYTES && !skip_path(e.path(), root) {
+                hits.push((at, real_path(e.path())));
+            }
+        }
+    }
+    hits.sort_by_key(|h| std::cmp::Reverse(h.0));
+    let mut seen = std::collections::HashSet::new();
+    hits.into_iter()
+        .map(|(_, p)| p)
+        .filter(|p| seen.insert(p.clone()))
+        .take(MAX_SNAPSHOT_FILES)
+        .collect()
+}
+
+/// Bytes of file text [`Known`] keeps.
+pub const KNOWN_BYTES: usize = 16 << 20;
+
+/// The last text seen of files the agent changed, so a change found by
+/// scanning the disk diffs against what was there before it. Oldest entries
+/// go first past [`KNOWN_BYTES`].
+#[derive(Default)]
+pub struct Known {
+    map: std::collections::HashMap<PathBuf, Arc<str>>,
+    order: std::collections::VecDeque<PathBuf>,
+    bytes: usize,
+}
+
+impl Known {
+    pub fn get(&self, p: &Path) -> Option<&Arc<str>> {
+        self.map.get(p)
+    }
+
+    pub fn insert(&mut self, p: PathBuf, text: Arc<str>) {
+        if let Some(old) = self.map.insert(p.clone(), text.clone()) {
+            self.bytes -= old.len();
+            self.order.retain(|q| q != &p);
+        }
+        self.bytes += text.len();
+        self.order.push_back(p);
+        while self.bytes > KNOWN_BYTES {
+            let Some(q) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(t) = self.map.remove(&q) {
+                self.bytes -= t.len();
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// A copy to diff against off the UI thread (the texts are shared).
+    pub fn snapshot(&self) -> std::collections::HashMap<PathBuf, Arc<str>> {
+        self.map.clone()
+    }
+}
+
+// ---- shell display --------------------------------------------------------
+
+/// Width past which a one-line command is broken at its `&&`, `||`, `;`
+/// and `|`.
+pub const COMMAND_WRAP: usize = 72;
+
+/// Top-level `&&`, `||`, `|` and `;` in a command line (outside quotes,
+/// backticks, `$(…)`/subshells and `for`/`while`/`if`/`case`/`{ }` bodies):
+/// each one's byte range and text.
+fn separators(line: &str) -> Vec<(Range<usize>, &'static str)> {
+    let b = line.as_bytes();
+    let mut out = Vec::new();
+    let (mut i, mut depth, mut quote, mut tick) = (0, 0usize, None::<u8>, false);
+    // Open compound commands, and whether the next word starts a command
+    // (only there is `for` or `done` a keyword).
+    let (mut block, mut cmd_start) = (0usize, true);
+    while i < b.len() {
+        let c = b[i];
+        if let Some(q) = quote {
+            if c == b'\\' && q == b'"' {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        let next = b.get(i + 1).copied();
+        let top = block == 0 && depth == 0 && !tick;
+        match c {
+            b'\\' => {
+                cmd_start = false;
+                i += 2;
+                continue;
+            }
+            b'\'' | b'"' => {
+                quote = Some(c);
+                cmd_start = false;
+            }
+            b'`' => tick = !tick,
+            b'(' => {
+                depth += 1;
+                cmd_start = true;
+            }
+            b')' => depth = depth.saturating_sub(1),
+            c if c.is_ascii_whitespace() => {}
+            b'&' if next == Some(b'&') => {
+                if top {
+                    out.push((i..i + 2, "&&"));
+                }
+                cmd_start = true;
+                i += 2;
+                continue;
+            }
+            b'|' if next == Some(b'|') => {
+                if top {
+                    out.push((i..i + 2, "||"));
+                }
+                cmd_start = true;
+                i += 2;
+                continue;
+            }
+            // `>|` is a redirect, not a pipe.
+            b'|' if i > 0 && b[i - 1] == b'>' => {}
+            b'|' => {
+                if top {
+                    out.push((i..i + 1, "|"));
+                }
+                cmd_start = true;
+            }
+            // `;;` ends a case arm.
+            b';' if next == Some(b';') => {
+                cmd_start = true;
+                i += 2;
+                continue;
+            }
+            b';' => {
+                if top {
+                    out.push((i..i + 1, ";"));
+                }
+                cmd_start = true;
+            }
+            b'{' | b'}'
+                if cmd_start && next.is_none_or(|n| n.is_ascii_whitespace() || n == b';') =>
+            {
+                if c == b'{' {
+                    block += 1;
+                } else {
+                    block = block.saturating_sub(1);
+                }
+                cmd_start = c == b'{';
+            }
+            c if c.is_ascii_alphabetic() => {
+                let end = b[i..]
+                    .iter()
+                    .position(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))
+                    .map_or(b.len(), |n| i + n);
+                let word = &line[i..end];
+                if cmd_start {
+                    match word {
+                        "for" | "while" | "until" | "if" | "case" | "select" => block += 1,
+                        "done" | "fi" | "esac" => block = block.saturating_sub(1),
+                        _ => {}
+                    }
+                }
+                cmd_start = matches!(word, "do" | "then" | "else" | "elif" | "time") && cmd_start;
+                i = end;
+                continue;
+            }
+            _ => cmd_start = false,
+        }
+        i += 1;
+    }
+    out
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| p.components().collect::<PathBuf>();
+    norm(a) == norm(b)
+        || matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(x), Ok(y)) if x == y
+        )
+}
+
+/// A shell command laid out for the follow terminal. A leading `cd` into the
+/// folder it already runs in is dropped, and a long one-liner is broken
+/// after each `&&`, `||` and `|` (continuations indented) and at each `;`.
+/// The result is still valid shell, so it highlights as such.
+pub fn format_command(cmd: &str, cwd: &Path) -> String {
+    let mut cmd = cmd.trim();
+    while let Some(target) = cmd.lines().next().and_then(|l| l.strip_prefix("cd ")) {
+        let Some((r, sep)) = separators(cmd.lines().next().unwrap_or(""))
+            .into_iter()
+            .next()
+        else {
+            break;
+        };
+        let dir = words(&target[..r.start - 3]);
+        if !matches!(sep, "&&" | ";") || dir.len() != 1 || !same_dir(&resolve(cwd, &dir[0]), cwd) {
+            break;
+        }
+        cmd = cmd[r.end..].trim_start();
+    }
+    if cmd.contains('\n') || cmd.chars().count() <= COMMAND_WRAP {
+        return cmd.to_string();
+    }
+    let mut out = String::new();
+    let mut at = 0;
+    let mut cont = false;
+    for (r, sep) in separators(cmd) {
+        if cont {
+            out.push_str("  ");
+        }
+        out.push_str(cmd[at..r.start].trim());
+        if sep != ";" {
+            out.push(' ');
+            out.push_str(sep);
+        }
+        out.push('\n');
+        cont = sep != ";";
+        at = r.end;
+    }
+    if cont {
+        out.push_str("  ");
+    }
+    out.push_str(cmd[at..].trim());
+    out.trim_end().to_string()
+}
+
+/// How a line of command output reads at a glance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Error,
+    Warn,
+    Good,
+}
+
+/// Errors, warnings and passes in command output (compilers, test runners,
+/// git), by how the line starts or ends.
+pub fn output_tone(line: &str) -> Option<Tone> {
+    let l = line.trim();
+    let starts = |ps: &[&str]| ps.iter().any(|p| l.starts_with(p));
+    if starts(&[
+        "error", "Error", "ERROR", "FAIL", "fatal:", "panicked", "✗", "×",
+    ]) || l.contains("panicked at")
+        || l.ends_with("... FAILED")
+        || l.starts_with("test result: FAILED")
+    {
+        Some(Tone::Error)
+    } else if starts(&["warning", "Warning", "WARN"]) {
+        Some(Tone::Warn)
+    } else if l.ends_with("... ok") || starts(&["test result: ok", "✓", "✔", "PASS", "Finished "])
+    {
+        Some(Tone::Good)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -997,5 +1330,95 @@ mod tests {
         trim_queue(&mut q);
         assert_eq!(q.len(), MAX_QUEUE);
         assert_eq!(q[0].action, Action::Write);
+    }
+
+    #[test]
+    fn commands_drop_the_cd_into_their_own_folder() {
+        assert_eq!(
+            format_command("cd /repo && cargo test", &cwd()),
+            "cargo test"
+        );
+        assert_eq!(format_command("cd /repo/ ; ls", &cwd()), "ls");
+        // Somewhere else: kept.
+        assert_eq!(format_command("cd /other && ls", &cwd()), "cd /other && ls");
+        // A heredoc after the cd survives intact.
+        assert_eq!(
+            format_command("cd /repo && cat > a.rs <<'EOF'\nfn a() {}\nEOF", &cwd()),
+            "cat > a.rs <<'EOF'\nfn a() {}\nEOF"
+        );
+    }
+
+    #[test]
+    fn long_commands_break_at_their_operators() {
+        let cmd = "grep -rn \"a && b | c\" crates --include=*.rs | grep -v target | head -30 && echo done; ls";
+        assert_eq!(
+            format_command(cmd, &cwd()),
+            "grep -rn \"a && b | c\" crates --include=*.rs |\n  grep -v target |\n  head -30 &&\n  echo done\nls"
+        );
+        // Short ones stay on one line; `$(…)` and `||` are respected.
+        assert_eq!(format_command("a | b", &cwd()), "a | b");
+        let seps: Vec<&str> = separators("x $(a | b) || y >| z")
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect();
+        assert_eq!(seps, vec!["||"]);
+        // Loops and groups stay whole; `echo done` is no keyword.
+        let seps: Vec<&str> = separators(
+            "for f in a b; do echo $f; done && { x; y; } | z; echo done; if t; then u; fi",
+        )
+        .into_iter()
+        .map(|(_, s)| s)
+        .collect();
+        assert_eq!(seps, vec!["&&", "|", ";", ";"]);
+    }
+
+    #[test]
+    fn shell_dirs_are_its_cd_targets() {
+        let tmp = std::env::temp_dir();
+        let cmd = format!("cd {} && ls; cd / && ls; cd /repo/.. && ls", tmp.display());
+        assert_eq!(shell_dirs(&cmd, &cwd()), vec![tmp]);
+    }
+
+    #[test]
+    fn output_lines_get_a_tone() {
+        assert_eq!(
+            output_tone("error[E0308]: mismatched types"),
+            Some(Tone::Error)
+        );
+        assert_eq!(output_tone("test a::b ... FAILED"), Some(Tone::Error));
+        assert_eq!(output_tone("warning: unused variable"), Some(Tone::Warn));
+        assert_eq!(output_tone("test a::b ... ok"), Some(Tone::Good));
+        assert_eq!(output_tone("test result: ok. 3 passed"), Some(Tone::Good));
+        assert_eq!(output_tone("src/main.rs:3: let error = 1;"), None);
+    }
+
+    #[test]
+    fn known_texts_forget_the_oldest_past_the_budget() {
+        let mut k = Known::default();
+        let big: Arc<str> = Arc::from("x".repeat(KNOWN_BYTES / 2 + 1));
+        k.insert("/a".into(), big.clone());
+        k.insert("/b".into(), big.clone());
+        assert!(k.get(Path::new("/a")).is_none());
+        assert!(k.get(Path::new("/b")).is_some());
+        // Replacing an entry doesn't count it twice.
+        k.insert("/b".into(), Arc::from("y"));
+        k.insert("/c".into(), big);
+        assert!(k.get(Path::new("/b")).is_some());
+    }
+
+    #[test]
+    fn scan_finds_files_written_since_a_time() {
+        let dir = std::env::temp_dir().join(format!("sai-follow-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        std::fs::write(dir.join("src/old.rs"), "old").unwrap();
+        let since = std::time::SystemTime::now();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(dir.join("src/new.rs"), "new").unwrap();
+        std::fs::write(dir.join("target/out.rs"), "build").unwrap();
+        let found = modified_since(std::slice::from_ref(&dir), since);
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].ends_with("src/new.rs"));
     }
 }
