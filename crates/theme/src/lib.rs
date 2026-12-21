@@ -9,7 +9,8 @@ use gpui::{Hsla, Rgba, rgb, rgba};
 
 /// Monospace face for code and UI structure (bundled, OFL).
 pub const FONT_MONO: &str = "Lilex";
-/// Proportional face for chat prose (bundled, OFL).
+/// Proportional face, only for settings descriptions, dialog bodies and
+/// onboarding copy (bundled, OFL). Everything else is [`FONT_MONO`].
 pub const FONT_SANS: &str = "IBM Plex Sans";
 
 /// Font files bundled into the binary.
@@ -154,6 +155,74 @@ pub const MONO_CELL_EM: f32 = 0.6;
 /// so a line this tall joins them up.
 pub const MONO_LINE_EM: f32 = 1.3;
 
+/// The UI type scale, worked out from one anchor (`ui.font_size`), in px.
+/// Views reach it as `theme.ty` and use it through `sai_ui::TypeExt`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TypeScale {
+    pub anchor: f32,
+}
+
+impl TypeScale {
+    pub const DEFAULT_ANCHOR: f32 = 13.;
+
+    /// Labels, keycaps, status bar, metadata.
+    pub fn xs(&self) -> f32 {
+        (self.anchor - 2.).max(7.)
+    }
+    /// Lilex body: chat prose, lists, tool rows, inputs, buttons.
+    pub fn sm(&self) -> f32 {
+        self.anchor - 1.
+    }
+    /// Plex Sans body: settings descriptions, dialog text, onboarding copy.
+    pub fn base(&self) -> f32 {
+        self.anchor
+    }
+    /// The one heading per screen or dialog.
+    pub fn lg(&self) -> f32 {
+        self.anchor + 2.
+    }
+    /// Height of list rows, tabs, panel headers and the status bar.
+    pub fn row(&self) -> f32 {
+        self.anchor + 11.
+    }
+    /// Height of buttons, inputs and the composer bar.
+    pub fn control(&self) -> f32 {
+        self.anchor + 15.
+    }
+    /// Line height of single-line Lilex rows.
+    pub fn body_line(&self) -> f32 {
+        (self.sm() * MONO_LINE_EM).round()
+    }
+    /// Line height of wrapped prose.
+    pub fn prose_line(&self) -> f32 {
+        (self.sm() * 1.5).round()
+    }
+    /// Width of the chat reading column: about 76 Lilex cells.
+    pub fn measure(&self) -> f32 {
+        (76. * MONO_CELL_EM * self.sm()).round()
+    }
+}
+
+impl Default for TypeScale {
+    fn default() -> Self {
+        Self {
+            anchor: Self::DEFAULT_ANCHOR,
+        }
+    }
+}
+
+/// The spacing grid, in px. 24 is only for page margins.
+pub mod space {
+    pub const XXS: f32 = 2.;
+    pub const XS: f32 = 4.;
+    pub const S: f32 = 8.;
+    pub const M: f32 = 12.;
+    pub const L: f32 = 16.;
+    pub const XL: f32 = 24.;
+    /// Corner radius for everything but status dots.
+    pub const RADIUS: f32 = 2.;
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
     /// Editor and window background.
@@ -190,6 +259,8 @@ pub struct Theme {
     pub ansi: [Rgba; 16],
     /// Dark backgrounds with light text; web pages and the like follow it.
     pub is_dark: bool,
+    /// Sizes and row heights, from `ui.font_size`.
+    pub ty: TypeScale,
 }
 
 impl Theme {
@@ -234,6 +305,7 @@ impl Theme {
                 rgb(0xdcdee0),
             ],
             is_dark: true,
+            ty: TypeScale::default(),
         }
     }
 
@@ -280,7 +352,20 @@ impl Theme {
                 rgb(0x1f1b16),
             ],
             is_dark: false,
+            ty: TypeScale::default(),
         }
+    }
+
+    /// This theme with its type scale anchored at `anchor` px.
+    pub fn with_anchor(mut self, anchor: f32) -> Self {
+        self.ty = TypeScale { anchor };
+        self
+    }
+
+    /// Whether swapping `self` for `other` changes what's drawn: the mode or
+    /// the type scale. (Colours only change with the mode.)
+    pub fn differs(&self, other: &Theme) -> bool {
+        self.is_dark != other.is_dark || self.ty != other.ty
     }
 
     /// The theme for a `ui.theme` setting: "light", "system" (follows
@@ -435,5 +520,37 @@ mod tests {
         assert!((contrast(w, k) - 21.).abs() < 0.01);
         assert!((contrast(k, w) - 21.).abs() < 0.01);
         assert!((contrast(w, w) - 1.).abs() < 0.01);
+    }
+
+    #[test]
+    fn type_scale_defaults_match_mockup() {
+        let t = TypeScale { anchor: 13. };
+        assert_eq!((t.xs(), t.sm(), t.base(), t.lg()), (11., 12., 13., 15.));
+        assert_eq!((t.row(), t.control()), (24., 28.));
+    }
+
+    #[test]
+    fn type_scale_grows_rows_with_anchor() {
+        let t = TypeScale { anchor: 20. };
+        assert_eq!((t.row(), t.control()), (31., 35.));
+    }
+
+    #[test]
+    fn type_scale_floor() {
+        assert!(TypeScale { anchor: 8. }.xs() >= 7.);
+    }
+
+    #[test]
+    fn measure_holds_76_mono_cells() {
+        let t = TypeScale { anchor: 13. };
+        assert_eq!(t.measure(), (76. * MONO_CELL_EM * t.sm()).round());
+    }
+
+    #[test]
+    fn differs_on_anchor_or_mode() {
+        let d = Theme::dark();
+        assert!(!d.differs(&Theme::dark()));
+        assert!(d.differs(&Theme::dark().with_anchor(16.)));
+        assert!(d.differs(&Theme::light()));
     }
 }
