@@ -5090,7 +5090,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "sai-app"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5125,7 +5125,7 @@ dependencies = [
 
 [[package]]
 name = "sai-bridge"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "async-channel",
  "serde_json",
@@ -5134,7 +5134,7 @@ dependencies = [
 
 [[package]]
 name = "sai-buffer"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "ropey",
  "unicode-segmentation",
@@ -5142,7 +5142,7 @@ dependencies = [
 
 [[package]]
 name = "sai-chat"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "async-channel",
  "base64 0.22.1",
@@ -5157,7 +5157,7 @@ dependencies = [
 
 [[package]]
 name = "sai-git"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "dunce",
  "sai-host",
@@ -5166,7 +5166,7 @@ dependencies = [
 
 [[package]]
 name = "sai-github"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "base64 0.22.1",
  "rustls",
@@ -5181,7 +5181,7 @@ dependencies = [
 
 [[package]]
 name = "sai-host"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -5189,7 +5189,7 @@ dependencies = [
 
 [[package]]
 name = "sai-search"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "grep-matcher",
  "grep-regex",
@@ -5199,7 +5199,7 @@ dependencies = [
 
 [[package]]
 name = "sai-settings"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "dirs 6.0.0",
  "serde",
@@ -5209,7 +5209,7 @@ dependencies = [
 
 [[package]]
 name = "sai-syntax"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "ropey",
  "sai-buffer",
@@ -5232,7 +5232,7 @@ dependencies = [
 
 [[package]]
 name = "sai-terminal"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "alacritty_terminal",
  "async-channel",
@@ -5241,14 +5241,14 @@ dependencies = [
 
 [[package]]
 name = "sai-theme"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "gpui",
 ]
 
 [[package]]
 name = "sai-ui"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "gpui",
  "pulldown-cmark",
@@ -5259,7 +5259,7 @@ dependencies = [
 
 [[package]]
 name = "sai-webview"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "async-channel",
  "cairo-rs",
