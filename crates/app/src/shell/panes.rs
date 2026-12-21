@@ -1,7 +1,8 @@
 //! The right pane: its tab strip, and the strip it collapses to.
 
 use gpui::{Context, Window, div, prelude::*, px, svg};
-use sai_theme::{FONT_MONO, Theme};
+use sai_theme::{Theme, space};
+use sai_ui::TypeExt;
 use sai_ui::{keycap, panel_header};
 
 use crate::actions::*;
@@ -17,7 +18,7 @@ impl Shell {
         div()
             .id("tabs")
             .flex_none()
-            .h(px(30.))
+            .h(px(t.ty.row()))
             .flex()
             .overflow_x_scroll()
             .border_b_1()
@@ -29,15 +30,14 @@ impl Shell {
                 div()
                     .id(("tab", ix))
                     .h_full()
-                    .px(px(12.))
+                    .px(px(space::M))
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(space::S))
                     .border_r_1()
                     .border_color(t.line)
-                    .font_family(FONT_MONO)
-                    .text_size(px(11.5))
+                    .body(t)
                     .cursor_pointer()
                     .when(on, |d| d.bg(t.bg).border_t_2().border_color(t.accent))
                     .when(!on, |d| d.hover(|d| d.bg(t.raised)))
@@ -76,24 +76,23 @@ impl Shell {
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(10.))
+            .gap(px(space::S))
             .border_l_1()
             .border_color(t.line)
             .bg(t.surface)
             .cursor_pointer()
             .hover(|d| d.bg(t.highlight))
-            .font_family(FONT_MONO)
-            .text_size(px(10.))
+            .caption(t)
             .text_color(t.muted)
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_right_pane(&ToggleRightPane, window, cx)
             }))
             .child(
                 div()
-                    .h(px(30.))
+                    .h(px(t.ty.row()))
                     .flex()
                     .items_center()
-                    .text_size(px(12.))
+                    .body(t)
                     .child("«"),
             )
             .child(div().text_color(t.accent).child("07"))
@@ -102,11 +101,16 @@ impl Shell {
                     .data(EDIT_LABEL)
                     .flex_none()
                     .w(px(11.))
-                    .h(px(30.))
+                    .h(px(t.ty.row()))
                     .text_color(t.muted),
             )
             .when(count > 0, |d| {
-                d.child(div().mt(px(6.)).text_color(t.fg).child(count.to_string()))
+                d.child(
+                    div()
+                        .mt(px(space::XS))
+                        .text_color(t.fg)
+                        .child(count.to_string()),
+                )
             })
     }
 
@@ -145,7 +149,7 @@ impl Shell {
                             .id("collapse-right")
                             .flex_none()
                             .w(px(30.))
-                            .h(px(30.))
+                            .h(px(t.ty.row()))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -155,8 +159,7 @@ impl Shell {
                             .bg(t.surface)
                             .cursor_pointer()
                             .hover(|d| d.bg(t.highlight))
-                            .font_family(FONT_MONO)
-                            .text_size(px(12.))
+                            .body(t)
                             .text_color(t.muted)
                             .on_click(|_, window, cx| {
                                 window.dispatch_action(Box::new(ToggleRightPane), cx)
@@ -171,17 +174,16 @@ impl Shell {
                     .overflow_hidden()
                     .children(active)
                     .when(self.tabs.is_empty(), |d| {
-                        d.p(px(22.))
+                        d.p(px(space::XL))
                             .flex()
                             .flex_col()
-                            .gap(px(8.))
-                            .font_family(FONT_MONO)
-                            .text_size(px(12.))
+                            .gap(px(space::S))
+                            .body(t)
                             .text_color(t.faint)
                             .child(
                                 div()
                                     .flex()
-                                    .gap(px(8.))
+                                    .gap(px(space::S))
                                     .child("Open a file")
                                     .child(keycap(t, quick)),
                             )

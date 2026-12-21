@@ -1,7 +1,8 @@
 //! The status bar.
 
 use gpui::{App, SharedString, div, prelude::*, px};
-use sai_theme::{FONT_MONO, Theme};
+use sai_theme::{Theme, space};
+use sai_ui::TypeExt;
 
 use crate::{actions::*, app_settings::AppSettings};
 
@@ -24,7 +25,7 @@ impl Shell {
         let seg = |s: SharedString| {
             div()
                 .h_full()
-                .px(px(10.))
+                .px(px(space::M))
                 .flex()
                 .items_center()
                 .border_r_1()
@@ -34,20 +35,19 @@ impl Shell {
         let problem = AppSettings::problem(cx);
         div()
             .flex_none()
-            .h(px(22.))
+            .h(px(t.ty.row()))
             .flex()
             .items_center()
             .bg(t.surface)
             .border_t_1()
             .border_color(t.line)
-            .font_family(FONT_MONO)
-            .text_size(px(10.5))
+            .caption(t)
             .text_color(t.muted)
             .children(problem.map(|p| {
                 div()
                     .id("settings-problem")
                     .h_full()
-                    .px(px(10.))
+                    .px(px(space::M))
                     .flex()
                     .items_center()
                     .text_color(t.red)
@@ -70,7 +70,7 @@ impl Shell {
                         cx.try_global::<crate::updater::UpdateState>()
                             .and_then(|u| u.status.clone())
                     })
-                    .map(|n| div().px(px(10.)).text_color(t.accent).child(n)),
+                    .map(|n| div().px(px(space::M)).text_color(t.accent).child(n)),
             )
             .child(div().flex_1())
             .children(
@@ -81,7 +81,7 @@ impl Shell {
                             div()
                                 .id("update-chip")
                                 .h_full()
-                                .px(px(10.))
+                                .px(px(space::M))
                                 .flex()
                                 .items_center()
                                 .border_l_1()

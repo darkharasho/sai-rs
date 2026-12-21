@@ -34,16 +34,10 @@ const PENDING: &[&str] = &[
     "crates/app/src/git_panel.rs",
     "crates/app/src/image_view.rs",
     "crates/app/src/onboarding.rs",
-    "crates/app/src/palette.rs",
     "crates/app/src/plugins_panel.rs",
     "crates/app/src/prompt.rs",
     "crates/app/src/search_panel.rs",
     "crates/app/src/settings_pane.rs",
-    "crates/app/src/shell/panes.rs",
-    "crates/app/src/shell/sidebar.rs",
-    "crates/app/src/shell/status_bar.rs",
-    "crates/app/src/shell/title_bar.rs",
-    "crates/app/src/titlebar.rs",
 ];
 
 /// Why `line` hard-codes type, if it does.

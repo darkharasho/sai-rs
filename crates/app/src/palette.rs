@@ -5,7 +5,8 @@ use gpui::{
     ScrollStrategy, SharedString, Subscription, UniformListScrollHandle, Window, div, prelude::*,
     px, uniform_list,
 };
-use sai_theme::{FONT_MONO, Theme};
+use sai_theme::{Theme, space};
+use sai_ui::TypeExt;
 use sai_ui::{InputEvent, TextInput, fuzzy, keycap, label};
 
 use crate::actions::{Dismiss, SelectNext, SelectPrev, humanize};
@@ -237,23 +238,22 @@ impl Render for CommandPalette {
             .bg(t.surface)
             .border_1()
             .border_color(t.line_strong)
-            .font_family(FONT_MONO)
-            .text_size(px(12.5))
+            .body(&t)
             .child(
                 div()
                     .flex_none()
                     .h(px(36.))
-                    .px(px(12.))
+                    .px(px(space::M))
                     .flex()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(space::S))
                     .border_b_1()
                     .border_color(t.line)
                     .child(label(&t, ">", t.accent))
                     .child(
                         div()
                             .flex_1()
-                            .line_height(px(20.))
+                            .line_height(px(t.ty.prose_line()))
                             .text_color(t.fg)
                             .child(self.input.clone()),
                     )
@@ -272,11 +272,11 @@ impl Render for CommandPalette {
                                 div()
                                     .id(ix)
                                     .w_full()
-                                    .h(px(28.))
-                                    .px(px(12.))
+                                    .h(px(t.ty.row()))
+                                    .px(px(space::M))
                                     .flex()
                                     .items_center()
-                                    .gap(px(10.))
+                                    .gap(px(space::S))
                                     .when(on, |d| {
                                         d.bg(t.highlight).border_l_2().border_color(t.accent)
                                     })
@@ -297,10 +297,7 @@ impl Render for CommandPalette {
                                     )
                                     .child(div().flex_1().child(highlighted(&c.title, pos, &t, on)))
                                     .child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .text_color(t.faint)
-                                            .child(c.id.clone()),
+                                        div().caption(&t).text_color(t.faint).child(c.id.clone()),
                                     )
                                     .children(c.keys.clone().map(|k| keycap(&t, k)))
                             })
@@ -312,7 +309,12 @@ impl Render for CommandPalette {
                 .when(count == 0, |d| d.h(px(0.))),
             )
             .when(count == 0, |d| {
-                d.child(div().p(px(12.)).text_color(t.faint).child("No matches"))
+                d.child(
+                    div()
+                        .p(px(space::M))
+                        .text_color(t.faint)
+                        .child("No matches"),
+                )
             })
     }
 }

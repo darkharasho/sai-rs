@@ -3,7 +3,8 @@
 use std::{collections::HashMap, path::PathBuf, time::SystemTime};
 
 use gpui::{Context, Focusable, Window, div, prelude::*, px, relative, uniform_list};
-use sai_theme::{FONT_MONO, Theme};
+use sai_theme::{Theme, space};
+use sai_ui::TypeExt;
 use sai_ui::{keycap, label, panel_header};
 
 use crate::{actions::*, chat_view::ChatStatus};
@@ -44,8 +45,8 @@ impl Shell {
             .flex()
             .flex_col()
             .items_center()
-            .pt(px(8.))
-            .gap(px(2.))
+            .pt(px(space::S))
+            .gap(px(space::XXS))
             .children(SidebarView::ALL.into_iter().map(|v| {
                 let on = if v == SidebarView::Terminal {
                     !self.settings_open
@@ -72,9 +73,7 @@ impl Shell {
                     .text_color(fg)
                     .when(!on, |d| d.hover(|d| d.bg(t.highlight).text_color(t.muted)))
                     .cursor_pointer()
-                    .font_family(FONT_MONO)
-                    .text_size(px(10.))
-                    .line_height(px(11.))
+                    .caption(t)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if v == SidebarView::Terminal {
                             this.show_terminal(&ShowTerminal, window, cx);
@@ -112,7 +111,7 @@ impl Shell {
                 div()
                     .id("rail-settings")
                     .tooltip(sai_ui::Tooltip::text("Settings", Some(keys.into())))
-                    .mb(px(8.))
+                    .mb(px(space::S))
                     .w(px(36.))
                     .h(px(34.))
                     .flex()
@@ -123,9 +122,7 @@ impl Shell {
                     .text_color(fg)
                     .when(!on, |d| d.hover(|d| d.bg(t.highlight).text_color(t.muted)))
                     .cursor_pointer()
-                    .font_family(FONT_MONO)
-                    .text_size(px(10.))
-                    .line_height(px(11.))
+                    .caption(t)
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSettings), cx))
                     .child("⚙")
                     .child("SET")
@@ -139,7 +136,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let keys = crate::actions::keys_for(window, self.sidebar.action().as_ref(), cx);
-        let mono = t.ty.sm();
+        let _mono = t.ty.sm();
         let body = match self.sidebar {
             SidebarView::Files => self.file_list(t, cx).into_any_element(),
             // Terminal is a rail button for terminal tabs, never a sidebar.
@@ -168,9 +165,7 @@ impl Shell {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .font_family(FONT_MONO)
-            .text_size(px(mono))
-            .line_height(px(mono + 8.))
+            .body(t)
             .child(panel_header(
                 t,
                 self.sidebar.number(),
@@ -202,7 +197,7 @@ impl Shell {
                             let (shell, dir) = (shell.clone(), r.path.clone());
                             div()
                                 .id(("tree-remove", ix))
-                                .px(px(4.))
+                                .px(px(space::XS))
                                 .text_color(t.faint)
                                 .invisible()
                                 .group_hover("tree-row", |d| d.visible())
@@ -220,9 +215,9 @@ impl Shell {
                             .group("tree-row")
                             .w_full()
                             .pl(px(10. + r.depth as f32 * 12.))
-                            .pr(px(8.))
+                            .pr(px(space::S))
                             .flex()
-                            .gap(px(6.))
+                            .gap(px(space::XS))
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .cursor_pointer()
@@ -263,7 +258,7 @@ impl Shell {
                     .collect()
             },
         )
-        .py(px(4.))
+        .py(px(space::XS))
         .flex_1()
     }
 
@@ -330,11 +325,11 @@ impl Shell {
                     .id("new-chat")
                     .mx(px(10.))
                     .my(px(8.))
-                    .h(px(24.))
-                    .px(px(8.))
+                    .h(px(t.ty.row()))
+                    .px(px(space::S))
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(space::S))
                     .border_1()
                     .border_color(t.line)
                     .cursor_pointer()
@@ -347,7 +342,7 @@ impl Shell {
             .when(chats.is_empty(), |d| {
                 d.child(
                     div()
-                        .px(px(12.))
+                        .px(px(space::M))
                         .text_color(t.faint)
                         .child("No chats in this project yet."),
                 )
@@ -359,8 +354,8 @@ impl Shell {
                 let title = c.title.clone();
                 div()
                     .id(("chat-row", i))
-                    .px(px(12.))
-                    .py(px(3.))
+                    .px(px(space::M))
+                    .py(px(space::XS))
                     .flex()
                     .flex_col()
                     .cursor_pointer()
@@ -382,8 +377,8 @@ impl Shell {
                     .child(
                         div()
                             .flex()
-                            .gap(px(6.))
-                            .text_size(px(10.))
+                            .gap(px(space::XS))
+                            .caption(t)
                             .text_color(t.faint)
                             .child(c.header.provider.to_uppercase())
                             .children(status.map(|s| {

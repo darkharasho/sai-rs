@@ -1,7 +1,8 @@
 //! The title bar.
 
-use gpui::{Context, FontWeight, MouseButton, Window, div, prelude::*, px};
-use sai_theme::{FONT_MONO, Theme};
+use gpui::{Context, MouseButton, Window, div, prelude::*, px};
+use sai_theme::{Theme, space};
+use sai_ui::TypeExt;
 use sai_ui::{keycap, label};
 
 use crate::{actions::*, file_tree, host::WsState, titlebar};
@@ -25,15 +26,14 @@ impl Shell {
         let chat = self.chat.read(cx);
         let branch_chip = chat.worktree_dir().map(|_| {
             div()
-                .px(px(5.))
+                .px(px(space::XS))
                 .h(px(16.))
                 .flex()
                 .items_center()
                 .border_1()
                 .border_color(t.line)
-                .rounded(px(1.))
-                .font_family(FONT_MONO)
-                .text_size(px(10.))
+                .rounded(px(space::RADIUS))
+                .caption(t)
                 .text_color(t.muted)
                 .child(crate::chat_worktree::branch_label(chat.chat_id()).to_uppercase())
         });
@@ -61,28 +61,22 @@ impl Shell {
             )
             .child(
                 div()
-                    .px(px(14.))
+                    .px(px(space::M))
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .font_family(FONT_MONO)
-                    .text_size(px(12.))
+                    .gap(px(space::S))
+                    .body(t)
                     .text_color(t.muted)
-                    .child(
-                        div()
-                            .text_color(t.fg)
-                            .font_weight(FontWeight::BOLD)
-                            .child("sai-rs"),
-                    )
+                    .child(div().text_color(t.fg).strong().child("sai-rs"))
                     .child(div().text_color(t.faint).child("/"))
                     .child(
                         div()
                             .id("project-switcher")
-                            .px(px(4.))
+                            .px(px(space::XS))
                             .h(px(20.))
                             .flex()
                             .items_center()
-                            .gap(px(4.))
+                            .gap(px(space::XS))
                             .cursor_pointer()
                             .hover(|d| d.bg(t.highlight).text_color(t.fg))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -92,7 +86,7 @@ impl Shell {
                                 this.open_recent(&OpenRecent, window, cx)
                             }))
                             .child(project)
-                            .child(div().text_color(t.faint).text_size(px(9.)).child("▾")),
+                            .child(div().text_color(t.faint).caption(t).child("▾")),
                     )
                     // One square per other open workspace, coloured by state.
                     .when(!others.is_empty(), |d| {
@@ -100,10 +94,10 @@ impl Shell {
                             div()
                                 .id("workspace-dots")
                                 .h(px(20.))
-                                .px(px(4.))
+                                .px(px(space::XS))
                                 .flex()
                                 .items_center()
-                                .gap(px(3.))
+                                .gap(px(space::XS))
                                 .cursor_pointer()
                                 .hover(|d| d.bg(t.highlight))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -142,7 +136,7 @@ impl Shell {
                             .map(|f| {
                                 div()
                                     .flex()
-                                    .gap(px(8.))
+                                    .gap(px(space::S))
                                     .child(file_tree::folder_name(&f))
                                     .child(div().text_color(t.faint).child("/"))
                             }),
@@ -163,9 +157,9 @@ impl Shell {
                 let signed_in = login.is_some();
                 div()
                     .id("account-button")
-                    .mr(px(8.))
-                    .px(px(8.))
-                    .h(px(22.))
+                    .mr(px(space::S))
+                    .px(px(space::S))
+                    .h(px(t.ty.row()))
                     .flex()
                     .items_center()
                     .cursor_pointer()
@@ -184,12 +178,12 @@ impl Shell {
             .child(
                 div()
                     .id("palette-button")
-                    .mr(px(10.))
-                    .px(px(8.))
-                    .h(px(22.))
+                    .mr(px(space::M))
+                    .px(px(space::S))
+                    .h(px(t.ty.row()))
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(space::S))
                     .border_1()
                     .border_color(t.line)
                     .hover(|d| d.bg(t.highlight))

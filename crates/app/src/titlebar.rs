@@ -12,7 +12,8 @@ use gpui::{
     AnyElement, CursorStyle, Decorations, Div, MouseButton, Pixels, ResizeEdge, Stateful, Window,
     WindowControlArea, div, prelude::*, px,
 };
-use sai_theme::{FONT_MONO, Theme};
+use sai_theme::Theme;
+use sai_ui::TypeExt;
 
 pub const HEIGHT: f32 = 32.;
 
@@ -113,8 +114,7 @@ pub fn window_buttons(t: &Theme, window: &Window) -> Option<AnyElement> {
             .flex()
             .items_center()
             .justify_center()
-            .font_family(FONT_MONO)
-            .text_size(px(12.))
+            .body(t)
             .text_color(t.muted)
             .window_control_area(area)
             .hover(move |d| {
