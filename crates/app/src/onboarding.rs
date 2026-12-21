@@ -259,7 +259,7 @@ fn github_step(t: &Theme, cx: &App) -> Div {
             .flex()
             .flex_col()
             .gap(px(2.))
-            .child(label("GitHub", t.fg))
+            .child(label(t, "GitHub", t.fg))
             .child(
                 div()
                     .text_size(px(12.))
@@ -398,7 +398,7 @@ fn provider_step(t: &Theme, unlocked: bool, cx: &App) -> Div {
                         .flex()
                         .gap(px(8.))
                         .items_baseline()
-                        .child(label(kind.label(), t.fg))
+                        .child(label(t, kind.label(), t.fg))
                         .child(
                             div()
                                 .font_family(FONT_MONO)
@@ -569,7 +569,7 @@ pub fn render(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
                                         .child(div().text_size(px(18.)).text_color(t.fg).child("sai-rs"))
                                         .child(div().text_size(px(11.)).text_color(t.faint).child(format!("v{version}"))),
                                 )
-                                .child(label("Sign in to start", t.muted)),
+                                .child(label(t, "Sign in to start", t.muted)),
                         ),
                 )
                 .child(github_step(t, cx))

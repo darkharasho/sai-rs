@@ -133,7 +133,7 @@ fn task_row(
         .border_color(t.line)
         .font_family(FONT_MONO)
         .text_size(px(11.))
-        .child(label("Background", t.accent))
+        .child(label(t, "Background", t.accent))
         .children(count.map(|(i, n)| {
             div()
                 .flex_none()
@@ -386,7 +386,7 @@ impl ChatView {
                     })
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
-                    .child(label(text, if primary { t.accent_ink } else { t.muted }))
+                    .child(label(t, text, if primary { t.accent_ink } else { t.muted }))
             };
         let mut bar = div()
             .px(px(12.))
@@ -499,7 +499,7 @@ impl ChatView {
                     .border_color(t.line)
                     .font_family(FONT_MONO)
                     .text_size(px(11.))
-                    .child(label("Queued", t.accent))
+                    .child(label(t, "Queued", t.accent))
                     .child(
                         div()
                             .flex_1()
@@ -576,7 +576,7 @@ impl ChatView {
                                 )
                             })
                             .child(div().text_color(auth_color).child("●"))
-                            .child(label(self.chat.provider.label(), t.fg))
+                            .child(label(t, self.chat.provider.label(), t.fg))
                             .when(can_switch, |d| {
                                 d.child(div().text_color(t.faint).child("⇄"))
                             }),
@@ -594,6 +594,7 @@ impl ChatView {
                             .hover(|d| d.bg(t.highlight))
                             .on_click(cx.listener(|this, _, _, cx| this.cycle_approvals(cx)))
                             .child(label(
+                                t,
                                 match approvals {
                                     ApprovalMode::Ask => "Ask",
                                     ApprovalMode::AutoEdits => "Auto edits",
@@ -620,7 +621,7 @@ impl ChatView {
                             .hover(|d| d.bg(t.highlight))
                             .on_click(cx.listener(|this, _, _, cx| this.pick_attachments(cx)))
                             .child(div().text_color(t.faint).child("+"))
-                            .child(label("Attach", t.muted)),
+                            .child(label(t, "Attach", t.muted)),
                     )
                     .children(meter.map(|(used, window)| {
                         let pct = (used as f64 / window as f64 * 100.).min(100.);
@@ -665,7 +666,7 @@ impl ChatView {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.stop_turn(&StopTurn, window, cx)
                             }))
-                            .child(label("Stop", t.fg))
+                            .child(label(t, "Stop", t.fg))
                             .child(keycap(t, "esc"))
                     } else {
                         div()
@@ -677,7 +678,7 @@ impl ChatView {
                             .bg(t.accent)
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| this.submit(false, cx)))
-                            .child(label("Send", t.accent_ink))
+                            .child(label(t, "Send", t.accent_ink))
                     }),
             )
     }

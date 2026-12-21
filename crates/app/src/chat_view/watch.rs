@@ -281,7 +281,7 @@ impl ChatView {
                     format!("{repo}{what}"),
                     None,
                 ))
-                .child(card::body().child(line))
+                .child(card::body(t).child(line))
                 .into_any_element();
         };
         let tone = run_tone(run.state);
@@ -345,7 +345,7 @@ impl ChatView {
             Some(d) => format!("#{} · {d}", run.number),
             None => format!("#{}", run.number),
         };
-        let mut body = card::body();
+        let mut body = card::body(t);
         if run.jobs.is_empty() {
             body = body.child(card::row(t, tone, "waiting for jobs…", "", Tone::Neutral));
         }

@@ -93,7 +93,7 @@ impl ChatView {
                                 .flex_none()
                                 .w(px(GUTTER))
                                 .pt(px(2.))
-                                .child(label("You", t.faint)),
+                                .child(label(t, "You", t.faint)),
                         )
                         .child(
                             div()
@@ -110,7 +110,7 @@ impl ChatView {
                                         .flex()
                                         .items_center()
                                         .gap(px(8.))
-                                        .child(label("Injected", t.accent))
+                                        .child(label(t, "Injected", t.accent))
                                         .child(
                                             div()
                                                 .font_family(FONT_MONO)
@@ -256,7 +256,7 @@ impl ChatView {
                     .w(px(GUTTER))
                     .pt(px(2.))
                     .whitespace_nowrap()
-                    .children(speaker.map(|(name, color)| label(name, color))),
+                    .children(speaker.map(|(name, color)| label(&t, name, color))),
             )
             .child(div().flex_1().min_w(px(0.)).child(body));
         // The gap above a band is padding on a wrapper: the list doesn't
@@ -367,6 +367,7 @@ impl ChatView {
                     .gap(px(8.))
                     .when(!q.header.is_empty(), |d| {
                         d.child(div().flex_none().child(label(
+                            t,
                             q.header.clone(),
                             if pending { t.accent } else { t.muted },
                         )))
@@ -472,7 +473,11 @@ impl ChatView {
                                     ))
                                 })
                                 .when(!ready, |d| d.border_1().border_color(t.line))
-                                .child(label("Submit", if ready { t.accent_ink } else { t.faint })),
+                                .child(label(
+                                    t,
+                                    "Submit",
+                                    if ready { t.accent_ink } else { t.faint },
+                                )),
                         )
                     })
                     .child(
@@ -489,7 +494,7 @@ impl ChatView {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.answer_question(kid.clone(), Vec::new(), None, cx)
                             }))
-                            .child(label("Skip", t.muted)),
+                            .child(label(t, "Skip", t.muted)),
                     )
                     .child(
                         div()
@@ -507,7 +512,7 @@ impl ChatView {
                     .child(format!("→ {r}")),
             );
         } else if answers.is_some_and(|a| a.iter().all(String::is_empty)) {
-            card = card.child(label("Skipped", t.faint));
+            card = card.child(label(t, "Skipped", t.faint));
         }
         card.into_any_element()
     }
@@ -678,6 +683,7 @@ impl ChatView {
                     .flex_col()
                     .gap(px(8.))
                     .child(label(
+                        &t,
                         title.clone(),
                         if pending { t.accent } else { t.muted },
                     ))
@@ -707,7 +713,7 @@ impl ChatView {
                                         this.answer(id_allow.clone(), true, cx)
                                     }))
                                     .gap(px(6.))
-                                    .child(label("Allow", t.accent_ink))
+                                    .child(label(&t, "Allow", t.accent_ink))
                                     .children(keys.as_ref().map(|k| {
                                         keycap(&t, k.0.clone())
                                             .text_color(t.accent_ink)
@@ -729,11 +735,12 @@ impl ChatView {
                                         this.answer(id_deny.clone(), false, cx)
                                     }))
                                     .gap(px(6.))
-                                    .child(label("Deny", t.muted))
+                                    .child(label(&t, "Deny", t.muted))
                                     .children(keys.as_ref().map(|k| keycap(&t, k.1.clone()))),
                             )
                     } else {
                         div().child(label(
+                            &t,
                             match state {
                                 ApprovalState::Allowed => "Allowed",
                                 ApprovalState::Denied => "Denied",
@@ -786,7 +793,7 @@ impl ChatView {
                         .border_color(t.line_strong)
                         .cursor_pointer()
                         .hover(|d| d.bg(t.highlight))
-                        .child(label(text, t.muted))
+                        .child(label(&t, text, t.muted))
                 };
                 div()
                     .p(px(10.))

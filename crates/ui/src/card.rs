@@ -2,8 +2,10 @@
 //! agents): a bordered box with a header strip, rows and a footer.
 //! Square corners, hairlines, no shadows.
 
-use gpui::{Div, FontWeight, IntoElement, ParentElement, Rgba, SharedString, Styled, div, px};
-use sai_theme::{FONT_MONO, Theme};
+use gpui::{Div, IntoElement, ParentElement, Rgba, SharedString, Styled, div, px};
+use sai_theme::{Theme, space};
+
+use crate::TypeExt;
 
 /// What a card, row or tag is saying.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,10 +38,6 @@ pub fn mix(a: Rgba, b: Rgba, f: f32) -> Rgba {
     }
 }
 
-fn mono(size: f32) -> Div {
-    div().font_family(FONT_MONO).text_size(px(size))
-}
-
 /// The outer box.
 pub fn frame(t: &Theme) -> Div {
     div()
@@ -49,7 +47,7 @@ pub fn frame(t: &Theme) -> Div {
         .bg(t.surface)
         .border_1()
         .border_color(t.line)
-        .rounded(px(2.))
+        .rounded(px(space::RADIUS))
         .overflow_hidden()
 }
 
@@ -57,14 +55,14 @@ pub fn frame(t: &Theme) -> Div {
 pub fn tag(t: &Theme, text: impl Into<SharedString>, tone: Tone) -> Div {
     let text: SharedString = text.into();
     let color = tone.color(t);
-    mono(9.5)
+    div()
+        .caption(t)
+        .strong()
         .flex_none()
-        .font_weight(FontWeight::SEMIBOLD)
         .text_color(color)
         .border_1()
         .border_color(mix(color, t.surface, 0.62))
-        .px(px(5.))
-        .line_height(px(15.))
+        .px(px(space::XS))
         .child(SharedString::from(text.to_uppercase()))
 }
 
@@ -75,12 +73,13 @@ pub fn header(
     title: impl IntoElement,
     note: Option<SharedString>,
 ) -> Div {
-    mono(11.5)
+    div()
+        .body(t)
         .flex()
         .items_center()
-        .gap(px(8.))
-        .px(px(10.))
-        .py(px(6.))
+        .gap(px(space::S))
+        .px(px(space::M))
+        .py(px(space::XS))
         .bg(t.raised)
         .border_b_1()
         .border_color(t.line)
@@ -98,8 +97,13 @@ pub fn header(
 }
 
 /// Padded body column.
-pub fn body() -> Div {
-    mono(11.5).flex().flex_col().px(px(10.)).py(px(6.))
+pub fn body(t: &Theme) -> Div {
+    div()
+        .body(t)
+        .flex()
+        .flex_col()
+        .px(px(space::M))
+        .py(px(space::XS))
 }
 
 /// 8px status square. Running is an outline with a filled centre.
@@ -160,7 +164,7 @@ pub fn progress(t: &Theme, done: f32, running: f32) -> Div {
     let done = done.clamp(0., 1.);
     let running = running.clamp(0., 1. - done);
     div()
-        .mt(px(6.))
+        .mt(px(space::XS))
         .h(px(2.))
         .w_full()
         .flex()
@@ -177,9 +181,9 @@ pub fn progress(t: &Theme, done: f32, running: f32) -> Div {
 /// Error excerpt: red left edge on a dark red ground.
 pub fn excerpt(t: &Theme, text: impl Into<SharedString>) -> Div {
     div()
-        .mt(px(6.))
-        .px(px(8.))
-        .py(px(4.))
+        .mt(px(space::XS))
+        .px(px(space::S))
+        .py(px(space::XS))
         .border_l_2()
         .border_color(t.red)
         .bg(mix(t.red, t.surface, 0.9))
@@ -189,12 +193,13 @@ pub fn excerpt(t: &Theme, text: impl Into<SharedString>) -> Div {
 
 /// Footer strip: faint facts on the left; put an action last.
 pub fn footer(t: &Theme) -> Div {
-    mono(11.)
+    div()
+        .caption(t)
         .flex()
         .items_center()
-        .gap(px(14.))
-        .px(px(10.))
-        .py(px(5.))
+        .gap(px(space::M))
+        .px(px(space::M))
+        .py(px(space::XS))
         .border_t_1()
         .border_color(t.line)
         .text_color(t.faint)

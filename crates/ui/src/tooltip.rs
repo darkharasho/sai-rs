@@ -4,9 +4,9 @@ use gpui::{
     AnyView, App, AppContext, Context, IntoElement, ParentElement, Render, SharedString, Styled,
     Window, div, px,
 };
-use sai_theme::{FONT_MONO, Theme};
+use sai_theme::{Theme, space};
 
-use crate::keycap;
+use crate::{TypeExt, keycap};
 
 pub struct Tooltip {
     text: SharedString,
@@ -34,16 +34,15 @@ impl Render for Tooltip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.global::<Theme>();
         div()
-            .px(px(6.))
-            .py(px(3.))
+            .px(px(space::S))
+            .py(px(space::XXS))
             .flex()
             .items_center()
-            .gap(px(6.))
+            .gap(px(space::S))
             .bg(t.raised)
             .border_1()
             .border_color(t.line_strong)
-            .font_family(FONT_MONO)
-            .text_size(px(11.))
+            .caption(&t)
             .text_color(t.fg)
             .child(self.text.clone())
             .children(self.keys.clone().map(|k| keycap(&t, k)))

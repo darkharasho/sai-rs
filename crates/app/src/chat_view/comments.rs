@@ -237,6 +237,7 @@ impl ChatView {
                     .font_family(FONT_MONO)
                     .text_size(px(10.5))
                     .child(label(
+                        t,
                         "Comment",
                         if c.sent_in.is_some() {
                             t.muted
@@ -340,7 +341,7 @@ impl ChatView {
                         .cursor_pointer()
                         .hover(|d| d.bg(t.highlight))
                         .on_click(cx.listener(|this, _, _, cx| this.send_comments(cx)))
-                        .child(label("Send now", t.muted)),
+                        .child(label(t, "Send now", t.muted)),
                 )
                 .into_any_element()
         })

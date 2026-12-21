@@ -347,7 +347,7 @@ impl Render for SearchPanel {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.replace_all(window, cx)
                                     }))
-                                    .child(label("All", t.muted)),
+                                    .child(label(&t, "All", t.muted)),
                             ),
                     )
                     .child(div().text_size(px(11.)).text_color(t.faint).child(

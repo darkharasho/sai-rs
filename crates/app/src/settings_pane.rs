@@ -383,7 +383,7 @@ impl SettingsPane {
                                         .border_1()
                                         .border_color(t.line_strong)
                                         .rounded(px(2.))
-                                        .child(label("restart", t.yellow)),
+                                        .child(label(t, "restart", t.yellow)),
                                 )
                             }),
                     )
@@ -498,7 +498,7 @@ impl SettingsPane {
                     .items_center()
                     .border_b_1()
                     .border_color(t.line)
-                    .child(label("settings", t.muted))
+                    .child(label(t, "settings", t.muted))
                     .child(div().flex_1())
                     .child(keycap(t, "↑↓")),
             )
@@ -529,10 +529,12 @@ impl SettingsPane {
                     .when(!on, |d| d.hover(|d| d.bg(t.highlight)))
                     .on_click(cx.listener(move |this, _, window, cx| this.select(i, window, cx)))
                     .child(label(
+                        t,
                         format!("{:02}", i + 1),
                         if on { t.bg } else { t.faint },
                     ))
                     .child(label(
+                        t,
                         title,
                         if on {
                             t.bg
@@ -545,7 +547,7 @@ impl SettingsPane {
                     .child(div().flex_1())
                     .children(
                         hits.filter(|n| *n > 0)
-                            .map(|n| label(n.to_string(), t.accent)),
+                            .map(|n| label(t, n.to_string(), t.accent)),
                     )
             }))
             .child(div().flex_1())
@@ -591,7 +593,7 @@ fn edit_link(t: &Theme, id: &'static str) -> impl IntoElement {
         .id(id)
         .cursor_pointer()
         .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSettingsFile), cx))
-        .child(label("edit settings.toml", t.accent))
+        .child(label(t, "edit settings.toml", t.accent))
 }
 
 impl Render for SettingsPane {
@@ -689,7 +691,7 @@ fn section_head(t: &Theme, n: usize, title: &str, hint: Option<&'static str>) ->
         .flex()
         .items_baseline()
         .gap(px(8.))
-        .child(label(format!("{n:02}/"), t.accent))
-        .child(label(title.to_string(), t.fg))
+        .child(label(t, format!("{n:02}/"), t.accent))
+        .child(label(t, title.to_string(), t.fg))
         .children(hint.map(|h| div().text_size(px(11.)).text_color(t.faint).child(h)))
 }

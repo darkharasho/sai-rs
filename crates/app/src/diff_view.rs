@@ -343,6 +343,7 @@ impl Render for DiffView {
                                 cx.notify();
                             }))
                             .child(label(
+                                &t,
                                 if self.split {
                                     "Unified"
                                 } else {
@@ -418,7 +419,7 @@ impl Render for DiffView {
                                                     let _ = view
                                                         .update(cx, |v, cx| v.apply_hunk(i, cx));
                                                 })
-                                                .child(label(text, t.muted))
+                                                .child(label(&t, text, t.muted))
                                         }))
                                         .into_any_element()
                                 }

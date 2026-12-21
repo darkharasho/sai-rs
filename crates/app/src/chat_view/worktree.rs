@@ -338,7 +338,7 @@ impl ChatView {
                         cx.listener(move |_, _, _, cx| cx.emit(ChatViewEvent::Worktree(action))),
                     )
                 })
-                .child(label(text, if on { t.muted } else { t.faint }))
+                .child(label(t, text, if on { t.muted } else { t.faint }))
         };
         Some(
             div()

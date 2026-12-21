@@ -249,7 +249,7 @@ impl Render for CommandPalette {
                     .gap(px(10.))
                     .border_b_1()
                     .border_color(t.line)
-                    .child(label(">", t.accent))
+                    .child(label(&t, ">", t.accent))
                     .child(
                         div()
                             .flex_1()
@@ -257,7 +257,7 @@ impl Render for CommandPalette {
                             .text_color(t.fg)
                             .child(self.input.clone()),
                     )
-                    .child(label(format!("{count}"), t.faint)),
+                    .child(label(&t, format!("{count}"), t.faint)),
             )
             .child(
                 uniform_list(

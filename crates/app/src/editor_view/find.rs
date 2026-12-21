@@ -420,7 +420,7 @@ impl Editor {
                                     .border_color(t.line)
                                     .on_click(cx.listener(|this, _, _, cx| this.replace_all(cx))),
                             )
-                            .child(label("Enter replaces one", t.faint)),
+                            .child(label(t, "Enter replaces one", t.faint)),
                     )
                 })
                 .into_any_element(),

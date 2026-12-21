@@ -68,6 +68,7 @@ impl ChatView {
             .text_color(t.fg)
             .when(!sent.is_empty(), |d| {
                 d.child(label(
+                    t,
                     if sent.len() == 1 {
                         "1 comment".to_string()
                     } else {
@@ -283,7 +284,7 @@ impl ChatView {
                     .border_t_1()
                     .border_color(t.line_strong),
             )
-            .child(label(sec.label.clone(), tone));
+            .child(label(t, sec.label.clone(), tone));
         for bi in sec.blocks.clone() {
             el = el.children(self.reply_block(rc, bi, sec.blocks.start, 1., false, cx));
         }
@@ -406,7 +407,7 @@ impl ChatView {
                     .flex()
                     .flex_col()
                     .gap(px(4.))
-                    .child(label("Comment", t.accent))
+                    .child(label(t, "Comment", t.accent))
                     .child(
                         div()
                             .font_family(FONT_SANS)

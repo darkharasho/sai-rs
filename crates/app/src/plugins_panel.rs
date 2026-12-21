@@ -339,7 +339,7 @@ impl Render for PluginsPanel {
                                     Row::Header(title, n) => base
                                         .justify_end()
                                         .pb(px(4.))
-                                        .child(label(format!("{title} · {n}"), t.faint))
+                                        .child(label(&t, format!("{title} · {n}"), t.faint))
                                         .into_any_element(),
                                     Row::Note(text) => base
                                         .child(
@@ -474,7 +474,7 @@ impl Render for PluginsPanel {
                                                         )
                                                     })
                                                     .when(working, |d| {
-                                                        d.child(label("…", t.accent))
+                                                        d.child(label(&t, "…", t.accent))
                                                     }),
                                             )
                                             .child(
@@ -559,7 +559,7 @@ impl Render for PluginsPanel {
                                                         )
                                                     })
                                                     .when(working, |d| {
-                                                        d.child(label("…", t.accent))
+                                                        d.child(label(&t, "…", t.accent))
                                                     }),
                                             )
                                             .child(

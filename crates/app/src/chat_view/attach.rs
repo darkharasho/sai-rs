@@ -277,7 +277,7 @@ fn chip(t: &Theme, a: &Attachment) -> gpui::Div {
             .object_fit(ObjectFit::Cover)
             .into_any_element()
     } else {
-        label(if a.is_image() { "img" } else { "file" }, t.faint).into_any_element()
+        label(t, if a.is_image() { "img" } else { "file" }, t.faint).into_any_element()
     };
     div()
         .h(px(24.))

@@ -98,7 +98,7 @@ impl ChatView {
                     div()
                         .flex_none()
                         .w(px(84.))
-                        .child(label(kind.label(), t.fg)),
+                        .child(label(t, kind.label(), t.fg)),
                 )
                 .child(
                     div()
@@ -186,8 +186,8 @@ impl ChatView {
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .child(label("Chat is off", t.accent))
-                            .child(label("· no provider signed in", t.faint))
+                            .child(label(t, "Chat is off", t.accent))
+                            .child(label(t, "· no provider signed in", t.faint))
                             .child(div().flex_1())
                             .when(recheck, |d| {
                                 d.child(action_button(

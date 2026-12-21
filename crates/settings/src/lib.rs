@@ -503,9 +503,14 @@ const OLD_FONT_SIZE_COMMENT: &str = "# chat prose, px";
 /// comment; `None` for anything the user changed.
 pub fn migrate_template_font_size(text: &str) -> Option<String> {
     let mut doc: toml_edit::DocumentMut = text.parse().ok()?;
-    let v = doc.get_mut("ui")?.as_table_like_mut()?.get_mut("font_size")?.as_value_mut()?;
+    let v = doc
+        .get_mut("ui")?
+        .as_table_like_mut()?
+        .get_mut("font_size")?
+        .as_value_mut()?;
     let untouched = v.as_float() == Some(13.5)
-        && v.decor().suffix().and_then(|s| s.as_str()).map(str::trim) == Some(OLD_FONT_SIZE_COMMENT);
+        && v.decor().suffix().and_then(|s| s.as_str()).map(str::trim)
+            == Some(OLD_FONT_SIZE_COMMENT);
     if !untouched {
         return None;
     }
@@ -852,7 +857,10 @@ mod tests {
             migrate_template_font_size("[ui]\nfont_size = 14      # chat prose, px\n"),
             None
         );
-        assert_eq!(migrate_template_font_size("[ui]\nfont_size = 13.5 # mine\n"), None);
+        assert_eq!(
+            migrate_template_font_size("[ui]\nfont_size = 13.5 # mine\n"),
+            None
+        );
         assert_eq!(
             migrate_template_font_size("[editor]\nfont_size = 13.5      # chat prose, px\n"),
             None
@@ -863,7 +871,11 @@ mod tests {
     fn reload_rewrites_template_value_on_disk() {
         let dir = scratch("migrate");
         let path = dir.join("settings.toml");
-        fs::write(&path, "[ui]\nfont_size = 13.5      # chat prose, px\ntheme = \"light\"\n").unwrap();
+        fs::write(
+            &path,
+            "[ui]\nfont_size = 13.5      # chat prose, px\ntheme = \"light\"\n",
+        )
+        .unwrap();
         let f = SettingsFile::load(path.clone());
         assert_eq!(f.settings.ui.font_size, 13.);
         let text = fs::read_to_string(&path).unwrap();

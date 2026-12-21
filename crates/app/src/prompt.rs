@@ -112,6 +112,7 @@ impl Render for Dialog {
                         .hover(|d| d.bg(t.highlight))
                 })
                 .child(label(
+                    &t,
                     a.label().clone(),
                     if primary { t.accent_ink } else { t.muted },
                 ))
@@ -143,7 +144,7 @@ impl Render for Dialog {
                     .py(px(8.))
                     .border_b_1()
                     .border_color(t.line)
-                    .child(label(tag, tag_color)),
+                    .child(label(&t, tag, tag_color)),
             )
             .child(
                 div()

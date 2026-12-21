@@ -6,7 +6,7 @@ use gpui::{
     Div, ElementId, InteractiveElement, ParentElement, SharedString, Stateful, Styled, div,
     prelude::FluentBuilder, px,
 };
-use sai_theme::Theme;
+use sai_theme::{Theme, space};
 
 use crate::label;
 
@@ -46,7 +46,7 @@ fn base(
         .px(px(pad))
         .flex()
         .items_center()
-        .gap(px(6.))
+        .gap(px(space::XS))
         .border_1()
         .when(tone == Tone::Primary, |d| {
             d.bg(t.accent).border_color(t.accent)
@@ -58,27 +58,27 @@ fn base(
         })
         .when(tone == Tone::Primary, |d| d.cursor_pointer())
         .when(tone == Tone::Disabled, |d| d.border_color(t.line))
-        .child(label(text, ink))
+        .child(label(t, text, ink))
 }
 
-/// A 22 px button.
+/// A row-height button (24 px at the default size).
 pub fn button(
     t: &Theme,
     id: impl Into<ElementId>,
     text: impl Into<SharedString>,
     tone: Tone,
 ) -> Stateful<Div> {
-    base(t, id.into(), text.into(), tone, 22., 8.)
+    base(t, id.into(), text.into(), tone, t.ty.row(), space::S)
 }
 
-/// An 18 px button for dense rows.
+/// A button 6 px shorter than a row, for dense rows.
 pub fn small_button(
     t: &Theme,
     id: impl Into<ElementId>,
     text: impl Into<SharedString>,
     tone: Tone,
 ) -> Stateful<Div> {
-    base(t, id.into(), text.into(), tone, 18., 6.)
+    base(t, id.into(), text.into(), tone, t.ty.row() - 6., space::XS)
 }
 
 /// One cell of a segmented control (sit them side by side); `on` is drawn
@@ -92,8 +92,8 @@ pub fn segment(
     div()
         .id(id.into())
         .flex_none()
-        .h(px(22.))
-        .px(px(8.))
+        .h(px(t.ty.row()))
+        .px(px(space::S))
         .flex()
         .items_center()
         .border_1()
@@ -101,5 +101,5 @@ pub fn segment(
         .cursor_pointer()
         .when(on, |d| d.bg(t.fg))
         .when(!on, |d| d.hover(|d| d.bg(t.highlight)))
-        .child(label(text, if on { t.bg } else { t.muted }))
+        .child(label(t, text, if on { t.bg } else { t.muted }))
 }

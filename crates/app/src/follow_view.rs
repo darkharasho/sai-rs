@@ -1493,7 +1493,7 @@ impl FollowView {
                 }
                 cx.notify();
             }))
-            .child(label("Resume", t.muted))
+            .child(label(t, "Resume", t.muted))
     }
 
     /// The one-agent header: what's playing, the file, its lines.
@@ -1516,6 +1516,7 @@ impl FollowView {
                     .py(px(1.))
                     .bg(if playing { t.accent } else { t.raised })
                     .child(label(
+                        t,
                         pane.scene.as_ref().map_or("Follow", Scene::verb),
                         if playing { t.accent_ink } else { t.muted },
                     )),
@@ -1580,7 +1581,7 @@ impl FollowView {
                     .flex_none()
                     .px(px(5.))
                     .bg(if playing { t.accent } else { t.raised })
-                    .child(label(chip, if playing { t.accent_ink } else { t.muted })),
+                    .child(label(t, chip, if playing { t.accent_ink } else { t.muted })),
             )
             .when(!title.is_empty(), |d| {
                 d.child(
@@ -1622,7 +1623,7 @@ impl FollowView {
             .child(
                 div()
                     .flex_none()
-                    .child(label(status, if running { t.fg } else { t.faint })),
+                    .child(label(t, status, if running { t.fg } else { t.faint })),
             )
     }
 
@@ -1865,6 +1866,7 @@ impl Render for FollowView {
                     .border_t_1()
                     .border_color(t.line)
                     .child(label(
+                        &t,
                         format!("+{more} more agent{}", if more == 1 { "" } else { "s" }),
                         t.faint,
                     )),

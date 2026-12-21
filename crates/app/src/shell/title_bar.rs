@@ -179,7 +179,7 @@ impl Shell {
                         };
                         window.dispatch_action(action, cx)
                     })
-                    .child(label(text, if signed_in { t.muted } else { t.faint }))
+                    .child(label(t, text, if signed_in { t.muted } else { t.faint }))
             })
             .child(
                 div()
@@ -198,7 +198,7 @@ impl Shell {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.command_palette(&CommandPalette_, window, cx)
                     }))
-                    .child(label("Commands", t.muted))
+                    .child(label(t, "Commands", t.muted))
                     .child(keycap(t, palette_keys)),
             )
             .children(titlebar::window_buttons(t, window));

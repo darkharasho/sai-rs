@@ -342,7 +342,7 @@ impl Shell {
                     .on_click(
                         cx.listener(|this, _, window, cx| this.new_chat(&NewChat, window, cx)),
                     )
-                    .child(label("+ New chat", t.fg)),
+                    .child(label(t, "+ New chat", t.fg)),
             )
             .when(chats.is_empty(), |d| {
                 d.child(

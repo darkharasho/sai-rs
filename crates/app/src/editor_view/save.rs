@@ -129,7 +129,7 @@ impl Editor {
                 .cursor_pointer()
                 .hover(|d| d.bg(t.highlight))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(label(text, t.fg))
+                .child(label(t, text, t.fg))
         };
         Some(
             div()
@@ -144,8 +144,12 @@ impl Editor {
                 .border_color(t.red)
                 .font_family(FONT_MONO)
                 .text_size(px(11.5))
-                .child(label("Changed on disk", t.red))
-                .child(label("Unsaved edits here. Auto save is paused.", t.muted))
+                .child(label(t, "Changed on disk", t.red))
+                .child(label(
+                    t,
+                    "Unsaved edits here. Auto save is paused.",
+                    t.muted,
+                ))
                 .child(div().flex_1())
                 .child(
                     button("conflict-reload", "Reload")

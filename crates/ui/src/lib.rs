@@ -6,23 +6,23 @@ pub mod card;
 pub mod fuzzy;
 pub mod markdown;
 pub mod selection;
+pub mod text;
 pub mod text_input;
 pub mod tooltip;
 
 pub use button::{Tone, button, segment, small_button};
+pub use text::TypeExt;
 pub use text_input::{InputEvent, TextInput};
 pub use tooltip::Tooltip;
 
-use gpui::{Div, FontWeight, IntoElement, ParentElement, Rgba, SharedString, Styled, div, px};
-use sai_theme::{FONT_MONO, Theme};
+use gpui::{Div, IntoElement, ParentElement, Rgba, SharedString, Styled, div, px};
+use sai_theme::{Theme, space};
 
-/// 11px uppercase label, the artcraft-style panel/section voice.
-pub fn label(text: impl Into<SharedString>, color: Rgba) -> Div {
+/// Uppercase `caption` label, the artcraft-style panel/section voice.
+pub fn label(t: &Theme, text: impl Into<SharedString>, color: Rgba) -> Div {
     let text: SharedString = text.into();
     div()
-        .font_family(FONT_MONO)
-        .text_size(px(10.5))
-        .font_weight(FontWeight::MEDIUM)
+        .caption(t)
         .text_color(color)
         .child(SharedString::from(text.to_uppercase()))
 }
@@ -31,14 +31,12 @@ pub fn label(text: impl Into<SharedString>, color: Rgba) -> Div {
 pub fn keycap(t: &Theme, text: impl Into<SharedString>) -> Div {
     div()
         .flex_none()
-        .font_family(FONT_MONO)
-        .text_size(px(9.5))
+        .caption(t)
         .text_color(t.muted)
         .border_1()
         .border_color(t.line_strong)
-        .rounded(px(2.))
-        .px(px(4.))
-        .line_height(px(14.))
+        .rounded(px(space::RADIUS))
+        .px(px(space::XS))
         .child(text.into())
 }
 
@@ -46,19 +44,19 @@ pub fn keycap(t: &Theme, text: impl Into<SharedString>) -> Div {
 pub fn panel_header(t: &Theme, number: &str, title: &str, right: Option<impl IntoElement>) -> Div {
     div()
         .flex_none()
-        .h(px(30.))
-        .px(px(12.))
+        .h(px(t.ty.row()))
+        .px(px(space::M))
         .flex()
         .items_center()
-        .gap(px(8.))
+        .gap(px(space::S))
         .border_b_1()
         .border_color(t.line)
         .child(
             div()
                 .flex()
-                .gap(px(6.))
-                .child(label(format!("{number}/"), t.accent))
-                .child(label(title.to_string(), t.muted)),
+                .gap(px(space::XS))
+                .child(label(t, format!("{number}/"), t.accent))
+                .child(label(t, title.to_string(), t.muted)),
         )
         .child(div().flex_1())
         .children(right)

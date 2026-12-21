@@ -632,6 +632,7 @@ impl GitPanel {
                 .flex()
                 .items_center()
                 .child(label(
+                    t,
                     format!("{} · {count}", if staged { "Staged" } else { "Changes" }),
                     t.muted,
                 ))
