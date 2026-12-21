@@ -86,9 +86,11 @@ impl Shell {
                             .cursor_pointer()
                             .hover(|d| d.bg(t.highlight).text_color(t.fg))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(OpenRecent), cx)
-                            })
+                            // Straight to this workspace: an action would go
+                            // wherever focus is, which may not reach it.
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_recent(&OpenRecent, window, cx)
+                            }))
                             .child(project)
                             .child(div().text_color(t.faint).text_size(px(9.)).child("▾")),
                     )
@@ -105,9 +107,9 @@ impl Shell {
                                 .cursor_pointer()
                                 .hover(|d| d.bg(t.highlight))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(Box::new(OpenRecent), cx)
-                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_recent(&OpenRecent, window, cx)
+                                }))
                                 .children(others.iter().take(8).map(|(_, state)| {
                                     let (fill, border) = match state {
                                         WsState::Approval => (t.red, t.red),
@@ -193,7 +195,9 @@ impl Shell {
                     .hover(|d| d.bg(t.highlight))
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(|_, window, cx| window.dispatch_action(Box::new(CommandPalette_), cx))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.command_palette(&CommandPalette_, window, cx)
+                    }))
                     .child(label("Commands", t.muted))
                     .child(keycap(t, palette_keys)),
             )

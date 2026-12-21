@@ -375,6 +375,16 @@ impl Shell {
             },
         ));
         subs.push(cx.observe(&git, |_, _, cx| cx.notify()));
+        // The focused element left the tree (its tab closed, its workspace
+        // was hidden): GPUI would then route keys and actions from the
+        // window root, which none of the workspace's bindings or handlers
+        // are on, so ctrl-shift-o and the title bar's buttons did nothing.
+        // Take focus back.
+        subs.push(cx.on_focus_lost(window, |this, window, cx| {
+            if this.shown {
+                window.focus(&this.focus, cx);
+            }
+        }));
         subs.push(cx.subscribe(
             &plugins,
             |this, _, ev: &crate::plugins_panel::PluginsNotice, cx| {
@@ -748,8 +758,14 @@ impl Shell {
             match target {
                 Some(f) => window.focus(&f, cx),
                 None => {
-                    if let Some(t) = self.tabs.get(self.active) {
-                        t.focus(window, cx);
+                    // A tab without a focus of its own (follow, diff,
+                    // image): the workspace, not the hidden one's element.
+                    let took = self
+                        .tabs
+                        .get(self.active)
+                        .is_some_and(|t| t.focus(window, cx));
+                    if !took {
+                        window.focus(&self.focus, cx);
                     }
                 }
             }
