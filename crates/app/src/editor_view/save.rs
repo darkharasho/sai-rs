@@ -6,7 +6,8 @@ use std::{ops::Range, time::Duration};
 
 use gpui::{AnyElement, Context, MouseButton, div, prelude::*, px};
 use sai_buffer::Buffer;
-use sai_theme::{FONT_MONO, Theme};
+use sai_theme::{Theme, space};
+use sai_ui::TypeExt;
 use sai_ui::label;
 
 use super::Editor;
@@ -121,7 +122,7 @@ impl Editor {
             div()
                 .id(id)
                 .h(px(20.))
-                .px(px(8.))
+                .px(px(space::S))
                 .flex()
                 .items_center()
                 .border_1()
@@ -134,16 +135,15 @@ impl Editor {
         Some(
             div()
                 .flex_none()
-                .px(px(10.))
-                .py(px(4.))
+                .px(px(space::M))
+                .py(px(space::XS))
                 .flex()
                 .items_center()
-                .gap(px(8.))
+                .gap(px(space::S))
                 .bg(t.surface)
                 .border_b_1()
                 .border_color(t.red)
-                .font_family(FONT_MONO)
-                .text_size(px(11.5))
+                .body(t)
                 .child(label(t, "Changed on disk", t.red))
                 .child(label(
                     t,

@@ -3,10 +3,10 @@
 use std::path::Path;
 
 use gpui::{
-    Context, ImageSource, ObjectFit, Render, SharedString, Size, Window, div, img, prelude::*, px,
-    size,
+    Context, ImageSource, ObjectFit, Render, SharedString, Size, Window, div, img, prelude::*, size,
 };
-use sai_theme::{FONT_MONO, Theme};
+use sai_theme::Theme;
+use sai_ui::TypeExt;
 use sai_ui::markdown::image_source;
 
 pub struct ImageView {
@@ -62,8 +62,7 @@ impl Render for ImageView {
                     .max_h_full()
                     .with_fallback(move || {
                         div()
-                            .font_family(FONT_MONO)
-                            .text_size(px(12.))
+                            .body(&t)
                             .text_color(muted)
                             .child("can't load image")
                             .into_any_element()

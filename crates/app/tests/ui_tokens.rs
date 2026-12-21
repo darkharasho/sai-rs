@@ -20,19 +20,20 @@ const ALLOW: &[&str] = &[
 
 /// Files not swept onto the roles yet. Only ever shrinks; empty when done.
 const PENDING: &[&str] = &[
-    "crates/app/src/diff_view.rs",
-    "crates/app/src/follow_view.rs",
-    "crates/app/src/git_panel.rs",
-    "crates/app/src/image_view.rs",
     "crates/app/src/onboarding.rs",
-    "crates/app/src/plugins_panel.rs",
     "crates/app/src/prompt.rs",
-    "crates/app/src/search_panel.rs",
     "crates/app/src/settings_pane.rs",
 ];
 
+/// Marks a line whose type follows the `editor.*` settings (code grids in
+/// the diff and follow views), not the UI scale.
+const EDITOR_MARK: &str = "// type: editor.*";
+
 /// Why `line` hard-codes type, if it does.
 fn offends(line: &str) -> Option<&'static str> {
+    if line.trim_end().ends_with(EDITOR_MARK) {
+        return None;
+    }
     let code = line.split("//").next().unwrap_or("");
     let has_literal = |call: &str| {
         code.split(call).skip(1).any(|rest| {
@@ -145,4 +146,6 @@ fn offends_examples() {
     assert!(offends(".text_size(px(t.ty.sm()))").is_none());
     assert!(offends(".line_height(px(t.ty.body_line()))").is_none());
     assert!(offends("// .text_size(px(11.)) in a comment").is_none());
+    assert!(offends(".text_size(px(size)) // type: editor.*").is_none());
+    assert!(offends(".font_family(FONT_MONO) // type: editor.*").is_none());
 }

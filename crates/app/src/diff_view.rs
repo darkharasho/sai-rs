@@ -10,7 +10,7 @@ use gpui::{
     prelude::*, px, uniform_list,
 };
 use sai_git::{DiffLine, Hunk, LineKind};
-use sai_theme::{FONT_MONO, Theme};
+use sai_theme::{FONT_MONO, Theme, space};
 use sai_ui::label;
 
 use crate::app_settings::AppSettings;
@@ -256,7 +256,7 @@ fn gutter(t: &Theme, n: Option<u32>) -> impl IntoElement {
     div()
         .flex_none()
         .w(px(44.))
-        .pr(px(8.))
+        .pr(px(space::S))
         .flex()
         .justify_end()
         .text_color(t.faint)
@@ -310,17 +310,17 @@ impl Render for DiffView {
             .flex()
             .flex_col()
             .bg(t.bg)
-            .font_family(FONT_MONO)
-            .text_size(px(size))
+            .font_family(FONT_MONO) // type: editor.*
+            .text_size(px(size)) // type: editor.*
             .line_height(px(row_h))
             .child(
                 div()
                     .flex_none()
-                    .h(px(28.))
-                    .px(px(12.))
+                    .h(px(t.ty.row()))
+                    .px(px(space::M))
                     .flex()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(space::S))
                     .border_b_1()
                     .border_color(t.line)
                     .child(div().text_color(t.fg).child(rel))
@@ -330,7 +330,7 @@ impl Render for DiffView {
                     .child(
                         div()
                             .id("diff-mode")
-                            .px(px(8.))
+                            .px(px(space::S))
                             .h(px(20.))
                             .flex()
                             .items_center()
@@ -355,7 +355,7 @@ impl Render for DiffView {
                     .child(
                         div()
                             .id("diff-reload")
-                            .px(px(6.))
+                            .px(px(space::S))
                             .cursor_pointer()
                             .text_color(t.faint)
                             .hover(|d| d.text_color(t.fg))
@@ -366,14 +366,19 @@ impl Render for DiffView {
             .children(
                 self.error
                     .clone()
-                    .map(|e| div().p(px(12.)).text_color(t.red).child(e)),
+                    .map(|e| div().p(px(space::M)).text_color(t.red).child(e)),
             )
             .when(count == 0 && self.error.is_none(), |d| {
-                d.child(div().p(px(12.)).text_color(t.faint).child(if self.loading {
-                    "Loading…"
-                } else {
-                    "No changes."
-                }))
+                d.child(
+                    div()
+                        .p(px(space::M))
+                        .text_color(t.faint)
+                        .child(if self.loading {
+                            "Loading…"
+                        } else {
+                            "No changes."
+                        }),
+                )
             })
             .child(
                 uniform_list(
@@ -388,7 +393,7 @@ impl Render for DiffView {
                                     div()
                                         .h(px(row_h))
                                         .w_full()
-                                        .px(px(12.))
+                                        .px(px(space::M))
                                         .flex()
                                         .items_center()
                                         .bg(t.surface)
@@ -404,7 +409,7 @@ impl Render for DiffView {
                                         .children(hunk_action.map(|text| {
                                             div()
                                                 .id(("hunk", i))
-                                                .px(px(8.))
+                                                .px(px(space::S))
                                                 .h(px(row_h - 4.))
                                                 .flex()
                                                 .items_center()

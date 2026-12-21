@@ -9,7 +9,8 @@ use gpui::{
     div, prelude::*, px, uniform_list,
 };
 use sai_chat::plugins::{self, Available, Catalog, Installed};
-use sai_theme::{FONT_MONO, Theme};
+use sai_theme::{Theme, space};
+use sai_ui::TypeExt;
 use sai_ui::{InputEvent, TextInput, Tone, label, small_button};
 
 pub struct PluginsPanel {
@@ -264,25 +265,24 @@ impl Render for PluginsPanel {
             .size_full()
             .flex()
             .flex_col()
-            .font_family(FONT_MONO)
             .child(
                 div()
-                    .p(px(10.))
+                    .p(px(space::S))
                     .flex()
                     .flex_col()
-                    .gap(px(6.))
+                    .gap(px(space::XS))
                     .border_b_1()
                     .border_color(t.line)
                     .child(
                         div()
                             .flex()
-                            .gap(px(4.))
+                            .gap(px(space::XS))
                             .items_center()
                             .child(
                                 div()
                                     .flex_1()
-                                    .px(px(6.))
-                                    .py(px(2.))
+                                    .px(px(space::S))
+                                    .py(px(space::XXS))
                                     .border_1()
                                     .border_color(t.line)
                                     .bg(t.bg)
@@ -292,7 +292,7 @@ impl Render for PluginsPanel {
                             .child(
                                 div()
                                     .id("plugins-reload")
-                                    .px(px(4.))
+                                    .px(px(space::XS))
                                     .border_1()
                                     .border_color(t.line)
                                     .text_color(if self.loading { t.accent } else { t.faint })
@@ -308,13 +308,13 @@ impl Render for PluginsPanel {
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .caption(&t)
                             .text_color(t.faint)
                             .child("Claude Code plugins"),
                     )
                     .children(status.map(|(text, err)| {
                         div()
-                            .text_size(px(11.))
+                            .caption(&t)
                             .text_color(if err { t.red } else { t.muted })
                             .child(text)
                     })),
@@ -331,23 +331,18 @@ impl Render for PluginsPanel {
                                     .relative()
                                     .w_full()
                                     .h(px(40.))
-                                    .px(px(10.))
+                                    .px(px(space::M))
                                     .flex()
                                     .flex_col()
                                     .justify_center();
                                 match rows[ix].clone() {
                                     Row::Header(title, n) => base
                                         .justify_end()
-                                        .pb(px(4.))
+                                        .pb(px(space::XS))
                                         .child(label(&t, format!("{title} · {n}"), t.faint))
                                         .into_any_element(),
                                     Row::Note(text) => base
-                                        .child(
-                                            div()
-                                                .text_size(px(11.))
-                                                .text_color(t.faint)
-                                                .child(text),
-                                        )
+                                        .child(div().caption(&t).text_color(t.faint).child(text))
                                         .into_any_element(),
                                     Row::Installed(i) => {
                                         let p = &catalog.installed[i];
@@ -371,7 +366,7 @@ impl Render for PluginsPanel {
                                                 div()
                                                     .flex()
                                                     .items_center()
-                                                    .gap(px(6.))
+                                                    .gap(px(space::XS))
                                                     .child(
                                                         div()
                                                             .flex_none()
@@ -403,10 +398,10 @@ impl Render for PluginsPanel {
                                                                 .top_0()
                                                                 .bottom_0()
                                                                 .right(px(44.))
-                                                                .pl(px(6.))
+                                                                .pl(px(space::S))
                                                                 .flex()
                                                                 .items_center()
-                                                                .gap(px(4.))
+                                                                .gap(px(space::XS))
                                                                 .bg(t.raised)
                                                                 .invisible()
                                                                 .group_hover("plugin-row", |d| {
@@ -479,8 +474,8 @@ impl Render for PluginsPanel {
                                             )
                                             .child(
                                                 div()
-                                                    .pl(px(12.))
-                                                    .text_size(px(11.))
+                                                    .pl(px(space::M))
+                                                    .caption(&t)
                                                     .text_color(t.faint)
                                                     .overflow_hidden()
                                                     .whitespace_nowrap()
@@ -509,7 +504,7 @@ impl Render for PluginsPanel {
                                                 div()
                                                     .flex()
                                                     .items_center()
-                                                    .gap(px(6.))
+                                                    .gap(px(space::XS))
                                                     .child(
                                                         div()
                                                             .flex_1()
@@ -520,7 +515,7 @@ impl Render for PluginsPanel {
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_size(px(11.))
+                                                            .caption(&t)
                                                             .text_color(t.faint)
                                                             .child(installs),
                                                     )
@@ -531,7 +526,7 @@ impl Render for PluginsPanel {
                                                                 .top_0()
                                                                 .bottom_0()
                                                                 .right(px(10.))
-                                                                .pl(px(6.))
+                                                                .pl(px(space::S))
                                                                 .flex()
                                                                 .items_center()
                                                                 .bg(t.raised)
@@ -564,7 +559,7 @@ impl Render for PluginsPanel {
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(11.))
+                                                    .caption(&t)
                                                     .text_color(t.faint)
                                                     .overflow_hidden()
                                                     .whitespace_nowrap()

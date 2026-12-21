@@ -14,7 +14,7 @@ use gpui::{
     prelude::*, px,
 };
 use sai_theme::Theme;
-use sai_ui::crosshair;
+use sai_ui::{TypeExt, crosshair};
 use sai_webview::{WebContent, WebPane, WebPaneEvent};
 
 use crate::{
@@ -1613,6 +1613,8 @@ impl Render for Shell {
         }
         div()
             .id("workspace")
+            // Everything inherits Lilex at body size unless it picks a role.
+            .body(&t)
             .key_context("Workspace")
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::command_palette))

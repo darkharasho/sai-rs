@@ -7,7 +7,8 @@ use gpui::{
     AnyElement, Context, Entity, Focusable, MouseButton, SharedString, Subscription, Window, div,
     prelude::*, px,
 };
-use sai_theme::{FONT_MONO, Theme};
+use sai_theme::{Theme, space};
+use sai_ui::TypeExt;
 use sai_ui::{InputEvent, TextInput, keycap, label};
 
 use super::{Editor, dirty::DirtyLines};
@@ -314,8 +315,8 @@ impl Editor {
         let field = |input: &Entity<TextInput>| {
             div()
                 .w(px(260.))
-                .h(px(22.))
-                .px(px(6.))
+                .h(px(t.ty.row()))
+                .px(px(space::S))
                 .flex()
                 .items_center()
                 .border_1()
@@ -327,9 +328,9 @@ impl Editor {
         let button = |id: &'static str, text: SharedString, on: bool| {
             div()
                 .id(id)
-                .h(px(22.))
+                .h(px(t.ty.row()))
                 .min_w(px(22.))
-                .px(px(6.))
+                .px(px(space::S))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -345,21 +346,20 @@ impl Editor {
             div()
                 .key_context("FindBar")
                 .flex_none()
-                .px(px(10.))
-                .py(px(5.))
+                .px(px(space::M))
+                .py(px(space::XS))
                 .flex()
                 .flex_col()
-                .gap(px(4.))
+                .gap(px(space::XS))
                 .bg(t.surface)
                 .border_b_1()
                 .border_color(t.line)
-                .font_family(FONT_MONO)
-                .text_size(px(11.5))
+                .body(t)
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(px(space::XS))
                         .child(
                             button(
                                 "find-toggle-replace",
@@ -403,7 +403,7 @@ impl Editor {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(px(space::XS))
                             .pl(px(28.))
                             .child(field(&f.replace))
                             .child(

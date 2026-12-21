@@ -18,7 +18,8 @@ use gpui::{
 use sai_buffer::Buffer;
 use sai_chat::{ChatEvent, SubagentActivity};
 use sai_syntax::{Span, Syntax};
-use sai_theme::{FONT_MONO, Theme};
+use sai_theme::{FONT_MONO, Theme, space};
+use sai_ui::TypeExt;
 use sai_ui::label;
 use serde_json::Value;
 
@@ -1481,7 +1482,7 @@ impl FollowView {
     fn resume_button(&self, serial: usize, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id(("follow-resume", serial))
-            .px(px(6.))
+            .px(px(space::S))
             .border_1()
             .border_color(t.line)
             .cursor_pointer()
@@ -1501,18 +1502,17 @@ impl FollowView {
         let playing = pane.playing();
         div()
             .flex_none()
-            .h(px(28.))
-            .px(px(12.))
+            .h(px(t.ty.row()))
+            .px(px(space::M))
             .flex()
             .items_center()
-            .gap(px(10.))
+            .gap(px(space::S))
             .border_b_1()
             .border_color(t.line)
-            .font_family(FONT_MONO)
-            .text_size(px(12.))
+            .body(t)
             .child(
                 div()
-                    .px(px(6.))
+                    .px(px(space::S))
                     .py(px(1.))
                     .bg(if playing { t.accent } else { t.raised })
                     .child(label(
@@ -1567,19 +1567,18 @@ impl FollowView {
         };
         div()
             .flex_none()
-            .h(px(24.))
-            .px(px(10.))
+            .h(px(t.ty.row()))
+            .px(px(space::M))
             .flex()
             .items_center()
-            .gap(px(8.))
+            .gap(px(space::S))
             .border_b_1()
             .border_color(t.line)
-            .font_family(FONT_MONO)
-            .text_size(px(11.5))
+            .body(t)
             .child(
                 div()
                     .flex_none()
-                    .px(px(5.))
+                    .px(px(space::XS))
                     .bg(if playing { t.accent } else { t.raised })
                     .child(label(t, chip, if playing { t.accent_ink } else { t.muted })),
             )
@@ -1645,8 +1644,7 @@ impl FollowView {
                 .items_center()
                 .justify_center()
                 .text_color(t.faint)
-                .font_family(FONT_MONO)
-                .text_size(px(12.))
+                .body(&t)
                 .child(note)
                 .into_any_element();
         };
@@ -1819,8 +1817,8 @@ impl Render for FollowView {
             .flex()
             .flex_col()
             .bg(t.bg)
-            .font_family(font_name)
-            .text_size(px(font_size))
+            .font_family(font_name) // type: editor.*
+            .text_size(px(font_size)) // type: editor.*
             .line_height(px(row_h));
 
         // One agent: a single view, as it always was.
@@ -1859,8 +1857,8 @@ impl Render for FollowView {
             d.child(
                 div()
                     .flex_none()
-                    .h(px(22.))
-                    .px(px(10.))
+                    .h(px(t.ty.row()))
+                    .px(px(space::M))
                     .flex()
                     .items_center()
                     .border_t_1()
@@ -1948,7 +1946,7 @@ fn render_row(
             div()
                 .flex_none()
                 .w(px(gutter_w))
-                .pr(px(10.))
+                .pr(px(space::M))
                 .relative()
                 .flex()
                 .justify_end()

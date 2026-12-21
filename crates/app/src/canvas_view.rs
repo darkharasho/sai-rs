@@ -9,7 +9,7 @@ use std::{
 };
 
 use gpui::{Context, EventEmitter, ScrollHandle, Task, Window, div, prelude::*, px};
-use sai_theme::Theme;
+use sai_theme::{Theme, space};
 use sai_ui::markdown;
 
 /// The user changed a canvas (agents hear about it with the next message).
@@ -149,7 +149,7 @@ impl Render for CanvasView {
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .bg(t.bg)
-            .child(div().max_w(px(860.)).px(px(28.)).py(px(22.)).child(
+            .child(div().max_w(px(860.)).px(px(28.)).py(px(space::XL)).child(
                 markdown::render_interactive(&self.content, "canvas", size, &t, Some(on_task)),
             ))
     }

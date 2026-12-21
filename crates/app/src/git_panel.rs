@@ -15,7 +15,8 @@ use gpui::{
     SharedString, Task, Window, actions, div, prelude::*, px, uniform_list,
 };
 use sai_git::{Change, FileStatus, Status};
-use sai_theme::{FONT_MONO, Theme};
+use sai_theme::{Theme, space};
+use sai_ui::TypeExt;
 use sai_ui::{InputEvent, TextInput, Tone, button, label, segment, small_button};
 
 actions!(
@@ -514,10 +515,10 @@ impl GitPanel {
             .group(group.clone())
             .w_full()
             .h(px(ROW_H))
-            .px(px(12.))
+            .px(px(space::M))
             .flex()
             .items_center()
-            .gap(px(6.))
+            .gap(px(space::XS))
             .cursor_pointer()
             .hover(|d| d.bg(t.raised))
             .on_click(cx.listener(move |_, _, _, cx| {
@@ -544,7 +545,7 @@ impl GitPanel {
                         .id(("discard", ix))
                         .invisible()
                         .group_hover(group.clone(), |s| s.visible())
-                        .px(px(3.))
+                        .px(px(space::XS))
                         .text_color(t.faint)
                         .hover(|s| s.text_color(t.red))
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -559,7 +560,7 @@ impl GitPanel {
                     .id(("toggle", ix))
                     .invisible()
                     .group_hover(group, |s| s.visible())
-                    .px(px(3.))
+                    .px(px(space::XS))
                     .text_color(t.muted)
                     .hover(|s| s.text_color(t.fg))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -628,7 +629,7 @@ impl GitPanel {
             Row::Header { staged, count } => div()
                 .w_full()
                 .h(px(ROW_H))
-                .px(px(12.))
+                .px(px(space::M))
                 .flex()
                 .items_center()
                 .child(label(
@@ -654,7 +655,7 @@ impl GitPanel {
             }
             Row::Clean => div()
                 .h(px(ROW_H))
-                .px(px(12.))
+                .px(px(space::M))
                 .flex()
                 .items_center()
                 .text_color(t.faint)
@@ -672,7 +673,7 @@ impl Render for GitPanel {
         let t = *cx.global::<Theme>();
         if self.root.is_none() {
             return div()
-                .p(px(12.))
+                .p(px(space::M))
                 .text_color(t.faint)
                 .child("Not a git repository.")
                 .into_any_element();
@@ -689,11 +690,11 @@ impl Render for GitPanel {
         let current = self.root.clone();
         let repo_tabs = (self.repos.len() > 1).then(|| {
             div()
-                .px(px(8.))
-                .py(px(4.))
+                .px(px(space::S))
+                .py(px(space::XS))
                 .flex()
                 .flex_wrap()
-                .gap(px(4.))
+                .gap(px(space::XS))
                 .border_b_1()
                 .border_color(t.line)
                 .children(self.repos.iter().enumerate().map(|(i, repo)| {
@@ -720,11 +721,11 @@ impl Render for GitPanel {
             .children(repo_tabs)
             .child(
                 div()
-                    .px(px(12.))
-                    .py(px(8.))
+                    .px(px(space::M))
+                    .py(px(space::S))
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(space::S))
                     .border_b_1()
                     .border_color(t.line)
                     .child(
@@ -732,8 +733,8 @@ impl Render for GitPanel {
                             .id("branch-switch")
                             .flex()
                             .items_center()
-                            .gap(px(6.))
-                            .px(px(4.))
+                            .gap(px(space::XS))
+                            .px(px(space::XS))
                             .cursor_pointer()
                             .hover(|d| d.bg(t.highlight))
                             .on_click(|_, window, cx| {
@@ -741,7 +742,7 @@ impl Render for GitPanel {
                             })
                             .child(div().text_color(t.accent).child("⎇"))
                             .child(div().text_color(t.fg).child(branch))
-                            .child(div().text_color(t.faint).text_size(px(9.)).child("▾")),
+                            .child(div().text_color(t.faint).caption(&t).child("▾")),
                     )
                     .child(div().text_color(t.faint).child(sync))
                     .child(div().flex_1())
@@ -758,15 +759,15 @@ impl Render for GitPanel {
             )
             .child(
                 div()
-                    .p(px(10.))
+                    .p(px(space::S))
                     .flex()
                     .flex_col()
-                    .gap(px(6.))
+                    .gap(px(space::XS))
                     .border_b_1()
                     .border_color(t.line)
                     .child(
                         div()
-                            .p(px(6.))
+                            .p(px(space::XS))
                             .min_h(px(44.))
                             .border_1()
                             .border_color(t.line)
@@ -778,7 +779,7 @@ impl Render for GitPanel {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(px(space::XS))
                             .child(
                                 button(&t, "commit", "Commit", tone(Tone::Primary))
                                     .when(busy.is_none(), |d| {
@@ -809,15 +810,15 @@ impl Render for GitPanel {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(px(space::XS))
                             .child(div().flex_1().text_color(t.accent).child(format!("{b}…")))
                             .child(
                                 small_button(&t, "git-cancel", "Cancel", Tone::Normal)
                                     .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                             )
                     }))
-                    .children(error.map(|e| div().text_size(px(11.)).text_color(t.red).child(e)))
-                    .children(note.map(|n| div().text_size(px(11.)).text_color(t.faint).child(n))),
+                    .children(error.map(|e| div().caption(&t).text_color(t.red).child(e)))
+                    .children(note.map(|n| div().caption(&t).text_color(t.faint).child(n))),
             )
             .child(
                 uniform_list(
@@ -834,9 +835,8 @@ impl Render for GitPanel {
                     }),
                 )
                 .flex_1()
-                .py(px(4.)),
+                .py(px(space::XS)),
             )
-            .font_family(FONT_MONO)
             .on_mouse_down(MouseButton::Left, |_, _, _| {})
             .into_any_element()
     }

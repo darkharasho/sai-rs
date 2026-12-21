@@ -14,7 +14,8 @@ use gpui::{
     Window, div, prelude::*, px, uniform_list,
 };
 use sai_search::{FileMatches, Query};
-use sai_theme::{FONT_MONO, Theme};
+use sai_theme::{Theme, space};
+use sai_ui::TypeExt;
 use sai_ui::{InputEvent, TextInput, label};
 
 pub enum SearchEvent {
@@ -274,7 +275,7 @@ impl Render for SearchPanel {
             |id: &'static str, text: &'static str, on: bool, which: u8, cx: &mut Context<Self>| {
                 div()
                     .id(id)
-                    .px(px(4.))
+                    .px(px(space::XS))
                     .border_1()
                     .border_color(if on { t.accent } else { t.line })
                     .text_color(if on { t.accent } else { t.faint })
@@ -291,25 +292,24 @@ impl Render for SearchPanel {
             .size_full()
             .flex()
             .flex_col()
-            .font_family(FONT_MONO)
             .child(
                 div()
-                    .p(px(10.))
+                    .p(px(space::S))
                     .flex()
                     .flex_col()
-                    .gap(px(6.))
+                    .gap(px(space::XS))
                     .border_b_1()
                     .border_color(t.line)
                     .child(
                         div()
                             .flex()
-                            .gap(px(4.))
+                            .gap(px(space::XS))
                             .items_center()
                             .child(
                                 div()
                                     .flex_1()
-                                    .px(px(6.))
-                                    .py(px(2.))
+                                    .px(px(space::S))
+                                    .py(px(space::XXS))
                                     .border_1()
                                     .border_color(t.line)
                                     .bg(t.bg)
@@ -323,13 +323,13 @@ impl Render for SearchPanel {
                     .child(
                         div()
                             .flex()
-                            .gap(px(4.))
+                            .gap(px(space::XS))
                             .items_center()
                             .child(
                                 div()
                                     .flex_1()
-                                    .px(px(6.))
-                                    .py(px(2.))
+                                    .px(px(space::S))
+                                    .py(px(space::XXS))
                                     .border_1()
                                     .border_color(t.line)
                                     .bg(t.bg)
@@ -339,7 +339,7 @@ impl Render for SearchPanel {
                             .child(
                                 div()
                                     .id("replace-all")
-                                    .px(px(6.))
+                                    .px(px(space::S))
                                     .border_1()
                                     .border_color(t.line)
                                     .cursor_pointer()
@@ -350,7 +350,7 @@ impl Render for SearchPanel {
                                     .child(label(&t, "All", t.muted)),
                             ),
                     )
-                    .child(div().text_size(px(11.)).text_color(t.faint).child(
+                    .child(div().caption(&t).text_color(t.faint).child(
                         match (&self.error, self.running) {
                             (Some(e), _) => e.to_string(),
                             (None, true) => format!("Searching… {} matches", self.total),
@@ -371,10 +371,10 @@ impl Render for SearchPanel {
                                 Row::File(fi) => {
                                     let (path, m) = (&results[fi].path, &results[fi].matches);
                                     div()
-                                        .px(px(10.))
-                                        .pt(px(4.))
+                                        .px(px(space::M))
+                                        .pt(px(space::XS))
                                         .flex()
-                                        .gap(px(6.))
+                                        .gap(px(space::XS))
                                         .whitespace_nowrap()
                                         .overflow_hidden()
                                         .child(div().text_color(t.fg).child(rel(&roots, path)))
@@ -410,9 +410,9 @@ impl Render for SearchPanel {
                                     div()
                                         .id(("hit", ix))
                                         .pl(px(18.))
-                                        .pr(px(8.))
+                                        .pr(px(space::S))
                                         .flex()
-                                        .gap(px(8.))
+                                        .gap(px(space::S))
                                         .whitespace_nowrap()
                                         .overflow_hidden()
                                         .cursor_pointer()
