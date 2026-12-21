@@ -152,7 +152,7 @@ use gpui::{
     UnderlineStyle, div, font, prelude::*, px, relative,
 };
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-use sai_theme::{FONT_MONO, FONT_SANS, MONO_CELL_EM, MONO_LINE_EM, Theme, mono_has};
+use sai_theme::{FONT_MONO, MONO_CELL_EM, MONO_LINE_EM, Theme, mono_has};
 
 #[derive(Clone, Copy, Default)]
 struct Inline {
@@ -330,6 +330,28 @@ enum Frame {
     TableCell,
 }
 
+/// The font for one inline run. Everything is Lilex; code spans stand out by
+/// colour and background, headings and `**strong**` by its bundled Bold.
+fn inline_font(s: Inline, heading: bool) -> Font {
+    let mut f = font(FONT_MONO);
+    if s.bold || heading {
+        f = f.bold();
+    }
+    if s.italic {
+        f.style = FontStyle::Italic;
+    }
+    f
+}
+
+/// Heading sizes stay close to the body so replies stay dense; the section
+/// spine and Bold carry the structure.
+fn heading_size(base: f32, heading: Option<HeadingLevel>) -> f32 {
+    match heading {
+        Some(HeadingLevel::H1 | HeadingLevel::H2) => base + 1.,
+        _ => base,
+    }
+}
+
 struct Builder<'a> {
     t: &'a Theme,
     base_size: f32,
@@ -390,17 +412,6 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn run_font(&self, s: Inline, heading: bool) -> Font {
-        let mut f = font(if s.code { FONT_MONO } else { FONT_SANS });
-        if s.bold || heading {
-            f = f.bold();
-        }
-        if s.italic {
-            f.style = FontStyle::Italic;
-        }
-        f
-    }
-
     fn flush_para(&mut self) {
         if self.para.is_empty() {
             self.para = Para::default();
@@ -419,7 +430,7 @@ impl<'a> Builder<'a> {
             .filter(|(r, _)| !r.is_empty())
             .map(|(r, s)| TextRun {
                 len: r.len(),
-                font: self.run_font(*s, heading.is_some()),
+                font: inline_font(*s, heading.is_some()),
                 color: if s.link {
                     t.accent.into()
                 } else if s.code {
@@ -457,12 +468,7 @@ impl<'a> Builder<'a> {
         } else {
             "\n\n"
         };
-        let size = match heading {
-            Some(HeadingLevel::H1) => self.base_size * 1.45,
-            Some(HeadingLevel::H2) => self.base_size * 1.25,
-            Some(HeadingLevel::H3) => self.base_size * 1.1,
-            _ => self.base_size,
-        };
+        let size = heading_size(self.base_size, heading);
         let el: AnyElement = if para.links.is_empty() {
             styled.into_any_element()
         } else {
@@ -485,7 +491,7 @@ impl<'a> Builder<'a> {
         let el = self.track(sel.map(|(k, _)| k), text, Some(layout), joiner, el);
         let wrapped = div()
             .text_size(px(size))
-            .line_height(px(size * 1.55))
+            .line_height(px((size * 1.5).round()))
             .when(heading.is_some(), |d| d.mt(px(4.)))
             .child(el);
         let el = match self.pending_task.take() {
@@ -503,7 +509,7 @@ impl<'a> Builder<'a> {
                                 self.id_prefix, self.id_counter
                             )))
                             .flex_none()
-                            .mt(px((size * 1.55 - box_size) / 2.))
+                            .mt(px(((size * 1.5).round() - box_size) / 2.))
                             .size(px(box_size))
                             .flex()
                             .items_center()
@@ -573,9 +579,7 @@ impl<'a> Builder<'a> {
                             .flex_none()
                             .min_w(px(14.))
                             .text_color(t.faint)
-                            .font_family(FONT_MONO)
-                            .text_size(px(self.base_size * 0.9))
-                            .line_height(px(self.base_size * 1.55))
+                            .line_height(px((self.base_size * 1.5).round()))
                             .child(marker),
                     )
                     .child(
@@ -724,14 +728,12 @@ impl<'a> Builder<'a> {
         let fallback = {
             let t = *self.t;
             let label = label.clone();
-            let size = self.base_size;
             move || {
                 div()
                     .px(px(8.))
                     .py(px(4.))
                     .border_1()
                     .border_color(t.line)
-                    .text_size(px(size * 0.9))
                     .text_color(t.faint)
                     .child(format!("image: {label}"))
                     .into_any_element()
@@ -766,7 +768,7 @@ impl<'a> Builder<'a> {
         let code = code.strip_suffix('\n').unwrap_or(&code).to_string();
         // Whole-pixel cells keep columns lined up where text runs meet
         // drawn box lines and fallback glyphs.
-        let size = (self.base_size * 0.88 * MONO_CELL_EM).round().max(1.) / MONO_CELL_EM;
+        let size = (self.base_size * MONO_CELL_EM).round().max(1.) / MONO_CELL_EM;
         let preview = self.hooks.on_preview.clone().filter(|_| previewable(&lang));
         let run = self.hooks.on_run.clone().filter(|_| runnable(&lang));
         let (prefix, n) = (self.id_prefix.clone(), self.id_counter);
@@ -827,8 +829,7 @@ impl<'a> Builder<'a> {
                         .justify_between()
                         .border_b_1()
                         .border_color(t.line)
-                        .font_family(FONT_MONO)
-                        .text_size(px(10.))
+                        .text_size(px(self.base_size - 1.))
                         .text_color(t.faint)
                         .child(lang.to_uppercase())
                         .child(
@@ -876,8 +877,7 @@ impl<'a> Builder<'a> {
                         .bg(t.bg)
                         .border_1()
                         .border_color(t.line)
-                        .font_family(FONT_MONO)
-                        .text_size(px(10.))
+                        .text_size(px(self.base_size - 1.))
                         .opacity(0.)
                         .group_hover(group.clone(), |s| s.opacity(1.))
                         .child(copy()),
@@ -1307,7 +1307,7 @@ fn render_with(
         .flex()
         .flex_col()
         .gap(px(8.))
-        .font_family(FONT_SANS)
+        .font_family(FONT_MONO)
         .text_size(px(base_size))
         .text_color(t.fg)
         .children(children)
@@ -1317,6 +1317,30 @@ fn render_with(
 #[cfg(test)]
 mod block_tests {
     use super::*;
+
+    #[test]
+    fn prose_runs_are_lilex() {
+        assert_eq!(inline_font(Inline::default(), false).family, FONT_MONO);
+    }
+
+    #[test]
+    fn headings_are_compact_and_bold() {
+        assert_eq!(heading_size(12., Some(HeadingLevel::H1)), 13.);
+        assert_eq!(heading_size(12., Some(HeadingLevel::H2)), 13.);
+        assert_eq!(heading_size(12., Some(HeadingLevel::H3)), 12.);
+        assert_eq!(heading_size(12., None), 12.);
+        assert_eq!(
+            inline_font(Inline::default(), true).weight,
+            FontWeight::BOLD
+        );
+    }
+
+    #[test]
+    fn root_is_lilex() {
+        let t = Theme::dark();
+        let mut d = render("hello", "md", 12., &t);
+        assert_eq!(d.style().text.font_family.as_deref(), Some(FONT_MONO));
+    }
 
     fn texts(src: &str) -> Vec<&str> {
         blocks(src).into_iter().map(|b| &src[b.range]).collect()

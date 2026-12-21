@@ -12,8 +12,6 @@ use gpui::{Context, EventEmitter, ScrollHandle, Task, Window, div, prelude::*, p
 use sai_theme::Theme;
 use sai_ui::markdown;
 
-use crate::app_settings::AppSettings;
-
 /// The user changed a canvas (agents hear about it with the next message).
 pub enum CanvasEvent {
     TaskToggled {
@@ -140,7 +138,7 @@ impl CanvasView {
 impl Render for CanvasView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.global::<Theme>();
-        let size = AppSettings::get(cx).ui.font_size;
+        let size = t.ty.sm();
         let entity = cx.entity().downgrade();
         let on_task: markdown::TaskToggle = Rc::new(move |offset, _, cx| {
             let _ = entity.update(cx, |this, cx| this.toggle_task(offset, cx));

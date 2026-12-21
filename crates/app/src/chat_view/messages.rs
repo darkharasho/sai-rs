@@ -59,7 +59,7 @@ impl ChatView {
         let (sent, rest) = sai_chat::comments::split(text);
         let (rest, attached) = sai_chat::attachments::split(rest);
         div()
-            .max_w(px(font_size * 34.))
+            .max_w(px(t.ty.measure()))
             .flex()
             .flex_col()
             .gap(px(6.))
@@ -337,7 +337,7 @@ impl ChatView {
                 .child(
                     div()
                         .when(!reply_layout::is_wide(&shown), |d| {
-                            d.max_w(px(font_size * 34.))
+                            d.max_w(px(t.ty.measure()))
                         })
                         .child(markdown::render_linked(
                             &shown,

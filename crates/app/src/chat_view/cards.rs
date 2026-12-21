@@ -6,8 +6,6 @@ use sai_chat::{ApprovalState, Item, Question, ToolStatus, providers};
 use sai_theme::{FONT_MONO, FONT_SANS, Theme};
 use sai_ui::{keycap, label};
 
-use crate::app_settings::AppSettings;
-
 use super::{ChatView, footer::capitalize, watch::is_watch};
 
 /// Width of the speaker column left of each message.
@@ -53,7 +51,7 @@ impl ChatView {
         if injected.is_empty() {
             return None;
         }
-        let font_size = AppSettings::get(cx).ui.font_size;
+        let font_size = cx.global::<Theme>().ty.sm();
         Some(
             div()
                 .flex_none()
@@ -233,14 +231,13 @@ impl ChatView {
                 _ => (None, self.item_body(ix, cx)),
             }
         };
-        let font_size = AppSettings::get(cx).ui.font_size;
         let row = div()
             .w_full()
             .px(px(22.))
             .when(user, |d| {
                 // The band ends with the text (`user_body`'s width), not
                 // the pane.
-                d.max_w(px(GUTTER + 44. + font_size * 34.))
+                d.max_w(px(GUTTER + 44. + t.ty.measure()))
                     .bg(t.raised)
                     .py(px(10.))
                     .border_color(t.line)
@@ -519,7 +516,7 @@ impl ChatView {
 
     fn item_body(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.global::<Theme>();
-        let font_size = AppSettings::get(cx).ui.font_size;
+        let font_size = cx.global::<Theme>().ty.sm();
         let Some(item) = self.chat.transcript.items.get(ix) else {
             return div().into_any_element();
         };
