@@ -48,6 +48,24 @@ impl Attachment {
         self.kind == Kind::Image
     }
 
+    /// The image's pixel size from its header, cached by path so a render
+    /// doesn't read the file each frame. `None` if it isn't a readable image.
+    pub fn image_size(&self) -> Option<(u32, u32)> {
+        use std::{collections::HashMap, sync::Mutex};
+        static SIZES: Mutex<Option<HashMap<PathBuf, Option<(u32, u32)>>>> = Mutex::new(None);
+        let mut sizes = SIZES.lock().unwrap_or_else(|e| e.into_inner());
+        let sizes = sizes.get_or_insert_with(HashMap::new);
+        if let Some(&s) = sizes.get(&self.path) {
+            return s;
+        }
+        let s = image::image_dimensions(&self.path).ok();
+        // Don't remember a miss: the file may still be being written.
+        if s.is_some() {
+            sizes.insert(self.path.clone(), s);
+        }
+        s
+    }
+
     /// The file name, for chips.
     pub fn name(&self) -> String {
         self.path
@@ -55,6 +73,19 @@ impl Attachment {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| self.path.to_string_lossy().into_owned())
     }
+}
+
+/// `size` scaled down to fit inside `max`, keeping its aspect ratio; never
+/// scaled up. Thumbnails need an exact size: an image left to `max_w`/`max_h`
+/// gets laid out at one height and painted at another (gpui keeps its
+/// intrinsic aspect ratio), so it spills over the rows below.
+pub fn fit_within(size: (u32, u32), max: (f32, f32)) -> (f32, f32) {
+    let (w, h) = (size.0 as f32, size.1 as f32);
+    if w <= 0. || h <= 0. {
+        return (0., 0.);
+    }
+    let scale = (max.0 / w).min(max.1 / h).min(1.);
+    (w * scale, h * scale)
 }
 
 /// The MIME type of an image the providers take, by extension.
@@ -243,6 +274,34 @@ pub fn read_base64(path: &Path) -> io::Result<(&'static str, String)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fit_within_scales_down_keeping_aspect() {
+        // A tall phone screenshot in a 220×140 box: height-bound.
+        let (w, h) = fit_within((600, 1300), (220., 140.));
+        assert_eq!(h, 140.);
+        assert!((w - 600. * 140. / 1300.).abs() < 0.01);
+        // Wide: width-bound.
+        assert_eq!(fit_within((1000, 200), (220., 140.)), (220., 44.));
+        // Small images keep their size.
+        assert_eq!(fit_within((100, 50), (220., 140.)), (100., 50.));
+        // Degenerate sizes don't divide by zero.
+        assert_eq!(fit_within((0, 0), (220., 140.)), (0., 0.));
+    }
+
+    #[test]
+    fn image_size_reads_and_caches_the_header() {
+        let dir = std::env::temp_dir().join(format!("sai-att-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("tall.png");
+        image::RgbImage::new(30, 65).save(&p).unwrap();
+        let a = Attachment::new(p.clone());
+        assert_eq!(a.image_size(), Some((30, 65)));
+        // Cached by path: still known after the file is gone.
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(a.image_size(), Some((30, 65)));
+        assert_eq!(Attachment::new(dir.join("missing.png")).image_size(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use super::*;
 
     fn abs(p: &str) -> PathBuf {

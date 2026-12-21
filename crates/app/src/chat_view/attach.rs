@@ -228,6 +228,12 @@ impl ChatView {
                 let open = a.path.clone();
                 let is_image = a.is_image();
                 let body = if is_image && a.path.is_file() {
+                    // An exact size: with only max_w/max_h, gpui lays a tall
+                    // image out 140 px high but paints it full height.
+                    let (w, h) = a
+                        .image_size()
+                        .map(|s| sai_chat::attachments::fit_within(s, THUMB))
+                        .unwrap_or(THUMB);
                     div()
                         .border_1()
                         .border_color(t.line)
@@ -235,9 +241,9 @@ impl ChatView {
                         .hover(|d| d.border_color(t.accent))
                         .child(
                             img(a.path.clone())
-                                .max_w(px(220.))
-                                .max_h(px(140.))
-                                .object_fit(ObjectFit::ScaleDown)
+                                .w(px(w))
+                                .h(px(h))
+                                .object_fit(ObjectFit::Contain)
                                 .with_fallback({
                                     let t = *t;
                                     move || {
@@ -271,6 +277,9 @@ impl ChatView {
             .into_any_element()
     }
 }
+
+/// Largest sent-image thumbnail, in px.
+const THUMB: (f32, f32) = (220., 140.);
 
 /// A compact chip: thumbnail or file mark, then the name.
 fn chip(t: &Theme, a: &Attachment) -> gpui::Div {
