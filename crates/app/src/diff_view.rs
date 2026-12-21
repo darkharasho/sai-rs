@@ -331,7 +331,7 @@ impl Render for DiffView {
                         div()
                             .id("diff-mode")
                             .px(px(space::S))
-                            .h(px(20.))
+                            .h(px(t.ty.row() - 4.))
                             .flex()
                             .items_center()
                             .border_1()

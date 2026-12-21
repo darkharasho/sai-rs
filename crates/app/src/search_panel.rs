@@ -371,8 +371,9 @@ impl Render for SearchPanel {
                                 Row::File(fi) => {
                                     let (path, m) = (&results[fi].path, &results[fi].matches);
                                     div()
+                                        .h(px(t.ty.row()))
+                                        .items_center()
                                         .px(px(space::M))
-                                        .pt(px(space::XS))
                                         .flex()
                                         .gap(px(space::XS))
                                         .whitespace_nowrap()
@@ -409,6 +410,8 @@ impl Render for SearchPanel {
                                     };
                                     div()
                                         .id(("hit", ix))
+                                        .h(px(t.ty.row()))
+                                        .items_center()
                                         .pl(px(18.))
                                         .pr(px(space::S))
                                         .flex()

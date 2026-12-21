@@ -5,6 +5,7 @@
 use std::{fs, path::Path};
 
 const FIX: &str = "use TypeExt (.caption/.body/.prose/.title/.strong)";
+const FIX_H: &str = "size text-holding boxes from t.ty (row/control/body_line), or end the line with `// fixed: <why>`";
 
 /// Files that may set type directly, and why.
 const ALLOW: &[&str] = &[
@@ -12,10 +13,9 @@ const ALLOW: &[&str] = &[
     "crates/ui/src/text.rs",
     // Builds a `Font` per inline run; sized from the caller's base size.
     "crates/ui/src/markdown.rs",
-    // The text grid follows `editor.*` settings, not the UI scale.
+    // The editor's text grid follows `editor.*` settings, not the UI scale.
     "crates/app/src/editor_view.rs",
     "crates/app/src/editor_view/",
-    "crates/app/src/terminal_view.rs",
 ];
 
 /// Marks a line whose type follows the `editor.*` settings (code grids in
@@ -26,6 +26,21 @@ const EDITOR_MARK: &str = "// type: editor.*";
 fn offends(line: &str) -> Option<&'static str> {
     if line.trim_end().ends_with(EDITOR_MARK) {
         return None;
+    }
+    // A fixed height in the range text lives in clips it at larger sizes.
+    let fixed_h = line.contains("// fixed:");
+    if !fixed_h {
+        for rest in line.split(".h(px(").skip(1) {
+            let n: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            if rest[n.len()..].starts_with("))")
+                && n.parse::<f32>().is_ok_and(|v| (14. ..=40.).contains(&v))
+            {
+                return Some(FIX_H);
+            }
+        }
     }
     let code = line.split("//").next().unwrap_or("");
     let has_literal = |call: &str| {
@@ -102,15 +117,31 @@ fn offenders() -> Vec<String> {
             continue;
         }
         let text = fs::read_to_string(root().join(&rel)).unwrap();
-        // Tests may build styles to assert on.
-        let text = text.split("#[cfg(test)]").next().unwrap();
-        for (i, line) in text.lines().enumerate() {
-            if let Some(why) = offends(line) {
-                bad.push(format!("{rel}:{}: {why}: {}", i + 1, line.trim()));
-            }
-        }
+        bad.extend(scan(&rel, &text));
     }
     bad
+}
+
+/// Offending lines of one file, up to its `#[cfg(test)] mod` (tests may
+/// build styles to assert on). An earlier `#[cfg(test)] impl` doesn't stop it.
+fn scan(rel: &str, text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let end = (0..lines.len())
+        .find(|&i| {
+            lines[i].trim() == "#[cfg(test)]"
+                && lines[i + 1..]
+                    .iter()
+                    .find(|l| !l.trim().is_empty())
+                    .is_some_and(|l| l.trim_start().starts_with("mod "))
+        })
+        .unwrap_or(lines.len());
+    lines[..end]
+        .iter()
+        .enumerate()
+        .filter_map(|(i, line)| {
+            offends(line).map(|why| format!("{rel}:{}: {why}: {}", i + 1, line.trim()))
+        })
+        .collect()
 }
 
 #[test]
@@ -136,4 +167,17 @@ fn offends_examples() {
     assert!(offends("// .text_size(px(11.)) in a comment").is_none());
     assert!(offends(".text_size(px(size)) // type: editor.*").is_none());
     assert!(offends(".font_family(FONT_MONO) // type: editor.*").is_none());
+    assert!(offends(".h(px(22.))").is_some());
+    assert!(offends(".h(px(40.))").is_some());
+    assert!(offends(".h(px(1.))").is_none());
+    assert!(offends(".h(px(t.ty.row()))").is_none());
+    assert!(offends(".h(px(36.)) // fixed: image thumbnail").is_none());
+}
+
+#[test]
+fn scans_past_an_early_cfg_test_impl() {
+    let src = "#[cfg(test)]\nimpl X {}\n\nfn f() { div().text_size(px(11.)) }\n\n#[cfg(test)]\nmod tests {\n    fn g() { div().text_size(px(9.)) }\n}\n";
+    let bad = scan("x.rs", src);
+    assert_eq!(bad.len(), 1, "{bad:?}");
+    assert!(bad[0].starts_with("x.rs:4:"));
 }

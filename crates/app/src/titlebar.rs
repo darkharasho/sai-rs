@@ -17,6 +17,11 @@ use sai_ui::TypeExt;
 
 pub const HEIGHT: f32 = 32.;
 
+/// The title bar's height: [`HEIGHT`], or taller when the UI text is large.
+pub fn height(t: &sai_theme::Theme) -> f32 {
+    HEIGHT.max(t.ty.row() + 8.)
+}
+
 static CUSTOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Set once at startup from `ui.custom_titlebar`.

@@ -1751,7 +1751,7 @@ impl Render for Shell {
             .child(
                 crosshair(&t)
                     .left(titlebar::leading_inset() + px(RAIL_W - 4.5))
-                    .top(px(titlebar::HEIGHT - 4.5)),
+                    .top(px(titlebar::height(&t) - 4.5)),
             )
             .when(
                 self.sidebar_visible
@@ -1761,7 +1761,7 @@ impl Render for Shell {
                     d.child(
                         crosshair(&t)
                             .left(px(sidebar_x + HANDLE_W / 2. - 4.5))
-                            .top(px(titlebar::HEIGHT - 4.5)),
+                            .top(px(titlebar::height(&t) - 4.5)),
                     )
                 },
             )

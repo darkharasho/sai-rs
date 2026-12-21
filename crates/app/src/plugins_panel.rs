@@ -330,7 +330,7 @@ impl Render for PluginsPanel {
                                     .id(("plugin-row", ix))
                                     .relative()
                                     .w_full()
-                                    .h(px(40.))
+                                    .h(px(2. * t.ty.row() - 8.))
                                     .px(px(space::M))
                                     .flex()
                                     .flex_col()

@@ -213,6 +213,8 @@ impl Shell {
                         div()
                             .id(("tree", ix))
                             .group("tree-row")
+                            .h(px(t.ty.row()))
+                            .items_center()
                             .w_full()
                             .pl(px(10. + r.depth as f32 * 12.))
                             .pr(px(space::S))

@@ -2,7 +2,8 @@
 //! the next message.
 
 use gpui::{AnyElement, Context, Entity, Focusable, Subscription, Window, div, prelude::*, px};
-use sai_theme::{FONT_MONO, Theme};
+use sai_theme::{Theme, space};
+use sai_ui::TypeExt;
 use sai_ui::{InputEvent, TextInput, label};
 
 use super::ChatView;
@@ -211,14 +212,13 @@ impl ChatView {
         ci: usize,
         c: &Comment,
         t: &Theme,
-        font_size: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let reply = c.sent_in.and_then(|u| self.reply_to(u));
         div()
-            .mt(px(6.))
-            .px(px(10.))
-            .py(px(6.))
+            .mt(px(space::XS))
+            .px(px(space::M))
+            .py(px(space::XS))
             .border_l_2()
             .border_color(if c.sent_in.is_some() {
                 t.line_strong
@@ -228,14 +228,13 @@ impl ChatView {
             .bg(t.surface)
             .flex()
             .flex_col()
-            .gap(px(3.))
+            .gap(px(space::XS))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .font_family(FONT_MONO)
-                    .text_size(px(10.5))
+                    .gap(px(space::S))
+                    .caption(t)
                     .child(label(
                         t,
                         "Comment",
@@ -269,7 +268,7 @@ impl ChatView {
                         d.child(
                             div()
                                 .id(("cmt-del", ci))
-                                .px(px(4.))
+                                .px(px(space::XS))
                                 .text_color(t.faint)
                                 .cursor_pointer()
                                 .hover(|d| d.text_color(t.red))
@@ -280,13 +279,7 @@ impl ChatView {
                         )
                     }),
             )
-            .child(
-                div()
-                    .font_family(FONT_MONO)
-                    .text_size(px(font_size * 0.95))
-                    .text_color(t.fg)
-                    .child(c.text.clone()),
-            )
+            .child(div().body(t).text_color(t.fg).child(c.text.clone()))
             .into_any_element()
     }
 
@@ -313,15 +306,14 @@ impl ChatView {
         let what = parts.join(" · ");
         (n + u > 0).then(|| {
             div()
-                .px(px(12.))
-                .h(px(28.))
+                .px(px(space::M))
+                .h(px(t.ty.control()))
                 .flex()
                 .items_center()
-                .gap(px(8.))
+                .gap(px(space::S))
                 .border_b_1()
                 .border_color(t.line)
-                .font_family(FONT_MONO)
-                .text_size(px(11.))
+                .caption(t)
                 .child(div().text_color(t.accent).child("●"))
                 .child(
                     div()
@@ -332,8 +324,8 @@ impl ChatView {
                 .child(
                     div()
                         .id("send-comments")
-                        .h(px(20.))
-                        .px(px(8.))
+                        .h(px(t.ty.row() - 4.))
+                        .px(px(space::S))
                         .flex()
                         .items_center()
                         .border_1()

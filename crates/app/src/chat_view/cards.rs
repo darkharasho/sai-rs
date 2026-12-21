@@ -748,7 +748,7 @@ impl ChatView {
                 let button = |id: &'static str, text: &'static str| {
                     div()
                         .id((id, ix))
-                        .h(px(20.))
+                        .h(px(t.ty.row() - 4.))
                         .px(px(space::S))
                         .flex()
                         .items_center()

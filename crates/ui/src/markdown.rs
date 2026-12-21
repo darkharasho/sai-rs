@@ -823,7 +823,7 @@ impl<'a> Builder<'a> {
                     div()
                         .pl(px(10.))
                         .pr(px(4.))
-                        .h(px(20.))
+                        .h(px(self.base_size + 8.))
                         .flex()
                         .items_center()
                         .justify_between()

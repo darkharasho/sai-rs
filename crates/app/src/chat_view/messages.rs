@@ -386,7 +386,7 @@ impl ChatView {
             .enumerate()
             .filter(|(_, c)| c.item == ix && c.block == bi)
         {
-            out.push(self.comment_card(ci, c, t, font_size, cx));
+            out.push(self.comment_card(ci, c, t, cx));
         }
         if let Some(d) = self
             .chat

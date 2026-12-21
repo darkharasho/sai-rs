@@ -242,7 +242,7 @@ impl Render for CommandPalette {
             .child(
                 div()
                     .flex_none()
-                    .h(px(36.))
+                    .h(px(t.ty.control() + 8.))
                     .px(px(space::M))
                     .flex()
                     .items_center()

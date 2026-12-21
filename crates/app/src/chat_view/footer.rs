@@ -371,7 +371,7 @@ impl ChatView {
             |id: &'static str, text: &'static str, primary: bool, action: Box<dyn gpui::Action>| {
                 div()
                     .id(id)
-                    .h(px(20.))
+                    .h(px(t.ty.row() - 4.))
                     .px(px(space::S))
                     .flex()
                     .items_center()

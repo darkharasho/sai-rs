@@ -514,7 +514,7 @@ impl GitPanel {
             .id((if staged_section { "staged" } else { "unstaged" }, ix))
             .group(group.clone())
             .w_full()
-            .h(px(ROW_H))
+            .h(px(t.ty.row()))
             .px(px(space::M))
             .flex()
             .items_center()
@@ -628,7 +628,7 @@ impl GitPanel {
         match row {
             Row::Header { staged, count } => div()
                 .w_full()
-                .h(px(ROW_H))
+                .h(px(t.ty.row()))
                 .px(px(space::M))
                 .flex()
                 .items_center()
@@ -654,7 +654,7 @@ impl GitPanel {
                 self.file_row(t, &file, staged, ix, cx).into_any_element()
             }
             Row::Clean => div()
-                .h(px(ROW_H))
+                .h(px(t.ty.row()))
                 .px(px(space::M))
                 .flex()
                 .items_center()
@@ -664,9 +664,6 @@ impl GitPanel {
         }
     }
 }
-
-/// Every file-list row is this tall, so the list can be virtualized.
-const ROW_H: f32 = 22.;
 
 impl Render for GitPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -731,6 +728,9 @@ impl Render for GitPanel {
                     .child(
                         div()
                             .id("branch-switch")
+                            // Shrinks before the Pull and Push buttons do.
+                            .min_w(px(0.))
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .gap(px(space::XS))
@@ -741,7 +741,13 @@ impl Render for GitPanel {
                                 window.dispatch_action(Box::new(crate::actions::SwitchBranch), cx)
                             })
                             .child(div().text_color(t.accent).child("⎇"))
-                            .child(div().text_color(t.fg).child(branch))
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_color(t.fg)
+                                    .child(branch),
+                            )
                             .child(div().text_color(t.faint).caption(&t).child("▾")),
                     )
                     .child(div().text_color(t.faint).child(sync))

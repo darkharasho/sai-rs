@@ -11,7 +11,8 @@ use gpui::{
 use sai_terminal::{
     MouseEvent, Palette, Snapshot, TermEvent, TermMode, Terminal, mouse_report, wants_mouse,
 };
-use sai_theme::{FONT_MONO, Theme};
+use sai_theme::{FONT_MONO, Theme, space};
+use sai_ui::TypeExt;
 
 use crate::app_settings::AppSettings;
 
@@ -390,8 +391,8 @@ impl TerminalView {
         let button = |id: &'static str, glyph: &'static str| {
             div()
                 .id(id)
-                .w(px(22.))
-                .h(px(22.))
+                .w(px(t.ty.row() - 2.))
+                .h(px(t.ty.row() - 2.))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -407,19 +408,19 @@ impl TerminalView {
                 .on_action(cx.listener(|this, _: &FindOlder, _, cx| this.find_step(true, cx)))
                 .on_action(cx.listener(|this, _: &FindNewer, _, cx| this.find_step(false, cx)))
                 .flex_none()
-                .h(px(32.))
-                .px(px(8.))
+                .h(px(t.ty.control() + 4.))
+                .px(px(space::S))
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(space::XS))
                 .bg(t.surface)
                 .border_b_1()
                 .border_color(t.line)
-                .text_size(px(11.5))
+                .body(t)
                 .child(
                     div()
                         .w(px(260.))
-                        .h(px(22.))
+                        .h(px(t.ty.row() - 2.))
                         .px(px(6.))
                         .flex()
                         .items_center()
@@ -844,7 +845,7 @@ impl Render for TerminalView {
             .flex()
             .flex_col()
             .bg(t.bg)
-            .font_family(FONT_MONO)
+            .font_family(FONT_MONO) // type: editor.*
             .cursor_text()
             .children(find_bar)
             .child(
