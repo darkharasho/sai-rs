@@ -59,10 +59,8 @@ impl Default for Git {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Ui {
-    /// Size of chat prose, in px.
+    /// UI text size in px; every label, list, body and title scales from it.
     pub font_size: f32,
-    /// Size of monospace UI text (labels, sidebar, status), in px.
-    pub mono_size: f32,
     /// Draw sai-rs's own title bar. Off uses the system's. Needs a restart.
     pub custom_titlebar: bool,
     /// "dark" | "light" | "system" (follows the OS appearance).
@@ -178,8 +176,7 @@ pub struct KeymapEntry {
 impl Default for Ui {
     fn default() -> Self {
         Self {
-            font_size: 13.5,
-            mono_size: 12.,
+            font_size: 13.,
             custom_titlebar: true,
             theme: "dark".into(),
         }
@@ -259,7 +256,6 @@ impl Settings {
 
     fn sanitize(&mut self) {
         self.ui.font_size = self.ui.font_size.clamp(8., 32.);
-        self.ui.mono_size = self.ui.mono_size.clamp(8., 32.);
         self.editor.font_size = self.editor.font_size.clamp(8., 48.);
         self.editor.line_height = self.editor.line_height.clamp(self.editor.font_size, 96.);
         self.editor.tab_size = self.editor.tab_size.clamp(1, 16);
@@ -317,8 +313,7 @@ pub const TEMPLATE: &str = r#"# sai-rs settings. Every key is optional; delete w
 # Saved changes apply right away.
 
 [ui]
-font_size = 13.5      # chat prose, px
-mono_size = 12        # labels, sidebar, status bar, px
+font_size = 13        # UI text size; labels and titles scale from it
 custom_titlebar = true  # false = the system title bar (restart to apply)
 theme = "dark"        # dark | light | system (follows the OS)
 
@@ -413,6 +408,7 @@ impl SettingsFile {
                 Ok(s) => {
                     self.settings = s;
                     self.error = None;
+                    self.migrate(&text);
                 }
                 Err(e) => self.error = Some(e),
             },
@@ -421,6 +417,20 @@ impl SettingsFile {
                 self.error = None;
             }
             Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    /// Rewrite settings the app wrote for an older version, then re-read.
+    /// Failure to write is harmless: the next load tries again.
+    fn migrate(&mut self, text: &str) {
+        let Some(new) = migrate_template_font_size(text) else {
+            return;
+        };
+        if write_atomic(&self.path, new.as_bytes()).is_ok()
+            && let Ok(s) = Settings::parse(&new)
+        {
+            self.settings = s;
+            self.modified = Self::mtime(&self.path);
         }
     }
 
@@ -483,6 +493,28 @@ impl SettingValue {
                 .into(),
         }
     }
+}
+
+/// The comment older templates wrote after `[ui] font_size = 13.5`.
+const OLD_FONT_SIZE_COMMENT: &str = "# chat prose, px";
+
+/// Older templates wrote `font_size = 13.5      # chat prose, px`. If that
+/// line is still untouched, return the text with the new default (13) and
+/// comment; `None` for anything the user changed.
+pub fn migrate_template_font_size(text: &str) -> Option<String> {
+    let mut doc: toml_edit::DocumentMut = text.parse().ok()?;
+    let v = doc.get_mut("ui")?.as_table_like_mut()?.get_mut("font_size")?.as_value_mut()?;
+    let untouched = v.as_float() == Some(13.5)
+        && v.decor().suffix().and_then(|s| s.as_str()).map(str::trim) == Some(OLD_FONT_SIZE_COMMENT);
+    if !untouched {
+        return None;
+    }
+    let mut new = toml_edit::Value::from(13);
+    new.decor_mut().set_prefix(" ");
+    new.decor_mut()
+        .set_suffix("        # UI text size; labels and titles scale from it");
+    *v = new;
+    Some(doc.to_string())
 }
 
 /// Set `[section] key = value` in `text`, keeping comments and layout.
@@ -792,6 +824,64 @@ mod tests {
         f.reload();
         assert!(f.error.is_some());
         assert_eq!(f.settings.editor.font_size, 20.);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn default_ui_font_size_is_13() {
+        assert_eq!(Settings::default().ui.font_size, 13.);
+    }
+
+    #[test]
+    fn mono_size_key_is_ignored() {
+        assert!(Settings::parse("[ui]\nmono_size = 14\n").is_ok());
+    }
+
+    #[test]
+    fn migrates_untouched_template_value() {
+        let old = "[ui]\nfont_size = 13.5      # chat prose, px\n";
+        let new = migrate_template_font_size(old).unwrap();
+        assert_eq!(Settings::parse(&new).unwrap().ui.font_size, 13.);
+        assert!(new.contains("# UI text size; labels and titles scale from it"));
+    }
+
+    #[test]
+    fn leaves_user_values_alone() {
+        assert_eq!(migrate_template_font_size("[ui]\nfont_size = 13.5\n"), None);
+        assert_eq!(
+            migrate_template_font_size("[ui]\nfont_size = 14      # chat prose, px\n"),
+            None
+        );
+        assert_eq!(migrate_template_font_size("[ui]\nfont_size = 13.5 # mine\n"), None);
+        assert_eq!(
+            migrate_template_font_size("[editor]\nfont_size = 13.5      # chat prose, px\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn reload_rewrites_template_value_on_disk() {
+        let dir = scratch("migrate");
+        let path = dir.join("settings.toml");
+        fs::write(&path, "[ui]\nfont_size = 13.5      # chat prose, px\ntheme = \"light\"\n").unwrap();
+        let f = SettingsFile::load(path.clone());
+        assert_eq!(f.settings.ui.font_size, 13.);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("font_size = 13") && !text.contains("13.5"));
+        assert!(text.contains("theme = \"light\""));
+        assert!(!f.changed_on_disk());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reload_does_not_rewrite_unparseable_file() {
+        let dir = scratch("migrate-broken");
+        let path = dir.join("settings.toml");
+        let bad = "[ui]\nfont_size = 13.5      # chat prose, px\n[[[";
+        fs::write(&path, bad).unwrap();
+        let f = SettingsFile::load(path.clone());
+        assert!(f.error.is_some());
+        assert_eq!(fs::read_to_string(&path).unwrap(), bad);
         fs::remove_dir_all(dir).unwrap();
     }
 }

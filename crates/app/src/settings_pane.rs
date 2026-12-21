@@ -597,7 +597,7 @@ fn edit_link(t: &Theme, id: &'static str) -> impl IntoElement {
 impl Render for SettingsPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.global::<Theme>();
-        let mono = AppSettings::get(cx).ui.mono_size;
+        let mono = t.ty.sm();
         let problem: Option<SharedString> = self
             .error
             .clone()

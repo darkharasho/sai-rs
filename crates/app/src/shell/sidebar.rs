@@ -6,7 +6,7 @@ use gpui::{Context, Focusable, Window, div, prelude::*, px, relative, uniform_li
 use sai_theme::{FONT_MONO, Theme};
 use sai_ui::{keycap, label, panel_header};
 
-use crate::{actions::*, app_settings::AppSettings, chat_view::ChatStatus};
+use crate::{actions::*, chat_view::ChatStatus};
 
 use super::{RAIL_W, Shell, SidebarView, Tab};
 
@@ -139,7 +139,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let keys = crate::actions::keys_for(window, self.sidebar.action().as_ref(), cx);
-        let mono = AppSettings::get(cx).ui.mono_size;
+        let mono = t.ty.sm();
         let body = match self.sidebar {
             SidebarView::Files => self.file_list(t, cx).into_any_element(),
             // Terminal is a rail button for terminal tabs, never a sidebar.

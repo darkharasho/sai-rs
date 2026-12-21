@@ -77,8 +77,9 @@ pub fn apply_theme(cx: &mut App) {
         cx.window_appearance(),
         WindowAppearance::Dark | WindowAppearance::VibrantDark
     );
-    let theme = Theme::for_setting(&AppSettings::get(cx).ui.theme, os_dark);
-    if cx.try_global::<Theme>().map(|t| t.is_dark) != Some(theme.is_dark) {
+    let ui = &AppSettings::get(cx).ui;
+    let theme = Theme::for_setting(&ui.theme, os_dark).with_anchor(ui.font_size);
+    if cx.try_global::<Theme>().is_none_or(|t| t.differs(&theme)) {
         cx.set_global(theme);
         cx.refresh_windows();
     }

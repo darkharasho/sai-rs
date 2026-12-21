@@ -179,11 +179,8 @@ pub const SECTIONS: &[Section] = &[
                 &[("dark", "DARK"), ("light", "LIGHT"), ("system", "SYSTEM")],
                 |s| s.ui.theme.clone(),
             ),
-            number("ui", "font_size", "Chat text size", (8., 32., 0.5), |s| {
+            number("ui", "font_size", "UI text size", (8., 32., 0.5), |s| {
                 s.ui.font_size
-            }),
-            number("ui", "mono_size", "UI mono size", (8., 32., 0.5), |s| {
-                s.ui.mono_size
             }),
             restart(toggle("ui", "custom_titlebar", "Custom title bar", |s| {
                 s.ui.custom_titlebar
