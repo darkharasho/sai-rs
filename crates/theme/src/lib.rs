@@ -189,6 +189,10 @@ impl TypeScale {
     pub fn control(&self) -> f32 {
         self.anchor + 15.
     }
+    /// Height of a rail button: two `xs` caption lines (number and name).
+    pub fn rail_item(&self) -> f32 {
+        2. * (self.xs() * MONO_LINE_EM).round() + 6.
+    }
     /// Line height of single-line Lilex rows.
     pub fn body_line(&self) -> f32 {
         (self.sm() * MONO_LINE_EM).round()
@@ -533,6 +537,13 @@ mod tests {
     fn type_scale_grows_rows_with_anchor() {
         let t = TypeScale { anchor: 20. };
         assert_eq!((t.row(), t.control()), (31., 35.));
+    }
+
+    #[test]
+    fn rail_item_fits_two_caption_lines() {
+        assert_eq!(TypeScale { anchor: 13. }.rail_item(), 34.);
+        // xs 18 → 23 px lines at anchor 20: two lines plus padding.
+        assert_eq!(TypeScale { anchor: 20. }.rail_item(), 52.);
     }
 
     #[test]
