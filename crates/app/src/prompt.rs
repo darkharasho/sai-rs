@@ -9,7 +9,8 @@ use gpui::{
     PromptButton, PromptHandle, PromptLevel, PromptResponse, RenderablePromptHandle, WeakEntity,
     Window, div, prelude::*, px,
 };
-use sai_theme::{FONT_MONO, FONT_SANS, Theme};
+use sai_theme::{Theme, space};
+use sai_ui::TypeExt;
 use sai_ui::label;
 
 pub fn init(cx: &mut App) {
@@ -100,8 +101,8 @@ impl Render for Dialog {
             let primary = ix == 0 && !a.is_cancel();
             div()
                 .id(("prompt-button", ix))
-                .h(px(24.))
-                .px(px(10.))
+                .h(px(t.ty.row()))
+                .px(px(space::M))
                 .flex()
                 .items_center()
                 .cursor_pointer()
@@ -140,43 +141,37 @@ impl Render for Dialog {
             .flex_col()
             .child(
                 div()
-                    .px(px(14.))
-                    .py(px(8.))
+                    .px(px(space::M))
+                    .py(px(space::S))
                     .border_b_1()
                     .border_color(t.line)
                     .child(label(&t, tag, tag_color)),
             )
             .child(
                 div()
-                    .px(px(14.))
-                    .pt(px(12.))
-                    .pb(px(14.))
+                    .px(px(space::M))
+                    .pt(px(space::M))
+                    .pb(px(space::M))
                     .flex()
                     .flex_col()
-                    .gap(px(6.))
-                    .font_family(FONT_SANS)
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(t.fg)
-                            .child(self.message.clone()),
-                    )
+                    .gap(px(space::XS))
+                    .prose(&t)
+                    .child(div().text_color(t.fg).child(self.message.clone()))
                     .children(
                         self.detail
                             .clone()
-                            .map(|d| div().text_size(px(12.)).text_color(t.muted).child(d)),
+                            .map(|d| div().text_color(t.muted).child(d)),
                     ),
             )
             .child(
                 div()
-                    .px(px(14.))
-                    .py(px(10.))
+                    .px(px(space::M))
+                    .py(px(space::S))
                     .border_t_1()
                     .border_color(t.line)
                     .flex()
                     .justify_end()
-                    .gap(px(6.))
-                    .font_family(FONT_MONO)
+                    .gap(px(space::XS))
                     .children(buttons),
             );
         div()

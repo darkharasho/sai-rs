@@ -9,7 +9,8 @@ use gpui::{
     Stateful, Window, actions, div, point, prelude::*, px,
 };
 use sai_settings::SettingValue;
-use sai_theme::{FONT_MONO, Theme};
+use sai_theme::{Theme, space};
+use sai_ui::TypeExt;
 use sai_ui::{InputEvent, TextInput, Tone, button, keycap, label, segment};
 
 use crate::{actions::OpenSettingsFile, app_settings::AppSettings};
@@ -304,8 +305,8 @@ impl SettingsPane {
                     .child(
                         div()
                             .w(px(64.))
-                            .h(px(22.))
-                            .px(px(6.))
+                            .h(px(t.ty.row()))
+                            .px(px(space::S))
                             .flex()
                             .items_center()
                             .border_y_1()
@@ -342,8 +343,8 @@ impl SettingsPane {
                 let input = self.input_for(f);
                 div()
                     .w(px(320.))
-                    .px(px(6.))
-                    .py(px(2.))
+                    .px(px(space::S))
+                    .py(px(space::XXS))
                     .border_1()
                     .border_color(t.line)
                     .bg(t.bg)
@@ -357,10 +358,10 @@ impl SettingsPane {
     fn row(&self, f: &'static Field, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .min_h(px(44.))
-            .py(px(8.))
+            .py(px(space::S))
             .flex()
             .items_center()
-            .gap(px(12.))
+            .gap(px(space::M))
             .border_b_1()
             .border_color(t.line)
             .child(
@@ -368,29 +369,26 @@ impl SettingsPane {
                     .flex_1()
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
+                    .gap(px(space::XXS))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(px(space::S))
                             .text_color(t.fg)
                             .child(f.label)
                             .when(f.restart, |d| {
                                 d.child(
                                     div()
-                                        .px(px(4.))
+                                        .px(px(space::XS))
                                         .border_1()
                                         .border_color(t.line_strong)
-                                        .rounded(px(2.))
+                                        .rounded(px(space::RADIUS))
                                         .child(label(t, "restart", t.yellow)),
                                 )
                             }),
                     )
-                    .children(
-                        f.hint
-                            .map(|h| div().text_size(px(11.)).text_color(t.faint).child(h)),
-                    ),
+                    .children(f.hint.map(|h| div().prose(t).text_color(t.faint).child(h))),
             )
             .child(self.control(f, t, cx))
     }
@@ -412,15 +410,15 @@ impl SettingsPane {
             (None, None) => "Sign in to sync settings across machines.".into(),
         };
         div()
-            .py(px(10.))
+            .py(px(space::S))
             .flex()
             .flex_col()
-            .gap(px(8.))
+            .gap(px(space::S))
             .child(div().text_color(t.fg).child(line))
             .child(
                 div()
                     .flex()
-                    .gap(px(6.))
+                    .gap(px(space::XS))
                     .when(login.is_some(), |d| {
                         d.child(button(
                             "acct-sync",
@@ -441,7 +439,7 @@ impl SettingsPane {
                         ))
                     }),
             )
-            .children(status.map(|s| div().text_size(px(11.)).text_color(t.faint).child(s)))
+            .children(status.map(|s| div().caption(t).text_color(t.faint).child(s)))
     }
 }
 
@@ -492,8 +490,8 @@ impl SettingsPane {
             .border_color(t.line)
             .child(
                 div()
-                    .h(px(30.))
-                    .px(px(12.))
+                    .h(px(t.ty.row()))
+                    .px(px(space::M))
                     .flex()
                     .items_center()
                     .border_b_1()
@@ -504,8 +502,8 @@ impl SettingsPane {
             )
             .child(
                 div()
-                    .h(px(28.))
-                    .px(px(12.))
+                    .h(px(t.ty.row()))
+                    .px(px(space::M))
                     .flex()
                     .items_center()
                     .border_b_1()
@@ -519,11 +517,11 @@ impl SettingsPane {
                 let dim = hits == Some(0);
                 div()
                     .id(("settings-nav", i))
-                    .h(px(28.))
-                    .px(px(12.))
+                    .h(px(t.ty.row()))
+                    .px(px(space::M))
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(space::XS))
                     .cursor_pointer()
                     .when(on, |d| d.bg(t.fg))
                     .when(!on, |d| d.hover(|d| d.bg(t.highlight)))
@@ -553,7 +551,7 @@ impl SettingsPane {
             .child(div().flex_1())
             .child(
                 div()
-                    .p(px(12.))
+                    .p(px(space::M))
                     .border_t_1()
                     .border_color(t.line)
                     .child(edit_link(t, "settings-edit-file")),
@@ -580,7 +578,7 @@ impl SettingsPane {
         }
         Some(
             div()
-                .pb(px(24.))
+                .pb(px(space::XL))
                 .child(section_head(t, i + 1, sec.title, sec.hint))
                 .children(rows)
                 .into_any_element(),
@@ -599,7 +597,6 @@ fn edit_link(t: &Theme, id: &'static str) -> impl IntoElement {
 impl Render for SettingsPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.global::<Theme>();
-        let mono = t.ty.sm();
         let problem: Option<SharedString> = self
             .error
             .clone()
@@ -644,8 +641,7 @@ impl Render for SettingsPane {
             .size_full()
             .flex()
             .bg(t.bg)
-            .font_family(FONT_MONO)
-            .text_size(px(mono))
+            .body(&t)
             .child(self.nav(&t, &q, cx))
             .child(
                 div()
@@ -657,11 +653,11 @@ impl Render for SettingsPane {
                     .children(problem.map(|p| {
                         div()
                             .flex_none()
-                            .px(px(24.))
-                            .py(px(8.))
+                            .px(px(space::XL))
+                            .py(px(space::S))
                             .flex()
                             .items_center()
-                            .gap(px(12.))
+                            .gap(px(space::M))
                             .border_b_1()
                             .border_color(t.red)
                             .text_color(t.red)
@@ -675,7 +671,7 @@ impl Render for SettingsPane {
                             .min_h(px(0.))
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll)
-                            .px(px(24.))
+                            .px(px(space::XL))
                             .pt(px(20.))
                             .children(body.into_iter().map(|s| div().max_w(px(760.)).child(s))),
                     ),
@@ -685,13 +681,13 @@ impl Render for SettingsPane {
 
 fn section_head(t: &Theme, n: usize, title: &str, hint: Option<&'static str>) -> impl IntoElement {
     div()
-        .pb(px(6.))
+        .pb(px(space::XS))
         .border_b_1()
         .border_color(t.line_strong)
         .flex()
         .items_baseline()
-        .gap(px(8.))
+        .gap(px(space::S))
         .child(label(t, format!("{n:02}/"), t.accent))
         .child(label(t, title.to_string(), t.fg))
-        .children(hint.map(|h| div().text_size(px(11.)).text_color(t.faint).child(h)))
+        .children(hint.map(|h| div().prose(t).text_color(t.faint).child(h)))
 }

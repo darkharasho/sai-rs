@@ -9,7 +9,8 @@ use gpui::{
     px,
 };
 use sai_chat::{ProviderKind, auth::AuthStatus};
-use sai_theme::{FONT_MONO, FONT_SANS, Theme};
+use sai_theme::{Theme, space};
+use sai_ui::TypeExt;
 use sai_ui::{Tone, keycap, label};
 
 use crate::{
@@ -171,13 +172,11 @@ fn action_button(
 fn cap(t: &Theme, k: &'static str, primary: bool) -> AnyElement {
     if primary {
         div()
-            .px(px(4.))
+            .px(px(space::XS))
             .border_1()
             .border_color(t.accent_ink)
-            .font_family(FONT_MONO)
-            .text_size(px(9.5))
+            .caption(t)
             .text_color(t.accent_ink)
-            .line_height(px(14.))
             .child(k)
             .into_any_element()
     } else {
@@ -196,9 +195,8 @@ fn step_header(
     div()
         .flex()
         .items_center()
-        .gap(px(10.))
-        .font_family(FONT_MONO)
-        .text_size(px(11.))
+        .gap(px(space::S))
+        .caption(t)
         .child(
             div()
                 .text_color(if active { t.accent } else { t.faint })
@@ -222,22 +220,18 @@ fn step_header(
 fn row(t: &Theme) -> Div {
     div()
         .min_h(px(40.))
-        .px(px(12.))
-        .py(px(8.))
+        .px(px(space::M))
+        .py(px(space::S))
         .flex()
         .items_center()
-        .gap(px(12.))
+        .gap(px(space::M))
         .border_1()
         .border_color(t.line)
         .bg(t.surface)
 }
 
-fn dot(color: gpui::Rgba) -> Div {
-    div()
-        .font_family(FONT_MONO)
-        .text_size(px(11.))
-        .text_color(color)
-        .child("●")
+fn dot(t: &Theme, color: gpui::Rgba) -> Div {
+    div().caption(t).text_color(color).child("●")
 }
 
 fn github_step(t: &Theme, cx: &App) -> Div {
@@ -246,24 +240,26 @@ fn github_step(t: &Theme, cx: &App) -> Div {
     let pending = gh.and_then(|g| g.pending.clone());
     let status = gh.and_then(|g| g.status.clone());
     let local = login.is_none() && pending.is_none() && local_only(cx);
-    let mut r = row(t).child(dot(if login.is_some() || local {
-        t.green
-    } else if pending.is_some() {
-        t.accent
-    } else {
-        t.red
-    }));
+    let mut r = row(t).child(dot(
+        t,
+        if login.is_some() || local {
+            t.green
+        } else if pending.is_some() {
+            t.accent
+        } else {
+            t.red
+        },
+    ));
     r = r.child(
         div()
             .flex_1()
             .flex()
             .flex_col()
-            .gap(px(2.))
+            .gap(px(space::XXS))
             .child(label(t, "GitHub", t.fg))
             .child(
                 div()
-                    .text_size(px(12.))
-                    .font_family(FONT_SANS)
+                    .prose(t)
                     .text_color(t.muted)
                     .child(match (&login, &pending) {
                         (Some(l), _) => SharedString::from(format!(
@@ -286,14 +282,13 @@ fn github_step(t: &Theme, cx: &App) -> Div {
         r = r
             .child(
                 div()
-                    .px(px(10.))
-                    .h(px(28.))
+                    .px(px(space::M))
+                    .h(px(t.ty.row()))
                     .flex()
                     .items_center()
                     .border_1()
                     .border_color(t.accent)
-                    .font_family(FONT_MONO)
-                    .text_size(px(15.))
+                    .title(t)
                     .text_color(t.fg)
                     .child(code.user_code.clone()),
             )
@@ -325,7 +320,7 @@ fn github_step(t: &Theme, cx: &App) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(10.))
+        .gap(px(space::S))
         .child(step_header(
             t,
             "01",
@@ -340,7 +335,7 @@ fn github_step(t: &Theme, cx: &App) -> Div {
 fn provider_step(t: &Theme, unlocked: bool, cx: &App) -> Div {
     let auth = cx.try_global::<ProviderAuth>();
     let any = any_provider(cx);
-    let mut col = div().flex().flex_col().gap(px(10.)).child(step_header(
+    let mut col = div().flex().flex_col().gap(px(space::S)).child(step_header(
         t,
         "02",
         "AI provider · for chat",
@@ -351,7 +346,7 @@ fn provider_step(t: &Theme, unlocked: bool, cx: &App) -> Div {
     let mut rows = div()
         .flex()
         .flex_col()
-        .gap(px(6.))
+        .gap(px(space::XS))
         .when(!unlocked, |d| d.opacity(0.45));
     for (i, kind) in ProviderKind::ALL.into_iter().enumerate() {
         let status = auth.and_then(|a| a.status(kind).cloned());
@@ -387,33 +382,21 @@ fn provider_step(t: &Theme, unlocked: bool, cx: &App) -> Div {
             ProviderKind::Antigravity => "Google account",
         };
         let key = ["1", "2", "3"][i];
-        let mut r = row(t).child(dot(color)).child(
+        let mut r = row(t).child(dot(t, color)).child(
             div()
                 .flex_1()
                 .flex()
                 .flex_col()
-                .gap(px(2.))
+                .gap(px(space::XXS))
                 .child(
                     div()
                         .flex()
-                        .gap(px(8.))
+                        .gap(px(space::S))
                         .items_baseline()
                         .child(label(t, kind.label(), t.fg))
-                        .child(
-                            div()
-                                .font_family(FONT_MONO)
-                                .text_size(px(10.))
-                                .text_color(t.faint)
-                                .child(what),
-                        ),
+                        .child(div().caption(t).text_color(t.faint).child(what)),
                 )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .font_family(FONT_SANS)
-                        .text_color(t.muted)
-                        .child(text),
-                ),
+                .child(div().prose(t).text_color(t.muted).child(text)),
         );
         if unlocked {
             match (&status, pending) {
@@ -477,12 +460,11 @@ fn provider_step(t: &Theme, unlocked: bool, cx: &App) -> Div {
             div()
                 .flex()
                 .items_center()
-                .gap(px(8.))
+                .gap(px(space::S))
                 .child(
                     div()
                         .flex_1()
-                        .font_family(FONT_SANS)
-                        .text_size(px(12.))
+                        .prose(t)
                         .text_color(t.faint)
                         .child("Installed a CLI just now?"),
                 )
@@ -553,21 +535,20 @@ pub fn render(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(14.))
+                        .gap(px(space::M))
                         .child(titlebar::logo(t, 44.))
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(4.))
+                                .gap(px(space::XS))
                                 .child(
                                     div()
                                         .flex()
-                                        .gap(px(8.))
+                                        .gap(px(space::S))
                                         .items_baseline()
-                                        .font_family(FONT_MONO)
-                                        .child(div().text_size(px(18.)).text_color(t.fg).child("sai-rs"))
-                                        .child(div().text_size(px(11.)).text_color(t.faint).child(format!("v{version}"))),
+                                        .child(div().title(t).text_color(t.fg).child("sai-rs"))
+                                        .child(div().caption(t).text_color(t.faint).child(format!("v{version}"))),
                                 )
                                 .child(label(t, "Sign in to start", t.muted)),
                         ),
@@ -578,13 +559,12 @@ pub fn render(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(12.))
+                        .gap(px(space::M))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
-                                .font_family(FONT_SANS)
-                                .text_size(px(12.))
+                                .prose(t)
                                 .text_color(t.faint)
                                 .child(if gh && !ready {
                                     "Files, git, search and the terminal work without chat. Sign in from the chat pane any time."

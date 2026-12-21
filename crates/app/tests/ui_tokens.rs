@@ -18,13 +18,6 @@ const ALLOW: &[&str] = &[
     "crates/app/src/terminal_view.rs",
 ];
 
-/// Files not swept onto the roles yet. Only ever shrinks; empty when done.
-const PENDING: &[&str] = &[
-    "crates/app/src/onboarding.rs",
-    "crates/app/src/prompt.rs",
-    "crates/app/src/settings_pane.rs",
-];
-
 /// Marks a line whose type follows the `editor.*` settings (code grids in
 /// the diff and follow views), not the UI scale.
 const EDITOR_MARK: &str = "// type: editor.*";
@@ -97,15 +90,15 @@ fn listed(list: &[&str], rel: &str) -> bool {
     })
 }
 
-/// Every offending `path:line` outside ALLOW (and PENDING if `skip_pending`).
-fn offenders(skip_pending: bool) -> Vec<String> {
+/// Every offending `path:line` outside ALLOW.
+fn offenders() -> Vec<String> {
     let mut files = Vec::new();
     walk(&root().join("crates/app/src"), &mut files);
     walk(&root().join("crates/ui/src"), &mut files);
     files.sort();
     let mut bad = Vec::new();
     for rel in files {
-        if listed(ALLOW, &rel) || (skip_pending && listed(PENDING, &rel)) {
+        if listed(ALLOW, &rel) {
             continue;
         }
         let text = fs::read_to_string(root().join(&rel)).unwrap();
@@ -122,18 +115,13 @@ fn offenders(skip_pending: bool) -> Vec<String> {
 
 #[test]
 fn no_hard_coded_type() {
-    let bad = offenders(true);
+    let bad = offenders();
     assert!(
         bad.is_empty(),
         "{} hard-coded type:\n{}",
         bad.len(),
         bad.join("\n")
     );
-}
-
-#[test]
-fn pending_is_shrinking() {
-    assert!(PENDING.len() <= 24, "PENDING only ever shrinks");
 }
 
 #[test]
