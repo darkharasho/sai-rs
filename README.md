@@ -16,7 +16,7 @@ Claude, Codex and Antigravity in a native window, with a fast editor, git and a 
 
 <br>
 
-<img src="docs/screenshots/hero.png" alt="sai-rs with a Claude chat in the middle, the folded tool calls expanded, and the edited file open in the editor with its new lines marked in the gutter">
+<img src="docs/screenshots/hero.png" alt="sai-rs with a Claude chat in the middle, its reply in labelled sections with code and a table, and a Rust file open in the editor">
 
 </div>
 
@@ -53,7 +53,7 @@ The command palette (`ctrl-shift-p`) lists every action with its id and key, and
 
 ### Settings you can see
 
-<img src="docs/screenshots/settings.png" alt="The settings pane with Appearance and Editor sections: steppers for sizes and on/off toggles">
+<img src="docs/screenshots/settings.png" alt="The settings pane on its Appearance section: theme, UI text size stepper and the title bar toggle">
 
 Change settings in the settings pane or in a plain, commented `settings.toml`. Saved changes apply within a second. Sign in with GitHub and your settings sync to a private repo across machines.
 
