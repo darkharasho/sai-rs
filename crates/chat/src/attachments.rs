@@ -52,7 +52,8 @@ impl Attachment {
     /// doesn't read the file each frame. `None` if it isn't a readable image.
     pub fn image_size(&self) -> Option<(u32, u32)> {
         use std::{collections::HashMap, sync::Mutex};
-        static SIZES: Mutex<Option<HashMap<PathBuf, Option<(u32, u32)>>>> = Mutex::new(None);
+        type Sizes = HashMap<PathBuf, Option<(u32, u32)>>;
+        static SIZES: Mutex<Option<Sizes>> = Mutex::new(None);
         let mut sizes = SIZES.lock().unwrap_or_else(|e| e.into_inner());
         let sizes = sizes.get_or_insert_with(HashMap::new);
         if let Some(&s) = sizes.get(&self.path) {
