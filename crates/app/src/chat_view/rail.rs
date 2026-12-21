@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{Context, Entity, ListOffset, ListState, Rgba, Window, div, prelude::*, px};
 use sai_chat::Item;
-use sai_theme::{FONT_MONO, FONT_SANS, Theme};
+use sai_theme::{Theme, space};
+use sai_ui::TypeExt;
 
 use super::{ChatView, TranscriptPane};
 
@@ -346,26 +347,24 @@ impl Render for QuestionRail {
                 .absolute()
                 .top(px(ys[i] - 12.))
                 .right(px(RAIL_W + 4.))
-                .px(px(8.))
-                .py(px(3.))
+                .px(px(space::S))
+                .py(px(space::XS))
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(space::XS))
                 .bg(t.raised)
                 .border_1()
                 .border_color(t.line_strong)
                 .whitespace_nowrap()
                 .child(
                     div()
-                        .font_family(FONT_MONO)
-                        .text_size(px(10.))
+                        .caption(&t)
                         .text_color(t.faint)
                         .child(format!("{}/{n}", i + 1)),
                 )
                 .child(
                     div()
-                        .font_family(FONT_SANS)
-                        .text_size(px(12.))
+                        .body(&t)
                         .text_color(t.fg)
                         .child(self.users[i].1.clone()),
                 )

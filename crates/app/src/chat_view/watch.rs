@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use gpui::{AnyElement, Context, Task, div, prelude::*, px};
 use sai_chat::Item;
 use sai_github::runs::{self, Run, State as RunState};
-use sai_theme::{FONT_MONO, Theme};
+use sai_theme::{Theme, space};
+use sai_ui::TypeExt;
 use sai_ui::card::{self, Tone};
 
 use super::ChatView;
@@ -297,16 +298,18 @@ impl ChatView {
         let open_link = card::action(t, "open ↗")
             .id(("watch-open", ix))
             .on_click(move |_, _, cx| sai_webview::open_url(&url, cx));
-        let title = div().flex().gap(px(6.)).child(run.workflow.clone()).child(
-            div().text_color(t.muted).child(format!(
+        let title = div()
+            .flex()
+            .gap(px(space::XS))
+            .child(run.workflow.clone())
+            .child(div().text_color(t.muted).child(format!(
                 "· {}",
                 if run.branch.is_empty() {
                     &run.title
                 } else {
                     &run.branch
                 }
-            )),
-        );
+            )));
         if !open {
             // Settled: one line; click to see the jobs again.
             let jobs = run.jobs.len();
@@ -318,13 +321,12 @@ impl ChatView {
                 .child(
                     div()
                         .id(("watch", ix))
-                        .font_family(FONT_MONO)
-                        .text_size(px(11.5))
+                        .body(t)
                         .flex()
                         .items_center()
-                        .gap(px(10.))
-                        .px(px(10.))
-                        .py(px(5.))
+                        .gap(px(space::S))
+                        .px(px(space::M))
+                        .py(px(space::XS))
                         .cursor_pointer()
                         .hover(|d| d.bg(t.highlight))
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx)))

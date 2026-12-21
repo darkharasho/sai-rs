@@ -4,7 +4,8 @@
 
 use gpui::{AnyElement, App, MouseButton, SharedString, Window, div, prelude::*, px};
 use sai_chat::{ProviderKind, auth::AuthStatus};
-use sai_theme::{FONT_MONO, FONT_SANS, Theme};
+use sai_theme::{Theme, space};
+use sai_ui::TypeExt;
 use sai_ui::{Tone, keycap, label, small_button};
 
 use crate::{
@@ -79,21 +80,14 @@ impl ChatView {
             let id = kind.id();
             let mut r = div()
                 .min_h(px(30.))
-                .px(px(10.))
-                .py(px(5.))
+                .px(px(space::M))
+                .py(px(space::XS))
                 .flex()
                 .items_center()
-                .gap(px(10.))
+                .gap(px(space::S))
                 .border_t_1()
                 .border_color(t.line)
-                .child(
-                    div()
-                        .flex_none()
-                        .font_family(FONT_MONO)
-                        .text_size(px(11.))
-                        .text_color(color)
-                        .child("●"),
-                )
+                .child(div().flex_none().caption(t).text_color(color).child("●"))
                 .child(
                     div()
                         .flex_none()
@@ -104,8 +98,7 @@ impl ChatView {
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .font_family(FONT_SANS)
-                        .text_size(px(12.))
+                        .body(t)
                         .text_color(t.muted)
                         .child(text),
                 );
@@ -164,14 +157,14 @@ impl ChatView {
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(space::XS))
                 .child(keycap(t, crate::actions::keys_for(window, action, cx)))
                 .child(div().text_color(t.faint).child(what))
         };
         div()
             .flex()
             .flex_col()
-            .gap(px(10.))
+            .gap(px(space::S))
             .child(
                 div()
                     .border_1()
@@ -181,11 +174,11 @@ impl ChatView {
                     .flex_col()
                     .child(
                         div()
-                            .h(px(28.))
-                            .px(px(10.))
+                            .h(px(t.ty.row()))
+                            .px(px(space::M))
                             .flex()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(px(space::S))
                             .child(label(t, "Chat is off", t.accent))
                             .child(label(t, "· no provider signed in", t.faint))
                             .child(div().flex_1())
@@ -201,16 +194,10 @@ impl ChatView {
                     )
                     .children(rows),
             )
-            .child(
-                div()
-                    .font_family(FONT_SANS)
-                    .text_size(px(12.))
-                    .text_color(t.muted)
-                    .child(
-                        "Files, git, search and the terminal work without chat. \
+            .child(div().body(t).text_color(t.muted).child(
+                "Files, git, search and the terminal work without chat. \
                          Each provider signs in with its own CLI; sai-rs never sees the token.",
-                    ),
-            )
+            ))
             .child(
                 div()
                     .flex()
@@ -218,8 +205,7 @@ impl ChatView {
                     .items_center()
                     .gap_x(px(14.))
                     .gap_y(px(6.))
-                    .font_family(FONT_MONO)
-                    .text_size(px(11.))
+                    .caption(t)
                     .child(hint(&QuickOpen, "open file"))
                     .child(hint(&ShowSearch, "search"))
                     .child(hint(&ShowGit, "git"))

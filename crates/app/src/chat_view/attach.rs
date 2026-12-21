@@ -12,7 +12,8 @@ use sai_chat::{
     ChatEvent, ProviderKind,
     attachments::{self, Attachment},
 };
-use sai_theme::{FONT_MONO, Theme};
+use sai_theme::{Theme, space};
+use sai_ui::TypeExt;
 use sai_ui::label;
 
 use super::{ChatView, ChatViewEvent};
@@ -183,7 +184,7 @@ impl ChatView {
                 .child(
                     div()
                         .id(("unattach", i))
-                        .px(px(3.))
+                        .px(px(space::XS))
                         .text_color(t.faint)
                         .cursor_pointer()
                         .hover(|d| d.text_color(t.red))
@@ -199,11 +200,11 @@ impl ChatView {
         });
         Some(
             div()
-                .px(px(12.))
-                .pt(px(8.))
+                .px(px(space::M))
+                .pt(px(space::S))
                 .flex()
                 .flex_wrap()
-                .gap(px(6.))
+                .gap(px(space::XS))
                 .children(chips)
                 .into_any_element(),
         )
@@ -222,7 +223,7 @@ impl ChatView {
         div()
             .flex()
             .flex_wrap()
-            .gap(px(6.))
+            .gap(px(space::XS))
             .children(atts.into_iter().enumerate().map(|(n, a)| {
                 let open = a.path.clone();
                 let is_image = a.is_image();
@@ -237,14 +238,16 @@ impl ChatView {
                                 .max_w(px(220.))
                                 .max_h(px(140.))
                                 .object_fit(ObjectFit::ScaleDown)
-                                .with_fallback(move || {
-                                    div()
-                                        .p(px(6.))
-                                        .font_family(FONT_MONO)
-                                        .text_size(px(11.))
-                                        .text_color(faint)
-                                        .child("can't load image")
-                                        .into_any_element()
+                                .with_fallback({
+                                    let t = *t;
+                                    move || {
+                                        div()
+                                            .p(px(space::XS))
+                                            .caption(&t)
+                                            .text_color(faint)
+                                            .child("can't load image")
+                                            .into_any_element()
+                                    }
                                 }),
                         )
                 } else {
@@ -280,17 +283,16 @@ fn chip(t: &Theme, a: &Attachment) -> gpui::Div {
         label(t, if a.is_image() { "img" } else { "file" }, t.faint).into_any_element()
     };
     div()
-        .h(px(24.))
-        .pl(px(4.))
-        .pr(px(4.))
+        .h(px(t.ty.row()))
+        .pl(px(space::XS))
+        .pr(px(space::XS))
         .flex()
         .items_center()
-        .gap(px(6.))
+        .gap(px(space::XS))
         .border_1()
         .border_color(t.line)
         .bg(t.bg)
-        .font_family(FONT_MONO)
-        .text_size(px(11.))
+        .caption(t)
         .text_color(t.muted)
         .child(mark)
         .child(

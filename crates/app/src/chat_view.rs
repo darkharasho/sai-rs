@@ -19,7 +19,8 @@ use sai_chat::{
     providers,
 };
 use sai_git::WorkSummary;
-use sai_theme::{FONT_MONO, FONT_SANS, Theme};
+use sai_theme::{Theme, space};
+use sai_ui::TypeExt;
 use sai_ui::{
     InputEvent, TextInput, keycap, markdown, panel_header, selection,
     text_input::{Copy, SelectAll},
@@ -1322,34 +1323,27 @@ impl ChatView {
         let row = |id: &'static str, text: &'static str, keys: Option<String>, on: bool| {
             div()
                 .id(id)
-                .h(px(24.))
-                .px(px(10.))
+                .h(px(t.ty.row()))
+                .px(px(space::M))
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(24.))
+                .gap(px(space::XL))
                 .text_color(if on { t.fg } else { t.faint })
                 .when(on, |d| d.cursor_pointer().hover(|d| d.bg(t.highlight)))
                 .child(text)
-                .children(keys.map(|k| {
-                    div()
-                        .font_family(FONT_MONO)
-                        .text_size(px(10.5))
-                        .text_color(t.faint)
-                        .child(k)
-                }))
+                .children(keys.map(|k| div().caption(t).text_color(t.faint).child(k)))
         };
         let sep = || div().my(px(3.)).h(px(1.)).bg(t.line);
         let has_sel = selected.is_some();
         let menu = div()
             .occlude()
             .min_w(px(200.))
-            .py(px(4.))
+            .py(px(space::XS))
             .bg(t.surface)
             .border_1()
             .border_color(t.line_strong)
-            .font_family(FONT_SANS)
-            .text_size(px(12.))
+            .body(t)
             .flex()
             .flex_col()
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -1862,15 +1856,14 @@ impl Render for ChatView {
             .children(self.chat.log_error.as_ref().map(|e| {
                 div()
                     .flex_none()
-                    .px(px(12.))
+                    .px(px(space::M))
                     .min_h(px(26.))
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(space::S))
                     .border_b_1()
                     .border_color(t.red)
-                    .font_family(FONT_MONO)
-                    .text_size(px(11.))
+                    .caption(&t)
                     .child(div().text_color(t.red).child("●"))
                     .child(
                         div()
@@ -1883,10 +1876,10 @@ impl Render for ChatView {
             .child(if empty {
                 div()
                     .flex_1()
-                    .p(px(22.))
+                    .p(px(space::XL))
                     .flex()
                     .flex_col()
-                    .gap(px(10.))
+                    .gap(px(space::S))
                     .map(|d| {
                         if off {
                             d.child(self.no_provider(&t, window, cx))
@@ -1895,17 +1888,13 @@ impl Render for ChatView {
                         }
                     })
                     .child(
-                        div()
-                            .font_family(FONT_MONO)
-                            .text_size(px(11.))
-                            .text_color(t.faint)
-                            .child(
-                                std::iter::once(&self.chat.cwd)
-                                    .chain(&self.extra_dirs)
-                                    .map(|d| d.display().to_string())
-                                    .collect::<Vec<_>>()
-                                    .join("  +  "),
-                            ),
+                        div().caption(&t).text_color(t.faint).child(
+                            std::iter::once(&self.chat.cwd)
+                                .chain(&self.extra_dirs)
+                                .map(|d| d.display().to_string())
+                                .collect::<Vec<_>>()
+                                .join("  +  "),
+                        ),
                     )
                     .into_any_element()
             } else {
@@ -1933,7 +1922,7 @@ impl Render for ChatView {
                 (true, false) => d.child(
                     div()
                         .flex_none()
-                        .p(px(12.))
+                        .p(px(space::M))
                         .border_t_1()
                         .border_color(t.line)
                         .child(self.no_provider(&t, window, cx)),
@@ -1972,7 +1961,7 @@ impl Render for TranscriptPane {
                 .unwrap_or_else(|_| div().into_any_element())
         })
         .size_full()
-        .pb(px(16.))
+        .pb(px(space::L))
         .pr(px(rail::RAIL_W))
     }
 }

@@ -10,7 +10,8 @@ use gpui::{
 use sai_chat::{
     ApprovalMode, ApprovalState, Item, ProviderKind, ToolStatus, auth::AuthStatus, providers,
 };
-use sai_theme::{FONT_MONO, FONT_SANS, Theme};
+use sai_theme::{Theme, space};
+use sai_ui::TypeExt;
 use sai_ui::{
     keycap, label,
     text_input::{Backspace, Paste},
@@ -124,15 +125,14 @@ fn task_row(
         task.description.clone()
     };
     div()
-        .px(px(12.))
-        .h(px(24.))
+        .px(px(space::M))
+        .h(px(t.ty.row()))
         .flex()
         .items_center()
-        .gap(px(8.))
+        .gap(px(space::S))
         .border_b_1()
         .border_color(t.line)
-        .font_family(FONT_MONO)
-        .text_size(px(11.))
+        .caption(t)
         .child(label(t, "Background", t.accent))
         .children(count.map(|(i, n)| {
             div()
@@ -237,25 +237,23 @@ impl ChatView {
         let row = |glyph: SharedString, glyph_color, text: String, rest: String| {
             div()
                 .flex_none()
-                .px(px(22.))
-                .h(px(26.))
+                .px(px(space::XL))
+                .h(px(t.ty.row()))
                 .flex()
                 .items_center()
-                .gap(px(8.))
-                .font_family(FONT_MONO)
-                .text_size(px(11.5))
+                .gap(px(space::S))
+                .body(t)
                 // The frames differ in width and some come from a fallback
                 // font; a fixed box centred both ways keeps them from
                 // drifting to its top-left corner.
                 .child(
                     div()
                         .flex_none()
-                        .size(px(14.))
+                        .size(px(t.ty.body_line()))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .line_height(px(14.))
-                        .text_size(px(13.))
+                        .body(t)
                         .text_color(glyph_color)
                         .child(glyph),
                 )
@@ -374,7 +372,7 @@ impl ChatView {
                 div()
                     .id(id)
                     .h(px(20.))
-                    .px(px(8.))
+                    .px(px(space::S))
                     .flex()
                     .items_center()
                     .cursor_pointer()
@@ -389,15 +387,14 @@ impl ChatView {
                     .child(label(t, text, if primary { t.accent_ink } else { t.muted }))
             };
         let mut bar = div()
-            .px(px(12.))
+            .px(px(space::M))
             .min_h(px(30.))
             .flex()
             .items_center()
-            .gap(px(8.))
+            .gap(px(space::S))
             .border_b_1()
             .border_color(t.line)
-            .font_family(FONT_MONO)
-            .text_size(px(11.));
+            .caption(t);
         if let Some(p) = pending {
             bar =
                 bar.child(div().text_color(t.accent).child("●"))
@@ -456,7 +453,6 @@ impl ChatView {
         let worktree_card = self.worktree_card(t, cx);
         let attachment_chips = self.attachment_chips(t, cx);
         let s = AppSettings::get(cx);
-        let ui = &s.ui;
         let approvals = approval_mode(&s.chat.approvals);
         let composer_focused = self.composer.focus_handle(cx).is_focused(window);
         let busy = self.chat.transcript.busy;
@@ -490,15 +486,14 @@ impl ChatView {
             })
             .children(self.chat.queued.iter().enumerate().map(|(i, q)| {
                 div()
-                    .px(px(12.))
-                    .h(px(24.))
+                    .px(px(space::M))
+                    .h(px(t.ty.row()))
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(space::S))
                     .border_b_1()
                     .border_color(t.line)
-                    .font_family(FONT_MONO)
-                    .text_size(px(11.))
+                    .caption(t)
                     .child(label(t, "Queued", t.accent))
                     .child(
                         div()
@@ -512,7 +507,7 @@ impl ChatView {
                     .child(
                         div()
                             .id(("unqueue", i))
-                            .px(px(4.))
+                            .px(px(space::XS))
                             .text_color(t.faint)
                             .cursor_pointer()
                             .hover(|d| d.text_color(t.red))
@@ -529,11 +524,9 @@ impl ChatView {
             .children(attachment_chips)
             .child(
                 div()
-                    .px(px(12.))
-                    .py(px(10.))
-                    .font_family(FONT_SANS)
-                    .text_size(px(ui.font_size))
-                    .line_height(px(ui.font_size + 7.))
+                    .px(px(space::M))
+                    .py(px(space::S))
+                    .body(t)
                     .text_color(t.fg)
                     // Ahead of the field: images and files paste as
                     // attachments, and Backspace when empty drops the last.
@@ -551,21 +544,20 @@ impl ChatView {
             )
             .child(
                 div()
-                    .h(px(26.))
+                    .h(px(t.ty.row()))
                     .flex()
                     .items_center()
                     .border_t_1()
                     .border_color(t.line)
-                    .font_family(FONT_MONO)
-                    .text_size(px(10.5))
+                    .caption(t)
                     .child(
                         div()
                             .id("provider")
                             .h_full()
-                            .px(px(12.))
+                            .px(px(space::M))
                             .flex()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(px(space::XS))
                             .border_r_1()
                             .border_color(t.line)
                             .when(can_switch, |d| {
@@ -585,7 +577,7 @@ impl ChatView {
                         div()
                             .id("approvals")
                             .h_full()
-                            .px(px(10.))
+                            .px(px(space::M))
                             .flex()
                             .items_center()
                             .border_r_1()
@@ -611,10 +603,10 @@ impl ChatView {
                         div()
                             .id("attach")
                             .h_full()
-                            .px(px(10.))
+                            .px(px(space::M))
                             .flex()
                             .items_center()
-                            .gap(px(5.))
+                            .gap(px(space::XS))
                             .border_r_1()
                             .border_color(t.line)
                             .cursor_pointer()
@@ -627,10 +619,10 @@ impl ChatView {
                         let pct = (used as f64 / window as f64 * 100.).min(100.);
                         div()
                             .h_full()
-                            .px(px(10.))
+                            .px(px(space::M))
                             .flex()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(px(space::XS))
                             .text_color(t.muted)
                             .child(
                                 div().w(px(40.)).h(px(4.)).bg(t.highlight).child(
@@ -645,7 +637,7 @@ impl ChatView {
                     .when(self.chat.transcript.total_cost_usd > 0., |d| {
                         d.child(
                             div()
-                                .px(px(6.))
+                                .px(px(space::S))
                                 .text_color(t.faint)
                                 .child(format!("${:.3}", self.chat.transcript.total_cost_usd)),
                         )
@@ -655,10 +647,10 @@ impl ChatView {
                         div()
                             .id("stop")
                             .h_full()
-                            .px(px(12.))
+                            .px(px(space::M))
                             .flex()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(px(space::XS))
                             .bg(t.highlight)
                             .border_l_1()
                             .border_color(t.line)
@@ -672,7 +664,7 @@ impl ChatView {
                         div()
                             .id("send")
                             .h_full()
-                            .px(px(12.))
+                            .px(px(space::M))
                             .flex()
                             .items_center()
                             .bg(t.accent)
@@ -701,7 +693,7 @@ impl ChatView {
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(space::XS))
                 .child(keycap(t, keys))
                 .child(div().text_color(t.faint).child(what))
         };
@@ -711,8 +703,7 @@ impl ChatView {
             .items_center()
             .gap_x(px(14.))
             .gap_y(px(6.))
-            .font_family(FONT_MONO)
-            .text_size(px(11.))
+            .caption(t)
             .child(
                 div()
                     .text_color(t.muted)

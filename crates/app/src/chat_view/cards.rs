@@ -1,9 +1,10 @@
 //! Transcript items: activity runs, tool calls, approvals, questions,
 //! errors and notices.
 
-use gpui::{AnyElement, App, Context, FontWeight, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, SharedString, Window, div, prelude::*, px};
 use sai_chat::{ApprovalState, Item, Question, ToolStatus, providers};
-use sai_theme::{FONT_MONO, FONT_SANS, Theme};
+use sai_theme::{Theme, space};
+use sai_ui::TypeExt;
 use sai_ui::{keycap, label};
 
 use super::{ChatView, footer::capitalize, watch::is_watch};
@@ -46,16 +47,15 @@ impl ChatView {
     /// Messages injected into the running turn that the agent hasn't read
     /// yet, under the transcript: dimmed, marked, in the order sent. Each
     /// moves into the transcript as a normal message where it's read.
-    pub(super) fn injected_rows(&self, t: &Theme, cx: &App) -> Option<AnyElement> {
+    pub(super) fn injected_rows(&self, t: &Theme, _cx: &App) -> Option<AnyElement> {
         let injected = &self.chat.transcript.injected;
         if injected.is_empty() {
             return None;
         }
-        let font_size = cx.global::<Theme>().ty.sm();
         Some(
             div()
                 .flex_none()
-                .pb(px(8.))
+                .pb(px(space::S))
                 .children(injected.iter().map(|text| {
                     let (sent, rest) = sai_chat::comments::split(text);
                     let (rest, attached) = sai_chat::attachments::split(rest);
@@ -83,48 +83,36 @@ impl ChatView {
                     }
                     div()
                         .w_full()
-                        .px(px(22.))
-                        .pt(px(12.))
+                        .px(px(space::XL))
+                        .pt(px(space::M))
                         .flex()
                         .child(
                             div()
                                 .flex_none()
                                 .w(px(GUTTER))
-                                .pt(px(2.))
+                                .pt(px(space::XXS))
                                 .child(label(t, "You", t.faint)),
                         )
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
-                                .pl(px(10.))
+                                .pl(px(space::M))
                                 .border_l_2()
                                 .border_color(t.line)
                                 .flex()
                                 .flex_col()
-                                .gap(px(4.))
+                                .gap(px(space::XS))
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(8.))
+                                        .gap(px(space::S))
                                         .child(label(t, "Injected", t.accent))
-                                        .child(
-                                            div()
-                                                .font_family(FONT_MONO)
-                                                .text_size(px(10.5))
-                                                .text_color(t.faint)
-                                                .child(note),
-                                        ),
+                                        .child(div().caption(t).text_color(t.faint).child(note)),
                                 )
                                 .when(!shown.is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .font_family(FONT_SANS)
-                                            .text_size(px(font_size))
-                                            .text_color(t.muted)
-                                            .child(shown),
-                                    )
+                                    d.child(div().body(t).text_color(t.muted).child(shown))
                                 }),
                         )
                 }))
@@ -146,8 +134,8 @@ fn plural(n: usize, what: &str) -> String {
 fn connector(t: &Theme, body: gpui::Div, more: Option<usize>) -> gpui::Div {
     div()
         .flex()
-        .gap(px(8.))
-        .pl(px(4.))
+        .gap(px(space::S))
+        .pl(px(space::XS))
         .child(div().flex_none().text_color(t.faint).child("⎿"))
         .child(
             div()
@@ -233,13 +221,13 @@ impl ChatView {
         };
         let row = div()
             .w_full()
-            .px(px(22.))
+            .px(px(space::XL))
             .when(user, |d| {
                 // The band ends with the text (`user_body`'s width), not
                 // the pane.
                 d.max_w(px(GUTTER + 44. + t.ty.measure()))
                     .bg(t.raised)
-                    .py(px(10.))
+                    .py(px(space::S))
                     .border_color(t.line)
                     .border_b_1()
                     .border_r_1()
@@ -251,7 +239,7 @@ impl ChatView {
                 div()
                     .flex_none()
                     .w(px(GUTTER))
-                    .pt(px(2.))
+                    .pt(px(space::XXS))
                     .whitespace_nowrap()
                     .children(speaker.map(|(name, color)| label(&t, name, color))),
             )
@@ -259,7 +247,11 @@ impl ChatView {
         // The gap above a band is padding on a wrapper: the list doesn't
         // count an item's own margin, which pulled the next row up under it.
         if user && ix > 0 {
-            div().w_full().pt(px(14.)).child(row).into_any_element()
+            div()
+                .w_full()
+                .pt(px(space::M))
+                .child(row)
+                .into_any_element()
         } else {
             row.into_any_element()
         }
@@ -296,10 +288,9 @@ impl ChatView {
             .min_h(px(22.))
             .flex()
             .items_center()
-            .gap(px(8.))
+            .gap(px(space::S))
             .cursor_pointer()
-            .font_family(FONT_MONO)
-            .text_size(px(11.))
+            .caption(t)
             .text_color(t.muted)
             .hover(|d| d.text_color(t.fg))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_run(head, cx)))
@@ -323,7 +314,7 @@ impl ChatView {
                         .child(format!("· {background} in background")),
                 )
             });
-        let mut col = div().flex().flex_col().gap(px(6.)).child(line);
+        let mut col = div().flex().flex_col().gap(px(space::XS)).child(line);
         if open {
             for j in head..end {
                 let body = self.item_body(j, cx);
@@ -352,16 +343,16 @@ impl ChatView {
             .border_1()
             .border_color(if pending { t.accent } else { t.line })
             .bg(t.surface)
-            .p(px(10.))
+            .p(px(space::S))
             .flex()
             .flex_col()
-            .gap(px(10.));
+            .gap(px(space::S));
         for (qi, q) in questions.iter().enumerate() {
-            let mut block = div().flex().flex_col().gap(px(4.)).child(
+            let mut block = div().flex().flex_col().gap(px(space::XS)).child(
                 div()
                     .flex()
                     .items_start()
-                    .gap(px(8.))
+                    .gap(px(space::S))
                     .when(!q.header.is_empty(), |d| {
                         d.child(div().flex_none().child(label(
                             t,
@@ -395,9 +386,9 @@ impl ChatView {
                             .id(SharedString::from(format!("q-{ix}-{qi}-{oi}")))
                             .flex()
                             .items_start()
-                            .gap(px(8.))
-                            .px(px(6.))
-                            .py(px(3.))
+                            .gap(px(space::S))
+                            .px(px(space::S))
+                            .py(px(space::XS))
                             .cursor_pointer()
                             .when(on, |d| d.bg(t.highlight))
                             .hover(|d| d.bg(t.highlight))
@@ -408,7 +399,6 @@ impl ChatView {
                                 div()
                                     .flex_none()
                                     .w(px(12.))
-                                    .font_family(FONT_MONO)
                                     .text_color(if on { t.accent } else { t.faint })
                                     .child(mark),
                             )
@@ -435,8 +425,7 @@ impl ChatView {
             } else if let Some(a) = answers.and_then(|a| a.get(qi)).filter(|a| !a.is_empty()) {
                 block = block.child(
                     div()
-                        .font_family(FONT_MONO)
-                        .text_size(px(11.5))
+                        .body(t)
                         .min_w(px(0.))
                         .text_color(t.fg)
                         .child(format!("→ {a}")),
@@ -455,13 +444,13 @@ impl ChatView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(space::XS))
                     .when(!lone, |d| {
                         d.child(
                             div()
                                 .id(("q-submit", ix))
-                                .px(px(10.))
-                                .h(px(22.))
+                                .px(px(space::M))
+                                .h(px(t.ty.row()))
                                 .flex()
                                 .items_center()
                                 .when(ready, |d| {
@@ -480,8 +469,8 @@ impl ChatView {
                     .child(
                         div()
                             .id(("q-skip", ix))
-                            .px(px(10.))
-                            .h(px(22.))
+                            .px(px(space::M))
+                            .h(px(t.ty.row()))
                             .flex()
                             .items_center()
                             .border_1()
@@ -495,19 +484,13 @@ impl ChatView {
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .caption(t)
                             .text_color(t.faint)
                             .child("or type a reply below"),
                     ),
             );
         } else if let Some(r) = reply {
-            card = card.child(
-                div()
-                    .font_family(FONT_MONO)
-                    .text_size(px(11.5))
-                    .text_color(t.fg)
-                    .child(format!("→ {r}")),
-            );
+            card = card.child(div().body(t).text_color(t.fg).child(format!("→ {r}")));
         } else if answers.is_some_and(|a| a.iter().all(String::is_empty)) {
             card = card.child(label(t, "Skipped", t.faint));
         }
@@ -543,24 +526,18 @@ impl ChatView {
                     .id(("think", ix))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx)))
-                    .font_family(FONT_MONO)
-                    .text_size(px(11.5))
+                    .body(&t)
                     .child(
                         div()
                             .flex()
-                            .gap(px(8.))
+                            .gap(px(space::S))
                             .text_color(t.faint)
                             .child("✻")
                             .child(div().text_color(t.muted).child("Thought")),
                     )
                     .child(connector(
                         &t,
-                        div()
-                            .font_family(FONT_SANS)
-                            .text_size(px(font_size * 0.92))
-                            .text_color(t.muted)
-                            .italic()
-                            .child(shown),
+                        div().body(&t).text_color(t.muted).italic().child(shown),
                         more,
                     ))
                     .into_any_element()
@@ -600,15 +577,14 @@ impl ChatView {
                 };
                 let more = (!expanded && line_count > 6).then(|| line_count - 6);
                 div()
-                    .font_family(FONT_MONO)
-                    .text_size(px(11.5))
+                    .body(&t)
                     .child(
                         div()
                             .id(("tool", ix))
                             .min_h(px(20.))
                             .flex()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(px(space::S))
                             .cursor_pointer()
                             .hover(|d| d.bg(t.highlight))
                             .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx)))
@@ -624,10 +600,7 @@ impl ChatView {
                                         div()
                                             .flex()
                                             .child(
-                                                div()
-                                                    .text_color(t.fg)
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .child(name.clone()),
+                                                div().text_color(t.fg).strong().child(name.clone()),
                                             )
                                             .child(format!("({summary})")),
                                     ),
@@ -675,33 +648,27 @@ impl ChatView {
                     .border_1()
                     .border_color(if pending { t.accent } else { t.line })
                     .bg(t.surface)
-                    .p(px(10.))
+                    .p(px(space::S))
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
+                    .gap(px(space::S))
                     .child(label(
                         &t,
                         title.clone(),
                         if pending { t.accent } else { t.muted },
                     ))
                     .when(!detail.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .font_family(FONT_MONO)
-                                .text_size(px(11.5))
-                                .text_color(t.fg)
-                                .child(detail.clone()),
-                        )
+                        d.child(div().body(&t).text_color(t.fg).child(detail.clone()))
                     })
                     .child(if pending {
                         div()
                             .flex()
-                            .gap(px(6.))
+                            .gap(px(space::XS))
                             .child(
                                 div()
                                     .id(("allow", ix))
-                                    .px(px(10.))
-                                    .h(px(22.))
+                                    .px(px(space::M))
+                                    .h(px(t.ty.row()))
                                     .flex()
                                     .items_center()
                                     .bg(t.accent)
@@ -709,7 +676,7 @@ impl ChatView {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.answer(id_allow.clone(), true, cx)
                                     }))
-                                    .gap(px(6.))
+                                    .gap(px(space::XS))
                                     .child(label(&t, "Allow", t.accent_ink))
                                     .children(keys.as_ref().map(|k| {
                                         keycap(&t, k.0.clone())
@@ -720,8 +687,8 @@ impl ChatView {
                             .child(
                                 div()
                                     .id(("deny", ix))
-                                    .px(px(10.))
-                                    .h(px(22.))
+                                    .px(px(space::M))
+                                    .h(px(t.ty.row()))
                                     .flex()
                                     .items_center()
                                     .border_1()
@@ -731,7 +698,7 @@ impl ChatView {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.answer(id_deny.clone(), false, cx)
                                     }))
-                                    .gap(px(6.))
+                                    .gap(px(space::XS))
                                     .child(label(&t, "Deny", t.muted))
                                     .children(keys.as_ref().map(|k| keycap(&t, k.1.clone()))),
                             )
@@ -763,8 +730,7 @@ impl ChatView {
                 cx,
             ),
             Item::Notice(text) => div()
-                .font_family(FONT_MONO)
-                .text_size(px(11.))
+                .caption(&t)
                 .text_color(t.faint)
                 .child(format!("— {text}"))
                 .into_any_element(),
@@ -783,7 +749,7 @@ impl ChatView {
                     div()
                         .id((id, ix))
                         .h(px(20.))
-                        .px(px(8.))
+                        .px(px(space::S))
                         .flex()
                         .items_center()
                         .border_1()
@@ -793,23 +759,17 @@ impl ChatView {
                         .child(label(&t, text, t.muted))
                 };
                 div()
-                    .p(px(10.))
+                    .p(px(space::S))
                     .border_1()
                     .border_color(t.red)
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .text_color(t.red)
-                            .font_family(FONT_MONO)
-                            .text_size(px(11.5))
-                            .child(text.clone()),
-                    )
+                    .gap(px(space::S))
+                    .child(div().text_color(t.red).body(&t).child(text.clone()))
                     .child(
                         div()
                             .flex()
-                            .gap(px(6.))
+                            .gap(px(space::XS))
                             .when(retry, |d| {
                                 d.child(
                                     button("err-retry", "Retry")

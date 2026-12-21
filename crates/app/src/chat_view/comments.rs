@@ -2,7 +2,7 @@
 //! the next message.
 
 use gpui::{AnyElement, Context, Entity, Focusable, Subscription, Window, div, prelude::*, px};
-use sai_theme::{FONT_MONO, FONT_SANS, Theme};
+use sai_theme::{FONT_MONO, Theme};
 use sai_ui::{InputEvent, TextInput, label};
 
 use super::ChatView;
@@ -282,7 +282,7 @@ impl ChatView {
             )
             .child(
                 div()
-                    .font_family(FONT_SANS)
+                    .font_family(FONT_MONO)
                     .text_size(px(font_size * 0.95))
                     .text_color(t.fg)
                     .child(c.text.clone()),

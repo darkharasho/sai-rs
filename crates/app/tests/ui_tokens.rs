@@ -20,15 +20,6 @@ const ALLOW: &[&str] = &[
 
 /// Files not swept onto the roles yet. Only ever shrinks; empty when done.
 const PENDING: &[&str] = &[
-    "crates/app/src/chat_view.rs",
-    "crates/app/src/chat_view/attach.rs",
-    "crates/app/src/chat_view/cards.rs",
-    "crates/app/src/chat_view/footer.rs",
-    "crates/app/src/chat_view/messages.rs",
-    "crates/app/src/chat_view/no_provider.rs",
-    "crates/app/src/chat_view/rail.rs",
-    "crates/app/src/chat_view/watch.rs",
-    "crates/app/src/chat_view/worktree.rs",
     "crates/app/src/diff_view.rs",
     "crates/app/src/follow_view.rs",
     "crates/app/src/git_panel.rs",

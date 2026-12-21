@@ -3,7 +3,8 @@
 
 use gpui::{AnyElement, Context, SharedString, div, prelude::*, px};
 use sai_chat::Item;
-use sai_theme::{FONT_MONO, FONT_SANS, Theme};
+use sai_theme::{Theme, space};
+use sai_ui::TypeExt;
 use sai_ui::{label, markdown};
 
 use super::{ChatView, ChatViewEvent};
@@ -62,9 +63,8 @@ impl ChatView {
             .max_w(px(t.ty.measure()))
             .flex()
             .flex_col()
-            .gap(px(6.))
-            .font_family(FONT_SANS)
-            .text_size(px(font_size))
+            .gap(px(space::XS))
+            .body(t)
             .text_color(t.fg)
             .when(!sent.is_empty(), |d| {
                 d.child(label(
@@ -93,11 +93,10 @@ impl ChatView {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(2.))
+                        .gap(px(space::XXS))
                         .child(
                             div()
-                                .font_family(FONT_MONO)
-                                .text_size(px(11.))
+                                .caption(t)
                                 .text_color(t.faint)
                                 .whitespace_nowrap()
                                 .overflow_hidden()
@@ -236,8 +235,8 @@ impl ChatView {
             let flow = layout.lead.is_some() || !layout.body.is_empty();
             col = col.child(
                 div()
-                    .when(flow, |d| d.mt(px(10.)))
-                    .ml(px(3.))
+                    .when(flow, |d| d.mt(px(space::S)))
+                    .ml(px(space::XS))
                     .border_l_1()
                     .border_color(t.line_strong)
                     .flex()
@@ -271,7 +270,7 @@ impl ChatView {
         };
         let mut el = div()
             .relative()
-            .pl(px(16.))
+            .pl(px(space::L))
             .mt(px(if si == 0 { 0. } else { 12. }))
             .flex()
             .flex_col()
@@ -367,8 +366,7 @@ impl ChatView {
                         .border_1()
                         .border_color(t.line_strong)
                         .bg(t.surface)
-                        .font_family(FONT_MONO)
-                        .text_size(px(12.))
+                        .body(t)
                         .text_color(t.accent)
                         .cursor_pointer()
                         .opacity(if has_comments { 0.6 } else { 0. })
@@ -398,23 +396,17 @@ impl ChatView {
         {
             out.push(
                 div()
-                    .mt(px(6.))
-                    .px(px(10.))
-                    .py(px(6.))
+                    .mt(px(space::XS))
+                    .px(px(space::M))
+                    .py(px(space::XS))
                     .border_l_2()
                     .border_color(t.accent)
                     .bg(t.surface)
                     .flex()
                     .flex_col()
-                    .gap(px(4.))
+                    .gap(px(space::XS))
                     .child(label(t, "Comment", t.accent))
-                    .child(
-                        div()
-                            .font_family(FONT_SANS)
-                            .text_size(px(font_size * 0.95))
-                            .text_color(t.fg)
-                            .child(d.input.clone()),
-                    )
+                    .child(div().body(t).text_color(t.fg).child(d.input.clone()))
                     .into_any_element(),
             );
         }

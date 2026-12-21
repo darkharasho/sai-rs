@@ -9,7 +9,8 @@ use sai_chat::{
     log::{self, ChatLog, Header},
 };
 use sai_git::{MergeOutcome, WorkSummary};
-use sai_theme::{FONT_MONO, Theme};
+use sai_theme::{Theme, space};
+use sai_ui::TypeExt;
 use sai_ui::label;
 
 use crate::chat_worktree;
@@ -328,7 +329,7 @@ impl ChatView {
             div()
                 .id(id)
                 .h(px(20.))
-                .px(px(8.))
+                .px(px(space::S))
                 .flex()
                 .items_center()
                 .border_1()
@@ -342,15 +343,14 @@ impl ChatView {
         };
         Some(
             div()
-                .px(px(12.))
-                .h(px(28.))
+                .px(px(space::M))
+                .h(px(t.ty.row()))
                 .flex()
                 .items_center()
-                .gap(px(8.))
+                .gap(px(space::S))
                 .border_b_1()
                 .border_color(t.line)
-                .font_family(FONT_MONO)
-                .text_size(px(11.))
+                .caption(t)
                 .child(
                     div()
                         .flex_1()
