@@ -1,0 +1,8 @@
+# flutter_rust_bridge_codegen generate (run from mobile/) reads this.
+# The Rust side is the workspace crate crates/link-mobile (no rust/ dir here);
+# the glue lands in its src/frb_generated.rs and in lib/src/rust/.
+rust_input: crate::api
+rust_root: ../crates/link-mobile/
+dart_output: lib/src/rust
+# The app talks to the Rust lib through FFI only.
+web: false

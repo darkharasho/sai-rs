@@ -1,0 +1,41 @@
+name: sai_rs
+description: "sai-rs on the phone: chats, files and approvals from paired desktops."
+publish_to: 'none'
+# The release build sets both from the v* tag (--build-name, --build-number).
+version: 0.6.0+1
+
+environment:
+  sdk: ^3.13.0
+
+dependencies:
+  cupertino_ui: ^1.1.8
+  flutter:
+    sdk: flutter
+  flutter_rust_bridge: 2.13.0
+  freezed_annotation: ^3.1.0
+  sai_link_mobile:
+    path: rust_builder
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+  freezed: ^4.0.3
+  build_runner: ^2.17.2
+
+flutter:
+  # Copies of ../assets/fonts (pubspec can't bundle files outside mobile/;
+  # CI checks they match). Both are SIL OFL 1.1, licences beside them.
+  fonts:
+    - family: Lilex
+      fonts:
+        - asset: assets/fonts/lilex/Lilex-Regular.ttf
+        - asset: assets/fonts/lilex/Lilex-Bold.ttf
+          weight: 700
+        - asset: assets/fonts/lilex/Lilex-Italic.ttf
+          style: italic
+    - family: IBM Plex Sans
+      fonts:
+        - asset: assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf
+        - asset: assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf
+          weight: 600

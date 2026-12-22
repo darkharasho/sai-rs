@@ -1,0 +1,118 @@
+name: mobile
+
+# The phone app (mobile/): analyze and test it on Linux with the Rust lib
+# (crates/link-mobile) built for the host, and check that what it copies
+# from the desktop (theme tokens, fonts) is current.
+on:
+  push:
+    branches: [main]
+    paths:
+      - mobile/**
+      - crates/link*/**
+      - crates/theme/**
+      # Theme::highlight colours sai-syntax's categories.
+      - crates/syntax/**
+      - assets/fonts/**
+      - Cargo.lock
+      - .github/workflows/mobile.yml
+  pull_request:
+    paths:
+      - mobile/**
+      - crates/link*/**
+      - crates/theme/**
+      - crates/syntax/**
+      - assets/fonts/**
+      - Cargo.lock
+      - .github/workflows/mobile.yml
+  workflow_dispatch:
+
+concurrency:
+  group: mobile-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # FamChat's pin; Shorebird releases build with it too.
+  FLUTTER_VERSION: "3.47.9"
+
+# Actions are pinned to commits (tag in the comment); bump them deliberately.
+jobs:
+  # tokens.g.dart is generated from crates/theme; the fonts are copies of
+  # assets/fonts (pubspec can't reach outside mobile/).
+  drift:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Rust (version from rust-toolchain.toml)
+        run: rustup toolchain install --profile minimal
+
+      # sai-theme builds against gpui.
+      - name: Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libx11-xcb-dev libxcb1-dev libvulkan-dev \
+            libfontconfig-dev libfreetype-dev libasound2-dev libssl-dev
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: mobile-drift
+
+      - name: Theme tokens are current
+        run: |
+          cargo run -p sai-theme --example export-dart --locked
+          git diff --exit-code mobile/lib/theme/tokens.g.dart || {
+            echo "::error::mobile/lib/theme/tokens.g.dart is stale: run cargo run -p sai-theme --example export-dart"; exit 1; }
+
+      - name: Fonts match assets/fonts
+        run: |
+          for d in lilex ibm-plex-sans; do
+            diff -r "assets/fonts/$d" "mobile/assets/fonts/$d" || {
+              echo "::error::mobile/assets/fonts/$d differs from assets/fonts/$d: copy it over"; exit 1; }
+          done
+
+  flutter:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Rust (version from rust-toolchain.toml)
+        run: rustup toolchain install --profile minimal
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: mobile-ffi
+
+      # The FFI tests load target/debug/libsai_link_mobile.so.
+      - name: Build the Rust lib for the host
+        run: cargo build -p sai-link-mobile --locked
+
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Packages
+        working-directory: mobile
+        # Not --enforce-lockfile: the lock is written by newer local Flutter
+        # releases, whose SDK-pinned packages can differ from this pin.
+        run: flutter pub get
+
+      - name: Format
+        working-directory: mobile
+        run: dart format --output=none --set-exit-if-changed lib test
+
+      - name: Analyze
+        working-directory: mobile
+        run: flutter analyze
+
+      - name: Test
+        working-directory: mobile
+        run: flutter test
