@@ -227,6 +227,9 @@ struct Sources {
 struct Held {
     model: Entity<ProjectModel>,
     _lease: ChatLease,
+    /// The device that made the chat (`chat.new`), while no work has
+    /// started in it: the hold ends if that device goes before it does.
+    creator: Option<[u8; 32]>,
 }
 
 enum Topic {
@@ -425,10 +428,34 @@ fn handle(st: &Shared, call: LinkCall, cx: &mut App) {
             });
         }
         LinkCall::PeersChanged => {
+            release_orphans(st, cx);
             let ui = st.borrow().ui.clone();
             ui.update(cx, |_, cx| cx.emit(LinkHostEvent::PeersChanged));
         }
         LinkCall::PairingEnded { ok } => pairing_ended(ok, cx),
+    }
+}
+
+/// Chats a device made and never started work in are let go once that
+/// device is no longer connected.
+fn release_orphans(st: &Shared, cx: &mut App) {
+    let connected: HashSet<[u8; 32]> = peers(cx).into_iter().map(|(p, _)| p.public).collect();
+    let orphans: Vec<(String, Held)> = {
+        let mut s = st.borrow_mut();
+        let ids: Vec<String> = s
+            .work
+            .iter()
+            .filter(|(_, h)| h.creator.is_some_and(|k| !connected.contains(&k)))
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| s.work.remove(&id).map(|h| (id, h)))
+            .collect()
+    };
+    for (id, h) in orphans {
+        let model = h.model.clone();
+        drop(h);
+        model.update(cx, |m, cx| m.release(&id, cx));
     }
 }
 
@@ -469,10 +496,12 @@ fn watch_projects(st: &Shared, cx: &mut App) {
 }
 
 fn watch_new(st: &Shared, cx: &mut App) {
+    let mut added = false;
     for model in Projects::list(cx) {
         if !st.borrow_mut().watched.insert(model.entity_id()) {
             continue;
         }
+        added = true;
         let weak = Rc::downgrade(st);
         let sub = cx.subscribe(&model, move |model, ev: &ProjectEvent, cx| {
             if let Some(st) = weak.upgrade() {
@@ -480,6 +509,9 @@ fn watch_new(st: &Shared, cx: &mut App) {
             }
         });
         st.borrow_mut().model_subs.push(sub);
+    }
+    if added {
+        refresh_workspaces(st, cx);
     }
 }
 
@@ -539,7 +571,9 @@ fn on_project_event(st: &Shared, model: Entity<ProjectModel>, ev: &ProjectEvent,
             title,
             message,
         } => {
+            let root = Projects::root_of(&model, cx);
             let m = model.read(cx);
+            let root = root.unwrap_or_else(|| m.root().to_path_buf());
             let kind = match kind {
                 notifications::Kind::Done => "done",
                 notifications::Kind::Failed => "error",
@@ -549,7 +583,7 @@ fn on_project_event(st: &Shared, model: Entity<ProjectModel>, ev: &ProjectEvent,
             };
             let data = json!({
                 "kind": kind,
-                "project": m.root(),
+                "project": root,
                 "chat_id": chat_id,
                 "title": title,
                 "message": message,
@@ -589,6 +623,10 @@ fn check_work(st: &Shared, id: &str, cx: &mut App) {
         return;
     };
     if model.read(cx).core(id).is_some_and(ChatCore::live) {
+        // Work started: the hold no longer depends on its creator.
+        if let Some(h) = st.borrow_mut().work.get_mut(id) {
+            h.creator = None;
+        }
         return;
     }
     let held = st.borrow_mut().work.remove(id);
@@ -610,6 +648,7 @@ fn hold_for_work(st: &Shared, model: &Entity<ProjectModel>, id: &str, cx: &App) 
         Held {
             model: model.clone(),
             _lease: lease,
+            creator: None,
         },
     );
     true
@@ -700,7 +739,7 @@ fn gather(cx: &App) -> Vec<OpenProject> {
                 .collect();
             chats.sort_by_key(|c| std::cmp::Reverse(c.created));
             OpenProject {
-                root: m.root().to_path_buf(),
+                root: Projects::root_of(&model, cx).unwrap_or_else(|| m.root().to_path_buf()),
                 chats,
             }
         })
@@ -732,17 +771,18 @@ fn build_workspaces(
             .or_insert_with(|| canonical(p))
             .clone()
     };
-    let mut roots: Vec<(PathBuf, PathBuf, Vec<LiveChat>)> = Vec::new();
+    // Reported by canonical root.
+    let mut roots: Vec<(PathBuf, Vec<LiveChat>)> = Vec::new();
     for p in open {
         let c = canon_of(&p.root);
-        if !roots.iter().any(|(k, ..)| *k == c) {
-            roots.push((c, p.root, p.chats));
+        if !roots.iter().any(|(k, _)| *k == c) {
+            roots.push((c, p.chats));
         }
     }
     for r in recent {
         let c = canon_of(&r);
-        if !roots.iter().any(|(k, ..)| *k == c) {
-            roots.push((c, r, Vec::new()));
+        if !roots.iter().any(|(k, _)| *k == c) {
+            roots.push((c, Vec::new()));
         }
     }
     let saved: Vec<(PathBuf, log::ChatSummary)> = saved
@@ -751,7 +791,7 @@ fn build_workspaces(
         .collect();
     roots
         .into_iter()
-        .map(|(key, root, live)| {
+        .map(|(key, live)| {
             let status: HashMap<&str, &'static str> =
                 live.iter().map(|c| (c.id.as_str(), c.status)).collect();
             let on_disk: HashSet<&str> = saved
@@ -784,11 +824,11 @@ fn build_workspaces(
                 )
             }));
             chats.truncate(WORKSPACE_CHATS);
-            let name = root
+            let name = key
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| root.to_string_lossy().into_owned());
-            let w = json!({ "root": root, "name": name, "chats": chats });
+                .unwrap_or_else(|| key.to_string_lossy().into_owned());
+            let w = json!({ "root": key, "name": name, "chats": chats });
             (key, w)
         })
         .collect()
@@ -879,13 +919,47 @@ fn mode_arg(s: &str) -> Result<ApprovalMode, String> {
     }
 }
 
-/// A project root a device named: it must be a folder.
-fn project_arg(args: &Value, key: &str) -> Result<PathBuf, String> {
-    let p = PathBuf::from(str_arg(args, key)?);
-    if !p.is_absolute() || !p.is_dir() {
-        return Err(format!("no such project: {}", p.display()));
-    }
-    Ok(p)
+/// A project root a device named, canonical. It must be a folder. Checked
+/// off the UI thread (a hung mount mustn't freeze the app).
+fn project_root(path: String, cx: &App) -> Task<Result<PathBuf, String>> {
+    cx.background_executor().spawn(async move {
+        let p = PathBuf::from(&path);
+        let missing = || format!("no such project: {path}");
+        if !p.is_absolute() {
+            return Err(missing());
+        }
+        let c = dunce::canonicalize(&p).map_err(|_| missing())?;
+        if !c.is_dir() {
+            return Err(missing());
+        }
+        Ok(c)
+    })
+}
+
+/// Answer `reply` with `f(root)` once the device's project path in
+/// `args[key]` is checked.
+fn with_project(
+    args: &Value,
+    key: &str,
+    cx: &mut App,
+    reply: Reply,
+    f: impl FnOnce(PathBuf, &mut App, Reply) + 'static,
+) {
+    let path = match str_arg(args, key) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = reply.send(Err(e));
+            return;
+        }
+    };
+    let check = project_root(path, cx);
+    cx.spawn(async move |cx| match check.await {
+        Ok(root) => cx.update(|cx| f(root, cx, reply)),
+        Err(e) => {
+            let _ = reply.send(Err(e));
+        }
+    })
+    .detach();
 }
 
 type Reply = mpsc::Sender<Result<Value, String>>;
@@ -902,29 +976,28 @@ fn request(st: &Shared, peer: &Peer, op: &str, args: Value, reply: Reply, cx: &m
             .detach();
         }
         ops::PROJECT_OPEN => {
-            let root = match project_arg(&args, "path") {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = reply.send(Err(e));
-                    return;
-                }
-            };
-            Projects::get_or_create(&root, cx);
-            let key = canonical(&root);
-            let task = workspaces_task(st, cx);
-            cx.spawn(async move |_| {
-                let w = task
-                    .await
-                    .into_iter()
-                    .find(|(k, _)| *k == key)
-                    .map(|(_, w)| w)
-                    .ok_or_else(|| "couldn't open that project".to_string());
-                let _ = reply.send(w);
-            })
-            .detach();
+            let st = st.clone();
+            with_project(&args, "path", cx, reply, move |root, cx, reply| {
+                Projects::get_or_create(&root, cx);
+                let task = workspaces_task(&st, cx);
+                cx.spawn(async move |_| {
+                    let w = task
+                        .await
+                        .into_iter()
+                        .find(|(k, _)| *k == root)
+                        .map(|(_, w)| w)
+                        .ok_or_else(|| "couldn't open that project".to_string());
+                    let _ = reply.send(w);
+                })
+                .detach();
+            });
         }
         ops::CHAT_NEW => {
-            let _ = reply.send(chat_new(st, peer, &args, cx));
+            let (st, peer) = (st.clone(), peer.clone());
+            let a = args.clone();
+            with_project(&args, "project", cx, reply, move |root, cx, reply| {
+                let _ = reply.send(chat_new(&st, &peer, root, &a, cx));
+            });
         }
         ops::CHAT_SEND
         | ops::CHAT_QUEUE
@@ -953,25 +1026,35 @@ fn request(st: &Shared, peer: &Peer, op: &str, args: Value, reply: Reply, cx: &m
     }
 }
 
-fn chat_new(st: &Shared, peer: &Peer, args: &Value, cx: &mut App) -> Result<Value, String> {
-    let root = project_arg(args, "project")?;
+fn chat_new(
+    st: &Shared,
+    peer: &Peer,
+    root: PathBuf,
+    args: &Value,
+    cx: &mut App,
+) -> Result<Value, String> {
     let provider = str_arg(args, "provider")?;
     let provider =
         ProviderKind::from_id(&provider).ok_or_else(|| format!("unknown provider: {provider}"))?;
+    // `ask` unless the device says otherwise, whatever this desktop uses.
     let mode = match args.get("approval_mode").and_then(Value::as_str) {
-        Some(m) => Some(mode_arg(m)?),
-        None => None,
+        Some(m) => mode_arg(m)?,
+        None => ApprovalMode::Ask,
     };
     let model = Projects::get_or_create(&root, cx);
     let id = model.update(cx, |m, cx| {
         let id = m.new_chat(provider, Some(peer.name.clone()), cx);
         if let Some(c) = m.core_mut(&id) {
-            c.approvals = mode;
+            c.approvals = Some(mode);
         }
         id
     });
-    // Held until its first turn is over (or link stops).
+    // Held until its first turn is over, or until this device goes before
+    // starting one.
     hold_for_work(st, &model, &id, cx);
+    if let Some(h) = st.borrow_mut().work.get_mut(&id) {
+        h.creator = Some(peer.public);
+    }
     Ok(json!({ "chat_id": id }))
 }
 
@@ -1007,10 +1090,9 @@ fn run_chat_op(
     model: &Entity<ProjectModel>,
     cx: &mut App,
 ) -> Result<Value, String> {
-    let working = model
-        .read(cx)
-        .core(id)
-        .is_some_and(|c| c.transcript.working());
+    // A turn running (as the desktop's composer sees it; background work
+    // alone doesn't hold a message back).
+    let working = model.read(cx).core(id).is_some_and(|c| c.transcript.busy);
     match op {
         ops::CHAT_SEND => {
             let text = str_arg(args, "text")?;
@@ -1170,6 +1252,8 @@ fn load_chat(st: &Shared, id: &str, cx: &mut App) -> Task<Result<Entity<ProjectM
             .await
             .map_err(|e| format!("couldn't open that chat: {e}"))?;
         if got != id {
+            // The file's header names another chat: don't keep it.
+            cx.update(|cx| drop_if_unheld(&model, &got, cx));
             return Err("unknown chat".into());
         }
         Ok(model)
@@ -1199,14 +1283,19 @@ fn subscribe(
         sink.snapshot(Value::Null);
         register(st, Topic::Notify, sink, reply, cx);
     } else if let Some(root) = topic.strip_prefix(topics::PROJECT_PREFIX) {
-        let root = PathBuf::from(root);
-        if !root.is_absolute() || !root.is_dir() {
-            let _ = reply.send(Err(format!("no such project: {}", root.display())));
-            return;
-        }
-        Projects::get_or_create(&root, cx);
-        register(st, Topic::Project(canonical(&root)), sink, reply, cx);
-        refresh_workspaces(st, cx);
+        let check = project_root(root.to_string(), cx);
+        let st = st.clone();
+        cx.spawn(async move |cx| match check.await {
+            Ok(root) => cx.update(|cx| {
+                Projects::get_or_create(&root, cx);
+                register(&st, Topic::Project(root), sink, reply, cx);
+                refresh_workspaces(&st, cx);
+            }),
+            Err(e) => {
+                let _ = reply.send(Err(e));
+            }
+        })
+        .detach();
     } else if let Some(id) = topic.strip_prefix(topics::CHAT_PREFIX) {
         let id = id.to_string();
         let attach = {
@@ -1228,6 +1317,7 @@ fn subscribe(
                 let held = Held {
                     model: model.clone(),
                     _lease: lease,
+                    creator: None,
                 };
                 register(&st, Topic::Chat { id, held }, sink, reply, cx);
             }
@@ -1512,6 +1602,20 @@ mod tests {
             chat_in(workspace(&snap, &fx.root), &other).unwrap()["status"],
             "idle"
         );
+        // A project opened later is listed too.
+        let second = fx.root.with_file_name("second");
+        std::fs::create_dir_all(&second).unwrap();
+        cx.update(|cx| Projects::get_or_create(&second, cx));
+        wait(cx, || match rx.try_recv() {
+            Ok(ClientEvent::Snapshot(v)) => v
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w["root"] == json!(second))
+                .then_some(()),
+            Ok(e) => panic!("unexpected {e:?}"),
+            Err(_) => None,
+        });
         fx.stop(cx);
     }
 
@@ -1814,6 +1918,101 @@ mod tests {
             fx.model.read_with(cx, |m, _| m.core(&id).is_none())
         });
         assert!(tx.is_closed(), "its agent stopped");
+        fx.stop(cx);
+    }
+
+    /// A device that doesn't name a mode gets `ask`, even when this
+    /// desktop runs its own chats in bypass.
+    #[gpui::test]
+    fn chat_new_defaults_to_ask_even_on_bypass_desktop(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let settings = fx._dir.path().join("settings.toml");
+        std::fs::write(
+            &settings,
+            "[chat]\napprovals = \"bypass\"\nauto_title = false\n",
+        )
+        .unwrap();
+        cx.update(|cx| {
+            cx.set_global(AppSettings {
+                file: sai_settings::SettingsFile::load(settings),
+                keymap_errors: Vec::new(),
+            })
+        });
+        fx.model.update(cx, |m, _| {
+            m.start_override = Some(Box::new(|| {
+                let (_tx, rx) = async_channel::unbounded();
+                (
+                    Box::new(ScriptedSession::default()) as Box<dyn sai_chat::Session>,
+                    rx,
+                )
+            }));
+        });
+        let r = call(
+            cx,
+            &fx,
+            "chat.new",
+            json!({"project": fx.root, "provider": "claude"}),
+        )
+        .unwrap();
+        let id = r["chat_id"].as_str().unwrap().to_string();
+        call(cx, &fx, "chat.send", json!({"chat_id": id, "text": "hi"})).unwrap();
+        fx.model.read_with(cx, |m, _| {
+            let c = m.core(&id).unwrap();
+            assert_eq!(c.approvals, Some(ApprovalMode::Ask));
+            assert_eq!(c.session_mode, ApprovalMode::Ask);
+        });
+        fx.stop(cx);
+    }
+
+    /// Background work alone isn't a running turn: a message goes now,
+    /// as from the desktop's composer.
+    #[gpui::test]
+    fn send_with_background_task_sends_immediately(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let (id, session, tx) = working_chat(&fx, cx);
+        let _view = hold(&fx, &id, cx);
+        let task = sai_chat::BackgroundTask {
+            id: "b1".into(),
+            kind: "local_bash".into(),
+            description: "sleep".into(),
+            tool_id: None,
+        };
+        tx.try_send(ChatEvent::BackgroundTasks { tasks: vec![task] })
+            .unwrap();
+        tx.try_send(ChatEvent::TurnDone {
+            usage: None,
+            stop_reason: None,
+        })
+        .unwrap();
+        cx.run_until_parked();
+        fx.model.read_with(cx, |m, _| {
+            let t = &m.core(&id).unwrap().transcript;
+            assert!(!t.busy && t.working());
+        });
+        let r = call(cx, &fx, "chat.send", json!({"chat_id": id, "text": "next"}));
+        assert_eq!(r, Ok(json!({"queued": false})));
+        assert_eq!(session.calls(), ["send next"]);
+        fx.stop(cx);
+    }
+
+    /// A chat a device made and never sent to goes when that device does.
+    #[gpui::test]
+    fn unused_new_chat_goes_with_its_device(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let r = call(
+            cx,
+            &fx,
+            "chat.new",
+            json!({"project": fx.root, "provider": "claude"}),
+        )
+        .unwrap();
+        let id = r["chat_id"].as_str().unwrap().to_string();
+        cx.run_until_parked();
+        assert!(fx.model.read_with(cx, |m, _| m.core(&id).is_some()));
+        fx.client.close();
+        until(cx, |cx| {
+            fx.model.read_with(cx, |m, _| m.core(&id).is_none())
+        });
         fx.stop(cx);
     }
 }

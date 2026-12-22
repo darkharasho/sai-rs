@@ -345,6 +345,10 @@ impl ProjectModel {
         if core.session.is_some() {
             return Ok(());
         }
+        let global = cx
+            .try_global::<AppSettings>()
+            .map(|s| approval_mode(&s.file.settings.chat.approvals));
+        core.session_mode = core.approvals.or(global).unwrap_or(ApprovalMode::Ask);
         #[cfg(test)]
         if let Some(start) = &self.start_override {
             let (session, rx) = start();
@@ -356,9 +360,6 @@ impl ProjectModel {
             return Err("Settings aren't loaded.".into());
         };
         let settings = settings.file.settings.chat.clone();
-        core.session_mode = core
-            .approvals
-            .unwrap_or_else(|| approval_mode(&settings.approvals));
         let (model, extra) = match core.provider {
             ProviderKind::Claude => (&settings.claude_model, &settings.claude_args),
             ProviderKind::Codex => (&settings.codex_model, &settings.codex_args),
@@ -825,6 +826,14 @@ impl Projects {
         notifications::watch(&model, cx);
         cx.default_global::<Projects>().0.insert(key, model.clone());
         model
+    }
+
+    /// The canonical root `model` is kept under.
+    pub fn root_of(model: &Entity<ProjectModel>, cx: &App) -> Option<PathBuf> {
+        let p = cx.try_global::<Projects>()?;
+        p.0.iter()
+            .find(|(_, m)| *m == model)
+            .map(|(k, _)| k.clone())
     }
 
     pub fn list(cx: &App) -> Vec<Entity<ProjectModel>> {

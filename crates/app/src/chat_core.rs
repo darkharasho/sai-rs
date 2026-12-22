@@ -263,7 +263,7 @@ impl ChatCore {
     /// End the agent process. Injected messages it hadn't taken in and
     /// queued ones are returned, oldest first, as sent.
     pub(crate) fn stop_session(&mut self) -> Vec<String> {
-        self.reset_due |= !self.transcript.injected.is_empty();
+        self.reset_due |= !self.transcript.injected.is_empty() || !self.queued.is_empty();
         let mut unsent = std::mem::take(&mut self.transcript.injected);
         unsent.append(&mut self.queued);
         self.session = None;

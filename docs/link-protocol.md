@@ -392,13 +392,21 @@ absolute desktop paths. `args` is a JSON object.
   can serve chats there. It opens no window. The path must exist.
 - `chat.new {project, provider, approval_mode?}`: starts a chat. `project` is a
   project root path; `provider` is `claude`, `codex` or `antigravity`.
-  `approval_mode` is `ask` (default), `auto-edits` or `bypass`. The chat's
-  log header records `origin` = the device's name. Returns `{chat_id}`.
-  Needs feature `chat`.
-- `chat.send`: sends a user message and starts a turn. If the chat is busy
-  the desktop MAY queue it; `queued` tells which.
+  `approval_mode` is `ask` (default), `auto-edits` or `bypass`; the
+  default is `ask` whatever mode the desktop uses for its own chats. The
+  chat's log header records `origin` = the device's name. Returns
+  `{chat_id}`. Needs feature `chat`. Nothing is written until its first
+  message: if that first `chat.send` fails (the agent can't start), the
+  chat may be gone, and later ops on it answer `unknown chat`. A chat the
+  device never sends to is dropped once the device disconnects.
+- `chat.send`: sends a user message and starts a turn. If a turn is
+  running the desktop MAY queue it; `queued` tells which. Background work
+  alone (no turn running) does not make it queue.
 - `chat.queue`: adds the message to the chat's queue, sent when the turn ends.
-- `chat.inject`: adds the message to the running turn.
+- `chat.inject`: adds the message to the running turn. With a provider
+  that can't take messages mid-turn, the desktop queues it instead (sent
+  when the turn ends) and still answers `{}`; the change shows in the
+  chat's `queued`. With no turn running it fails.
 - `chat.interrupt`: stops the current turn.
 - `chat.respond`: answers a pending approval (`Item` kind `approval`) with
   `allow` true or false. `approval_id` is the item's `id`.
@@ -476,8 +484,10 @@ text. Unknown `kind`s MUST be ignored. Needs feature `notify`.
 {"root":"/home/u/code/app","name":"app","chats":[{"id":"c1","title":"fix the build","status":"working","modified":1766400000,"origin":"Pixel 9"}]}
 ```
 
-`chats[].status` is a short string such as `idle`, `working`, `waiting`;
-unknown values are shown as is. `modified` is seconds since the Unix epoch.
+`chats[].status` is a short string: `idle`, `working` (a turn is running),
+`waiting` (an approval or question is open) or `background` (no turn, but
+background work is running); unknown values are shown as is. `root` is the
+desktop's canonical path of the project. `modified` is seconds since the Unix epoch.
 `origin` is optional.
 
 ### `Item`
