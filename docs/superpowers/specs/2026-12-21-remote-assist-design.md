@@ -120,9 +120,23 @@ but Close.
 ### 5. Release
 
 `release.yml` builds `sai-assist` for each platform alongside sai-rs and ships
-it as a plain single file: `sai-assist-<v>-windows-x86_64.exe` (signed and
-verified like sai-rs.exe, without echoing the signer), macOS universal binary
-zipped, Linux x86_64 binary. Release notes say what it is.
+portable files that run with a double-click, no install:
+
+- Windows: `sai-assist-<v>-windows-x86_64.exe`, one signed portable exe (signed
+  and verified like sai-rs.exe, without echoing the signer), with an icon.
+- Linux: `sai-assist-<v>-x86_64.AppImage`, built the same way as sai-rs's.
+- macOS: `sai-assist-<v>-macos-universal.zip` containing `sai-assist.app`.
+
+Release notes say what it is.
+
+### UI quality
+
+The helper is the first thing a non-technical friend sees from darkharasho, so
+it has to look trustworthy and polished, not like a debug panel: the sai-rs
+look (amber on dark, the 才 mark), large readable code digits grouped in
+threes, clear plain-language copy, an obvious green/red session state, and a
+readable activity log with per-action status. Still no animations beyond what
+the state changes need.
 
 ## Left to the builder
 
