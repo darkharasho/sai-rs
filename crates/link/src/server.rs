@@ -7,11 +7,11 @@
 //! Split by responsibility: pairing (both sides) is in `pairing.rs`, the
 //! per-connection loop and resume buffers in `session.rs`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -27,11 +27,21 @@ use crate::{DesktopId, Identity, Pairing, PairingStore, Path, PeerKind, Wire, la
 
 pub use crate::session::{EventSink, RESUME_EVENTS};
 
-/// Most connections (handshaking or live) served at once.
+/// Most authenticated (live) sessions at once.
 pub const MAX_SESSIONS: usize = 8;
-/// Default overall budget from a connection's first byte to the device's
-/// `hello`.
+/// Most connections still unauthenticated at once. They have their own cap,
+/// so they can never starve paired devices; when it's full the oldest is
+/// dropped to make room.
+pub const MAX_PREAUTH: usize = 8;
+/// Budget from a connection's start until it has authenticated (IK with a
+/// known key, or a pairing psk proven).
+pub const PREAUTH_DEADLINE: Duration = Duration::from_secs(10);
+/// Budget from authentication to the device's `hello`.
 pub const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(60);
+/// Most LAN WebSocket upgrades in flight.
+const MAX_UPGRADES: usize = 16;
+/// How often parked subscriptions are swept.
+const SWEEP_EVERY: Duration = Duration::from_secs(60);
 const RELAY_BACKOFF_MIN: Duration = Duration::from_secs(1);
 const RELAY_BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// A relay host socket that stayed up this long resets the backoff.
@@ -93,6 +103,7 @@ pub struct ServerOptions {
     pub lan: bool,
     pub mdns: bool,
     pub handshake: Duration,
+    pub preauth: Duration,
 }
 
 impl Default for ServerOptions {
@@ -102,6 +113,7 @@ impl Default for ServerOptions {
             lan: true,
             mdns: true,
             handshake: HANDSHAKE_DEADLINE,
+            preauth: PREAUTH_DEADLINE,
         }
     }
 }
@@ -176,19 +188,61 @@ pub(crate) struct Inner {
     pub(crate) pairing: Mutex<Option<Arc<PairCtl>>>,
     conns: Mutex<HashMap<u64, Conn>>,
     next_conn: AtomicU64,
-    slots: AtomicUsize,
+    live: AtomicUsize,
+    preauth: Mutex<VecDeque<(u64, Arc<ConnCtl>)>>,
+    upgrades: AtomicUsize,
     stopper: Stopper,
     threads: Mutex<Vec<JoinHandle<()>>>,
     pub(crate) lan_port: Option<u16>,
     advert: Mutex<Option<lan::Advert>>,
 }
 
-/// A held connection slot; dropping it frees the slot.
-pub(crate) struct Slot(Arc<Inner>);
+/// A connection's place in the pre-auth gate, then (once authenticated) in
+/// the live-session cap. Dropping it gives up both.
+pub(crate) struct Admission {
+    inner: Arc<Inner>,
+    conn: u64,
+    live: AtomicBool,
+}
 
-impl Drop for Slot {
+impl Admission {
+    /// The peer authenticated: leave the pre-auth gate, take a live slot and
+    /// switch to the normal deadline. False when every live slot is taken.
+    pub(crate) fn promote(&self, ctl: &ConnCtl) -> bool {
+        self.inner.leave_preauth(self.conn);
+        if self.live.load(Ordering::SeqCst) {
+            return true;
+        }
+        let got = self
+            .inner
+            .live
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < MAX_SESSIONS).then_some(n + 1)
+            })
+            .is_ok();
+        if got {
+            self.live.store(true, Ordering::SeqCst);
+            ctl.set_deadline(Some(Instant::now() + self.inner.opts.handshake));
+        }
+        got
+    }
+}
+
+impl Drop for Admission {
     fn drop(&mut self) {
-        self.0.slots.fetch_sub(1, Ordering::SeqCst);
+        self.inner.leave_preauth(self.conn);
+        if self.live.load(Ordering::SeqCst) {
+            self.inner.live.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Counts a LAN upgrade in flight.
+struct Upgrade(Arc<Inner>);
+
+impl Drop for Upgrade {
+    fn drop(&mut self) {
+        self.0.upgrades.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -270,7 +324,9 @@ impl LinkServer {
             pairing: Mutex::new(None),
             conns: Mutex::default(),
             next_conn: AtomicU64::new(0),
-            slots: AtomicUsize::new(0),
+            live: AtomicUsize::new(0),
+            preauth: Mutex::default(),
+            upgrades: AtomicUsize::new(0),
             stopper: Stopper::default(),
             threads: Mutex::default(),
             lan_port,
@@ -291,6 +347,12 @@ impl LinkServer {
             let me = inner.clone();
             inner.spawn("link-relay", move || me.relay_loop(url));
         }
+        let me = inner.clone();
+        inner.spawn("link-sweep", move || {
+            while !me.stopper.sleep(SWEEP_EVERY) {
+                me.resume.sweep();
+            }
+        });
         Ok(LinkServer { inner })
     }
 
@@ -307,12 +369,17 @@ impl LinkServer {
         self.inner.lan_port
     }
 
-    /// Open a pairing: `on_code` gets the typed code and the QR text before
-    /// this returns. The QR and the code race; the first device to arrive
+    /// Open a pairing: `on_code` gets the typed code and the QR text, from
+    /// another thread once the relay has issued the code (or at once without
+    /// a relay). If the relay's pairing room can't be opened the code is made
+    /// locally, and then only works over the LAN. The QR and the code race; the first device to arrive
     /// wins and the other is refused. On success the owner is asked
     /// (`Host::approve_pairing`), the pairing is stored, and
     /// `Host::peers_changed` is called. Valid for 10 minutes.
-    pub fn begin_pairing(&self, on_code: impl FnOnce(PairingOffer)) -> io::Result<()> {
+    pub fn begin_pairing(
+        &self,
+        on_code: impl FnOnce(PairingOffer) + Send + 'static,
+    ) -> io::Result<()> {
         self.begin_pairing_with(on_code, |_| {})
     }
 
@@ -321,10 +388,10 @@ impl LinkServer {
     /// cancelled).
     pub fn begin_pairing_with(
         &self,
-        on_code: impl FnOnce(PairingOffer),
+        on_code: impl FnOnce(PairingOffer) + Send + 'static,
         on_result: impl FnOnce(Result<Pairing, String>) + Send + 'static,
     ) -> io::Result<()> {
-        pairing::begin(&self.inner, on_code, Box::new(on_result))
+        pairing::begin(&self.inner, Box::new(on_code), Box::new(on_result))
     }
 
     /// End an open pairing (the code and QR stop working).
@@ -337,9 +404,6 @@ impl LinkServer {
     /// on success the connection carries on as a session.
     #[doc(hidden)]
     pub fn pair_over(&self, wire: Box<dyn Wire>, code: &str) -> io::Result<Pairing> {
-        let Some(slot) = self.inner.try_slot() else {
-            return Err(io::Error::other("link: too many connections"));
-        };
         let (tx, rx) = std::sync::mpsc::channel();
         let entry = Entry::Code {
             code: code.to_string(),
@@ -348,7 +412,7 @@ impl LinkServer {
         };
         let me = self.inner.clone();
         if !self.inner.spawn("link-pair", move || {
-            me.handle_conn(wire, Path::Relay, slot, entry)
+            me.handle_conn(wire, Path::Relay, entry)
         }) {
             return Err(io::Error::other("link: server stopped"));
         }
@@ -419,29 +483,35 @@ impl Inner {
         }
     }
 
-    pub(crate) fn try_slot(self: &Arc<Self>) -> Option<Slot> {
-        self.slots
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n < MAX_SESSIONS).then_some(n + 1)
-            })
-            .ok()
-            .map(|_| Slot(self.clone()))
+    /// Enter the pre-auth gate, dropping the oldest waiting connection when
+    /// it's full.
+    fn admit(self: &Arc<Self>, conn: u64, ctl: &Arc<ConnCtl>) -> Admission {
+        let mut q = lock(&self.preauth);
+        while q.len() >= MAX_PREAUTH {
+            if let Some((_, old)) = q.pop_front() {
+                old.kill();
+            }
+        }
+        q.push_back((conn, ctl.clone()));
+        Admission {
+            inner: self.clone(),
+            conn,
+            live: AtomicBool::new(false),
+        }
+    }
+
+    fn leave_preauth(&self, conn: u64) {
+        lock(&self.preauth).retain(|(c, _)| *c != conn);
     }
 
     pub(crate) fn stopped(&self) -> bool {
         self.stopper.is_stopped()
     }
 
-    /// A new connection: take a slot (or close it) and give it a thread.
-    fn accept(self: &Arc<Self>, mut wire: Box<dyn Wire>, path: Path) {
-        let Some(slot) = self.try_slot() else {
-            wire.close();
-            return;
-        };
+    /// A new connection gets its own thread.
+    fn accept(self: &Arc<Self>, wire: Box<dyn Wire>, path: Path) {
         let me = self.clone();
-        self.spawn("link-conn", move || {
-            me.handle_conn(wire, path, slot, Entry::Any)
-        });
+        self.spawn("link-conn", move || me.handle_conn(wire, path, Entry::Any));
     }
 
     fn lan_loop(self: Arc<Self>, l: lan::Listener) {
@@ -452,14 +522,24 @@ impl Inner {
             }
             match r {
                 Ok(p) => {
-                    // At the cap the TCP connection is just dropped.
-                    let Some(slot) = self.try_slot() else {
+                    // Too many upgrades in flight: the TCP connection is
+                    // just dropped.
+                    let taken = self
+                        .upgrades
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                            (n < MAX_UPGRADES).then_some(n + 1)
+                        })
+                        .is_ok();
+                    if !taken {
                         continue;
-                    };
+                    }
+                    let guard = Upgrade(self.clone());
                     let me = self.clone();
                     self.spawn("link-lan-conn", move || {
-                        if let Ok(w) = p.upgrade(lan::UPGRADE_DEADLINE) {
-                            me.handle_conn(w, Path::Lan, slot, Entry::Any);
+                        let w = p.upgrade(lan::UPGRADE_DEADLINE);
+                        drop(guard);
+                        if let Ok(w) = w {
+                            me.handle_conn(w, Path::Lan, Entry::Any);
                         }
                     });
                 }
@@ -513,15 +593,10 @@ impl Inner {
     }
 
     /// One connection, start to end, on its own thread.
-    pub(crate) fn handle_conn(
-        self: &Arc<Self>,
-        wire: Box<dyn Wire>,
-        path: Path,
-        _slot: Slot,
-        entry: Entry,
-    ) {
+    pub(crate) fn handle_conn(self: &Arc<Self>, wire: Box<dyn Wire>, path: Path, entry: Entry) {
         let conn = self.next_conn.fetch_add(1, Ordering::SeqCst) + 1;
-        let ctl = ConnCtl::new(Some(Instant::now() + self.opts.handshake));
+        let ctl = ConnCtl::new(Some(Instant::now() + self.opts.preauth));
+        let adm = self.admit(conn, &ctl);
         lock(&self.conns).insert(
             conn,
             Conn {
@@ -535,7 +610,8 @@ impl Inner {
             ctl.kill();
         }
         let w = ConnWire::new(wire, ctl.clone());
-        self.dispatch(w, conn, path, &ctl, entry);
+        self.dispatch(w, conn, path, &ctl, &adm, entry);
+        drop(adm);
         let was_live = lock(&self.conns)
             .remove(&conn)
             .is_some_and(|c| c.peer.is_some());
@@ -550,6 +626,7 @@ impl Inner {
         conn: u64,
         path: Path,
         ctl: &Arc<ConnCtl>,
+        adm: &Admission,
         entry: Entry,
     ) {
         let first = match w.recv(None) {
@@ -564,14 +641,20 @@ impl Inner {
         match (mode, entry) {
             (pairing::MODE_IK, Entry::Any) => {
                 w.push_back(rest);
-                self.serve_ik(w, conn, path, ctl);
+                self.serve_ik(w, conn, path, ctl, adm);
             }
-            (pairing::MODE_QR | pairing::MODE_CODE, Entry::Any) => {
-                pairing::accept(self, w, mode, rest, conn, path, ctl);
+            (pairing::MODE_QR, Entry::Any) => {
+                pairing::accept_qr(self, w, rest, conn, path, ctl, adm);
+            }
+            // Typed codes come only over the LAN or through the relay's
+            // pairing room, never the relay host route (section 4.1).
+            (pairing::MODE_CODE, Entry::Any) if path == Path::Lan => {
+                w.push_back(rest);
+                pairing::accept_code(self, w, conn, path, ctl, adm);
             }
             (pairing::MODE_CODE, entry @ Entry::Code { .. }) => {
                 w.push_back(rest);
-                pairing::run_code(self, w, entry, conn, path, ctl);
+                pairing::run_code(self, w, entry, conn, path, ctl, adm);
             }
             (_, entry) => {
                 entry.fail("link: unexpected connection mode");
@@ -594,11 +677,24 @@ impl Inner {
     }
 
     /// IK reconnect: known key, the device's `hello`, our `hello`, serve.
-    fn serve_ik(self: &Arc<Self>, w: ConnWire, conn: u64, path: Path, ctl: &Arc<ConnCtl>) {
+    fn serve_ik(
+        self: &Arc<Self>,
+        w: ConnWire,
+        conn: u64,
+        path: Path,
+        ctl: &Arc<ConnCtl>,
+        adm: &Admission,
+    ) {
         let known = |k: &[u8; 32]| lock(&self.store).find(k).is_some();
         let Ok((mut ch, remote)) = noise::connect_responder(Box::new(w), &self.id, &known) else {
             return;
         };
+        // A known key: out of the pre-auth gate. At the live cap the
+        // connection is closed (after the handshake, so the device doesn't
+        // mistake it for a refusal of its key).
+        if !adm.promote(ctl) {
+            return;
+        }
         // IK message 1 can be replayed: nothing counts until the device's
         // first authenticated frame, its hello.
         let Ok(Some(Msg::Hello {

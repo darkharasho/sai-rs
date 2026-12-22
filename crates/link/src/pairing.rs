@@ -11,7 +11,7 @@
 //! The device side lives in `device.rs`.
 
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -19,10 +19,11 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use blake2::{Blake2s256, Digest};
+use subtle::ConstantTimeEq;
 
 use crate::proto::{self, Msg};
 use crate::relay::PairRoom;
-use crate::server::{Inner, PairingRequest, Peer, lock, now_secs, version_text};
+use crate::server::{Admission, Inner, PairingRequest, Peer, lock, now_secs, version_text};
 use crate::session::{self, recv_msg, send_msg};
 use crate::wire::{ConnCtl, ConnWire};
 use crate::{DesktopId, Pairing, Path, PeerKind, SecureChannel, Wire, noise, pake};
@@ -60,10 +61,6 @@ pub(crate) fn blake(b: &[u8]) -> [u8; 32] {
     Blake2s256::digest(b).into()
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
 fn random32() -> [u8; 32] {
     let mut b = [0u8; 32];
     getrandom::fill(&mut b).expect("OS RNG unavailable");
@@ -88,6 +85,9 @@ pub(crate) fn kind_str(k: PeerKind) -> &'static str {
 
 // ---------------------------------------------------------------- desktop
 
+/// Wrong codes (or QR secrets) an offer survives; the next one ends it.
+pub const WRONG_ATTEMPTS: u32 = 3;
+
 enum Phase {
     Open,
     Claimed(Arc<ConnCtl>),
@@ -96,17 +96,26 @@ enum Phase {
 
 /// One open pairing offer.
 pub(crate) struct PairCtl {
-    code: String,
+    /// The typed code, once known (the relay issues it asynchronously).
+    code: Mutex<Option<String>>,
     secret: [u8; 32],
     expires: Instant,
     phase: Mutex<Phase>,
     cv: Condvar,
     cancelled: AtomicBool,
+    /// Stops the relay pairing room: set on cancel and on claim.
+    room_stop: AtomicBool,
+    wrong: AtomicU32,
 }
 
 impl PairCtl {
-    /// Claim the offer for the connection `ctl`; false if it's taken,
-    /// expired or cancelled.
+    fn code(&self) -> Option<String> {
+        lock(&self.code).clone()
+    }
+
+    /// Claim the offer for the authenticated connection `ctl`; false if it's
+    /// taken, over, expired or cancelled. The losing path (the relay room)
+    /// is stopped.
     fn try_claim(&self, ctl: &Arc<ConnCtl>) -> bool {
         let mut p = lock(&self.phase);
         if !matches!(*p, Phase::Open)
@@ -116,7 +125,22 @@ impl PairCtl {
             return false;
         }
         *p = Phase::Claimed(ctl.clone());
+        self.room_stop.store(true, Ordering::SeqCst);
+        self.cv.notify_all();
         true
+    }
+
+    /// A wrong code or QR secret. The offer ends at the budget's end unless
+    /// a device has already claimed it.
+    fn wrong_attempt(&self) {
+        let n = self.wrong.fetch_add(1, Ordering::SeqCst) + 1;
+        if n >= WRONG_ATTEMPTS {
+            let mut p = lock(&self.phase);
+            if matches!(*p, Phase::Open) {
+                *p = Phase::Done(Some(Err(format!("{BAD_CODE} ({n} wrong tries)"))));
+            }
+            self.cv.notify_all();
+        }
     }
 
     fn finish(&self, r: Result<Pairing, String>) {
@@ -130,10 +154,15 @@ impl PairCtl {
     /// Stop the offer; a claimed connection still pairing is dropped.
     pub(crate) fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        self.room_stop.store(true, Ordering::SeqCst);
         if let Phase::Claimed(ctl) = &*lock(&self.phase) {
             ctl.kill();
         }
         self.cv.notify_all();
+    }
+
+    fn is_open(&self) -> bool {
+        matches!(*lock(&self.phase), Phase::Open) && !self.cancelled.load(Ordering::SeqCst)
     }
 
     /// Block until the pairing ends one way or another.
@@ -179,9 +208,10 @@ pub(crate) enum Entry {
 }
 
 impl Entry {
+    /// The connection ended before pairing began. That never ends an offer.
     pub(crate) fn fail(self, msg: &str) {
-        if let Entry::Code { pc, done, .. } = self {
-            report(pc.as_deref(), done, Err(other(msg)));
+        if let Entry::Code { done: Some(d), .. } = self {
+            let _ = d.send(Err(other(msg)));
         }
     }
 }
@@ -244,37 +274,33 @@ fn qr_text(inner: &Inner, secret: &[u8; 32]) -> String {
     q
 }
 
+type OnCode = Box<dyn FnOnce(PairingOffer) + Send>;
 type OnResult = Box<dyn FnOnce(Result<Pairing, String>) + Send>;
 
-/// `LinkServer::begin_pairing_with`.
-pub(crate) fn begin(
-    inner: &Arc<Inner>,
-    on_code: impl FnOnce(PairingOffer),
-    on_result: OnResult,
-) -> io::Result<()> {
+/// `LinkServer::begin_pairing_with`. Returns at once; with a relay the room
+/// is opened on its own thread and `on_code` runs there once the code is in
+/// (a local code if the room can't be opened).
+pub(crate) fn begin(inner: &Arc<Inner>, on_code: OnCode, on_result: OnResult) -> io::Result<()> {
     if inner.stopped() {
         return Err(other("link: server stopped"));
     }
-    inner.cancel_pairing();
     let secret = random32();
-    let (code, room) = match &inner.opts.relay_url {
-        Some(url) => {
-            let room = PairRoom::open(url)?;
-            (room.code().to_string(), Some(room))
-        }
-        None => (pake::code(), None),
-    };
     let pc = Arc::new(PairCtl {
-        code: code.clone(),
+        code: Mutex::new(None),
         secret,
         expires: Instant::now() + PAIRING_TTL,
         phase: Mutex::new(Phase::Open),
         cv: Condvar::new(),
         cancelled: AtomicBool::new(false),
+        room_stop: AtomicBool::new(false),
+        wrong: AtomicU32::new(0),
     });
+    // One lock: a concurrent begin can't leave two offers live.
+    let old = lock(&inner.pairing).replace(pc.clone());
+    if let Some(old) = old {
+        old.cancel();
+    }
     let qr = qr_text(inner, &secret);
-    *lock(&inner.pairing) = Some(pc.clone());
-    on_code(PairingOffer { code, qr });
 
     let (me, p) = (inner.clone(), pc.clone());
     let watching = inner.spawn("link-pair-watch", move || {
@@ -292,80 +318,117 @@ pub(crate) fn begin(
         pc.cancel();
         return Err(other("link: server stopped"));
     }
-    if let Some(room) = room {
-        let (me, p) = (inner.clone(), pc.clone());
-        inner.spawn("link-pair-room", move || {
-            let cancel = &p.cancelled;
-            match room.wait(cancel) {
-                Ok(mut wire) => {
-                    let Some(slot) = me.try_slot() else {
-                        wire.close();
-                        p.finish(Err("too many connections".into()));
-                        return;
-                    };
-                    let entry = Entry::Code {
-                        code: p.code.clone(),
-                        pc: Some(p.clone()),
-                        done: None,
-                    };
-                    me.handle_conn(wire, Path::Relay, slot, entry);
-                }
-                // The room is gone (expired, relay dropped, cancelled); the
-                // QR may still work, so the offer stays as it is.
-                Err(e) if e.kind() != io::ErrorKind::Interrupted => {
-                    eprintln!("sai-link: pairing room: {e}");
-                }
-                Err(_) => {}
+    let Some(url) = inner.opts.relay_url.clone() else {
+        let code = pake::code();
+        *lock(&pc.code) = Some(code.clone());
+        on_code(PairingOffer { code, qr });
+        return Ok(());
+    };
+    let (me, p) = (inner.clone(), pc.clone());
+    inner.spawn("link-pair-room", move || {
+        let room = match PairRoom::open(&url) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                eprintln!("sai-link: pairing room unavailable, LAN-only code: {e}");
+                None
             }
+        };
+        let code = room
+            .as_ref()
+            .map(|r| r.code().to_string())
+            .unwrap_or_else(pake::code);
+        if !p.is_open() {
+            return;
+        }
+        *lock(&p.code) = Some(code.clone());
+        on_code(PairingOffer {
+            code: code.clone(),
+            qr,
         });
-    }
+        let Some(room) = room else {
+            return;
+        };
+        match room.wait(&p.room_stop) {
+            Ok(wire) => {
+                let entry = Entry::Code {
+                    code,
+                    pc: Some(p.clone()),
+                    done: None,
+                };
+                me.handle_conn(wire, Path::Relay, entry);
+            }
+            // The room is gone (expired, relay dropped, claimed elsewhere,
+            // cancelled); the QR and LAN code may still work.
+            Err(e) if e.kind() != io::ErrorKind::Interrupted => {
+                eprintln!("sai-link: pairing room: {e}");
+            }
+            Err(_) => {}
+        }
+    });
     Ok(())
 }
 
-/// A pairing connection from the LAN or the relay host route.
-pub(crate) fn accept(
+fn current(inner: &Inner) -> Option<Arc<PairCtl>> {
+    lock(&inner.pairing).clone().filter(|p| p.is_open())
+}
+
+/// Mode `0x02` on the LAN or the relay host route.
+pub(crate) fn accept_qr(
     inner: &Arc<Inner>,
     mut w: ConnWire,
-    mode: u8,
-    rest: Vec<u8>,
+    secret: Vec<u8>,
     conn: u64,
     path: Path,
     ctl: &Arc<ConnCtl>,
+    adm: &Admission,
 ) {
-    let pc = lock(&inner.pairing).clone();
-    let Some(pc) = pc else {
+    let Some(pc) = current(inner) else {
         w.close();
         return;
     };
-    let psk = match mode {
-        MODE_QR if ct_eq(&rest, &pc.secret) => blake(&pc.secret),
-        MODE_CODE => {
-            if !pc.try_claim(ctl) {
-                w.close();
-                return;
-            }
-            w.push_back(rest);
-            return finish(
-                inner,
-                w,
-                Psk::Code(pc.code.clone()),
-                conn,
-                path,
-                ctl,
-                Some(pc),
-                None,
-            );
-        }
-        _ => {
-            w.close();
-            return;
-        }
-    };
-    if !pc.try_claim(ctl) {
+    if !bool::from(secret.as_slice().ct_eq(&pc.secret[..])) {
+        pc.wrong_attempt();
         w.close();
         return;
     }
-    finish(inner, w, Psk::Key(psk), conn, path, ctl, Some(pc), None);
+    let psk = blake(&pc.secret);
+    attempt(
+        inner,
+        w,
+        Psk::Key(psk),
+        conn,
+        path,
+        ctl,
+        adm,
+        Some(pc),
+        None,
+    );
+}
+
+/// Mode `0x03` on the LAN listener.
+pub(crate) fn accept_code(
+    inner: &Arc<Inner>,
+    mut w: ConnWire,
+    conn: u64,
+    path: Path,
+    ctl: &Arc<ConnCtl>,
+    adm: &Admission,
+) {
+    let Some((pc, code)) = current(inner).and_then(|p| p.code().map(|c| (p, c))) else {
+        w.close();
+        return;
+    };
+    attempt(
+        inner,
+        w,
+        Psk::Code(code),
+        conn,
+        path,
+        ctl,
+        adm,
+        Some(pc),
+        None,
+    );
 }
 
 /// A code-pairing room connection, or `pair_over`.
@@ -376,22 +439,13 @@ pub(crate) fn run_code(
     conn: u64,
     path: Path,
     ctl: &Arc<ConnCtl>,
+    adm: &Admission,
 ) {
     let Entry::Code { code, pc, done } = entry else {
         w.close();
         return;
     };
-    if let Some(p) = &pc
-        && !p.try_claim(ctl)
-    {
-        w.close();
-        // Not ours to report: the offer is already taken or over.
-        if let Some(d) = done {
-            let _ = d.send(Err(other("link: pairing already taken")));
-        }
-        return;
-    }
-    finish(inner, w, Psk::Code(code), conn, path, ctl, pc, done);
+    attempt(inner, w, Psk::Code(code), conn, path, ctl, adm, pc, done);
 }
 
 enum Psk {
@@ -399,18 +453,26 @@ enum Psk {
     Code(String),
 }
 
+/// Where a pairing failed: before the device proved the psk (never ends the
+/// offer by itself) or after it claimed the offer.
+enum Failed {
+    PreAuth(io::Error),
+    Claimed(io::Error),
+}
+
 #[allow(clippy::too_many_arguments)]
-fn finish(
+fn attempt(
     inner: &Arc<Inner>,
     w: ConnWire,
     psk: Psk,
     conn: u64,
     path: Path,
     ctl: &Arc<ConnCtl>,
+    adm: &Admission,
     pc: Option<Arc<PairCtl>>,
     done: Option<Sender<io::Result<Pairing>>>,
 ) {
-    match run_pairing(inner, w, psk, ctl) {
+    match run_pairing(inner, w, psk, ctl, adm, pc.as_deref()) {
         Ok((ch, pairing)) => {
             let peer = Peer {
                 public: pairing.public,
@@ -425,7 +487,19 @@ fn finish(
                 session::serve(inner, ch, peer, ctl.clone());
             }
         }
-        Err(e) => report(pc.as_deref(), done, Err(e)),
+        Err(Failed::PreAuth(e)) => {
+            // A wrong code shows up as undecryptable data (SPAKE or Noise);
+            // a silent or vanished peer doesn't count.
+            if e.kind() == io::ErrorKind::InvalidData
+                && let Some(p) = &pc
+            {
+                p.wrong_attempt();
+            }
+            if let Some(d) = done {
+                let _ = d.send(Err(e));
+            }
+        }
+        Err(Failed::Claimed(e)) => report(pc.as_deref(), done, Err(e)),
     }
 }
 
@@ -435,16 +509,40 @@ fn run_pairing(
     mut w: ConnWire,
     psk: Psk,
     ctl: &Arc<ConnCtl>,
-) -> io::Result<(SecureChannel, Pairing)> {
+    adm: &Admission,
+    pc: Option<&PairCtl>,
+) -> Result<(SecureChannel, Pairing), Failed> {
     let psk = match psk {
         Psk::Key(k) => k,
-        Psk::Code(c) => pake::exchange(&mut w, &c, pake::Side::Desktop)?,
+        Psk::Code(c) => pake::exchange(&mut w, &c, pake::Side::Desktop).map_err(Failed::PreAuth)?,
     };
     let noise::Paired {
-        channel: mut ch,
+        channel: ch,
         sas,
         remote_public,
-    } = noise::pair_responder(Box::new(w), &inner.id, &psk)?;
+    } = noise::pair_responder(Box::new(w), &inner.id, &psk).map_err(Failed::PreAuth)?;
+    // Message 3 decrypted: the device knows the psk. Now (and only now) it
+    // may take a live slot and claim the offer; a later arrival loses.
+    if !adm.promote(ctl) {
+        return Err(Failed::PreAuth(other("link: too many connections")));
+    }
+    if let Some(p) = pc
+        && !p.try_claim(ctl)
+    {
+        return Err(Failed::PreAuth(other("link: pairing already taken")));
+    }
+    confirm(inner, ch, sas, remote_public, ctl).map_err(Failed::Claimed)
+}
+
+/// After the claim: the device's hello, both confirmations, store, our
+/// hello.
+fn confirm(
+    inner: &Arc<Inner>,
+    mut ch: SecureChannel,
+    sas: String,
+    remote_public: [u8; 32],
+    ctl: &Arc<ConnCtl>,
+) -> io::Result<(SecureChannel, Pairing)> {
     let (name, kind, version, min_version) = loop {
         match recv_msg(&mut ch, None)? {
             Some(Msg::Hello {

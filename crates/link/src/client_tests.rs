@@ -106,3 +106,41 @@ fn unknown_topic_is_lost_and_dropping_receiver_unsubscribes() {
     c.close();
     srv.stop();
 }
+
+#[test]
+fn refused_client_stops_and_reports_not_paired() {
+    let (desk, dev) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (host, _a) = MockHost::new(true);
+    let srv = server(desk.path(), &host);
+    let p = pre_pair(&srv, desk.path(), dev.path());
+    let c = LinkClient::connect(dev.path().to_path_buf(), p).unwrap();
+    let rx = c.subscribe("count", json!(null));
+    assert!(matches!(next(&rx, T), Some(ClientEvent::Snapshot(_))));
+    let id = crate::Identity::load_or_create(dev.path()).unwrap();
+    srv.revoke(&id.public).unwrap();
+    assert!(eventually(|| c.is_refused()));
+    assert!(matches!(next(&rx, T), Some(ClientEvent::Lost)));
+    assert_eq!(c.request("echo", json!(1), T).unwrap_err(), NOT_PAIRED);
+    let late = c.subscribe("count", json!(null));
+    assert!(matches!(next(&late, T), Some(ClientEvent::Lost)));
+    c.close();
+    srv.stop();
+}
+
+#[test]
+fn second_sub_on_same_topic_replaces_the_first() {
+    let (desk, dev) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (host, _a) = MockHost::new(true);
+    let srv = server(desk.path(), &host);
+    let p = pre_pair(&srv, desk.path(), dev.path());
+    let c = LinkClient::connect(dev.path().to_path_buf(), p).unwrap();
+    let first = c.subscribe("count", json!(null));
+    assert!(matches!(next(&first, T), Some(ClientEvent::Snapshot(_))));
+    let second = c.subscribe("count", json!(null));
+    assert!(matches!(next(&second, T), Some(ClientEvent::Snapshot(_))));
+    assert!(matches!(next(&first, T), Some(ClientEvent::Lost)));
+    host.push(5);
+    assert_eq!(n(next(&second, T).unwrap()), (false, 5));
+    c.close();
+    srv.stop();
+}

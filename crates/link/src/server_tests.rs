@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use super::*;
-use crate::pairing::{ModeWire, pair_with_code_over, pair_with_qr_over, parse_qr};
+use crate::pairing::{
+    MODE_CODE, ModeWire, WRONG_ATTEMPTS, pair_with_code_over, pair_with_qr_over, parse_qr,
+};
 use crate::proto::Msg;
 use crate::testkit::*;
 use crate::{Identity, LinkClient, PairingStore, PeerKind, lan, mem_pair, noise, pake};
@@ -141,10 +143,11 @@ fn wrong_code_stores_nothing_and_never_asks() {
     if let Ok((_, _, confirm)) = r {
         assert!(confirm.matches().is_err());
     }
-    assert!(result.recv_timeout(T).unwrap().is_err());
     assert!(host.requests.lock().unwrap().is_empty());
     assert!(PairingStore::load(desk.path()).unwrap().list().is_empty());
+    // One wrong code doesn't end the offer; stopping does.
     srv.stop();
+    assert!(result.recv_timeout(T).unwrap().is_err());
 }
 
 #[test]
@@ -380,21 +383,28 @@ fn old_client_gets_version_error() {
 }
 
 #[test]
-fn session_cap_and_stop_is_prompt() {
+fn preauth_gate_evicts_oldest_and_stop_is_prompt() {
     let desk = tempfile::tempdir().unwrap();
     let (host, _approvals) = MockHost::new(true);
     let srv = server(desk.path(), &host);
-    // Eight silent connections fill every slot.
+    // Eight silent connections fill the pre-auth gate.
     let mut held = Vec::new();
-    for _ in 0..MAX_SESSIONS {
+    for _ in 0..MAX_PREAUTH {
         let (a, b) = mem_pair();
         srv.accept_wire(Box::new(a), Path::Relay);
         held.push(b);
     }
-    let (a, mut b) = mem_pair();
+    // A ninth pushes out the oldest rather than being refused.
+    let (a, mut ninth) = mem_pair();
     srv.accept_wire(Box::new(a), Path::Relay);
-    let e = b.recv(Some(T)).unwrap_err();
+    let e = held[0].recv(Some(T)).unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted);
+    assert!(
+        ninth
+            .recv(Some(Duration::from_millis(100)))
+            .unwrap()
+            .is_none()
+    );
     // Stop ends all of them at once, though they're mid-handshake.
     let start = Instant::now();
     srv.stop();
@@ -403,9 +413,235 @@ fn session_cap_and_stop_is_prompt() {
         "{:?}",
         start.elapsed()
     );
-    for mut w in held {
+    for mut w in held.into_iter().skip(1) {
         assert!(w.recv(Some(T)).is_err());
     }
+    assert!(ninth.recv(Some(T)).is_err());
+}
+
+#[test]
+fn idle_preauth_connections_do_not_block_paired_device() {
+    let (desk, dev) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (host, _approvals) = MockHost::new(true);
+    let srv = server(desk.path(), &host);
+    let p = pre_pair(&srv, desk.path(), dev.path());
+    let mut silent = Vec::new();
+    for _ in 0..MAX_PREAUTH * 2 {
+        let (a, b) = mem_pair();
+        srv.accept_wire(Box::new(a), Path::Relay);
+        silent.push(b);
+    }
+    // Over the LAN, too.
+    let addr = format!("127.0.0.1:{}", srv.lan_port().unwrap());
+    let lan_silent: Vec<_> = (0..MAX_PREAUTH)
+        .map(|_| std::net::TcpStream::connect(&addr).unwrap())
+        .collect();
+    let c = LinkClient::connect(dev.path().to_path_buf(), p).unwrap();
+    assert_eq!(c.request("echo", json!(1), T).unwrap(), json!(1));
+    drop(lan_silent);
+    c.close();
+    srv.stop();
+}
+
+#[test]
+fn live_session_cap() {
+    let desk = tempfile::tempdir().unwrap();
+    let (host, _approvals) = MockHost::new(true);
+    let srv = server(desk.path(), &host);
+    let devs: Vec<_> = (0..=MAX_SESSIONS)
+        .map(|_| tempfile::tempdir().unwrap())
+        .collect();
+    let mut p = None;
+    for d in &devs {
+        p = Some(pre_pair(&srv, desk.path(), d.path()));
+    }
+    let p = p.unwrap();
+    let clients: Vec<_> = devs[..MAX_SESSIONS]
+        .iter()
+        .map(|d| LinkClient::connect(d.path().to_path_buf(), p.clone()).unwrap())
+        .collect();
+    let last = devs[MAX_SESSIONS].path().to_path_buf();
+    let e = LinkClient::connect(last.clone(), p.clone()).err().unwrap();
+    // Full is not the same as refused.
+    assert_ne!(e.kind(), io::ErrorKind::PermissionDenied);
+    clients[0].close();
+    assert!(eventually(|| srv.peers().len() < MAX_SESSIONS));
+    let c = LinkClient::connect(last, p).unwrap();
+    assert!(c.request("echo", json!(1), T).is_ok());
+    c.close();
+    for c in &clients {
+        c.close();
+    }
+    srv.stop();
+}
+
+/// A code attempt that fails before authenticating, starting with the bare
+/// mode byte (once a one-byte kill switch).
+fn wrong_tries(srv: &LinkServer, dev: &std::path::Path, code: &str, n: usize) {
+    let wrong = if code == "000000000" {
+        "000000001"
+    } else {
+        "000000000"
+    };
+    for _ in 0..n {
+        let r = pair_with_code_over(lan_wire(srv), dev, wrong, "x", PeerKind::Phone);
+        if let Ok((_, _, c)) = r {
+            assert!(c.matches().is_err());
+        }
+    }
+}
+
+#[test]
+fn bogus_code_does_not_cancel_offer() {
+    let (desk, dev, dev2) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let (host, _approvals) = MockHost::new(true);
+    let srv = server(desk.path(), &host);
+    let (offer, result) = offer(&srv);
+    // The bare mode byte: the desktop answers with its SPAKE message, then
+    // closes on the empty one. That's one wrong try, not the end.
+    let mut w = lan_wire(&srv);
+    w.send(&[MODE_CODE]).unwrap();
+    while w.recv(Some(T)).is_ok() {}
+    wrong_tries(&srv, dev2.path(), &offer.code, WRONG_ATTEMPTS as usize - 2);
+    let (_p, _sas, confirm) = pair_with_code_over(
+        lan_wire(&srv),
+        dev.path(),
+        &offer.code,
+        "Pixel",
+        PeerKind::Phone,
+    )
+    .unwrap();
+    assert!(confirm.matches().is_ok());
+    assert!(result.recv_timeout(T).unwrap().is_ok());
+    srv.stop();
+}
+
+#[test]
+fn three_wrong_codes_end_offer() {
+    let (desk, dev) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (host, _approvals) = MockHost::new(true);
+    let srv = server(desk.path(), &host);
+    let (offer, result) = offer(&srv);
+    wrong_tries(&srv, dev.path(), &offer.code, WRONG_ATTEMPTS as usize);
+    assert!(result.recv_timeout(T).unwrap().is_err());
+    let r = pair_with_code_over(
+        lan_wire(&srv),
+        dev.path(),
+        &offer.code,
+        "x",
+        PeerKind::Phone,
+    );
+    if let Ok((_, _, c)) = r {
+        assert!(c.matches().is_err());
+    }
+    let r = pair_with_qr_over(lan_wire(&srv), dev.path(), &offer.qr, "x", PeerKind::Phone);
+    if let Ok((_, _, c)) = r {
+        assert!(c.matches().is_err());
+    }
+    assert!(PairingStore::load(desk.path()).unwrap().list().is_empty());
+    srv.stop();
+}
+
+#[test]
+fn qr_still_works_after_wrong_code() {
+    let (desk, dev) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (host, _approvals) = MockHost::new(true);
+    let srv = server(desk.path(), &host);
+    let (offer, result) = offer(&srv);
+    wrong_tries(&srv, dev.path(), &offer.code, 1);
+    // A wrong QR secret counts too, but two misses leave one to spare.
+    let mut bad = offer.qr.clone();
+    let s = bad.find("&s=").unwrap() + 3;
+    let flip = if &bad[s..s + 1] == "A" { "B" } else { "A" };
+    bad.replace_range(s..s + 1, flip);
+    let r = pair_with_qr_over(lan_wire(&srv), dev.path(), &bad, "x", PeerKind::Phone);
+    if let Ok((_, _, c)) = r {
+        assert!(c.matches().is_err());
+    }
+    let (_p, _sas, confirm) = pair_with_qr_over(
+        lan_wire(&srv),
+        dev.path(),
+        &offer.qr,
+        "Tab",
+        PeerKind::Tablet,
+    )
+    .unwrap();
+    assert!(confirm.matches().is_ok());
+    assert!(result.recv_timeout(T).unwrap().is_ok());
+    srv.stop();
+}
+
+#[test]
+fn relay_host_route_rejects_code_pairing() {
+    let (desk, dev) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (host, _approvals) = MockHost::new(true);
+    let srv = server(desk.path(), &host);
+    let (offer, result) = offer(&srv);
+    let (a, b) = mem_pair();
+    srv.accept_wire(Box::new(a), Path::Relay);
+    let r = pair_with_code_over(Box::new(b), dev.path(), &offer.code, "x", PeerKind::Phone);
+    if let Ok((_, _, c)) = r {
+        assert!(c.matches().is_err());
+    }
+    assert!(host.requests.lock().unwrap().is_empty());
+    // The offer is untouched: the same code works over the LAN.
+    let (_p, _sas, confirm) = pair_with_code_over(
+        lan_wire(&srv),
+        dev.path(),
+        &offer.code,
+        "x",
+        PeerKind::Phone,
+    )
+    .unwrap();
+    assert!(confirm.matches().is_ok());
+    assert!(result.recv_timeout(T).unwrap().is_ok());
+    srv.stop();
+}
+
+#[test]
+fn second_begin_cancels_first() {
+    let desk = tempfile::tempdir().unwrap();
+    let (host, _approvals) = MockHost::new(true);
+    let srv = server(desk.path(), &host);
+    let (_o1, r1) = offer(&srv);
+    let (_o2, r2) = offer(&srv);
+    assert!(r1.recv_timeout(T).unwrap().is_err());
+    assert!(r2.recv_timeout(Duration::from_millis(100)).is_err());
+    srv.stop();
+}
+
+#[test]
+fn unreachable_relay_room_falls_back_to_local_code() {
+    let (desk, dev) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (host, _approvals) = MockHost::new(true);
+    let srv = LinkServer::start_with(
+        desk.path().to_path_buf(),
+        std::sync::Arc::new(MockRef(host.clone())),
+        ServerOptions {
+            relay_url: Some("ws://127.0.0.1:1".into()),
+            ..opts()
+        },
+    )
+    .unwrap();
+    let start = Instant::now();
+    let (offer, result) = offer(&srv);
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert_eq!(offer.code.len(), 9);
+    let (_p, _sas, confirm) = pair_with_code_over(
+        lan_wire(&srv),
+        dev.path(),
+        &offer.code,
+        "x",
+        PeerKind::Phone,
+    )
+    .unwrap();
+    assert!(confirm.matches().is_ok());
+    assert!(result.recv_timeout(T).unwrap().is_ok());
+    srv.stop();
 }
 
 #[test]
@@ -416,7 +652,7 @@ fn handshake_deadline_is_overall() {
         desk.path().to_path_buf(),
         std::sync::Arc::new(MockRef(host.clone())),
         ServerOptions {
-            handshake: Duration::from_millis(300),
+            preauth: Duration::from_millis(300),
             ..opts()
         },
     )

@@ -25,6 +25,10 @@ const HELLO: Duration = Duration::from_secs(30);
 const BACKOFF_MIN: Duration = Duration::from_millis(500);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(20);
+/// Consecutive refusals of our key after which the client gives up.
+const REFUSALS: u32 = 3;
+/// What requests answer once the desktop has refused us for good.
+pub const NOT_PAIRED: &str = "not paired: the desktop refused this device";
 
 /// What a subscription delivers.
 #[derive(Clone, Debug, PartialEq)]
@@ -59,6 +63,8 @@ struct State {
     connected: bool,
     path: Path,
     closed: bool,
+    /// The desktop kept refusing our key (revoked): no more retries.
+    refused: bool,
     /// Tests: keep the transport down until released.
     hold: bool,
 }
@@ -133,7 +139,15 @@ struct Target {
 
 /// IK over `w`, then the hello exchange and the version check.
 fn handshake(w: Box<dyn crate::Wire>, t: &Target) -> io::Result<SecureChannel> {
-    let mut ch = noise::connect_initiator(Box::new(ModeWire::new(w, MODE_IK)), &t.id, &t.p.public)?;
+    // The desktop closes without answering IK message 1 when it doesn't
+    // know our key; the transport itself was fine (we're past the dial).
+    let mut ch = noise::connect_initiator(Box::new(ModeWire::new(w, MODE_IK)), &t.id, &t.p.public)
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::ConnectionAborted => {
+                io::Error::new(io::ErrorKind::PermissionDenied, NOT_PAIRED)
+            }
+            _ => e,
+        })?;
     send_msg(&mut ch, &device_hello(&device_name(), None))?;
     let end = Instant::now() + HELLO;
     loop {
@@ -212,6 +226,7 @@ impl LinkClient {
                 connected: true,
                 path,
                 closed: false,
+                refused: false,
                 hold: false,
             }),
             cv: Condvar::new(),
@@ -230,8 +245,14 @@ impl LinkClient {
     /// Send a request and wait up to `timeout` for its answer. Fails at once
     /// while disconnected.
     pub fn request(&self, op: &str, args: Value, timeout: Duration) -> Result<Value, String> {
-        if !self.is_connected() {
-            return Err("not connected".into());
+        {
+            let s = lock(&self.shared.state);
+            if s.refused {
+                return Err(NOT_PAIRED.into());
+            }
+            if !s.connected {
+                return Err("not connected".into());
+            }
         }
         let (reply, rx) = mpsc::channel();
         let id = self.shared.next_id.fetch_add(1, Ordering::SeqCst);
@@ -278,13 +299,19 @@ impl LinkClient {
         lock(&self.shared.state).connected
     }
 
+    /// The desktop refused this device's key repeatedly (it was revoked):
+    /// the client stopped reconnecting, and subscriptions got `Lost`.
+    pub fn is_refused(&self) -> bool {
+        lock(&self.shared.state).refused
+    }
+
     /// Wait until connected; false if `timeout` passed or the client closed.
     pub fn wait_connected(&self, timeout: Duration) -> bool {
         let end = Instant::now() + timeout;
         let mut s = lock(&self.shared.state);
         while !s.connected {
             let left = end.saturating_duration_since(Instant::now());
-            if s.closed || left.is_zero() {
+            if s.closed || s.refused || left.is_zero() {
                 return false;
             }
             s = self
@@ -368,6 +395,7 @@ impl Io {
 
     fn run(mut self, mut conn: Option<SecureChannel>) {
         let mut backoff = BACKOFF_MIN;
+        let mut refusals = 0;
         while !self.shared.closed() {
             match conn.as_mut() {
                 Some(ch) => {
@@ -388,12 +416,24 @@ impl Io {
                     }
                     match connect_once(&self.target) {
                         Ok((mut ch, path)) => {
+                            refusals = 0;
                             if self.resubscribe(&mut ch) {
                                 self.shared.set_connected(Some(path));
                                 conn = Some(ch);
                             }
                         }
-                        Err(_) => backoff = (backoff * 2).min(BACKOFF_MAX),
+                        Err(e) => {
+                            if e.kind() == io::ErrorKind::PermissionDenied {
+                                refusals += 1;
+                                if refusals >= REFUSALS {
+                                    lock(&self.shared.state).refused = true;
+                                    break;
+                                }
+                            } else {
+                                refusals = 0;
+                            }
+                            backoff = (backoff * 2).min(BACKOFF_MAX);
+                        }
                     }
                 }
             }
@@ -405,8 +445,26 @@ impl Io {
         for (_, s) in self.subs.drain() {
             let _ = s.tx.try_send(ClientEvent::Lost);
         }
+        let why = if lock(&self.shared.state).refused {
+            NOT_PAIRED
+        } else {
+            "client closed"
+        };
         for (_, r) in self.pending.drain() {
-            let _ = r.send(Err("client closed".into()));
+            let _ = r.send(Err(why.into()));
+        }
+        // Commands queued meanwhile.
+        while let Ok(c) = self.cmds.try_recv() {
+            match c {
+                Cmd::Req { reply, .. } => {
+                    let _ = reply.send(Err(why.into()));
+                }
+                Cmd::Sub { tx, .. } => {
+                    let _ = tx.try_send(ClientEvent::Lost);
+                }
+                #[cfg(test)]
+                Cmd::DropTransport => {}
+            }
         }
     }
 

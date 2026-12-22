@@ -30,8 +30,8 @@ pub use pairing::{
 };
 pub use pake::{Side, code, exchange};
 pub use server::{
-    EventSink, HANDSHAKE_DEADLINE, Host, HostInfo, LinkServer, MAX_SESSIONS, PairingRequest, Peer,
-    RESUME_EVENTS, ServerOptions, SubGuard,
+    EventSink, HANDSHAKE_DEADLINE, Host, HostInfo, LinkServer, MAX_PREAUTH, MAX_SESSIONS,
+    PREAUTH_DEADLINE, PairingRequest, Peer, RESUME_EVENTS, ServerOptions, SubGuard,
 };
 pub use wire::{MemWire, Wire, mem_pair};
 

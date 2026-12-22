@@ -91,6 +91,14 @@ messages are at most 65535 bytes, not counting the mode byte (so the IK
 message 1 frame is at most 65536 bytes). A step that gets no frame within 60 seconds
 fails and closes the connection.
 
+Until a connection has authenticated (IK message 1 carried a paired key, or
+the pairing handshake's message 3 decrypted, proving the psk) it is
+*pre-auth*: the whole of that, from the connection's start, must finish
+within 10 seconds, and the desktop holds at most 8 pre-auth connections,
+dropping the oldest to make room for a new one. Authenticated connections
+have their own cap of 8. So unauthenticated peers can't lock paired devices
+out.
+
 ## 4. Pairing
 
 Pairing makes both sides trust each other's static keys. The desktop shows a
@@ -130,15 +138,24 @@ QR code and a 9-digit code, shown grouped (`482 913 557`) and valid for
   A wrong code gives an unrelated psk, so the next step fails.
 
   The code normally comes from the relay's pairing room (section 2). A
-  desktop without a relay makes the code itself, and while a pairing is
-  open it also accepts a mode-`0x03` connection on its LAN listener (or
-  relay host route) for that code. Either way a code is single use: the
-  first device to try it claims the pairing, right or wrong.
-- **One winner.** The QR and the typed code of one pairing race: the first
-  device to arrive with either claims the pairing, and every later attempt
-  with the code or the QR is refused (closed). A device should type the
-  code without spaces or dashes; it MAY strip anything but digits, and it
-  MUST refuse anything that isn't then exactly 9 digits without connecting.
+  desktop without a relay, or whose relay won't open a room, makes the code
+  itself. While a pairing is open the desktop also accepts a mode-`0x03`
+  connection for the code on its LAN listener. Mode `0x03` is accepted only
+  there and in the relay's pairing room, never on the relay host route
+  (`/v1/link/client/<id>`): the desktop closes it. The relay's rooms are
+  single use, so a wrong code typed against the relay uses up that room; the
+  QR and the LAN still work.
+- **One winner.** The QR and the typed code of one pairing race. Attempts may
+  run at the same time; the first device to *authenticate* (its XXpsk3
+  message 3 decrypts, so it knows the psk) claims the pairing, and every
+  other attempt, then or later, with the code or the QR is closed. An
+  attempt that fails before that (a malformed SPAKE2 message, a wrong code
+  so message 3 doesn't decrypt, or a wrong QR secret) counts against a
+  budget of 3 per pairing; the third such failure ends the pairing. A peer
+  that just goes quiet or disconnects doesn't count.
+- **Typed codes.** A device MAY strip anything but digits from what the user
+  typed, and MUST refuse anything that isn't then exactly 9 digits without
+  connecting.
 
 ### 4.2 Noise XXpsk3
 
@@ -201,7 +218,11 @@ message 1 and checks it against its paired devices.
 1. device to desktop: mode byte `0x01` followed by `e, es, s, ss`
 2. desktop to device: `e, ee, se`
 
-An unknown device key is refused: the desktop closes the connection. Revoking
+An unknown device key is refused: the desktop closes the connection
+without answering message 1. A desktop at its session cap answers message 1
+and then closes, so a device can tell "full" from "refused". A device that
+is refused three times in a row SHOULD stop retrying and tell the user it is
+no longer paired. Revoking
 a device on the desktop closes its live connections at once and later
 connects are refused. A responder's handshake success does not prove the peer
 is live (message 1 can be replayed); treat the connection as established only
@@ -299,6 +320,11 @@ Sent once by the device during pairing, after the user taps **Matches**
   last `seq` the subscriber has seen on this topic; `args` is topic-specific.
 - If the topic can't be served, the desktop replies with a `res` carrying the
   same `id` and `ok:false`; there is no `res` on success.
+- A device has at most one subscription per topic. A new `sub` to a topic it
+  is already subscribed to replaces the old one: the old subscription's `id`
+  gets a `res` with `ok:false` (error `replaced by a newer subscription to
+  this topic`) and no more events. A device that sees a `res ok:false` for a
+  subscription treats it as ended.
 - `ev` carries `data` (any JSON, shape per topic). `seq` is an unsigned
   integer that grows by at least 1 per event on a topic for that device and
   survives reconnects while the desktop app runs. `snapshot` is `true` when

@@ -27,6 +27,8 @@ pub const RESUME_EVENTS: usize = 2048;
 const PARK_TTL: Duration = Duration::from_secs(10 * 60);
 /// How often an idle session wakes to flush outgoing events.
 const POLL: Duration = Duration::from_millis(20);
+/// The error a replaced subscription gets.
+const REPLACED: &str = "replaced by a newer subscription to this topic";
 /// How long a version-refused connection is answered before it's closed.
 const REFUSE_FOR: Duration = Duration::from_secs(10);
 
@@ -291,6 +293,18 @@ impl Resume {
             out: out.clone(),
         };
         let mut l = lock(&log);
+        // One subscription per (device, topic): an older one still attached
+        // elsewhere is told it was replaced (section 7).
+        if let Some(old) = l.live.take()
+            && (old.conn, old.sub) != (peer.conn, id)
+        {
+            let _ = old.out.send(Msg::Res {
+                id: old.sub,
+                ok: false,
+                data: None,
+                error: Some(REPLACED.into()),
+            });
+        }
         if let Some(s) = since
             && l.guard.is_some()
             && l.args == args
