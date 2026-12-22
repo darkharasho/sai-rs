@@ -196,6 +196,13 @@ describe("link", () => {
     expect(desktopId(new Uint8Array(32).fill(7))).toBe("egqkm322atir3qvb43ysijvge4");
   });
 
+  it("host proof vector (also pinned in crates/link/src/relay.rs)", () => {
+    const eph = new Uint8Array(32).fill(9);
+    const mac = proofMac(x25519.getSharedSecret(new Uint8Array(32).fill(7), eph), eph);
+    const hex = Array.from(mac, (b) => b.toString(16).padStart(2, "0")).join("");
+    expect(hex).toBe("95ec65d595e24ca08a9604895fa363e3feb44a91f8409e40c00d231fa55a67ad");
+  });
+
   it("kick closes the client", async () => {
     const { id, h } = await host();
     const c = await client(id, "5.5.5.5");

@@ -2,3 +2,4 @@
 *.swp
 /.sai/canvas/*.tmp
 relay/node_modules
+relay/.wrangler

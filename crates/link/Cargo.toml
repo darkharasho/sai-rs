@@ -21,6 +21,13 @@ snow = { version = "0.10", default-features = false, features = [
     "use-curve25519",
     "use-getrandom",
 ] }
+curve25519-dalek = "5"
+hmac = "0.13"
+sha2 = "0.11"
+mdns-sd = { version = "0.23", default-features = false }
+webpki-roots = "0.26"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 
 [dev-dependencies]
 tempfile = "3"

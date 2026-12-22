@@ -2,13 +2,18 @@
 //! the encrypted channel. UI-free.
 
 mod channel;
+mod dial;
 mod identity;
+pub mod lan;
 pub mod noise;
 mod pake;
 pub mod proto;
+pub mod relay;
 mod wire;
+mod ws;
 
 pub use channel::SecureChannel;
+pub use dial::{Path, dial_any};
 pub use identity::{DesktopId, Identity, Pairing, PairingStore, PeerKind};
 pub use noise::{Paired, sas};
 pub use pake::{Side, code, exchange};
