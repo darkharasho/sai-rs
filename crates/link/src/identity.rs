@@ -128,10 +128,15 @@ pub struct Pairing {
     pub public: [u8; 32],
     pub kind: PeerKind,
     pub added: u64,
+    #[serde(default)]
     pub last_seen: Option<u64>,
+    #[serde(default)]
     pub relay: Option<String>,
+    #[serde(default)]
     pub lan_addr: Option<String>,
+    #[serde(default)]
     pub may_open_workspaces: bool,
+    #[serde(default)]
     pub may_start_agent_chats: bool,
 }
 
@@ -281,5 +286,18 @@ mod tests {
         std::fs::write(&p, "{").unwrap();
         assert!(PairingStore::load(tmp.path()).is_err());
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "{");
+    }
+
+    #[test]
+    fn pairing_without_optional_fields_loads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = base64::engine::general_purpose::STANDARD.encode([3u8; 32]);
+        let json = format!(r#"[{{"name":"p","public":"{key}","kind":"phone","added":5}}]"#);
+        std::fs::write(tmp.path().join("pairings.json"), json).unwrap();
+        let s = PairingStore::load(tmp.path()).unwrap();
+        let p = &s.list()[0];
+        assert_eq!(p.public, [3u8; 32]);
+        assert_eq!(p.last_seen, None);
+        assert!(!p.may_open_workspaces && !p.may_start_agent_chats);
     }
 }
