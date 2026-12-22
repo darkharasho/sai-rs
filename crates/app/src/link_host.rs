@@ -18,7 +18,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, mpsc},
+    sync::{Arc, Mutex, mpsc},
     time::Duration,
 };
 
@@ -27,7 +27,8 @@ use gpui::{
 };
 use sai_chat::{ApprovalMode, ApprovalState, ChatEvent, Item, ProviderKind, log};
 use sai_link::{
-    EventSink, Host, HostInfo, LinkServer, Pairing, PairingOffer, PairingRequest, Peer, SubGuard,
+    EventSink, Host, HostInfo, LinkServer, Pairing, PairingOffer, PairingRequest, PairingStore,
+    Peer, SubGuard,
     proto::{features, ops, topics},
 };
 use serde_json::{Value, json};
@@ -64,6 +65,37 @@ impl Drop for LinkHandle {
     }
 }
 
+/// What outlives one server: where pairings are kept, the name devices
+/// see, the current pairing offer, and the settings last acted on.
+#[derive(Default)]
+struct LinkMeta {
+    /// `<data>/link`, or a test's own directory.
+    dir: Option<PathBuf>,
+    /// Read by the running server's `hello`s, so a rename applies at once.
+    name: Arc<Mutex<String>>,
+    /// Bumped by every [`begin_pairing`]; a result from an older offer is
+    /// stale (that offer was replaced, and its "cancelled" means nothing).
+    pairing: u64,
+    /// `link.enabled` as last seen, to act only when it changes.
+    enabled: Option<bool>,
+}
+
+impl Global for LinkMeta {}
+
+fn meta(cx: &mut App) -> &mut LinkMeta {
+    if !cx.has_global::<LinkMeta>() {
+        cx.set_global(LinkMeta::default());
+    }
+    cx.global_mut::<LinkMeta>()
+}
+
+/// Where pairings are stored.
+fn link_dir(cx: &App) -> PathBuf {
+    cx.try_global::<LinkMeta>()
+        .and_then(|m| m.dir.clone())
+        .unwrap_or_else(|| sai_settings::data_dir().join("link"))
+}
+
 /// Stopping joins the server's threads, and one may be waiting on the UI
 /// thread: never stop it there.
 fn stop_off_thread(server: LinkServer) {
@@ -73,7 +105,6 @@ fn stop_off_thread(server: LinkServer) {
 }
 
 /// What the link UI hears about.
-#[allow(dead_code)] // Read by the link settings UI.
 pub enum LinkHostEvent {
     /// The paired or the connected devices changed.
     PeersChanged,
@@ -87,7 +118,6 @@ pub enum LinkHostEvent {
 pub struct PairingReply(mpsc::Sender<bool>);
 
 impl PairingReply {
-    #[allow(dead_code)] // Called by the link settings UI.
     pub fn answer(&self, allow: bool) {
         let _ = self.0.send(allow);
     }
@@ -132,12 +162,15 @@ pub enum LinkCall {
     PeersChanged,
     PairingEnded {
         ok: bool,
+        /// Which [`begin_pairing`] it ends.
+        offer: u64,
     },
 }
 
 /// The [`Host`] the server calls, on its threads.
 struct AppHost {
     info: HostInfo,
+    name: Arc<Mutex<String>>,
     calls: async_channel::Sender<LinkCall>,
 }
 
@@ -168,7 +201,9 @@ impl Drop for Unsub {
 
 impl Host for AppHost {
     fn info(&self) -> HostInfo {
-        self.info.clone()
+        let mut info = self.info.clone();
+        info.name = self.name.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        info
     }
 
     fn request(&self, peer: &Peer, op: &str, args: Value) -> Result<Value, String> {
@@ -265,8 +300,41 @@ struct State {
 
 type Shared = Rc<RefCell<State>>;
 
-/// Start serving paired devices (when `link.enabled`). Errors are
-/// reported and leave link off.
+/// Serve paired devices while `link.enabled` is on, and follow the
+/// setting (and `link.name`) as it changes.
+pub fn init(cx: &mut App) {
+    let enabled = crate::app_settings::AppSettings::get(cx).link.enabled;
+    meta(cx).enabled = Some(enabled);
+    if enabled {
+        start(cx);
+    }
+    cx.observe_global::<crate::app_settings::AppSettings>(settings_changed)
+        .detach();
+}
+
+/// Act on `link.enabled` only when it changes: an unrelated setting must
+/// not stop a server a pairing started while link is off.
+fn settings_changed(cx: &mut App) {
+    let link = crate::app_settings::AppSettings::get(cx).link.clone();
+    {
+        let m = meta(cx);
+        let mut name = m.name.lock().unwrap_or_else(|p| p.into_inner());
+        if *name != link.name {
+            *name = link.name.clone();
+        }
+    }
+    let was = meta(cx).enabled.replace(link.enabled);
+    if was == Some(link.enabled) {
+        return;
+    }
+    if link.enabled {
+        start(cx);
+    } else {
+        stop(cx);
+    }
+}
+
+/// Start serving paired devices. Errors are reported and leave link off.
 pub fn start(cx: &mut App) {
     if running(cx) {
         return;
@@ -279,7 +347,7 @@ pub fn start(cx: &mut App) {
         chats_dir: log::chats_dir(),
         recent: crate::workspace::recent,
     };
-    let dir = sai_settings::data_dir().join("link");
+    let dir = link_dir(cx);
     let relay = Some(sai_link::relay_url());
     if let Err(e) = start_server(cx, name, sources, move |host| {
         LinkServer::start(dir, host, relay)
@@ -288,12 +356,12 @@ pub fn start(cx: &mut App) {
     }
 }
 
-fn running(cx: &App) -> bool {
+/// Whether a server is running (link on, or a pairing open).
+pub fn running(cx: &App) -> bool {
     cx.try_global::<LinkHandle>().is_some_and(|h| h.0.is_some())
 }
 
 /// Stop serving: every device is disconnected.
-#[allow(dead_code)] // Called by the link settings UI.
 pub fn stop(cx: &mut App) {
     if cx.has_global::<LinkHandle>() {
         let h = cx.global_mut::<LinkHandle>();
@@ -304,11 +372,12 @@ pub fn stop(cx: &mut App) {
     }
 }
 
-/// Open a pairing (a code and a QR, see [`LinkServer::begin_pairing_with`]).
-/// The server starts for it if link is off; if the pairing fails and link
-/// is still off, it stops again. A pairing that succeeds turns link on.
-/// Both callbacks run on a link thread.
-#[allow(dead_code)] // Called by the link settings UI.
+/// Open a pairing (a code and a QR, see [`LinkServer::begin_pairing_with`]),
+/// replacing any open one. The server starts for it if link is off; if the
+/// pairing fails and link is still off, it stops again. A pairing that
+/// succeeds turns link on. Both callbacks run on a link thread: keep them
+/// short. `on_result` hears only how this offer ended, also when a later
+/// call replaced it (as "pairing cancelled").
 pub fn begin_pairing(
     cx: &mut App,
     on_offer: impl FnOnce(PairingOffer) + Send + 'static,
@@ -317,34 +386,89 @@ pub fn begin_pairing(
     if !running(cx) {
         start(cx);
     }
+    let offer = {
+        let m = meta(cx);
+        m.pairing += 1;
+        m.pairing
+    };
     let Some(LinkHandle(Some(server), calls)) = cx.try_global::<LinkHandle>() else {
         return Err(io::Error::other("sai link didn't start"));
     };
     let calls = calls.clone();
     server.begin_pairing_with(on_offer, move |r| {
         if let Some(c) = calls {
-            let _ = c.try_send(LinkCall::PairingEnded { ok: r.is_ok() });
+            let _ = c.try_send(LinkCall::PairingEnded {
+                ok: r.is_ok(),
+                offer,
+            });
         }
         on_result(r);
     })
 }
 
-/// Forget a paired device and drop its connections.
-#[allow(dead_code)] // Called by the link settings UI.
+/// End the open pairing, if any (its `on_result` hears "pairing cancelled").
+pub fn cancel_pairing(cx: &App) {
+    if let Some(s) = cx.try_global::<LinkHandle>().and_then(|h| h.0.as_ref()) {
+        s.cancel_pairing();
+    }
+}
+
+/// Forget a paired device and drop its connections. Works with link off
+/// too (on the stored pairings).
 pub fn revoke(cx: &mut App, public: &[u8; 32]) -> io::Result<bool> {
     match cx.try_global::<LinkHandle>().and_then(|h| h.0.as_ref()) {
         Some(s) => s.revoke(public),
-        None => Ok(false),
+        None => PairingStore::load(&link_dir(cx))?.revoke(public),
+    }
+}
+
+/// Paired devices: the running server's, else as stored.
+pub fn pairings(cx: &App) -> Vec<Pairing> {
+    match cx.try_global::<LinkHandle>().and_then(|h| h.0.as_ref()) {
+        Some(s) => s.pairings(),
+        None => PairingStore::load(&link_dir(cx))
+            .map(|s| s.list().to_vec())
+            .unwrap_or_default(),
     }
 }
 
 /// Connected devices and how each is connected.
-#[allow(dead_code)] // Called by the link settings UI.
 pub fn peers(cx: &App) -> Vec<(Peer, sai_link::Path)> {
     cx.try_global::<LinkHandle>()
         .and_then(|h| h.0.as_ref())
         .map(LinkServer::peers)
         .unwrap_or_default()
+}
+
+/// A server for tests: LAN loopback only (no relay, no mDNS), pairings in
+/// `dir`. Returns its LAN port.
+#[cfg(test)]
+pub(crate) fn start_for_test(cx: &mut App, dir: PathBuf) -> u16 {
+    if !cx.has_global::<Projects>() {
+        cx.set_global(Projects::default());
+    }
+    meta(cx).dir = Some(dir.clone());
+    let sources = Sources {
+        chats_dir: dir.join("chats"),
+        recent: Vec::new,
+    };
+    let opts = sai_link::ServerOptions {
+        relay_url: None,
+        lan: true,
+        mdns: false,
+        ..sai_link::ServerOptions::default()
+    };
+    let d = dir.clone();
+    start_server(cx, "workstation".into(), sources, move |host| {
+        LinkServer::start_with(d, host, opts)
+    })
+    .unwrap();
+    cx.global::<LinkHandle>()
+        .0
+        .as_ref()
+        .unwrap()
+        .lan_port()
+        .unwrap()
 }
 
 /// Start a server made by `launch` around this app's host.
@@ -355,7 +479,10 @@ fn start_server(
     launch: impl FnOnce(Arc<dyn Host>) -> io::Result<LinkServer>,
 ) -> io::Result<()> {
     let (tx, rx) = async_channel::unbounded::<LinkCall>();
+    let shared_name = meta(cx).name.clone();
+    *shared_name.lock().unwrap_or_else(|p| p.into_inner()) = name.clone();
     let host = AppHost {
+        name: shared_name,
         info: HostInfo {
             name,
             os: std::env::consts::OS.to_string(),
@@ -432,7 +559,16 @@ fn handle(st: &Shared, call: LinkCall, cx: &mut App) {
             let ui = st.borrow().ui.clone();
             ui.update(cx, |_, cx| cx.emit(LinkHostEvent::PeersChanged));
         }
-        LinkCall::PairingEnded { ok } => pairing_ended(ok, cx),
+        LinkCall::PairingEnded { ok, offer } => {
+            // A replaced offer's end ("cancelled") says nothing about the
+            // one open now.
+            if cx
+                .try_global::<LinkMeta>()
+                .is_some_and(|m| m.pairing == offer)
+            {
+                pairing_ended(ok, cx);
+            }
+        }
     }
 }
 

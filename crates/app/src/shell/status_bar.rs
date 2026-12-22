@@ -106,6 +106,22 @@ impl Shell {
                         })
                     }),
             )
+            .children(link_chip(&crate::link_host::peers(cx)).map(|(text, tip)| {
+                div()
+                    .id("link-chip")
+                    .h_full()
+                    .px(px(space::M))
+                    .flex()
+                    .items_center()
+                    .border_l_1()
+                    .border_color(t.line)
+                    .text_color(t.accent)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.raised))
+                    .tooltip(sai_ui::Tooltip::text(tip, None))
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenDevices), cx))
+                    .child(text)
+            }))
             .children(pos.map(seg))
             .children(lang.map(seg))
             .child(seg(self.backend.clone()))
@@ -125,5 +141,58 @@ impl Shell {
                         .into_any_element()
                 }
             })
+    }
+}
+
+/// The connected-devices chip: `⇄ 2` and a tooltip naming each device and
+/// its path, or nothing with no device connected.
+fn link_chip(peers: &[(sai_link::Peer, sai_link::Path)]) -> Option<(SharedString, String)> {
+    if peers.is_empty() {
+        return None;
+    }
+    let tip = peers
+        .iter()
+        .map(|(p, path)| {
+            format!(
+                "{} · {}",
+                p.name,
+                crate::settings_pane::devices::path_text(*path)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some((format!("⇄ {}", peers.len()).into(), tip))
+}
+
+#[cfg(test)]
+mod tests {
+    use sai_link::{Path, Peer, PeerKind};
+
+    use super::*;
+
+    fn peer(name: &str, conn: u64) -> Peer {
+        Peer {
+            public: [conn as u8; 32],
+            name: name.into(),
+            kind: PeerKind::Phone,
+            conn,
+        }
+    }
+
+    #[test]
+    fn chip_hidden_without_peers() {
+        assert_eq!(link_chip(&[]), None);
+        let (text, tip) = link_chip(&[
+            (peer("Pixel 9", 1), Path::Lan),
+            (peer("iPad", 2), Path::Relay),
+        ])
+        .unwrap();
+        assert_eq!(text.as_ref(), "⇄ 2");
+        assert_eq!(tip, "Pixel 9 · LAN\niPad · relay");
+    }
+
+    #[gpui::test]
+    fn chip_hidden_with_link_off(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| assert!(link_chip(&crate::link_host::peers(cx)).is_none()));
     }
 }

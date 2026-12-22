@@ -1,0 +1,931 @@
+//! Settings › Devices: the devices paired over sai link, revoking them, and
+//! pairing a new one (a QR and a 9-digit code, then the owner's Allow).
+//!
+//! The switch and the name above the list are ordinary settings rows
+//! ([`FIELDS`]); this view is the list and the pairing panel.
+
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use gpui::{
+    Context, FontWeight, HighlightStyle, IntoElement, Render, SharedString, StyledText,
+    Subscription, Task, Window, div, prelude::*, px,
+};
+use sai_link::{Pairing, PairingOffer, PairingRequest, Path, Peer, PeerKind};
+use sai_theme::{Theme, space};
+use sai_ui::{Tone, TypeExt, button, label, small_button};
+
+use super::fields::{Field, hint, text, toggle};
+use crate::link_host::{self, LinkHostEvent, LinkUi, PairingReply};
+
+/// The settings rows at the top of the page.
+pub static FIELDS: [Field; 2] = [
+    hint(
+        toggle("link", "enabled", "Allow paired devices to connect", |s| {
+            s.link.enabled
+        }),
+        "Off disconnects every device. Pairing a device turns it on.",
+    ),
+    hint(
+        text("link", "name", "This computer's name", "hostname", |s| {
+            s.link.name.clone()
+        }),
+        "What paired devices call this computer.",
+    ),
+];
+
+/// How long an offer lasts (the server ends it then).
+const OFFER_TTL: Duration = Duration::from_secs(10 * 60);
+/// Side of one QR module, in px (the brief's minimum is 4).
+const MODULE: f32 = 4.;
+/// Light modules around the code, as the QR spec asks.
+const QUIET: usize = 4;
+
+/// How the last pairing ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Paired(String),
+    Failed,
+    /// Pairing couldn't start (link didn't start).
+    Error(String),
+}
+
+/// From the link threads to the page.
+enum PairMsg {
+    Offer(PairingOffer),
+    Ended(Result<Pairing, String>),
+}
+
+/// The open "Pair a device" panel.
+struct Panel {
+    code: Option<String>,
+    qr: Option<Qr>,
+    opened: Instant,
+    /// A device that proved the code, waiting for Allow or Deny.
+    prompt: Option<(PairingRequest, PairingReply)>,
+    /// Allow was clicked: waiting for the device to confirm too.
+    allowed: bool,
+    /// Redraws the countdown.
+    _tick: Task<()>,
+}
+
+pub struct Devices {
+    pairings: Vec<Pairing>,
+    peers: Vec<(Peer, Path)>,
+    panel: Option<Panel>,
+    /// Hears the open offer; replacing or dropping it ignores the old one.
+    pairing: Option<Task<()>>,
+    outcome: Option<Outcome>,
+    /// The device whose Revoke is waiting to be confirmed.
+    revoking: Option<[u8; 32]>,
+    error: Option<SharedString>,
+    _ui: Subscription,
+}
+
+impl Devices {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let ui = LinkUi::global(cx);
+        let sub = cx.subscribe(&ui, |this, _, ev: &LinkHostEvent, cx| match ev {
+            LinkHostEvent::PeersChanged => this.refresh(cx),
+            LinkHostEvent::PairingPrompt(req, reply) => {
+                // Only the page that opened the offer asks; elsewhere the
+                // reply is dropped, which leaves the answer to that page.
+                if let Some(p) = &mut this.panel {
+                    p.prompt = Some((req.clone(), reply.clone()));
+                    p.allowed = false;
+                    cx.notify();
+                }
+            }
+        });
+        let mut this = Self {
+            pairings: Vec::new(),
+            peers: Vec::new(),
+            panel: None,
+            pairing: None,
+            outcome: None,
+            revoking: None,
+            error: None,
+            _ui: sub,
+        };
+        this.refresh(cx);
+        this
+    }
+
+    /// The page is shown again: an old result is news no longer.
+    pub fn shown(&mut self, cx: &mut Context<Self>) {
+        if self.panel.is_none() {
+            self.outcome = None;
+        }
+        self.refresh(cx);
+    }
+
+    /// Re-read the pairings and the connected devices.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.pairings = link_host::pairings(cx);
+        self.peers = link_host::peers(cx);
+        if let Some(k) = self.revoking
+            && !self.pairings.iter().any(|p| p.public == k)
+        {
+            self.revoking = None;
+        }
+        cx.notify();
+    }
+
+    /// Open (or reopen) the pairing panel with a fresh offer.
+    pub fn pair(&mut self, cx: &mut Context<Self>) {
+        self.outcome = None;
+        self.error = None;
+        let (tx, rx) = async_channel::unbounded();
+        let tx_end = tx.clone();
+        // These run on link threads: just pass the news on.
+        let r = link_host::begin_pairing(
+            cx,
+            move |o| {
+                let _ = tx.try_send(PairMsg::Offer(o));
+            },
+            move |r| {
+                let _ = tx_end.try_send(PairMsg::Ended(r));
+            },
+        );
+        if let Err(e) = r {
+            self.panel = None;
+            self.pairing = None;
+            self.outcome = Some(Outcome::Error(e.to_string()));
+            cx.notify();
+            return;
+        }
+        self.pairing = Some(cx.spawn(async move |this, cx| {
+            while let Ok(msg) = rx.recv().await {
+                if this.update(cx, |this, cx| this.heard(msg, cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+        let tick = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        });
+        self.panel = Some(Panel {
+            code: None,
+            qr: None,
+            opened: Instant::now(),
+            prompt: None,
+            allowed: false,
+            _tick: tick,
+        });
+        cx.notify();
+    }
+
+    fn heard(&mut self, msg: PairMsg, cx: &mut Context<Self>) {
+        match msg {
+            PairMsg::Offer(o) => {
+                if let Some(p) = &mut self.panel {
+                    p.qr = Qr::new(&o.qr);
+                    p.code = Some(o.code);
+                }
+            }
+            PairMsg::Ended(r) => {
+                // The attempt is over: so is any prompt for it.
+                if self.panel.take().is_none() {
+                    return;
+                }
+                self.outcome = match r {
+                    Ok(p) => Some(Outcome::Paired(p.name)),
+                    // Another window opened a new offer.
+                    Err(e) if e.contains("cancelled") => None,
+                    Err(_) => Some(Outcome::Failed),
+                };
+                self.refresh(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Close the panel; the code and QR stop working.
+    pub fn cancel(&mut self, cx: &mut Context<Self>) {
+        if self.panel.take().is_some() {
+            self.pairing = None;
+            link_host::cancel_pairing(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn allow(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.panel
+            && let Some((_, reply)) = &p.prompt
+        {
+            reply.answer(true);
+            p.allowed = true;
+        }
+        cx.notify();
+    }
+
+    /// Refuse the device and close the panel (the offer ends with it).
+    pub fn deny(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = self.panel.take() {
+            if let Some((_, reply)) = &p.prompt {
+                reply.answer(false);
+            }
+            self.pairing = None;
+        }
+        cx.notify();
+    }
+
+    pub fn ask_revoke(&mut self, public: [u8; 32], cx: &mut Context<Self>) {
+        self.revoking = Some(public);
+        cx.notify();
+    }
+
+    pub fn cancel_revoke(&mut self, cx: &mut Context<Self>) {
+        self.revoking = None;
+        cx.notify();
+    }
+
+    pub fn confirm_revoke(&mut self, cx: &mut Context<Self>) {
+        if let Some(k) = self.revoking.take()
+            && let Err(e) = link_host::revoke(cx, &k)
+        {
+            self.error = Some(format!("Couldn't revoke: {e}").into());
+        }
+        self.refresh(cx);
+    }
+
+    #[cfg(test)]
+    fn code(&self) -> Option<String> {
+        self.panel.as_ref().and_then(|p| p.code.clone())
+    }
+
+    #[cfg(test)]
+    fn prompt(&self) -> Option<&PairingRequest> {
+        self.panel
+            .as_ref()
+            .and_then(|p| p.prompt.as_ref().map(|(r, _)| r))
+    }
+}
+
+/// `482913557` → `482 913 557`.
+fn group(code: &str) -> String {
+    let chars: Vec<char> = code.chars().collect();
+    chars
+        .chunks(3)
+        .map(|c| c.iter().collect::<String>())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn kind_tag(k: PeerKind) -> &'static str {
+    match k {
+        PeerKind::Phone => "PHONE",
+        PeerKind::Tablet => "TABLET",
+        PeerKind::Desktop => "DESKTOP",
+    }
+}
+
+pub(crate) fn path_text(p: Path) -> &'static str {
+    match p {
+        Path::Lan => "LAN",
+        Path::Relay => "relay",
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// `5 minutes ago`, `just now`.
+fn ago(t: u64) -> String {
+    let s = now_secs().saturating_sub(t);
+    let plural = |n: u64, unit: &str| {
+        if n == 1 {
+            format!("1 {unit} ago")
+        } else {
+            format!("{n} {unit}s ago")
+        }
+    };
+    match s {
+        0..60 => "just now".into(),
+        60..3600 => plural(s / 60, "minute"),
+        3600..86400 => plural(s / 3600, "hour"),
+        86400..2_592_000 => plural(s / 86400, "day"),
+        2_592_000..31_536_000 => plural(s / 2_592_000, "month"),
+        _ => plural(s / 31_536_000, "year"),
+    }
+}
+
+/// A QR code's modules with the quiet zone around them.
+struct Qr {
+    width: usize,
+    dark: Vec<bool>,
+}
+
+impl Qr {
+    fn new(text: &str) -> Option<Qr> {
+        let code = qrcode::QrCode::new(text.as_bytes()).ok()?;
+        let inner = code.width();
+        let colors = code.to_colors();
+        let width = inner + 2 * QUIET;
+        let mut dark = vec![false; width * width];
+        for y in 0..inner {
+            for x in 0..inner {
+                dark[(y + QUIET) * width + x + QUIET] =
+                    colors[y * inner + x] == qrcode::Color::Dark;
+            }
+        }
+        Some(Qr { width, dark })
+    }
+
+    fn dark(&self, x: usize, y: usize) -> bool {
+        self.dark[y * self.width + x]
+    }
+
+    /// Rows of square modules in `fg`/`bg`, dark modules in whichever is
+    /// darker (some scanners can't read a light-on-dark code). Each run of
+    /// dark modules is one div, to keep the element count down.
+    fn render(&self, t: &Theme) -> impl IntoElement {
+        let m = MODULE;
+        let (ink, paper) = if t.is_dark {
+            (t.bg, t.fg)
+        } else {
+            (t.fg, t.bg)
+        };
+        div()
+            .flex_none()
+            .bg(paper)
+            .flex()
+            .flex_col()
+            .children((0..self.width).map(|y| {
+                let mut runs = Vec::new();
+                let mut x = 0;
+                while x < self.width {
+                    let on = self.dark(x, y);
+                    let start = x;
+                    while x < self.width && self.dark(x, y) == on {
+                        x += 1;
+                    }
+                    let w = px(m * (x - start) as f32);
+                    runs.push(div().flex_none().w(w).h(px(m)).when(on, |d| d.bg(ink)));
+                }
+                div().flex().h(px(m)).children(runs)
+            }))
+    }
+}
+
+/// `text` with the `bold` parts in bold.
+fn emphasised(text: String, bold: &[&str]) -> StyledText {
+    let strong = HighlightStyle {
+        font_weight: Some(FontWeight::BOLD),
+        ..Default::default()
+    };
+    let mut ranges = Vec::new();
+    let mut from = 0;
+    for b in bold {
+        if let Some(i) = text[from..].find(b) {
+            ranges.push((from + i..from + i + b.len(), strong));
+            from += i + b.len();
+        }
+    }
+    StyledText::new(text).with_highlights(ranges)
+}
+
+impl Devices {
+    fn row(&self, t: &Theme, ix: usize, p: &Pairing, cx: &mut Context<Self>) -> impl IntoElement {
+        let live = self.peers.iter().find(|(peer, _)| peer.public == p.public);
+        let mut meta = format!("added {}", ago(p.added));
+        match (live, p.last_seen) {
+            (Some((_, path)), _) => {
+                meta.push_str(" · connected now · ");
+                meta.push_str(path_text(*path));
+            }
+            (None, Some(seen)) => meta.push_str(&format!(" · last seen {}", ago(seen))),
+            (None, None) => meta.push_str(" · never connected"),
+        }
+        let public = p.public;
+        let confirming = self.revoking == Some(public);
+        div()
+            .py(px(space::S))
+            .flex()
+            .flex_col()
+            .gap(px(space::XS))
+            .border_b_1()
+            .border_color(t.line)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::M))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::XXS))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(space::S))
+                                    .child(div().text_color(t.fg).child(p.name.clone()))
+                                    .child(
+                                        div()
+                                            .px(px(space::XS))
+                                            .border_1()
+                                            .border_color(t.line_strong)
+                                            .rounded(px(space::RADIUS))
+                                            .child(label(t, kind_tag(p.kind), t.muted)),
+                                    )
+                                    .when(live.is_some(), |d| d.child(label(t, "●", t.green))),
+                            )
+                            .child(div().caption(t).text_color(t.faint).child(meta)),
+                    )
+                    .when(!confirming, |d| {
+                        d.child(
+                            small_button(t, ("device-revoke", ix), "REVOKE", Tone::Normal)
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.ask_revoke(public, cx)),
+                                ),
+                        )
+                    }),
+            )
+            .when(confirming, |d| {
+                d.child(
+                    div()
+                        .p(px(space::S))
+                        .flex()
+                        .items_center()
+                        .gap(px(space::M))
+                        .border_1()
+                        .border_color(t.red)
+                        .child(div().flex_1().text_color(t.fg).child(format!(
+                            "Revoke {}? It will be disconnected and must be paired again.",
+                            p.name
+                        )))
+                        .child(
+                            small_button(t, ("device-revoke-no", ix), "CANCEL", Tone::Normal)
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel_revoke(cx))),
+                        )
+                        .child(
+                            small_button(t, ("device-revoke-yes", ix), "REVOKE", Tone::Primary)
+                                .on_click(cx.listener(|this, _, _, cx| this.confirm_revoke(cx))),
+                        ),
+                )
+            })
+    }
+
+    fn panel(&self, t: &Theme, p: &Panel, cx: &mut Context<Self>) -> impl IntoElement {
+        let left = OFFER_TTL.saturating_sub(p.opened.elapsed()).as_secs();
+        let countdown = format!("{}:{:02}", left / 60, left % 60);
+        let right = if let Some((req, _)) = &p.prompt {
+            let body = if p.allowed {
+                div().text_color(t.fg).child(emphasised(
+                    format!("Waiting for {} to confirm…", req.name),
+                    &[&req.name],
+                ))
+            } else {
+                div().text_color(t.fg).child(emphasised(
+                    format!(
+                        "{} wants to pair. Check that your device shows {}.",
+                        req.name, req.sas
+                    ),
+                    &[&req.name, &req.sas],
+                ))
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(space::M))
+                .child(label(t, kind_tag(req.kind), t.muted))
+                .child(body)
+                .child(div().title(t).text_color(t.accent).child(req.sas.clone()))
+                .when(!p.allowed, |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .gap(px(space::XS))
+                            .child(
+                                button(t, "pair-allow", "ALLOW", Tone::Primary)
+                                    .on_click(cx.listener(|this, _, _, cx| this.allow(cx))),
+                            )
+                            .child(
+                                button(t, "pair-deny", "DENY", Tone::Normal)
+                                    .on_click(cx.listener(|this, _, _, cx| this.deny(cx))),
+                            ),
+                    )
+                })
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(space::S))
+                .child(label(t, "code", t.muted))
+                .child(
+                    div().title(t).text_color(t.fg).child(
+                        p.code
+                            .as_deref()
+                            .map(group)
+                            .unwrap_or_else(|| "··· ··· ···".into()),
+                    ),
+                )
+                .child(
+                    div()
+                        .caption(t)
+                        .text_color(t.faint)
+                        .child(format!("expires in {countdown}")),
+                )
+                .child(div().prose(t).text_color(t.muted).child(
+                    "On the device, scan the code or type the digits. \
+                     Both screens then show the same six characters.",
+                ))
+        };
+        div()
+            .mt(px(space::M))
+            .p(px(space::M))
+            .flex()
+            .gap(px(space::L))
+            .border_1()
+            .border_color(t.line_strong)
+            .child(match &p.qr {
+                Some(q) => q.render(t).into_any_element(),
+                None => div()
+                    .flex_none()
+                    .size(px(MODULE * 45.))
+                    .border_1()
+                    .border_color(t.line)
+                    .into_any_element(),
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .gap(px(space::M))
+                    .child(right)
+                    .child(
+                        div().flex().child(
+                            button(t, "pair-cancel", "CANCEL", Tone::Normal)
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+                        ),
+                    ),
+            )
+    }
+}
+
+impl Render for Devices {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = *cx.global::<Theme>();
+        let pairings = self.pairings.clone();
+        let rows: Vec<_> = pairings
+            .iter()
+            .enumerate()
+            .map(|(i, p)| self.row(&t, i, p, cx).into_any_element())
+            .collect();
+        let outcome = self.outcome.clone().map(|o| match o {
+            Outcome::Paired(name) => (format!("Paired with {name}."), t.green),
+            Outcome::Failed => (
+                "That code didn't work. Start again to get a new one.".to_string(),
+                t.red,
+            ),
+            Outcome::Error(e) => (format!("Couldn't start pairing: {e}"), t.red),
+        });
+        let panel = self
+            .panel
+            .as_ref()
+            .map(|p| self.panel(&t, p, cx).into_any_element());
+        div()
+            .pt(px(space::L))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .pb(px(space::XS))
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S))
+                    .border_b_1()
+                    .border_color(t.line_strong)
+                    .child(label(&t, "paired", t.fg))
+                    .child(label(&t, self.pairings.len().to_string(), t.faint))
+                    .child(div().flex_1())
+                    .when(self.panel.is_none(), |d| {
+                        d.child(
+                            small_button(&t, "pair-device", "PAIR A DEVICE", Tone::Primary)
+                                .on_click(cx.listener(|this, _, _, cx| this.pair(cx))),
+                        )
+                    }),
+            )
+            .when(rows.is_empty(), |d| {
+                d.child(
+                    div()
+                        .py(px(space::S))
+                        .border_b_1()
+                        .border_color(t.line)
+                        .text_color(t.faint)
+                        .child(
+                            "No devices yet. Pair a phone, tablet or computer to use sai from it.",
+                        ),
+                )
+            })
+            .children(rows)
+            .children(
+                self.error
+                    .clone()
+                    .map(|e| div().pt(px(space::S)).text_color(t.red).child(e)),
+            )
+            .children(
+                outcome.map(|(text, color)| div().pt(px(space::S)).text_color(color).child(text)),
+            )
+            .children(panel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        net::SocketAddr,
+        path::PathBuf,
+        sync::mpsc,
+        thread::JoinHandle,
+        time::{Duration, Instant},
+    };
+
+    use gpui::{AppContext, BorrowAppContext, Entity, TestAppContext};
+    use sai_link::{LinkClient, PeerKind, lan, pair_with_code_over};
+
+    use super::*;
+    use crate::app_settings::AppSettings;
+
+    const T: Duration = Duration::from_secs(15);
+
+    struct Fx {
+        dir: tempfile::TempDir,
+        port: u16,
+        devices: Entity<Devices>,
+    }
+
+    /// Link off in settings, a server on LAN loopback (as a pairing would
+    /// start it), and the Devices page.
+    fn setup(cx: &mut TestAppContext) -> Fx {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.toml");
+        std::fs::write(
+            &settings,
+            "[link]\nenabled = false\nname = \"workstation\"\n",
+        )
+        .unwrap();
+        let desk = dir.path().join("desk");
+        let port = cx.update(|cx| {
+            cx.set_global(AppSettings {
+                file: sai_settings::SettingsFile::load(settings),
+                keymap_errors: Vec::new(),
+            });
+            link_host::start_for_test(cx, desk)
+        });
+        let devices = cx.new(Devices::new);
+        Fx { dir, port, devices }
+    }
+
+    fn wait<R>(cx: &mut TestAppContext, mut f: impl FnMut(&mut TestAppContext) -> Option<R>) -> R {
+        let end = Instant::now() + T;
+        loop {
+            cx.run_until_parked();
+            if let Some(r) = f(cx) {
+                return r;
+            }
+            assert!(Instant::now() < end, "timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn enabled(cx: &mut TestAppContext) -> bool {
+        cx.update(|cx| AppSettings::get(cx).link.enabled)
+    }
+
+    /// A phone pairing with `code` over LAN loopback: it reports the SAS it
+    /// shows, then taps Matches (`true`) or gives up (`false`).
+    struct Phone {
+        sas: mpsc::Receiver<String>,
+        decide: mpsc::Sender<bool>,
+        done: JoinHandle<Result<Pairing, String>>,
+        dir: PathBuf,
+    }
+
+    fn phone(fx: &Fx, code: String) -> Phone {
+        let dir = fx.dir.path().join("phone");
+        let addr: SocketAddr = format!("127.0.0.1:{}", fx.port).parse().unwrap();
+        let (sas_tx, sas) = mpsc::channel();
+        let (decide, decide_rx) = mpsc::channel::<bool>();
+        let d = dir.clone();
+        let done = std::thread::spawn(move || {
+            let w = lan::dial(addr, T).map_err(|e| e.to_string())?;
+            let (_, s, confirm) = pair_with_code_over(w, &d, &code, "Pixel 9", PeerKind::Phone)
+                .map_err(|e| e.to_string())?;
+            let _ = sas_tx.send(s);
+            if decide_rx.recv().unwrap_or(false) {
+                confirm.matches().map_err(|e| e.to_string())
+            } else {
+                confirm.cancel();
+                Err("cancelled on the phone".into())
+            }
+        });
+        Phone {
+            sas,
+            decide,
+            done,
+            dir,
+        }
+    }
+
+    fn open_offer(fx: &Fx, cx: &mut TestAppContext) -> String {
+        fx.devices.update(cx, |d, cx| d.pair(cx));
+        let devices = fx.devices.clone();
+        wait(cx, |cx| devices.read_with(cx, |d, _| d.code()))
+    }
+
+    fn prompted(fx: &Fx, cx: &mut TestAppContext) -> PairingRequest {
+        let devices = fx.devices.clone();
+        wait(cx, |cx| devices.read_with(cx, |d, _| d.prompt().cloned()))
+    }
+
+    /// Pair "Pixel 9" all the way (Matches on the phone, Allow here).
+    fn pair_phone(fx: &Fx, cx: &mut TestAppContext) -> Pairing {
+        let code = open_offer(fx, cx);
+        let p = phone(fx, code);
+        let req = prompted(fx, cx);
+        let sas = wait(cx, |_| p.sas.try_recv().ok());
+        assert_eq!(req.sas, sas, "both sides show the same SAS");
+        assert_eq!(req.name, "Pixel 9");
+        p.decide.send(true).unwrap();
+        fx.devices.update(cx, |d, cx| d.allow(cx));
+        let devices = fx.devices.clone();
+        wait(cx, |cx| {
+            devices.read_with(cx, |d, _| {
+                (d.outcome == Some(Outcome::Paired("Pixel 9".into()))).then_some(())
+            })
+        });
+        wait(cx, |_| p.done.is_finished().then_some(()));
+        p.done.join().unwrap().unwrap()
+    }
+
+    #[gpui::test]
+    fn pairing_flow_allow_stores_pairing(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        assert!(!enabled(cx));
+        let desktop = pair_phone(&fx, cx);
+        assert_eq!(desktop.name, "workstation");
+        fx.devices.read_with(cx, |d, _| {
+            assert_eq!(d.pairings.len(), 1);
+            assert_eq!(d.pairings[0].name, "Pixel 9");
+            assert!(d.panel.is_none(), "the panel closes");
+        });
+        assert!(enabled(cx), "the first pairing turns link on");
+        cx.update(link_host::stop);
+    }
+
+    #[gpui::test]
+    fn deny_shows_nothing_stored(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let code = open_offer(&fx, cx);
+        let p = phone(&fx, code);
+        prompted(&fx, cx);
+        p.decide.send(true).unwrap();
+        fx.devices.update(cx, |d, cx| d.deny(cx));
+        let devices = fx.devices.clone();
+        wait(cx, |cx| {
+            devices.read_with(cx, |d, _| d.panel.is_none().then_some(()))
+        });
+        wait(cx, |_| p.done.is_finished().then_some(()));
+        assert!(p.done.join().unwrap().is_err(), "the phone is refused");
+        fx.devices.read_with(cx, |d, _| {
+            assert!(d.pairings.is_empty());
+            assert_eq!(d.outcome, None, "a denial isn't reported as a bad code");
+        });
+        assert!(!enabled(cx));
+        wait(cx, |cx| {
+            cx.update(|cx| (!link_host::running(cx)).then_some(()))
+        });
+    }
+
+    #[gpui::test]
+    fn revoke_removes_row_and_disconnects(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let mut desktop = pair_phone(&fx, cx);
+        desktop.lan_addr = Some(format!("127.0.0.1:{}", fx.port));
+        desktop.relay = Some("ws://127.0.0.1:1".into());
+        let phone_dir = fx.dir.path().join("phone");
+        let client = LinkClient::connect(phone_dir, desktop).unwrap();
+        let devices = fx.devices.clone();
+        wait(cx, |cx| {
+            devices.read_with(cx, |d, _| (d.peers.len() == 1).then_some(()))
+        });
+        let public = fx.devices.read_with(cx, |d, _| d.pairings[0].public);
+        fx.devices.update(cx, |d, cx| d.ask_revoke(public, cx));
+        fx.devices.read_with(cx, |d, _| {
+            assert_eq!(d.revoking, Some(public));
+            assert_eq!(d.pairings.len(), 1, "nothing happens before confirming");
+        });
+        fx.devices.update(cx, |d, cx| d.confirm_revoke(cx));
+        wait(cx, |cx| {
+            devices.read_with(cx, |d, _| {
+                (d.pairings.is_empty() && d.peers.is_empty()).then_some(())
+            })
+        });
+        wait(cx, |_| (!client.is_connected()).then_some(()));
+        client.close();
+        cx.update(link_host::stop);
+    }
+
+    /// A second Pair click replaces the offer; the first one's late
+    /// "cancelled" neither stops the server nor reports a failure.
+    #[gpui::test]
+    fn second_pair_click_replaces_offer(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let first = open_offer(&fx, cx);
+        fx.devices.update(cx, |d, cx| d.pair(cx));
+        let devices = fx.devices.clone();
+        let second = wait(cx, |cx| {
+            devices.read_with(cx, |d, _| d.code().filter(|c| *c != first))
+        });
+        for _ in 0..20 {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fx.devices.read_with(cx, |d, _| {
+            assert_eq!(d.code(), Some(second.clone()));
+            assert_eq!(d.outcome, None);
+        });
+        assert!(cx.update(|cx| link_host::running(cx)));
+        cx.update(link_host::stop);
+    }
+
+    /// The phone giving up while the owner is asked takes the prompt away.
+    #[gpui::test]
+    fn phone_cancel_dismisses_prompt(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let code = open_offer(&fx, cx);
+        let p = phone(&fx, code);
+        prompted(&fx, cx);
+        p.decide.send(false).unwrap();
+        let devices = fx.devices.clone();
+        wait(cx, |cx| {
+            devices.read_with(cx, |d, _| (d.prompt().is_none()).then_some(()))
+        });
+        fx.devices.read_with(cx, |d, _| {
+            assert!(d.panel.is_none());
+            assert_eq!(d.outcome, Some(Outcome::Failed));
+            assert!(d.pairings.is_empty());
+        });
+        let _ = p.dir;
+        wait(cx, |cx| {
+            cx.update(|cx| (!link_host::running(cx)).then_some(()))
+        });
+    }
+
+    /// The switch follows `link.enabled` changes only: another setting
+    /// changing mustn't stop the server a pairing started with link off,
+    /// and turning link off stops it.
+    #[gpui::test]
+    fn switch_acts_on_changes_only(cx: &mut TestAppContext) {
+        let _fx = setup(cx);
+        cx.update(link_host::init);
+        // Observers run once each update ends.
+        let set = |cx: &mut TestAppContext, section: &str, key: &str, v| {
+            cx.update(|cx| {
+                cx.update_global::<AppSettings, _>(|s, _| s.file.set(section, key, v).unwrap())
+            });
+            cx.update(|cx| link_host::running(cx))
+        };
+        let float = sai_settings::SettingValue::Float(14.);
+        assert!(
+            set(cx, "ui", "font_size", float),
+            "an unrelated change keeps it"
+        );
+        let on = sai_settings::SettingValue::Bool(true);
+        assert!(set(cx, "link", "enabled", on));
+        let off = sai_settings::SettingValue::Bool(false);
+        assert!(!set(cx, "link", "enabled", off), "off stops it");
+    }
+
+    #[test]
+    fn code_is_grouped_in_threes() {
+        assert_eq!(group("482913557"), "482 913 557");
+    }
+
+    #[test]
+    fn qr_has_quiet_zone() {
+        let q = Qr::new("sai-link:1?id=abc").unwrap();
+        assert!(q.width >= 21 + 8);
+        for i in 0..q.width {
+            assert!(!q.dark(i, 0) && !q.dark(0, i), "quiet zone is light");
+        }
+        assert!(q.dark(4, 4), "finder pattern corner inside the quiet zone");
+    }
+}

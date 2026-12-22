@@ -29,6 +29,8 @@ actions!(
         OpenSettings,
         /// Open settings.toml (created from a commented template the first time).
         OpenSettingsFile,
+        /// Settings › Devices: pair phones and other computers, or revoke them.
+        OpenDevices,
         ReloadSettings,
         /// Find and open a file in the project.
         QuickOpen,

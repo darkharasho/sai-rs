@@ -210,9 +210,7 @@ fn main() {
             // Every open project's chats, apart from its windows.
             cx.set_global(project_model::Projects::default());
             // Serve chats to paired devices (sai link), once one is paired.
-            if app_settings::AppSettings::get(cx).link.enabled {
-                link_host::start(cx);
-            }
+            link_host::init(cx);
             onboarding::init(cx);
             cx.on_action(|_: &actions::Quit, cx| host::quit(cx, |cx| cx.quit()));
             cx.on_action(|_: &actions::OpenFolder, cx| {

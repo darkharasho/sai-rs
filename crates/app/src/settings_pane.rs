@@ -2,6 +2,7 @@
 //! writing each change straight to settings.toml (one key at a time,
 //! comments kept). Typing filters across every section.
 
+pub mod devices;
 pub mod fields;
 
 use gpui::{
@@ -41,12 +42,18 @@ pub fn key_bindings() -> Vec<(&'static str, Box<dyn gpui::Action>)> {
 
 pub const CONTEXT: &str = "SettingsPane";
 
+/// Pages past the sections.
+const ACCOUNT: usize = SECTIONS.len();
+const DEVICES: usize = SECTIONS.len() + 1;
+
 pub struct SettingsPane {
     focus: FocusHandle,
     scroll: ScrollHandle,
-    /// The page shown: an index into `SECTIONS`, or `SECTIONS.len()` for
-    /// Account.
+    /// The page shown: an index into `SECTIONS`, then [`ACCOUNT`], then
+    /// [`DEVICES`].
     page: usize,
+    /// Settings › Devices below its two settings rows.
+    devices: Entity<devices::Devices>,
     /// Typing here shows matching settings from every section.
     filter: Entity<TextInput>,
     inputs: Vec<(&'static Field, Entity<TextInput>)>,
@@ -70,7 +77,12 @@ impl SettingsPane {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut inputs = Vec::new();
         let mut subs = Vec::new();
-        for f in SECTIONS.iter().flat_map(|s| s.fields.iter()) {
+        let link_fields: &'static [Field] = &devices::FIELDS;
+        for f in SECTIONS
+            .iter()
+            .flat_map(|s| s.fields.iter())
+            .chain(link_fields)
+        {
             let placeholder = match f.kind {
                 Kind::Text { placeholder } => placeholder,
                 Kind::Args => "none",
@@ -108,6 +120,7 @@ impl SettingsPane {
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             page: 0,
+            devices: cx.new(devices::Devices::new),
             filter,
             inputs,
             error: None,
@@ -121,6 +134,7 @@ impl SettingsPane {
     pub fn shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.error = None;
         self.sync_inputs(window, cx);
+        self.devices.update(cx, |d, cx| d.shown(cx));
     }
 
     /// Copy settings into the text fields, skipping the one being typed in so
@@ -185,8 +199,14 @@ impl SettingsPane {
         cx.notify();
     }
 
-    /// Number of pages: every section, then Account.
-    const PAGES: usize = SECTIONS.len() + 1;
+    /// Number of pages: every section, then Account and Devices.
+    const PAGES: usize = SECTIONS.len() + 2;
+
+    /// Show Settings › Devices.
+    pub fn show_devices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.select(DEVICES, window, cx);
+        self.devices.update(cx, |d, cx| d.shown(cx));
+    }
 
     fn query(&self, cx: &App) -> String {
         self.filter.read(cx).text().trim().to_lowercase()
@@ -473,11 +493,10 @@ impl SettingsPane {
                 let hits = filtering.then(|| s.fields.iter().filter(|f| f.matches(s, q)).count());
                 (i, s.title, hits)
             })
-            .chain(std::iter::once((
-                SECTIONS.len(),
-                "ACCOUNT",
-                filtering.then_some(0),
-            )))
+            .chain([
+                (ACCOUNT, "ACCOUNT", filtering.then_some(0)),
+                (DEVICES, "DEVICES", filtering.then_some(0)),
+            ])
             .collect();
         div()
             .flex_none()
@@ -622,11 +641,31 @@ impl Render for SettingsPane {
             self.section(&t, self.page, sec, "", cx)
                 .into_iter()
                 .collect()
+        } else if self.page == ACCOUNT {
+            vec![
+                div()
+                    .child(section_head(&t, ACCOUNT + 1, "ACCOUNT", None))
+                    .child(self.account(&t, cx))
+                    .into_any_element(),
+            ]
         } else {
             vec![
                 div()
-                    .child(section_head(&t, SECTIONS.len() + 1, "ACCOUNT", None))
-                    .child(self.account(&t, cx))
+                    .pb(px(space::XL))
+                    .child(section_head(
+                        &t,
+                        DEVICES + 1,
+                        "DEVICES",
+                        Some("Phones, tablets and computers that can use sai here."),
+                    ))
+                    .children({
+                        let rows: Vec<_> = devices::FIELDS
+                            .iter()
+                            .map(|f| self.row(f, &t, cx).into_any_element())
+                            .collect();
+                        rows
+                    })
+                    .child(self.devices.clone())
                     .into_any_element(),
             ]
         };

@@ -398,6 +398,16 @@ impl Shell {
         // layout (applied below); re-applying them here would overwrite every
         // open project's layout, and the session save would make that stick.
         subs.push(cx.observe_global_in::<AppSettings>(window, |_, _, cx| cx.notify()));
+        // The status bar's connected-devices chip.
+        let link_ui = crate::link_host::LinkUi::global(cx);
+        subs.push(cx.subscribe(
+            &link_ui,
+            |_, _, ev: &crate::link_host::LinkHostEvent, cx| {
+                if matches!(ev, crate::link_host::LinkHostEvent::PeersChanged) {
+                    cx.notify();
+                }
+            },
+        ));
         let mut this = Self {
             focus: cx.focus_handle(),
             tabs: Vec::new(),
@@ -1496,6 +1506,14 @@ impl Shell {
         cx.notify();
     }
 
+    fn open_devices(&mut self, _: &OpenDevices, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings_open {
+            self.open_settings(&OpenSettings, window, cx);
+        }
+        self.settings.update(cx, |p, cx| p.show_devices(window, cx));
+        cx.notify();
+    }
+
     fn close_settings(
         &mut self,
         _: &crate::settings_pane::CloseSettings,
@@ -1660,6 +1678,7 @@ impl Render for Shell {
             .on_action(cx.listener(Self::prev_tab))
             .on_action(cx.listener(Self::focus_pane))
             .on_action(cx.listener(Self::open_settings))
+            .on_action(cx.listener(Self::open_devices))
             .on_action(cx.listener(Self::close_settings))
             .on_action(cx.listener(Self::open_settings_file))
             .on_action(cx.listener(Self::reload_settings))

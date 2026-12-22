@@ -78,7 +78,7 @@ const fn field(
     }
 }
 
-const fn toggle(
+pub(super) const fn toggle(
     section: &'static str,
     key: &'static str,
     label: &'static str,
@@ -129,7 +129,7 @@ const fn choice(
     field(section, key, label, Kind::Choice(opts), Get::Str(get))
 }
 
-const fn text(
+pub(super) const fn text(
     section: &'static str,
     key: &'static str,
     label: &'static str,
@@ -159,7 +159,7 @@ const fn restart(mut f: Field) -> Field {
     f
 }
 
-const fn hint(mut f: Field, hint: &'static str) -> Field {
+pub(super) const fn hint(mut f: Field, hint: &'static str) -> Field {
     f.hint = Some(hint);
     f
 }
