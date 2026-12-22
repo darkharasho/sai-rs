@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use gpui::Rgba;
 use sai_theme::{
-    FONT_MONO, FONT_SANS, Highlight, MONO_CELL_EM, MONO_LINE_EM, Theme, TypeScale, space,
+    FONT_MONO, FONT_SANS, Highlight, MONO_CELL_EM, MONO_LINE_EM, SyntaxHue, Theme, TypeScale, space,
 };
 
 /// Anchors the Dart type scale is checked against (its test compares).
@@ -140,16 +140,23 @@ fn colours(t: &Theme) -> (Vec<Field>, [Rgba; 16], bool) {
     (named, ansi, is_dark)
 }
 
-/// The colour field `h` is drawn in, the same in both themes.
+/// The colour field `h` is drawn in (`SyntaxHue`), checked against the
+/// exported fields of both themes.
 fn syntax_field(h: Highlight) -> &'static str {
-    let (dark, light) = (Theme::dark(), Theme::light());
-    let (dn, _, _) = colours(&dark);
-    let (ln, _, _) = colours(&light);
-    dn.iter()
-        .zip(&ln)
-        .find(|((_, _, d), (_, _, l))| *d == dark.highlight(h) && *l == light.highlight(h))
-        .map(|((name, _, _), _)| *name)
-        .unwrap_or_else(|| panic!("{h:?}: no theme field has its colour in both themes"))
+    let hue = SyntaxHue::of(h);
+    for t in [Theme::dark(), Theme::light()] {
+        let (named, _, _) = colours(&t);
+        let found = named.iter().find(|(name, _, _)| *name == hue.field());
+        let (_, _, c) =
+            found.unwrap_or_else(|| panic!("{hue:?}: no exported field {}", hue.field()));
+        assert_eq!(
+            *c,
+            t.hue(hue),
+            "{hue:?}: field {} isn't its colour",
+            hue.field()
+        );
+    }
+    hue.field()
 }
 
 fn palette(out: &mut String, name: &str, t: &Theme) {

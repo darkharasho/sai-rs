@@ -1,3 +1,6 @@
+import 'package:cupertino_ui/cupertino_ui.dart'
+    show CupertinoTheme, cupertinoTextSelectionHandleControls;
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sai_rs/kit/kit.dart';
@@ -89,6 +92,11 @@ void main() {
     expect(styleOf(tester, 'OFF').color, c.faint);
     await tester.tap(find.text('PAIR'));
     expect(pressed, 1);
+    // The disabled one swallows the tap: nothing fires, nothing throws.
+    await tester.tap(find.text('OFF'));
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(pressed, 1);
+    expect(boxAround(tester, 'OFF').color, isNull);
     // Touch target stays tappable even though the box is dense.
     expect(
       tester.getSize(find.byType(SaiButton).first).height,
@@ -190,5 +198,57 @@ void main() {
     final e = tester.widget<EditableText>(find.byType(EditableText));
     expect(e.style.fontFamily, SaiFonts.mono);
     expect(e.cursorColor, c.accent);
+  });
+
+  testWidgets('ios_selection_handles_are_amber', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    final controller = TextEditingController(text: 'abc');
+    addTearDown(controller.dispose);
+    try {
+      await tester.pumpWidget(
+        wrap(SizedBox(width: 300, child: SaiTextField(controller: controller))),
+      );
+      final e = tester.widget<EditableText>(find.byType(EditableText));
+      expect(e.selectionControls, same(cupertinoTextSelectionHandleControls));
+      final ctx = tester.element(find.byType(EditableText));
+      expect(CupertinoTheme.of(ctx).primaryColor, c.accent);
+      expect(CupertinoTheme.of(ctx).brightness, Brightness.dark);
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+
+  testWidgets('press_shows_after_a_rest_and_not_on_scroll', (tester) async {
+    Color? fill() => boxAround(tester, 'row 0').color;
+    await tester.pumpWidget(
+      wrap(
+        SizedBox(
+          width: 300,
+          height: 400,
+          child: ListView(
+            children: [
+              for (var i = 0; i < 20; i++)
+                SaiRow(title: 'row $i', onTap: () {}),
+            ],
+          ),
+        ),
+      ),
+    );
+    // A resting finger: nothing at first, the highlight after the delay.
+    var g = await tester.startGesture(tester.getCenter(find.text('row 0')));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(fill(), isNull);
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(fill(), c.highlight);
+    await g.up();
+    await tester.pump();
+    expect(fill(), isNull);
+    // A scroll that starts at once never lights the row.
+    g = await tester.startGesture(tester.getCenter(find.text('row 0')));
+    await g.moveBy(const Offset(0, -40));
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(fill(), isNull);
+    await g.up();
+    await tester.pumpAndSettle();
   });
 }

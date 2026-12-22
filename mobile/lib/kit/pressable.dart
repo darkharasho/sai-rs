@@ -14,6 +14,7 @@ class SaiPressable extends StatefulWidget {
     this.haptic = false,
     this.selected,
     this.label,
+    this.button = true,
   });
 
   /// Null disables the control.
@@ -31,6 +32,10 @@ class SaiPressable extends StatefulWidget {
   /// Semantics label, when the box's text isn't enough.
   final String? label;
 
+  /// Announced as a button even with no [onTap] (then as a disabled one).
+  /// Rows and chips pass false: without a handler they're just content.
+  final bool button;
+
   @override
   State<SaiPressable> createState() => _SaiPressableState();
 }
@@ -45,13 +50,18 @@ class _SaiPressableState extends State<SaiPressable> {
   @override
   Widget build(BuildContext context) {
     final onTap = widget.onTap;
+    final isButton = widget.button || onTap != null;
     return Semantics(
-      button: true,
-      enabled: onTap != null,
+      button: isButton,
+      enabled: isButton ? onTap != null : null,
       selected: widget.selected,
       label: widget.label,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
+        // Inside a scroll view the tap recognizer holds tap-down until the
+        // finger has rested kPressTimeout (100 ms, as on iOS), and a scroll
+        // that starts first cancels it, so rows don't flash. Outside one,
+        // nothing competes and the press shows at once.
         onTapDown: onTap == null ? null : (_) => _set(true),
         onTapCancel: () => _set(false),
         onTapUp: (_) => _set(false),

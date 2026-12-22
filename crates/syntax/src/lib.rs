@@ -589,6 +589,8 @@ fn insert_span(spans: &mut Vec<Span>, new: Span) {
 mod tests {
     use super::*;
 
+    use sai_buffer::Buffer;
+
     #[test]
     fn highlight_names_are_snake_case_and_unique() {
         let names: Vec<_> = Highlight::ALL.iter().map(|h| h.name()).collect();
@@ -603,7 +605,6 @@ mod tests {
             assert!(n.chars().all(|c| c.is_ascii_lowercase() || c == '_'), "{n}");
         }
     }
-    use sai_buffer::Buffer;
 
     #[test]
     fn all_languages_load() {

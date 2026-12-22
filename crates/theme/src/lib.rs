@@ -370,21 +370,20 @@ impl Theme {
     /// The colour code in `h` is drawn in, in the editor, diffs and the
     /// phone app (which gets this mapping through `export-dart`).
     pub fn highlight(&self, h: Highlight) -> Rgba {
-        match h {
-            Highlight::Keyword => self.violet,
-            Highlight::String => self.green,
-            Highlight::Comment => self.faint,
-            Highlight::Function => self.blue,
-            Highlight::Type => self.yellow,
-            Highlight::Constant | Highlight::Number => self.accent,
-            Highlight::Property => self.fg,
-            Highlight::Variable => self.fg,
-            Highlight::Operator | Highlight::Punctuation => self.muted,
-            Highlight::Attribute => self.yellow,
-            Highlight::Tag => self.blue,
-            Highlight::Heading => self.accent,
-            Highlight::Emphasis => self.yellow,
-            Highlight::Link => self.blue,
+        self.hue(SyntaxHue::of(h))
+    }
+
+    /// The field `hue` names.
+    pub fn hue(&self, hue: SyntaxHue) -> Rgba {
+        match hue {
+            SyntaxHue::Violet => self.violet,
+            SyntaxHue::Green => self.green,
+            SyntaxHue::Faint => self.faint,
+            SyntaxHue::Blue => self.blue,
+            SyntaxHue::Yellow => self.yellow,
+            SyntaxHue::Accent => self.accent,
+            SyntaxHue::Fg => self.fg,
+            SyntaxHue::Muted => self.muted,
         }
     }
 
@@ -401,6 +400,54 @@ impl Theme {
             "light" => Self::light(),
             "system" if !os_dark => Self::light(),
             _ => Self::dark(),
+        }
+    }
+}
+
+/// The `Theme` fields syntax is drawn in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyntaxHue {
+    Violet,
+    Green,
+    Faint,
+    Blue,
+    Yellow,
+    Accent,
+    Fg,
+    Muted,
+}
+
+impl SyntaxHue {
+    /// The hue category `h` is drawn in.
+    pub fn of(h: Highlight) -> Self {
+        match h {
+            Highlight::Keyword => Self::Violet,
+            Highlight::String => Self::Green,
+            Highlight::Comment => Self::Faint,
+            Highlight::Function => Self::Blue,
+            Highlight::Type => Self::Yellow,
+            Highlight::Constant | Highlight::Number => Self::Accent,
+            Highlight::Property | Highlight::Variable => Self::Fg,
+            Highlight::Operator | Highlight::Punctuation => Self::Muted,
+            Highlight::Attribute => Self::Yellow,
+            Highlight::Tag => Self::Blue,
+            Highlight::Heading => Self::Accent,
+            Highlight::Emphasis => Self::Yellow,
+            Highlight::Link => Self::Blue,
+        }
+    }
+
+    /// The name of the `Theme` field this is.
+    pub fn field(self) -> &'static str {
+        match self {
+            Self::Violet => "violet",
+            Self::Green => "green",
+            Self::Faint => "faint",
+            Self::Blue => "blue",
+            Self::Yellow => "yellow",
+            Self::Accent => "accent",
+            Self::Fg => "fg",
+            Self::Muted => "muted",
         }
     }
 }

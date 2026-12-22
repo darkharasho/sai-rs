@@ -25,6 +25,7 @@ class SaiChip extends StatelessWidget {
     final c = t.colors;
     return SaiPressable(
       onTap: onTap,
+      button: false,
       selected: active,
       builder: (context, pressed) => DecoratedBox(
         decoration: BoxDecoration(

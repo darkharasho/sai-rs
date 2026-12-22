@@ -1,5 +1,8 @@
 import 'package:cupertino_ui/cupertino_ui.dart'
-    show cupertinoTextSelectionHandleControls;
+    show
+        CupertinoTheme,
+        CupertinoThemeData,
+        cupertinoTextSelectionHandleControls;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -161,7 +164,16 @@ class _SaiTextFieldState extends State<SaiTextField>
                             )
                           : const SizedBox.shrink(),
                     ),
-                  editable,
+                  // Data only (draws nothing): the iOS selection handles
+                  // take CupertinoTheme's primary colour, system blue by
+                  // default.
+                  CupertinoTheme(
+                    data: CupertinoThemeData(
+                      primaryColor: c.accent,
+                      brightness: c.isDark ? Brightness.dark : Brightness.light,
+                    ),
+                    child: editable,
+                  ),
                 ],
               ),
             ),

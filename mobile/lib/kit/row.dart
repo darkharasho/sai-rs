@@ -35,6 +35,7 @@ class SaiRow extends StatelessWidget {
     final c = t.colors;
     return SaiPressable(
       onTap: onTap,
+      button: false,
       selected: selected,
       builder: (context, pressed) => DecoratedBox(
         decoration: BoxDecoration(
