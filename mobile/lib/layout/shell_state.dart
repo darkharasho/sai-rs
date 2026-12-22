@@ -1,0 +1,157 @@
+import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import 'views.dart';
+
+/// Where the user is: the computer and project, the chat, the view, and
+/// the file or canvas open in it. The shell's only navigation state; every
+/// layout reads the same one, so turning or unfolding the device keeps the
+/// place.
+@immutable
+class ShellState {
+  const ShellState({
+    this.machineId,
+    this.project,
+    this.chatId,
+    this.newChat = false,
+    this.view = SaiView.chat,
+    this.centre = SaiView.files,
+    this.file,
+    this.canvas,
+  });
+
+  /// The paired computer (desktop id).
+  final String? machineId;
+
+  /// The project root on that computer. Null: the inbox (home).
+  final String? project;
+
+  /// The open chat, if any.
+  final String? chatId;
+
+  /// A new chat is being written (no id until it is sent; Task 7).
+  final bool newChat;
+
+  /// The view in front: the bottom strip's (compact), the list pane's
+  /// (medium). Only [SaiView.available] views.
+  final SaiView view;
+
+  /// The expanded layout's centre tab (never [SaiView.chat]: chat has its
+  /// own pane there).
+  final SaiView centre;
+
+  /// The file open in the files view: a path relative to [project].
+  final String? file;
+
+  /// The canvas open in the canvas view (its name).
+  final String? canvas;
+
+  ShellState copyWith({
+    String? Function()? machineId,
+    String? Function()? project,
+    String? Function()? chatId,
+    bool? newChat,
+    SaiView? view,
+    SaiView? centre,
+    String? Function()? file,
+    String? Function()? canvas,
+  }) => ShellState(
+    machineId: machineId != null ? machineId() : this.machineId,
+    project: project != null ? project() : this.project,
+    chatId: chatId != null ? chatId() : this.chatId,
+    newChat: newChat ?? this.newChat,
+    view: view ?? this.view,
+    centre: centre ?? this.centre,
+    file: file != null ? file() : this.file,
+    canvas: canvas != null ? canvas() : this.canvas,
+  );
+}
+
+/// The shell's navigation. Screens call these; nothing else moves the
+/// place.
+class Shell extends Notifier<ShellState> {
+  @override
+  ShellState build() => const ShellState();
+
+  /// Back to the inbox.
+  void home() => state = ShellState(view: state.view, centre: state.centre);
+
+  /// Open [project] on [machineId] (no chat, no file yet).
+  void openProject(String machineId, String project) {
+    if (state.machineId == machineId && state.project == project) return;
+    state = ShellState(
+      machineId: machineId,
+      project: project,
+      view: state.view,
+      centre: state.centre,
+    );
+  }
+
+  /// Open chat [chatId] of [project] and bring the chat view to the front.
+  void openChat(String machineId, String project, String chatId) {
+    openProject(machineId, project);
+    state = state.copyWith(
+      chatId: () => chatId,
+      newChat: false,
+      view: SaiView.chat,
+    );
+  }
+
+  /// Start a new chat in the current project (⌘N). No-op on the inbox.
+  void newChat() {
+    if (state.project == null) return;
+    state = state.copyWith(
+      chatId: () => null,
+      newChat: true,
+      view: SaiView.chat,
+    );
+  }
+
+  /// A new chat was created as [chatId] (Task 7 calls this after
+  /// `chat.new`).
+  void chatCreated(String chatId) =>
+      state = state.copyWith(chatId: () => chatId, newChat: false);
+
+  /// Bring [view] to the front. Views that live on the computer for now
+  /// are ignored.
+  void setView(SaiView view) {
+    if (!view.available) return;
+    state = state.copyWith(
+      view: view,
+      centre: view == SaiView.chat ? null : view,
+    );
+  }
+
+  /// Open [path] (relative to the project) in the files view.
+  void openFile(String path) => state = state.copyWith(
+    file: () => path,
+    view: SaiView.files,
+    centre: SaiView.files,
+  );
+
+  /// Open canvas [name] in the canvas view.
+  void openCanvas(String name) => state = state.copyWith(
+    canvas: () => name,
+    view: SaiView.canvas,
+    centre: SaiView.canvas,
+  );
+}
+
+final shellProvider = NotifierProvider<Shell, ShellState>(Shell.new);
+
+/// Keys of the shell's parts, for tests and goldens.
+abstract final class ShellKeys {
+  static const root = ValueKey('shell');
+  static const topBar = ValueKey('shell-top-bar');
+  static const back = ValueKey('shell-back');
+  static const bottomStrip = ValueKey('shell-bottom-strip');
+  static const drawer = ValueKey('shell-drawer');
+  static const listPane = ValueKey('shell-list-pane');
+  static const contentPane = ValueKey('shell-content-pane');
+  static const sidebar = ValueKey('shell-sidebar');
+  static const centre = ValueKey('shell-centre');
+  static const centreTabs = ValueKey('shell-centre-tabs');
+  static const chatPane = ValueKey('shell-chat-pane');
+  static const switcher = ValueKey('shell-switcher');
+  static const shortcuts = ValueKey('shell-shortcuts');
+}

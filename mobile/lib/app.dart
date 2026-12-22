@@ -1,5 +1,10 @@
 import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'inbox/inbox_data.dart';
+import 'layout/sai_scaffold.dart';
+import 'link/connections.dart';
+import 'pairing/pair_screen.dart';
 import 'theme/sai_theme.dart';
 import 'theme/tokens.g.dart';
 
@@ -48,5 +53,41 @@ class SaiApp extends StatelessWidget {
         );
       },
     );
+  }
+}
+
+/// The app's home, as main.dart builds it: the connection manager around
+/// the [HomeGate].
+class SaiHome extends StatelessWidget {
+  const SaiHome({super.key});
+
+  @override
+  Widget build(BuildContext context) => const LinkLifecycle(child: HomeGate());
+}
+
+/// Pairing on first run (no paired computers), else the shell. Pairing
+/// stays up until its DONE, so the "Paired with ..." step shows.
+class HomeGate extends ConsumerStatefulWidget {
+  const HomeGate({super.key});
+
+  @override
+  ConsumerState<HomeGate> createState() => _HomeGateState();
+}
+
+class _HomeGateState extends ConsumerState<HomeGate> {
+  var _pairing = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final conns = ref.watch(connectionsProvider);
+    // Keep the inbox's subscriptions up whichever screen is in front.
+    ref.watch(inboxProvider.select((_) => null));
+    if (!conns.loaded) return const SizedBox.expand();
+    // Sticky: set while building, cleared only by DONE.
+    if (conns.machines.isEmpty && !conns.loadFailed) _pairing = true;
+    if (_pairing) {
+      return PairScreen(onDone: () => setState(() => _pairing = false));
+    }
+    return const SaiScaffold();
   }
 }

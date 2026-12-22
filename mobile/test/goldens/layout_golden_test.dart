@@ -1,0 +1,145 @@
+// Golden screenshots of the shell at the three layouts, rendered on Linux
+// (the fedora44-build distrobox) with the bundled Lilex and IBM Plex Sans.
+// Regenerate with `flutter test --update-goldens test/goldens`.
+import 'dart:io';
+import 'dart:ui';
+
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:sai_rs/layout/shell_state.dart';
+
+import '../support/fake_link_api.dart';
+import '../support/link_harness.dart';
+import '../support/shell_harness.dart';
+
+Future<void> _loadFonts() async {
+  Future<ByteData> bytes(String path) async =>
+      ByteData.sublistView(await File(path).readAsBytes());
+  final lilex = FontLoader('Lilex')
+    ..addFont(bytes('assets/fonts/lilex/Lilex-Regular.ttf'))
+    ..addFont(bytes('assets/fonts/lilex/Lilex-Bold.ttf'))
+    ..addFont(bytes('assets/fonts/lilex/Lilex-Italic.ttf'));
+  final plex = FontLoader('IBM Plex Sans')
+    ..addFont(bytes('assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf'))
+    ..addFont(bytes('assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf'));
+  await Future.wait([lilex.load(), plex.load()]);
+}
+
+/// Text antialiasing can differ a little between Flutter releases and
+/// hosts (CI pins an older Flutter): allow a tiny share of pixels to
+/// differ, so only real layout changes fail.
+class _TolerantComparator extends LocalFileComparator {
+  _TolerantComparator(super.testFile);
+
+  static const tolerance = 0.005;
+
+  @override
+  Future<bool> compare(Uint8List imageBytes, Uri golden) async {
+    final result = await GoldenFileComparator.compareLists(
+      imageBytes,
+      await getGoldenBytes(golden),
+    );
+    if (result.passed || result.diffPercent <= tolerance) {
+      result.dispose();
+      return true;
+    }
+    final error = await generateFailureOutput(result, golden, basedir);
+    result.dispose();
+    throw FlutterError(error);
+  }
+}
+
+/// Two computers: one on the LAN with two projects (an approval waiting,
+/// a chat working), one reached through the relay.
+FakeLinkApi _desks() {
+  final api = FakeLinkApi();
+  FakeDesktops(api)
+    ..add('d1', 'studio', [
+      wsJson('/home/u/code/app', [
+        chatJson('c1', 'fix the build', status: 'working', modified: 300),
+        chatJson('c2', 'add a settings page', modified: 200),
+        chatJson('c3', 'migrate the db', status: 'waiting', modified: 100),
+      ]),
+      wsJson('/home/u/code/site', [
+        chatJson('s1', 'new landing copy', modified: 50, origin: 'Phone'),
+      ]),
+    ])
+    ..add('d2', 'laptop', [
+      wsJson('/home/u/notes', [
+        chatJson('n1', 'weekly summary', status: 'background', modified: 10),
+      ]),
+    ])
+    ..setup = (id, l) {
+      if (id == 'd2') l.path = 'relay';
+    };
+  return api;
+}
+
+Future<void> _pump(WidgetTester tester, Size size, FakeLinkApi api) async {
+  tester.platformDispatcher.platformBrightnessTestValue = Brightness.dark;
+  addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
+  useScreen(tester, size, ratio: 2);
+  await tester.pumpWidget(shellApp(api));
+  await tester.pumpAndSettle();
+  api.link('d1').topic('notify').event({
+    'kind': 'approval',
+    'project': '/home/u/code/app',
+    'chat_id': 'c3',
+    'title': 'migrate the db',
+    'message': 'Run: sqlx migrate run',
+  });
+  await tester.pumpAndSettle();
+}
+
+void _openChat(WidgetTester tester) =>
+    ProviderScope.containerOf(tester.element(find.byKey(ShellKeys.root)))
+        .read(shellProvider.notifier)
+        .openChat('d1', '/home/u/code/app', 'c1');
+
+void main() {
+  setUpAll(() async {
+    await _loadFonts();
+    final base = goldenFileComparator as LocalFileComparator;
+    goldenFileComparator = _TolerantComparator(
+      base.basedir.resolve('layout_golden_test.dart'),
+    );
+  });
+
+  testWidgets('golden_phone_inbox', (tester) async {
+    await _pump(tester, const Size(390, 844), _desks());
+    await expectLater(
+      find.byType(WidgetsApp),
+      matchesGoldenFile('phone_390x844.png'),
+    );
+  });
+
+  testWidgets('golden_foldable_unfolded_with_hinge', (tester) async {
+    tester.view.displayFeatures = [
+      const DisplayFeature(
+        bounds: Rect.fromLTWH(437, 0, 10, 1104),
+        type: DisplayFeatureType.hinge,
+        state: DisplayFeatureState.postureFlat,
+      ),
+    ];
+    addTearDown(tester.view.resetDisplayFeatures);
+    await _pump(tester, const Size(884, 1104), _desks());
+    _openChat(tester);
+    await tester.pumpAndSettle();
+    await expectLater(
+      find.byType(WidgetsApp),
+      matchesGoldenFile('foldable_884x1104_hinge.png'),
+    );
+  });
+
+  testWidgets('golden_ipad_landscape', (tester) async {
+    await _pump(tester, const Size(1366, 1024), _desks());
+    _openChat(tester);
+    await tester.pumpAndSettle();
+    await expectLater(
+      find.byType(WidgetsApp),
+      matchesGoldenFile('ipad_1366x1024.png'),
+    );
+  });
+}

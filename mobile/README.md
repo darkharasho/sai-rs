@@ -26,6 +26,16 @@ Rust (`crates/link-mobile`), reached through flutter_rust_bridge 2.
   - `lan_browser.dart`: Bonjour (`_sai-link._tcp`, TXT `id`) for LAN
     hints.
 - `lib/pairing/`: scan the QR, type the code, compare the SAS.
+- `lib/layout/`: the shell. `SaiScaffold` picks compact (< 600 dp),
+  medium (600–1023) or expanded (≥ 1024) by window width and keeps
+  content off a fold or hinge (`MediaQuery.displayFeatures`). Navigation
+  is `shellProvider` (machine, project, chat, view, file, canvas). Views
+  plug in through `viewSlotsProvider` (`ViewSlot`: `content` and an
+  optional `list`). ⌘N, ⌘K and ⌘1–3 with a ⌘-hold overlay.
+- `lib/inbox/`: the inbox (each computer's `workspaces` and `notify`,
+  pending approvals and questions first) and the machines screen.
+- `test/goldens/`: the three layouts, rendered on Linux with the bundled
+  fonts (`flutter test --update-goldens test/goldens` to redo them).
 - `lib/src/rust/`: generated Dart side of the FFI. Don't edit it.
 - `rust_builder/`: a Flutter FFI plugin that builds `crates/link-mobile`
   with cargokit (a static lib on iOS, a shared lib on Linux).

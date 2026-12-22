@@ -1,0 +1,765 @@
+import 'dart:async';
+
+import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../inbox/inbox_data.dart';
+import '../inbox/inbox_list.dart';
+import '../inbox/machines_screen.dart';
+import '../kit/kit.dart';
+import '../link/connections.dart';
+import '../theme/sai_theme.dart';
+import '../theme/tokens.g.dart';
+import 'breakpoints.dart';
+import 'hinge.dart';
+import 'shell_state.dart';
+import 'shortcuts.dart';
+import 'views.dart';
+
+/// The app's shell: compact, medium or expanded by window width, kept off
+/// a fold or hinge, with the hardware-keyboard shortcuts. The views come
+/// from [viewSlotsProvider]; the place from [shellProvider].
+///
+/// It assumes it fills the window (display features are in window
+/// coordinates).
+class SaiScaffold extends ConsumerWidget {
+  const SaiScaffold({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final shell = ref.read(shellProvider.notifier);
+    final layout = layoutFor(MediaQuery.sizeOf(context).width);
+    final hinge = Hinge.of(context);
+    return KeyedSubtree(
+      key: ShellKeys.root,
+      child: ShellShortcuts(
+        onNewChat: shell.newChat,
+        onSwitch: () => unawaited(showSwitcher(context)),
+        onView: shell.setView,
+        child: switch (layout) {
+          SaiLayout.compact => const _Compact(),
+          SaiLayout.medium => _Medium(hinge: hinge),
+          SaiLayout.expanded => _Expanded(hinge: hinge),
+        },
+      ),
+    );
+  }
+}
+
+/// The machine/project switcher (⌘K, or the compact top bar's name).
+Future<void> showSwitcher(BuildContext context) {
+  final height = MediaQuery.sizeOf(context).height;
+  return showSaiSheet<void>(
+    context,
+    (sheet) => SaiSheet(
+      key: ShellKeys.switcher,
+      title: 'switch project',
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: height * 0.6),
+        child: InboxList(
+          chats: false,
+          shrinkWrap: true,
+          onOpened: () => Navigator.of(sheet).pop(),
+        ),
+      ),
+    ),
+  );
+}
+
+/// A pressable uppercase label (MACHINES, NEW, ‹).
+class _Link extends StatelessWidget {
+  const _Link(this.label, {required this.onTap, this.semantics, super.key});
+
+  final String label;
+  final VoidCallback onTap;
+  final String? semantics;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = SaiTheme.of(context).colors;
+    return SaiPressable(
+      onTap: onTap,
+      label: semantics,
+      builder: (context, pressed) => Padding(
+        padding: const EdgeInsets.symmetric(horizontal: SaiSpace.xs),
+        child: SaiLabel(label, color: pressed ? c.fg : c.muted),
+      ),
+    );
+  }
+}
+
+/// The place's name; tapping it opens the switcher.
+class _PlaceName extends ConsumerWidget {
+  const _PlaceName();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final t = SaiTheme.of(context);
+    final place = ref.watch(shellPlaceProvider);
+    return SaiPressable(
+      label: 'Switch project',
+      onTap: () => unawaited(showSwitcher(context)),
+      builder: (context, pressed) => Align(
+        alignment: Alignment.centerLeft,
+        child: Text(
+          place.name,
+          maxLines: 1,
+          softWrap: false,
+          overflow: TextOverflow.ellipsis,
+          style: t.body.copyWith(
+            color: pressed ? t.colors.accent : t.colors.fg,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The views as a row of cells. [strip]: the compact bottom strip (equal
+/// cells, safe-area padding below). Otherwise tabs that shrink to fit.
+/// Views that are on the computer for now are drawn faint; tapping one
+/// says so for a few seconds.
+class ViewBar extends StatefulWidget {
+  const ViewBar({
+    super.key,
+    required this.views,
+    required this.active,
+    required this.onView,
+    this.strip = false,
+  });
+
+  final List<SaiView> views;
+  final SaiView? active;
+  final ValueChanged<SaiView> onView;
+  final bool strip;
+
+  static const noteFor = Duration(seconds: 3);
+
+  @override
+  State<ViewBar> createState() => _ViewBarState();
+}
+
+class _ViewBarState extends State<ViewBar> {
+  String? _note;
+  Timer? _clear;
+
+  void _tap(SaiView v) {
+    if (v.available) {
+      _clear?.cancel();
+      setState(() => _note = null);
+      widget.onView(v);
+      return;
+    }
+    _clear?.cancel();
+    setState(() => _note = v.unavailableNote);
+    _clear = Timer(ViewBar.noteFor, () {
+      if (mounted) setState(() => _note = null);
+    });
+  }
+
+  @override
+  void dispose() {
+    _clear?.cancel();
+    super.dispose();
+  }
+
+  Widget _cell(BuildContext context, SaiView v) {
+    final t = SaiTheme.of(context);
+    final c = t.colors;
+    final on = v == widget.active;
+    return SaiPressable(
+      onTap: () => _tap(v),
+      button: true,
+      selected: on,
+      label: v.available ? null : '${v.title}, on the computer for now',
+      builder: (context, pressed) => DecoratedBox(
+        decoration: BoxDecoration(
+          color: on ? c.fg : (pressed ? c.highlight : null),
+          border: widget.strip ? null : Border.all(color: on ? c.fg : c.line),
+          borderRadius: BorderRadius.circular(SaiSpace.radius),
+        ),
+        child: SizedBox(
+          height: t.type.row,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: SaiSpace.xs),
+            child: Center(
+              widthFactor: widget.strip ? null : 1,
+              child: SaiLabel(
+                v.label,
+                color: on
+                    ? c.bg
+                    : v.available
+                    ? c.muted
+                    : c.faint,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = SaiTheme.of(context);
+    final c = t.colors;
+    final note = _note;
+    final cells = [
+      for (final (i, v) in widget.views.indexed) ...[
+        if (!widget.strip && i > 0) const SizedBox(width: SaiSpace.xs),
+        if (widget.strip)
+          Expanded(child: _cell(context, v))
+        else
+          Flexible(child: _cell(context, v)),
+      ],
+    ];
+    final noteText = note == null
+        ? null
+        : Padding(
+            padding: const EdgeInsets.symmetric(
+              horizontal: SaiSpace.m,
+              vertical: SaiSpace.xs,
+            ),
+            child: Text(note, style: t.caption.copyWith(color: c.muted)),
+          );
+    if (widget.strip) {
+      final bottom = MediaQuery.paddingOf(context).bottom;
+      return DecoratedBox(
+        decoration: BoxDecoration(
+          color: c.surface,
+          border: Border(top: BorderSide(color: c.line)),
+        ),
+        child: Padding(
+          padding: EdgeInsets.only(bottom: bottom),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              ?noteText,
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: SaiSpace.xs),
+                child: Row(children: cells),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: SaiSpace.m),
+          child: Row(children: cells),
+        ),
+        ?noteText,
+      ],
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Compact
+
+class _Compact extends ConsumerStatefulWidget {
+  const _Compact();
+
+  @override
+  ConsumerState<_Compact> createState() => _CompactState();
+}
+
+class _CompactState extends ConsumerState<_Compact>
+    with SingleTickerProviderStateMixin {
+  /// How far in from the left edge a swipe opens the drawer.
+  static const edge = 20.0;
+
+  late final _drawer = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 180),
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    // Back closes an open drawer: rebuild the PopScope when it opens or
+    // shuts.
+    _drawer.addStatusListener((_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  double get _drawerWidth {
+    final w = MediaQuery.sizeOf(context).width;
+    return w * 0.85 < 320 ? w * 0.85 : 320;
+  }
+
+  @override
+  void dispose() {
+    _drawer.dispose();
+    super.dispose();
+  }
+
+  void _open() => _drawer.fling(velocity: 2);
+  void _close() => _drawer.fling(velocity: -2);
+
+  void _dragUpdate(DragUpdateDetails d) =>
+      _drawer.value += d.primaryDelta! / _drawerWidth;
+
+  void _dragEnd(DragEndDetails d) {
+    final v = d.primaryVelocity ?? 0;
+    if (v.abs() > 300) {
+      v > 0 ? _open() : _close();
+    } else {
+      _drawer.value > 0.5 ? _open() : _close();
+    }
+  }
+
+  Widget _topBar(ShellPlace place) {
+    final c = SaiTheme.of(context).colors;
+    final home = place.project == null;
+    return KeyedSubtree(
+      key: ShellKeys.topBar,
+      child: PaneRow(
+        children: [
+          if (home) ...[
+            SaiLabel('01/', color: c.accent),
+            const SizedBox(width: SaiSpace.xs),
+            const Expanded(child: SaiLabel('inbox')),
+            _Link('machines', onTap: () => unawaited(showMachines(context))),
+          ] else ...[
+            _Link(
+              '‹',
+              key: ShellKeys.back,
+              semantics: 'Back to the inbox',
+              onTap: ref.read(shellProvider.notifier).home,
+            ),
+            const SizedBox(width: SaiSpace.xs),
+            const Expanded(child: _PlaceName()),
+            const SizedBox(width: SaiSpace.s),
+            SaiLabel(place.state.view.label, color: c.accent),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _body(ShellPlace place, Map<SaiView, ViewSlot> slots) {
+    final s = place.state;
+    if (s.view == SaiView.chat) {
+      if (s.project == null) return const InboxList();
+      if (s.chatId == null && !s.newChat) return const ProjectChats();
+    }
+    return slotOf(slots, s.view).content(context, place);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = SaiTheme.of(context);
+    final place = ref.watch(shellPlaceProvider);
+    final slots = ref.watch(viewSlotsProvider);
+    final shell = ref.read(shellProvider.notifier);
+    return PopScope(
+      canPop: place.project == null && _drawer.value == 0,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        if (_drawer.value > 0) {
+          _close();
+        } else {
+          shell.home();
+        }
+      },
+      child: DisplayFeatureSubScreen(
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  SafeArea(bottom: false, child: _topBar(place)),
+                  const Hairline(),
+                  Expanded(
+                    child: SafeArea(
+                      top: false,
+                      bottom: false,
+                      child: _body(place, slots),
+                    ),
+                  ),
+                  ViewBar(
+                    key: ShellKeys.bottomStrip,
+                    strip: true,
+                    views: SaiView.values,
+                    active: place.state.view,
+                    onView: shell.setView,
+                  ),
+                ],
+              ),
+            ),
+            // The left-edge swipe.
+            Positioned(
+              left: 0,
+              top: 0,
+              bottom: 0,
+              width: edge,
+              child: GestureDetector(
+                behavior: HitTestBehavior.translucent,
+                onHorizontalDragUpdate: _dragUpdate,
+                onHorizontalDragEnd: _dragEnd,
+              ),
+            ),
+            Positioned.fill(
+              child: AnimatedBuilder(
+                animation: _drawer,
+                builder: (context, _) {
+                  final v = _drawer.value;
+                  if (v == 0) return const SizedBox.shrink();
+                  final w = _drawerWidth;
+                  return Stack(
+                    children: [
+                      Positioned.fill(
+                        child: GestureDetector(
+                          onTap: _close,
+                          onHorizontalDragUpdate: _dragUpdate,
+                          onHorizontalDragEnd: _dragEnd,
+                          child: ColoredBox(
+                            color: t.colors.scrim.withValues(
+                              alpha: t.colors.scrim.a * v,
+                            ),
+                          ),
+                        ),
+                      ),
+                      Positioned(
+                        left: -(1 - v) * w,
+                        top: 0,
+                        bottom: 0,
+                        width: w,
+                        child: GestureDetector(
+                          onHorizontalDragUpdate: _dragUpdate,
+                          onHorizontalDragEnd: _dragEnd,
+                          child: _Drawer(onClose: _close),
+                        ),
+                      ),
+                    ],
+                  );
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// The compact drawer: projects, the project's chats, and its files.
+class _Drawer extends ConsumerWidget {
+  const _Drawer({required this.onClose});
+
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final t = SaiTheme.of(context);
+    final c = t.colors;
+    final place = ref.watch(shellPlaceProvider);
+    final slots = ref.watch(viewSlotsProvider);
+    final conns = [
+      for (final m in ref.watch(connectionsProvider).machines)
+        (m.id, m.machine.name),
+    ];
+    final inbox = ref.watch(inboxProvider);
+    final shell = ref.read(shellProvider.notifier);
+    final files = slotOf(slots, SaiView.files).list;
+    Widget section(String label) => DecoratedBox(
+      decoration: BoxDecoration(
+        border: Border(bottom: BorderSide(color: c.line)),
+      ),
+      child: PaneRow(children: [SaiLabel(label)]),
+    );
+    return DecoratedBox(
+      key: ShellKeys.drawer,
+      decoration: BoxDecoration(
+        color: c.surface,
+        border: Border(right: BorderSide(color: c.line)),
+      ),
+      child: SafeArea(
+        right: false,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            section('projects'),
+            Expanded(
+              flex: 2,
+              child: ListView(
+                padding: EdgeInsets.zero,
+                children: [
+                  for (final m in conns)
+                    for (final w in inbox.of(m.$1).sorted())
+                      SaiRow(
+                        title: w.name,
+                        detail: m.$2,
+                        selected:
+                            place.machineId == m.$1 && place.project == w.root,
+                        onTap: () {
+                          shell.openProject(m.$1, w.root);
+                        },
+                      ),
+                ],
+              ),
+            ),
+            section('chats'),
+            Expanded(flex: 3, child: ProjectChats(onOpened: onClose)),
+            section('files'),
+            Expanded(
+              flex: 2,
+              child: place.project == null || files == null
+                  ? Padding(
+                      padding: const EdgeInsets.all(SaiSpace.m),
+                      child: Text(
+                        'Pick a project.',
+                        style: t.body.copyWith(color: c.muted),
+                      ),
+                    )
+                  : files(context, place),
+            ),
+            const Hairline(),
+            SaiRow(
+              title: 'Machines',
+              divider: false,
+              onTap: () {
+                onClose();
+                unawaited(showMachines(context));
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Medium
+
+class _Medium extends ConsumerWidget {
+  const _Medium({this.hinge});
+
+  final Hinge? hinge;
+
+  static const listWidth = 320.0;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final t = SaiTheme.of(context);
+    final place = ref.watch(shellPlaceProvider);
+    final slots = ref.watch(viewSlotsProvider);
+    final shell = ref.read(shellProvider.notifier);
+    final view = place.state.view;
+    final slot = slotOf(slots, view);
+    final Widget list = view == SaiView.chat
+        ? const InboxList()
+        : place.project == null || slot.list == null
+        ? const InboxList(chats: false)
+        : slot.list!(context, place);
+    return SplitPanes(
+      hinge: hinge,
+      startExtent: listWidth,
+      start: SafeArea(
+        child: Column(
+          key: ShellKeys.listPane,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            PaneRow(
+              children: [
+                const Expanded(child: _PlaceName()),
+                _Link(
+                  'machines',
+                  onTap: () => unawaited(showMachines(context)),
+                ),
+              ],
+            ),
+            ViewBar(
+              strip: true,
+              views: SaiView.values,
+              active: view,
+              onView: shell.setView,
+            ),
+            const Hairline(),
+            Expanded(child: list),
+          ],
+        ),
+      ),
+      end: SafeArea(
+        child: Column(
+          key: ShellKeys.contentPane,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            PaneRow(
+              children: [
+                SaiLabel(view.label, color: t.colors.accent),
+                const SizedBox(width: SaiSpace.s),
+                Expanded(
+                  child: _ContentTitle(place: place, view: view),
+                ),
+                if (view == SaiView.chat && place.project != null)
+                  _Link('new', onTap: shell.newChat, semantics: 'New chat'),
+              ],
+            ),
+            const Hairline(),
+            Expanded(child: slot.content(context, place)),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// What a content pane shows, after its view label: the chat's title, the
+/// file's path, the canvas's name.
+class _ContentTitle extends StatelessWidget {
+  const _ContentTitle({required this.place, required this.view});
+
+  final ShellPlace place;
+  final SaiView view;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = SaiTheme.of(context);
+    final text = switch (view) {
+      SaiView.chat => place.newChat ? 'New chat' : place.chat?.title,
+      SaiView.files => place.file,
+      SaiView.canvas => place.canvas,
+      _ => null,
+    };
+    return Text(
+      text ?? '',
+      maxLines: 1,
+      softWrap: false,
+      overflow: TextOverflow.ellipsis,
+      style: t.body.copyWith(color: t.colors.body),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Expanded
+
+class _Expanded extends ConsumerWidget {
+  const _Expanded({this.hinge});
+
+  final Hinge? hinge;
+
+  static const sidebarWidth = 280.0;
+  static const chatWidth = 380.0;
+
+  static const centreViews = [
+    SaiView.files,
+    SaiView.canvas,
+    SaiView.terminal,
+    SaiView.git,
+    SaiView.search,
+  ];
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final t = SaiTheme.of(context);
+    final c = t.colors;
+    final place = ref.watch(shellPlaceProvider);
+    final slots = ref.watch(viewSlotsProvider);
+    final shell = ref.read(shellProvider.notifier);
+    final centre = place.state.centre;
+    final centreSlot = slotOf(slots, centre);
+    final chatFront = place.state.view == SaiView.chat;
+    final centreList = centreSlot.list;
+
+    final sidebar = SizedBox(
+      key: ShellKeys.sidebar,
+      width: sidebarWidth,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          PaneRow(
+            children: [
+              const Expanded(child: _PlaceName()),
+              _Link('machines', onTap: () => unawaited(showMachines(context))),
+            ],
+          ),
+          const Hairline(),
+          const Expanded(flex: 3, child: InboxList()),
+          if (place.project != null && centreList != null) ...[
+            const Hairline(),
+            PaneRow(children: [SaiLabel(centre.label)]),
+            const Hairline(),
+            Expanded(flex: 2, child: centreList(context, place)),
+          ],
+        ],
+      ),
+    );
+
+    final centrePane = Column(
+      key: ShellKeys.centre,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        ViewBar(
+          key: ShellKeys.centreTabs,
+          views: centreViews,
+          active: centre,
+          onView: shell.setView,
+        ),
+        const Hairline(),
+        Expanded(child: centreSlot.content(context, place)),
+      ],
+    );
+
+    final chatPane = Column(
+      key: ShellKeys.chatPane,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        PaneRow(
+          children: [
+            SaiLabel('chat', color: chatFront ? c.accent : c.muted),
+            const SizedBox(width: SaiSpace.s),
+            Expanded(
+              child: _ContentTitle(place: place, view: SaiView.chat),
+            ),
+            if (place.project != null)
+              _Link('new', onTap: shell.newChat, semantics: 'New chat'),
+          ],
+        ),
+        const Hairline(),
+        Expanded(child: slotOf(slots, SaiView.chat).content(context, place)),
+      ],
+    );
+
+    if (hinge case final h?) {
+      return SplitPanes(
+        hinge: h,
+        startExtent: 0,
+        start: SafeArea(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              sidebar,
+              const Hairline(vertical: true),
+              Expanded(child: centrePane),
+            ],
+          ),
+        ),
+        end: SafeArea(child: chatPane),
+      );
+    }
+    return SafeArea(
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          sidebar,
+          const Hairline(vertical: true),
+          Expanded(child: centrePane),
+          const Hairline(vertical: true),
+          SizedBox(width: chatWidth, child: chatPane),
+        ],
+      ),
+    );
+  }
+}

@@ -31,7 +31,11 @@ String pairFailureText(PairFailed f) => switch (f.kind) {
 /// Pair with a computer: scan its QR or type its code, compare the SAS,
 /// then wait for the computer's Allow.
 class PairScreen extends ConsumerStatefulWidget {
-  const PairScreen({super.key});
+  const PairScreen({super.key, this.onDone});
+
+  /// DONE on a screen that wasn't pushed (first run): leave pairing. A
+  /// pushed screen pops instead; without either, DONE starts over.
+  final VoidCallback? onDone;
 
   @override
   ConsumerState<PairScreen> createState() => _PairScreenState();
@@ -64,6 +68,7 @@ class _PairScreenState extends ConsumerState<PairScreen> {
 
   void _done() {
     if (!Navigator.of(context).canPop()) {
+      if (widget.onDone case final done?) return done();
       _flow.restart();
       return;
     }

@@ -10,10 +10,10 @@ import 'package:sai_rs/link/link_api.dart';
 import 'package:sai_rs/link/machine_store.dart';
 import 'package:sai_rs/link/providers.dart';
 import 'package:sai_rs/link/secure_kv.dart';
-import 'package:sai_rs/start_screen.dart';
 
 import '../support/fake_link_api.dart';
 import '../support/link_harness.dart';
+import '../support/shell_harness.dart';
 
 /// The app shell with the connection manager, as main.dart builds it.
 Widget managed(FakeLinkApi api, {LanBrowser lan = const NoLanBrowser()}) =>
@@ -254,9 +254,8 @@ void main() {
 
   testWidgets('unreadable_pairings_say_so', (tester) async {
     final api = FakeLinkApi()..pairingsError = StateError('bad json');
-    await tester.pumpWidget(
-      linkApp(const LinkLifecycle(child: StartScreen()), api: api),
-    );
+    usePhone(tester);
+    await tester.pumpWidget(shellApp(api));
     await tester.pumpAndSettle();
     expect(find.text("Couldn't read paired computers."), findsOneWidget);
     expect(find.text('No paired computers yet.'), findsNothing);
