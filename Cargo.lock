@@ -5159,6 +5159,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "sai-assist"
+version = "0.5.4"
+dependencies = [
+ "async-channel",
+ "gpui",
+ "gpui_platform",
+ "image",
+ "sai-remote",
+ "sai-theme",
+ "sai-ui",
+ "winresource",
+]
+
+[[package]]
 name = "sai-bridge"
 version = "0.5.4"
 dependencies = [

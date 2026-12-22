@@ -1,0 +1,25 @@
+[package]
+name = "sai-assist"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Let a friend help with your computer"
+
+[[bin]]
+name = "sai-assist"
+path = "src/main.rs"
+
+[dependencies]
+async-channel = "2"
+gpui.workspace = true
+gpui_platform.workspace = true
+sai-remote.workspace = true
+sai-theme.workspace = true
+sai-ui.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

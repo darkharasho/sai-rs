@@ -547,6 +547,6 @@ mod tests {
         let v = execute(&Op::SystemInfo {}).unwrap();
         assert_eq!(v["os"], std::env::consts::OS);
         assert!(v["arch"].as_str().is_some_and(|a| !a.is_empty()));
-        assert!(hello().hostname.len() > 0, "hostname empty");
+        assert!(!hello().hostname.is_empty(), "hostname empty");
     }
 }
