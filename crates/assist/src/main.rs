@@ -20,13 +20,18 @@ use sai_theme::{FONTS, Theme};
 use view::{Assist, Demo};
 
 const MARK: &str = include_str!("../assets/mark.svg");
+const CHECK: &str = include_str!("../assets/check.svg");
 const WINDOW: (f32, f32) = (440., 580.);
 
 struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
-        Ok((path == "mark.svg").then(|| Cow::Borrowed(MARK.as_bytes())))
+        Ok(match path {
+            "mark.svg" => Some(Cow::Borrowed(MARK.as_bytes())),
+            "check.svg" => Some(Cow::Borrowed(CHECK.as_bytes())),
+            _ => None,
+        })
     }
 
     fn list(&self, _path: &str) -> gpui::Result<Vec<SharedString>> {

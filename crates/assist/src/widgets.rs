@@ -165,6 +165,11 @@ pub fn dot(c: Rgba, size: f32) -> Div {
     div().flex_none().size(px(size)).rounded_full().bg(c)
 }
 
+/// A drawn checkmark (the bundled fonts have no one).
+pub fn check(size: f32, c: Rgba) -> gpui::Svg {
+    svg().path("check.svg").size(px(size)).text_color(color(c))
+}
+
 /// A checkbox with a label, drawn by hand.
 pub fn checkbox(t: &Theme, id: impl Into<ElementId>, on: bool, text: &str) -> Stateful<Div> {
     div()
@@ -186,10 +191,7 @@ pub fn checkbox(t: &Theme, id: impl Into<ElementId>, on: bool, text: &str) -> St
                     d.bg(t.accent)
                         .border_color(t.accent)
                         .text_color(t.accent_ink)
-                        .font_family(FONT_MONO)
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_size(px(14.))
-                        .child("\u{2713}")
+                        .child(check(13., t.accent_ink))
                 })
                 .when(!on, |d| d.border_color(t.line_strong).bg(t.surface)),
         )

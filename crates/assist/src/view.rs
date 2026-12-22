@@ -16,7 +16,7 @@ use sai_theme::{FONT_MONO, Theme};
 use sai_ui::card::mix;
 
 use crate::widgets::{
-    Kind, RADIUS, badge, button, checkbox, clock, color, dot, header, mono, prose, small_button,
+    Kind, RADIUS, badge, button, check, checkbox, clock, color, dot, header, mono, prose, small_button,
 };
 
 /// `--demo` screens.
@@ -210,6 +210,10 @@ impl Assist {
     fn on_event(&mut self, ev: Event, cx: &mut Context<Self>) {
         match ev {
             Event::Code { code, expires_in } => {
+                // For end-to-end tests that can't read the window.
+                if std::env::var_os("SAI_ASSIST_DEBUG").is_some_and(|v| v == "1") {
+                    eprintln!("sai-assist: code {code}");
+                }
                 self.code = display_code(&code);
                 self.expires_at = Instant::now().checked_add(Duration::from_secs(expires_in));
                 self.screen = Screen::Code;
@@ -577,7 +581,7 @@ impl Assist {
         let (glyph, c) = match e.state {
             State::Running => ("\u{25cf}", t.accent),
             State::Waiting => ("", t.accent),
-            State::Done => ("\u{2713}", t.green),
+            State::Done => ("", t.green),
             State::Failed => ("\u{00d7}", t.red),
         };
         let waiting = e.state == State::Waiting;
@@ -586,6 +590,8 @@ impl Assist {
             badge(t, c, 22., "")
                 .gap(px(3.))
                 .children([0, 1].map(|_| div().w(px(3.)).h(px(9.)).bg(c)))
+        } else if e.state == State::Done {
+            badge(t, c, 22., "").child(check(12., c))
         } else {
             badge(t, c, 22., glyph)
         };
