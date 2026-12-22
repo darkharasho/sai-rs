@@ -9,7 +9,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'api.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `dir`, `find`, `identity`, `info`, `lock`, `new`, `parse_args`, `parse_kind`, `store`, `subscribe_with`
+// These functions are ignored because they are not marked as `pub`: `dir`, `find`, `identity`, `info`, `invalid`, `kinded`, `lock`, `new`, `pair_err`, `parse_args`, `parse_kind`, `request_err`, `store`, `subscribe_with`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `drop`, `drop`, `eq`, `eq`, `fmt`, `fmt`
 
 /// A fresh identity key (32 private bytes) for Dart to keep in the keychain.
@@ -77,6 +77,9 @@ Future<Link> connect({
 abstract class Link implements RustOpaqueInterface {
   /// Disconnect for good; subscriptions get `Lost`.
   Future<void> close();
+
+  /// Connected right now (the link reconnects on its own while not).
+  bool isConnected();
 
   /// The desktop keeps refusing this device (it was removed there); the
   /// link stopped reconnecting.

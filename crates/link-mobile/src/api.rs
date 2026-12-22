@@ -9,25 +9,70 @@
 //! The identity key comes in from Dart (it lives in the keychain) on every
 //! call and is never written to a file; `Device::dir` holds only
 //! `pairings.json`.
+//!
+//! Errors: every error this API returns reads `[kind] message`, so Dart can
+//! tell them apart without matching on wording. The kinds:
+//!
+//! - `bad_code`: the code or QR is malformed, or the relay has no pairing
+//!   room for that code (expired or mistyped).
+//! - `refused`: the desktop turned the pairing down (a wrong code shows up
+//!   here too: the handshake can't tell any earlier), or it isn't the
+//!   desktop in the QR.
+//! - `timeout`: nobody answered in time.
+//! - `cancelled`: `PairAttempt::cancel` stopped it.
+//! - `network`: pairing couldn't reach the relay or the desktop.
+//! - `not_paired`: no pairing for that desktop here, or the desktop no
+//!   longer knows this device.
+//! - `offline`: the desktop can't be reached (connect), or the link is down
+//!   (request).
+//! - `failed`: the desktop answered the request with an error.
+//! - `invalid`: a caller mistake (bad key, kind or args JSON, a finished
+//!   attempt) or an unreadable `pairings.json`.
 
 use std::collections::HashMap;
+use std::fmt::Display;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use flutter_rust_bridge::frb;
 use serde_json::Value;
 
 use sai_link::{
-    ClientEvent, Confirm, ConfirmCancel, DesktopId, Identity, LinkClient, Pairing, PairingStore,
-    PeerKind,
+    ClientEvent, Confirm, ConfirmCancel, DesktopId, Identity, LinkClient, NOT_PAIRED, Pairing,
+    PairingStore, PeerKind,
 };
 
 use crate::frb_generated::StreamSink;
+
+/// An error of `kind` (see the module docs): `[kind] message`.
+fn kinded(kind: &str, e: impl Display) -> anyhow::Error {
+    anyhow!("[{kind}] {e}")
+}
+
+fn invalid(e: impl Display) -> anyhow::Error {
+    kinded("invalid", e)
+}
+
+/// A pairing error's kind. `by_code`: a 404 from the relay means it has no
+/// room for the typed code.
+fn pair_err(e: io::Error, by_code: bool) -> anyhow::Error {
+    use io::ErrorKind as K;
+    let kind = match e.kind() {
+        K::InvalidInput => "bad_code",
+        K::NotFound if by_code => "bad_code",
+        K::PermissionDenied | K::InvalidData => "refused",
+        K::TimedOut => "timeout",
+        K::Interrupted => "cancelled",
+        _ => "network",
+    };
+    kinded(kind, e)
+}
 
 /// This device: its private key (32 bytes, from the keychain) and the app
 /// support directory that keeps `pairings.json`.
@@ -43,13 +88,13 @@ impl Device {
             .private
             .as_slice()
             .try_into()
-            .map_err(|_| anyhow!("identity key must be 32 bytes"))?;
+            .map_err(|_| invalid("identity key must be 32 bytes"))?;
         Ok(Identity::from_private(&k))
     }
 
     fn dir(&self) -> Result<PathBuf> {
         if self.dir.is_empty() {
-            bail!("no pairings directory");
+            return Err(invalid("no pairings directory"));
         }
         Ok(PathBuf::from(&self.dir))
     }
@@ -95,7 +140,7 @@ pub(crate) fn parse_kind(kind: &str) -> Result<PeerKind> {
         "phone" => Ok(PeerKind::Phone),
         "tablet" => Ok(PeerKind::Tablet),
         "desktop" => Ok(PeerKind::Desktop),
-        _ => bail!("unknown device kind {kind:?}"),
+        _ => Err(invalid(format!("unknown device kind {kind:?}"))),
     }
 }
 
@@ -124,6 +169,7 @@ pub struct PairAttempt {
     sas: String,
     confirm: Mutex<Option<Confirm>>,
     cancel: ConfirmCancel,
+    cancelled: AtomicBool,
 }
 
 impl PairAttempt {
@@ -132,6 +178,7 @@ impl PairAttempt {
             sas,
             cancel: confirm.canceller(),
             confirm: Mutex::new(Some(confirm)),
+            cancelled: AtomicBool::new(false),
         }
     }
 
@@ -145,10 +192,14 @@ impl PairAttempt {
     /// desktop owner to allow it. On success the desktop is stored in
     /// `pairings.json`. Works once; later calls fail.
     pub fn matches(&self) -> Result<PairingInfo> {
-        let c = lock(&self.confirm)
-            .take()
-            .ok_or_else(|| anyhow!("pairing already finished"))?;
-        let p = c.matches()?;
+        let Some(c) = lock(&self.confirm).take() else {
+            return Err(if self.cancelled.load(Ordering::SeqCst) {
+                kinded("cancelled", "pairing cancelled")
+            } else {
+                invalid("pairing already finished")
+            });
+        };
+        let p = c.matches().map_err(|e| pair_err(e, false))?;
         Ok(info(&p))
     }
 
@@ -158,6 +209,7 @@ impl PairAttempt {
     /// same moment; see `sai_link::Confirm::matches`).
     #[frb(sync)]
     pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
         self.cancel.cancel();
         if let Some(c) = lock(&self.confirm).take() {
             c.cancel();
@@ -188,7 +240,8 @@ pub fn pair_code(
     } else {
         relay
     };
-    let r = sai_link::pair_with_code_as(&id, &dir, &relay, &code, &name, kind)?;
+    let r = sai_link::pair_with_code_as(&id, &dir, &relay, &code, &name, kind)
+        .map_err(|e| pair_err(e, true))?;
     Ok(PairAttempt::new(r))
 }
 
@@ -204,7 +257,8 @@ pub(crate) fn pair_code_over(
     let id = dev.identity()?;
     let dir = dev.dir()?;
     let kind = parse_kind(kind)?;
-    let r = sai_link::pair_with_code_over_as(wire, &id, &dir, code, name, kind)?;
+    let r = sai_link::pair_with_code_over_as(wire, &id, &dir, code, name, kind)
+        .map_err(|e| pair_err(e, true))?;
     Ok(PairAttempt::new(r))
 }
 
@@ -221,12 +275,13 @@ pub fn pair_qr(
     let dir = dev.dir()?;
     let kind = parse_kind(&kind)?;
     let hint = lan_hint.as_deref().filter(|h| !h.is_empty());
-    let r = sai_link::pair_with_qr_as(&id, &dir, &uri, &name, kind, hint)?;
+    let r = sai_link::pair_with_qr_as(&id, &dir, &uri, &name, kind, hint)
+        .map_err(|e| pair_err(e, false))?;
     Ok(PairAttempt::new(r))
 }
 
 fn store(dir: &Path) -> Result<PairingStore> {
-    PairingStore::load(dir).context("reading pairings.json")
+    PairingStore::load(dir).map_err(|e| invalid(format!("reading pairings.json: {e}")))
 }
 
 fn find(store: &PairingStore, desktop_id: &str) -> Option<Pairing> {
@@ -250,7 +305,8 @@ pub fn pairings(dev: Device) -> Result<Vec<PairingInfo>> {
 pub fn forget(dev: Device, desktop_id: String) -> Result<()> {
     let mut s = store(&dev.dir()?)?;
     if let Some(p) = find(&s, &desktop_id) {
-        s.revoke(&p.public)?;
+        s.revoke(&p.public)
+            .map_err(|e| invalid(format!("writing pairings.json: {e}")))?;
     }
     Ok(())
 }
@@ -261,16 +317,36 @@ pub fn forget(dev: Device, desktop_id: String) -> Result<()> {
 pub fn connect(dev: Device, desktop_id: String, lan_hint: Option<String>) -> Result<Link> {
     let id = dev.identity()?;
     let s = store(&dev.dir()?)?;
-    let mut p = find(&s, &desktop_id).ok_or_else(|| anyhow!("not paired with {desktop_id}"))?;
+    let mut p = find(&s, &desktop_id)
+        .ok_or_else(|| kinded("not_paired", format!("not paired with {desktop_id}")))?;
     if let Some(h) = lan_hint.filter(|h| !h.is_empty()) {
         p.lan_addr = Some(h);
     }
-    let client = LinkClient::connect_with(id, p)?;
+    let client = LinkClient::connect_with(id, p).map_err(|e| {
+        let kind = if e.kind() == io::ErrorKind::PermissionDenied {
+            "not_paired"
+        } else {
+            "offline"
+        };
+        kinded(kind, e)
+    })?;
     Ok(Link {
         client,
         subs: Arc::default(),
         next_sub: AtomicU64::new(0),
     })
+}
+
+/// `LinkClient::request`'s own failures are the link's state; anything
+/// else is the desktop's answer.
+fn request_err(e: String) -> anyhow::Error {
+    let kind = match e.as_str() {
+        NOT_PAIRED => "not_paired",
+        "not connected" | "connection lost" | "client closed" => "offline",
+        "timed out" => "timeout",
+        _ => "failed",
+    };
+    kinded(kind, e)
 }
 
 /// One subscription per topic: (generation, receiver). Closing the
@@ -299,7 +375,7 @@ fn parse_args(args_json: &str) -> Result<Value> {
     if args_json.trim().is_empty() {
         return Ok(Value::Null);
     }
-    serde_json::from_str(args_json).context("args are not JSON")
+    serde_json::from_str(args_json).map_err(|e| invalid(format!("args are not JSON: {e}")))
 }
 
 impl Link {
@@ -308,7 +384,7 @@ impl Link {
     pub fn request(&self, op: String, args_json: String, timeout_ms: u32) -> Result<String> {
         let args = parse_args(&args_json)?;
         let t = Duration::from_millis(timeout_ms.into());
-        let v = self.client.request(&op, args, t).map_err(|e| anyhow!(e))?;
+        let v = self.client.request(&op, args, t).map_err(request_err)?;
         Ok(v.to_string())
     }
 
@@ -382,6 +458,12 @@ impl Link {
     #[cfg(test)]
     pub(crate) fn sub_count(&self) -> usize {
         lock(&self.subs).len()
+    }
+
+    /// Connected right now (the link reconnects on its own while not).
+    #[frb(sync)]
+    pub fn is_connected(&self) -> bool {
+        self.client.is_connected()
     }
 
     /// `"lan"` or `"relay"`: the transport in use (or last used).

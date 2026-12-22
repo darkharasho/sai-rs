@@ -20,7 +20,7 @@ mod wire;
 mod ws;
 
 pub use channel::SecureChannel;
-pub use client::{ClientEvent, LinkClient};
+pub use client::{ClientEvent, LinkClient, NOT_PAIRED};
 pub use dial::{Path, dial_any};
 pub use identity::{DesktopId, Identity, Pairing, PairingStore, PeerKind};
 pub use noise::{Paired, sas};

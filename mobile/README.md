@@ -14,6 +14,18 @@ Rust (`crates/link-mobile`), reached through flutter_rust_bridge 2.
   scale and text roles) for the widget tree.
 - `lib/kit/`: the widget kit (`SaiLabel`, `Hairline`, `SaiButton`,
   `SaiChip`, `SaiRow`, `SaiSheet`, `KeycapHint`, `SaiTextField`).
+- `lib/link/`: sai link for the app.
+  - `link_api.dart`: `LinkApi` / `LinkHandle` / `PairAttemptHandle` over
+    the FFI (`FfiLinkApi`), and `LinkError` with a `LinkErrorKind` read
+    from Rust's `[kind] message` errors. Use these, not `lib/src/rust`.
+  - `machine_store.dart`: the identity key (made once, kept in the
+    Keychain as `sai.identity`) and the paired computers.
+  - `connections.dart`: `connectionsProvider`, one link per paired
+    computer with its state, and `LinkLifecycle` (connect on start and
+    resume, close 30 s after going to the background).
+  - `lan_browser.dart`: Bonjour (`_sai-link._tcp`, TXT `id`) for LAN
+    hints.
+- `lib/pairing/`: scan the QR, type the code, compare the SAS.
 - `lib/src/rust/`: generated Dart side of the FFI. Don't edit it.
 - `rust_builder/`: a Flutter FFI plugin that builds `crates/link-mobile`
   with cargokit (a static lib on iOS, a shared lib on Linux).
@@ -39,7 +51,17 @@ CARGO_BUILD_JOBS=4 flutter run -d linux
 ```
 
 The tests find the Rust lib in `$CARGO_TARGET_DIR` or `../target`, or at
-`$SAI_LINK_MOBILE_LIB`.
+`$SAI_LINK_MOBILE_LIB`. Widget tests use `test/support/fake_link_api.dart`
+(scripted requests, topics and pairing) through
+`test/support/link_harness.dart`.
+
+The Linux build keeps its identity key in a private file (a headless
+session has no keyring) and its pairings in the app support dir;
+`SAI_MOBILE_DATA=<dir>` moves both to a scratch dir, and `SAI_LINK_RELAY`
+picks the relay. Bonjour goes through avahi on the system bus: inside the
+distrobox, pass `DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/host/run/dbus/system_bus_socket`
+(the browse never sees anything there, though; run the bundle on the
+host for LAN discovery).
 
 After changing `crates/link-mobile/src/api.rs`, regenerate the glue
 (`cargo install flutter_rust_bridge_codegen --version 2.13.0 --locked`

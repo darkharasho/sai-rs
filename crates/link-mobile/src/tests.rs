@@ -432,7 +432,7 @@ fn cancel_while_waiting_for_allow_stores_nothing() {
     std::thread::sleep(Duration::from_millis(200));
     let start = Instant::now();
     attempt.cancel();
-    assert!(waiting.join().unwrap().is_err());
+    assert_eq!(kind_of(waiting.join().unwrap().err().unwrap()), "cancelled");
     assert!(
         start.elapsed() < Duration::from_secs(1),
         "{:?}",
@@ -444,4 +444,84 @@ fn cancel_while_waiting_for_allow_stores_nothing() {
     assert!(srv.pairings().is_empty());
     assert!(pairings(dev).unwrap().is_empty());
     srv.stop();
+}
+
+/// The `[kind]` prefix of an error.
+fn kind_of(e: anyhow::Error) -> String {
+    let s = e.to_string();
+    assert!(s.starts_with('['), "no kind: {s}");
+    s[1..s.find(']').unwrap()].to_string()
+}
+
+#[test]
+fn errors_carry_stable_kinds() {
+    let (desk, phone) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let dev = device(phone.path());
+    let closed = "ws://127.0.0.1:1".to_string();
+    let code = |c: &str| {
+        pair_code(
+            dev.clone(),
+            closed.clone(),
+            c.into(),
+            "p".into(),
+            "phone".into(),
+        )
+    };
+    assert_eq!(kind_of(code("123").err().unwrap()), "bad_code");
+    assert_eq!(kind_of(code("123456789").err().unwrap()), "network");
+    let qr = pair_qr(dev.clone(), "nope".into(), "p".into(), "phone".into(), None);
+    assert_eq!(kind_of(qr.err().unwrap()), "bad_code");
+    let bad_key = Device {
+        private: vec![1; 3],
+        dir: dev.dir.clone(),
+    };
+    assert_eq!(
+        kind_of(connect(bad_key, "x".into(), None).err().unwrap()),
+        "invalid"
+    );
+    assert_eq!(
+        kind_of(connect(dev.clone(), "x".into(), None).err().unwrap()),
+        "not_paired"
+    );
+
+    // A wrong code: the desktop never allows it.
+    let (srv, _host) = server(desk.path());
+    let good = offer(&srv).code;
+    let wrong: String = good
+        .chars()
+        .map(|c| if c == '9' { '0' } else { '9' })
+        .collect();
+    let wire = sai_link::lan::dial(loopback(&srv).parse().unwrap(), T).unwrap();
+    let e = match pair_code_over(&dev, wire, &wrong, "Pixel", "phone") {
+        Ok(a) => a.matches().err().unwrap(),
+        Err(e) => e,
+    };
+    assert_eq!(kind_of(e), "refused");
+
+    // Cancelled before matches.
+    let code = offer(&srv).code;
+    let wire = sai_link::lan::dial(loopback(&srv).parse().unwrap(), T).unwrap();
+    let a = pair_code_over(&dev, wire, &code, "Pixel", "phone").unwrap();
+    a.cancel();
+    assert_eq!(kind_of(a.matches().err().unwrap()), "cancelled");
+
+    // Paired: a desktop answer is `failed`; a closed link is `offline`.
+    let did = paired(&srv, &dev, &closed);
+    let link = connect(dev.clone(), did.clone(), Some(loopback(&srv))).unwrap();
+    assert!(link.is_connected());
+    let e = link
+        .request("nope".into(), "{}".into(), 5000)
+        .err()
+        .unwrap();
+    assert_eq!(kind_of(e), "failed");
+    let e = link.request("echo".into(), "{".into(), 5000).err().unwrap();
+    assert_eq!(kind_of(e), "invalid");
+    link.close();
+    assert!(!link.is_connected());
+    let e = link.request("echo".into(), "1".into(), 1000).err().unwrap();
+    assert_eq!(kind_of(e), "offline");
+    srv.stop();
+    // The desktop is gone: connecting is `offline`, not `not_paired`.
+    let e = connect(dev, did, Some(loopback(&srv))).err().unwrap();
+    assert_eq!(kind_of(e), "offline");
 }
