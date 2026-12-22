@@ -130,7 +130,7 @@ impl PairCtl {
         true
     }
 
-    /// A wrong code or QR secret. The offer ends at the budget's end unless
+    /// A real wrong guess at the typed code. The offer ends at the budget's end unless
     /// a device has already claimed it.
     fn wrong_attempt(&self) {
         let n = self.wrong.fetch_add(1, Ordering::SeqCst) + 1;
@@ -386,8 +386,9 @@ pub(crate) fn accept_qr(
         w.close();
         return;
     };
+    // A wrong or short secret is just closed: 256 random bits can't be
+    // guessed, so counting it would only let anyone end the offer.
     if !bool::from(secret.as_slice().ct_eq(&pc.secret[..])) {
-        pc.wrong_attempt();
         w.close();
         return;
     }

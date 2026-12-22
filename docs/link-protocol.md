@@ -149,12 +149,13 @@ QR code and a 9-digit code, shown grouped (`482 913 557`) and valid for
   run at the same time; the first device to *authenticate* (its XXpsk3
   message 3 decrypts, so it knows the psk) claims the pairing, and every
   other attempt, then or later, with the code or the QR is closed. Only
-  real guesses count against a budget of 3 per pairing: a code attempt that
-  completes the SPAKE2 exchange and whose message 3 then doesn't decrypt
-  (a wrong psk), or a QR attempt with a wrong secret. The third ends the
-  pairing. An attempt that stalls, disconnects, or sends malformed SPAKE2
-  or Noise data before message 3 is just closed (at the latest by the
-  pre-auth deadline, section 3) and costs nothing.
+  real guesses at the typed code count against a budget of 3 per pairing:
+  an attempt that completes the SPAKE2 exchange and whose message 3 then
+  doesn't decrypt (a wrong psk). The third ends the pairing. An attempt
+  that stalls, disconnects, or sends malformed SPAKE2 or Noise data before
+  message 3 is just closed (at the latest by the pre-auth deadline, section
+  3) and costs nothing. So is a QR attempt with a wrong or short secret:
+  the 256-bit secret can't be guessed, so it never spends the budget.
 - **Typed codes.** A device MAY strip anything but digits from what the user
   typed, and MUST refuse anything that isn't then exactly 9 digits without
   connecting.

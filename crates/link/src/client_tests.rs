@@ -123,6 +123,11 @@ fn refused_client_stops_and_reports_not_paired() {
     assert_eq!(c.request("echo", json!(1), T).unwrap_err(), NOT_PAIRED);
     let late = c.subscribe("count", json!(null));
     assert!(matches!(next(&late, T), Some(ClientEvent::Lost)));
+    // Paired again: retry brings it back.
+    pre_pair(&srv, desk.path(), dev.path());
+    c.retry();
+    assert!(c.wait_connected(T));
+    assert_eq!(c.request("echo", json!(2), T).unwrap(), json!(2));
     c.close();
     srv.stop();
 }

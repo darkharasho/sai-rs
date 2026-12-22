@@ -7,7 +7,7 @@ use serde_json::json;
 
 use super::*;
 use crate::pairing::{
-    MODE_CODE, ModeWire, WRONG_ATTEMPTS, pair_with_code_over, pair_with_qr_over, parse_qr,
+    MODE_CODE, MODE_QR, ModeWire, WRONG_ATTEMPTS, pair_with_code_over, pair_with_qr_over, parse_qr,
 };
 use crate::proto::Msg;
 use crate::testkit::*;
@@ -583,7 +583,7 @@ fn qr_still_works_after_wrong_code() {
     let srv = server(desk.path(), &host);
     let (offer, result) = offer(&srv);
     wrong_tries(&srv, dev.path(), &offer.code, 1);
-    // A wrong QR secret counts too, but two misses leave one to spare.
+    // A wrong QR secret is just closed; it doesn't spend the budget.
     let mut bad = offer.qr.clone();
     let s = bad.find("&s=").unwrap() + 3;
     let flip = if &bad[s..s + 1] == "A" { "B" } else { "A" };
@@ -591,6 +591,32 @@ fn qr_still_works_after_wrong_code() {
     let r = pair_with_qr_over(lan_wire(&srv), dev.path(), &bad, "x", PeerKind::Phone);
     if let Ok((_, _, c)) = r {
         assert!(c.matches().is_err());
+    }
+    let (_p, _sas, confirm) = pair_with_qr_over(
+        lan_wire(&srv),
+        dev.path(),
+        &offer.qr,
+        "Tab",
+        PeerKind::Tablet,
+    )
+    .unwrap();
+    assert!(confirm.matches().is_ok());
+    assert!(result.recv_timeout(T).unwrap().is_ok());
+    srv.stop();
+}
+
+#[test]
+fn bad_qr_secrets_do_not_end_offer() {
+    let (desk, dev) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (host, _approvals) = MockHost::new(true);
+    let srv = server(desk.path(), &host);
+    let (offer, result) = offer(&srv);
+    // Bare (and short) QR frames over the relay client route.
+    for frame in [vec![MODE_QR], vec![MODE_QR, 1, 2], vec![MODE_QR]] {
+        let (a, mut b) = mem_pair();
+        srv.accept_wire(Box::new(a), Path::Relay);
+        b.send(&frame).unwrap();
+        assert!(b.recv(Some(T)).is_err());
     }
     let (_p, _sas, confirm) = pair_with_qr_over(
         lan_wire(&srv),

@@ -305,6 +305,14 @@ impl LinkClient {
         lock(&self.shared.state).refused
     }
 
+    /// Leave the refused state and start reconnecting again (say, after the
+    /// user re-paired, or if the refusals were really a busy desktop
+    /// closing slow handshakes, which looks the same from here).
+    pub fn retry(&self) {
+        lock(&self.shared.state).refused = false;
+        self.shared.cv.notify_all();
+    }
+
     /// Wait until connected; false if `timeout` passed or the client closed.
     pub fn wait_connected(&self, timeout: Duration) -> bool {
         let end = Instant::now() + timeout;
@@ -426,8 +434,12 @@ impl Io {
                             if e.kind() == io::ErrorKind::PermissionDenied {
                                 refusals += 1;
                                 if refusals >= REFUSALS {
-                                    lock(&self.shared.state).refused = true;
-                                    break;
+                                    if !self.refused() {
+                                        break;
+                                    }
+                                    refusals = 0;
+                                    backoff = BACKOFF_MIN;
+                                    continue;
                                 }
                             } else {
                                 refusals = 0;
@@ -465,6 +477,42 @@ impl Io {
                 #[cfg(test)]
                 Cmd::DropTransport => {}
             }
+        }
+    }
+
+    /// The desktop refused us for good: every subscription ends, and the
+    /// thread waits for `retry` (true) or `close` (false).
+    fn refused(&mut self) -> bool {
+        lock(&self.shared.state).refused = true;
+        self.shared.cv.notify_all();
+        for (_, s) in self.subs.drain() {
+            let _ = s.tx.try_send(ClientEvent::Lost);
+        }
+        loop {
+            while let Ok(c) = self.cmds.try_recv() {
+                match c {
+                    Cmd::Req { reply, .. } => {
+                        let _ = reply.send(Err(NOT_PAIRED.into()));
+                    }
+                    Cmd::Sub { tx, .. } => {
+                        let _ = tx.try_send(ClientEvent::Lost);
+                    }
+                    #[cfg(test)]
+                    Cmd::DropTransport => {}
+                }
+            }
+            let s = lock(&self.shared.state);
+            if s.closed {
+                return false;
+            }
+            if !s.refused {
+                return true;
+            }
+            let _ = self
+                .shared
+                .cv
+                .wait_timeout(s, Duration::from_millis(100))
+                .unwrap_or_else(|p| p.into_inner());
         }
     }
 
