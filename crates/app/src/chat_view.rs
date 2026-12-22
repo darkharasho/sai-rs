@@ -305,8 +305,8 @@ impl ChatView {
             cx.subscribe(&project, |this, _, ev: &ProjectEvent, cx| {
                 this.on_project_event(ev, cx)
             }),
-            // The window closed: its chats stay in the model while their
-            // agents work, and go once they're done.
+            // The window closed: its chats go, their agents stopped, unless
+            // another holder (another window, a remote client) has them.
             cx.on_release(move |this, cx| {
                 let ids: Vec<String> = std::iter::once(this.chat.chat_id.clone())
                     .chain(this.parked.keys().cloned())
@@ -315,10 +315,10 @@ impl ChatView {
                 let project = this.project.clone();
                 // Once this view (and its leases) are gone.
                 cx.defer(move |cx| {
-                    project.update(cx, |m, _| {
+                    project.update(cx, |m, cx| {
                         m.remove_window(window_id);
                         for id in &ids {
-                            m.release(id);
+                            m.release(id, cx);
                         }
                     })
                 });
@@ -448,6 +448,9 @@ impl ChatView {
     }
 
     /// Take in what chat `id`'s core handed back, if this view holds it.
+    /// The handoff is the chat's, not per view: with the chat open in two
+    /// windows, the first to handle it gets the messages back in its
+    /// composer (two copies would send them twice).
     fn absorb(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.holds_chat(id) == 0 {
             return;
@@ -501,7 +504,7 @@ impl ChatView {
     fn drop_state(&mut self, st: ChatState, cx: &mut Context<Self>) {
         let id = st.chat_id.clone();
         drop(st);
-        self.project.update(cx, |m, _| m.release(&id));
+        self.project.update(cx, |m, cx| m.release(&id, cx));
     }
 
     /// The composer's focus, or the pane's while chat is off (the
@@ -632,13 +635,15 @@ impl ChatView {
         let path = path.to_path_buf();
         self.opening = Some(path.clone());
         let opened = self.project.update(cx, |m, cx| m.open_chat(&path, cx));
+        let project = self.project.clone();
         cx.spawn(async move |this, cx| {
             let opened = opened.await;
-            let _ = this.update(cx, |this, cx| {
+            let loaded = opened.as_ref().ok().cloned();
+            let shown = this.update(cx, |this, cx| {
                 if this.opening.as_ref() != Some(&path) {
                     // Another chat was opened meanwhile.
                     if let Ok(id) = opened {
-                        this.project.update(cx, |m, _| m.release(&id));
+                        this.project.update(cx, |m, cx| m.release(&id, cx));
                     }
                     return;
                 }
@@ -667,6 +672,12 @@ impl ChatView {
                     ),
                 }
             });
+            // The pane is gone: nothing will hold what was loaded for it.
+            if shown.is_err()
+                && let Some(id) = loaded
+            {
+                project.update(cx, |m, cx| m.release(&id, cx));
+            }
         })
         .detach();
     }
@@ -758,6 +769,16 @@ impl ChatView {
         std::iter::once(&self.chat.chat_id)
             .chain(self.parked.keys())
             .any(|id| self.core_of(id, cx).transcript.working())
+    }
+
+    /// The chats this pane holds that are running a turn or have
+    /// background work going (closing the pane stops them).
+    pub fn busy_chats(&self, cx: &App) -> Vec<String> {
+        std::iter::once(&self.chat.chat_id)
+            .chain(self.parked.keys())
+            .filter(|id| self.core_of(id, cx).transcript.working())
+            .cloned()
+            .collect()
     }
 
     /// What the chat with this id is doing, if it's open or running out

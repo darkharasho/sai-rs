@@ -47,11 +47,14 @@ struct Loss {
 impl Loss {
     fn of<'a>(shells: impl IntoIterator<Item = &'a Entity<Shell>>, cx: &App) -> Self {
         let mut loss = Loss::default();
+        // A chat shown in two windows is one chat.
+        let mut chats = std::collections::HashSet::new();
         for s in shells {
             let s = s.read(cx);
             loss.files.extend(s.unsaved(cx));
-            loss.chats += s.chat_view().read(cx).busy(cx) as usize;
+            chats.extend(s.chat_view().read(cx).busy_chats(cx));
         }
+        loss.chats = chats.len();
         loss
     }
 

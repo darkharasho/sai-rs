@@ -237,20 +237,28 @@ impl ProjectModel {
         self.chats.get_mut(id)
     }
 
-    /// Hold the chat: it stays here while the lease lives.
+    /// Hold the chat: it stays here, its agent running, while the lease
+    /// lives. Any holder can take one (a chat pane, or a remote client
+    /// over sai link); drop it and call [`Self::release`] when done.
     pub fn lease(&self, id: &str) -> Option<ChatLease> {
         self.chats.get(id).map(|c| ChatLease::new(c.holds.clone()))
     }
 
-    /// A view is done with the chat (its lease is dropped). The chat goes
-    /// when its agent has nothing left to do and nothing holds it.
-    pub fn release(&mut self, id: &str) {
-        if self
-            .chats
-            .get(id)
-            .is_some_and(|c| !c.holds.held() && !c.live())
-        {
-            self.chats.remove(id);
+    /// A holder let go of the chat (its lease is dropped). Once nothing
+    /// holds it, its agent stops (a turn still running ends, as closing
+    /// its window always did; the log has everything) and the chat goes.
+    pub fn release(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.chats.get(id).is_some_and(|c| !c.holds.held()) {
+            return;
+        }
+        let before = self.status(id);
+        if let Some(mut core) = self.chats.remove(id) {
+            core.stop_session();
+        }
+        if before.is_some() {
+            cx.emit(ProjectEvent::Status {
+                chat_id: id.to_string(),
+            });
         }
     }
 
@@ -262,15 +270,14 @@ impl ProjectModel {
             .unwrap_or_default()
     }
 
-    /// After a change to chat `id`: tell subscribers about `events` and
-    /// about a status that moved off `before`.
-    fn changed(
-        &self,
-        id: &str,
-        before: Option<ChatStatus>,
-        events: Vec<ChatEvent>,
-        cx: &mut Context<Self>,
-    ) {
+    /// After a change to chat `id`: tell subscribers the events applied to
+    /// it, and about a status that moved off `before`.
+    fn changed(&mut self, id: &str, before: Option<ChatStatus>, cx: &mut Context<Self>) {
+        let events = self
+            .chats
+            .get_mut(id)
+            .map(|c| std::mem::take(&mut c.applied))
+            .unwrap_or_default();
         if !events.is_empty() {
             cx.emit(ProjectEvent::Chat {
                 chat_id: id.to_string(),
@@ -297,7 +304,7 @@ impl ProjectModel {
             return;
         };
         core.record(&ev);
-        self.changed(id, before, vec![ev], cx);
+        self.changed(id, before, cx);
     }
 
     /// Start the chat's agent if it isn't running. Tool calls show in
@@ -429,7 +436,7 @@ impl ProjectModel {
             // Turn over out of view: the log has it all; stop the agent.
             core.stop_to_composer();
         }
-        self.changed(id, before, events, cx);
+        self.changed(id, before, cx);
         if let Some((kind, message, title)) = notify {
             cx.emit(ProjectEvent::Notify {
                 kind,
@@ -438,7 +445,6 @@ impl ProjectModel {
                 message,
             });
         }
-        self.release(id);
     }
 
     /// Write the chat's log from here on, if it isn't yet.
@@ -496,13 +502,13 @@ impl ProjectModel {
             };
             core.record(&error);
             core.transcript.busy = false;
-            self.changed(id, before, vec![user, error], cx);
+            self.changed(id, before, cx);
             return Err(message);
         }
         core.turn_started = Some(Instant::now());
         core.last_turn = None;
         let cwd = core.cwd.clone();
-        self.changed(id, before, vec![user], cx);
+        self.changed(id, before, cx);
         let auto_title = cx
             .try_global::<AppSettings>()
             .is_some_and(|s| s.file.settings.chat.auto_title);
@@ -712,7 +718,7 @@ impl ProjectModel {
         } else {
             c.stop_to_composer();
         }
-        self.changed(id, before, Vec::new(), cx);
+        self.changed(id, before, cx);
     }
 
     /// Run the chat's agent in `cwd` from its next message (an idle one
@@ -939,27 +945,98 @@ mod tests {
         assert_eq!(got, [ChatEvent::TextDelta { text: "hi".into() }, done()]);
     }
 
+    /// The last holder letting go stops the agent mid-turn (as closing
+    /// its window always did) and the chat goes.
     #[gpui::test]
-    fn released_chat_is_dropped_only_when_idle(cx: &mut TestAppContext) {
+    fn last_lease_release_stops_live_session(cx: &mut TestAppContext) {
         let model = model(cx);
+        let seen = record(&model, cx);
         let (id, _, tx) = working_chat(&model, cx);
         let lease = model.read_with(cx, |m, _| m.lease(&id).unwrap());
         drop(lease);
-        model.update(cx, |m, _| m.release(&id));
+        model.update(cx, |m, cx| m.release(&id, cx));
+        cx.run_until_parked();
+        assert!(model.read_with(cx, |m, _| m.core(&id).is_none()), "gone");
+        assert!(tx.is_closed(), "nothing reads the agent's events any more");
         assert!(
-            model.read_with(cx, |m, _| m.core(&id).is_some()),
-            "still working"
+            seen.borrow()
+                .iter()
+                .any(|e| matches!(e, ProjectEvent::Status { chat_id } if *chat_id == id)),
+            "it isn't running any more"
         );
+    }
+
+    #[gpui::test]
+    fn release_with_other_lease_keeps_running(cx: &mut TestAppContext) {
+        let model = model(cx);
+        let (id, _, tx) = working_chat(&model, cx);
+        let (a, _b) = model.read_with(cx, |m, _| (m.lease(&id).unwrap(), m.lease(&id).unwrap()));
+        drop(a);
+        model.update(cx, |m, cx| m.release(&id, cx));
         tx.try_send(ChatEvent::TextDelta { text: "hi".into() })
             .unwrap();
         cx.run_until_parked();
-        assert!(model.read_with(cx, |m, _| m.core(&id).is_some()));
-        tx.try_send(done()).unwrap();
+        model.read_with(cx, |m, _| {
+            let c = m.core(&id).expect("still held");
+            assert!(c.session.is_some() && c.transcript.busy);
+            assert_eq!(
+                c.transcript.items.last(),
+                Some(&sai_chat::Item::Assistant("hi".into()))
+            );
+        });
+    }
+
+    /// The events a subscriber gets are exactly those applied to the
+    /// core: folded into a fresh transcript, they give the core's.
+    #[gpui::test]
+    fn emitted_events_fold_to_core_transcript(cx: &mut TestAppContext) {
+        let model = model(cx);
+        let seen = record(&model, cx);
+        let (id, session, tx) = working_chat(&model, cx);
+        // No view shows it: the model sends the queue itself.
+        let _lease = model.read_with(cx, |m, _| m.lease(&id).unwrap());
+        model.update(cx, |m, cx| {
+            m.push(&id, ChatEvent::User { text: "go".into() }, cx);
+            m.queue(&id, "next".into(), cx);
+        });
+        let ask = |id: &str, tool: &str| ChatEvent::Approval {
+            id: id.into(),
+            title: "Allow?".into(),
+            detail: String::new(),
+            tool: tool.into(),
+        };
+        for ev in [
+            ChatEvent::TextDelta { text: "hi".into() },
+            ask("a1", "mcp__sai-rs__canvas_write"),
+            ask("a2", "Bash"),
+            ChatEvent::ApprovalAnswered {
+                id: "a2".into(),
+                allow: false,
+            },
+            done(),
+        ] {
+            tx.try_send(ev).unwrap();
+        }
         cx.run_until_parked();
-        assert!(
-            model.read_with(cx, |m, _| m.core(&id).is_none()),
-            "gone once idle"
-        );
+        assert_eq!(session.calls(), ["respond a1 true", "send next"]);
+        let mut folded = Transcript::default();
+        for ev in chat_events(&seen.borrow(), &id).concat() {
+            folded.apply(&ev);
+        }
+        model.read_with(cx, |m, _| {
+            let t = &m.core(&id).unwrap().transcript;
+            // The scripted turn's own first message was applied directly.
+            assert_eq!(&t.items[1..], &folded.items[..]);
+            assert_eq!(t.busy, folded.busy);
+            assert!(t.busy, "the queued message started a turn");
+            assert!(
+                !t.items.iter().any(|i| matches!(
+                    i,
+                    sai_chat::Item::Approval { id, .. } if id == "a1"
+                )),
+                "auto-allowed: no card"
+            );
+        });
     }
 
     #[gpui::test]
@@ -1010,7 +1087,7 @@ mod tests {
         assert_eq!(chat_events(&first.borrow(), &id), want);
         assert_eq!(chat_events(&second.borrow(), &id), want);
         drop(a);
-        model.update(cx, |m, _| m.release(&id));
+        model.update(cx, |m, cx| m.release(&id, cx));
         tx.try_send(done()).unwrap();
         cx.run_until_parked();
         assert!(
@@ -1018,7 +1095,7 @@ mod tests {
             "the other view still holds it"
         );
         drop(b);
-        model.update(cx, |m, _| m.release(&id));
+        model.update(cx, |m, cx| m.release(&id, cx));
         assert!(model.read_with(cx, |m, _| m.core(&id).is_none()));
     }
 

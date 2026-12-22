@@ -105,10 +105,14 @@ impl Holds {
     }
 }
 
-/// A view's hold on a chat: while one exists, the chat's core stays in its
-/// [`crate::project_model::ProjectModel`]. A view that shows the chat says
-/// so ([`ChatLease::set_shown`]): it then sends the queue and handles
-/// messages the agent didn't take itself.
+/// A hold on a chat: while one exists, the chat's core stays in its
+/// [`crate::project_model::ProjectModel`] and its agent keeps running.
+/// Holders are the desktop's chat panes and (with sai link) remote
+/// clients; when the last one lets go and calls `release`, the agent
+/// stops. A view that shows the chat says so ([`ChatLease::set_shown`]):
+/// it then sends the queue and handles messages the agent didn't take
+/// itself. A holder that never sets it (a remote client) leaves that to
+/// the model.
 pub struct ChatLease {
     holds: Rc<Holds>,
     shown: Cell<bool>,
@@ -192,6 +196,10 @@ pub struct ChatCore {
     pub(crate) origin: Option<String>,
     pub(crate) holds: Rc<Holds>,
     pub(crate) handoff: Handoff,
+    /// Events applied to the transcript since the model last told its
+    /// subscribers, in order: folded into a fresh transcript they give
+    /// this one.
+    pub(crate) applied: Vec<ChatEvent>,
 }
 
 impl ChatCore {
@@ -217,6 +225,7 @@ impl ChatCore {
             origin: None,
             holds: Rc::default(),
             handoff: Handoff::default(),
+            applied: Vec::new(),
         }
     }
 
@@ -400,6 +409,7 @@ impl ChatCore {
         }
         self.log_event(ev);
         self.transcript.apply(ev);
+        self.applied.push(ev.clone());
     }
 
     /// Write `ev` to the chat log, remembering the first failure.
