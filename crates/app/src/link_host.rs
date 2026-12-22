@@ -1,0 +1,1819 @@
+//! sai link on the desktop: paired devices list projects, start and drive
+//! chats, and get notifications (docs/link-protocol.md).
+//!
+//! The [`LinkServer`] calls [`Host`] on its own threads. Every call goes
+//! over a channel to a loop on the UI thread (like the MCP bridge's tool
+//! calls) and is answered there from the projects' [`ProjectModel`]s, so a
+//! device sees exactly the chats the desktop's windows do, and nothing it
+//! does opens a window.
+//!
+//! A device holds a chat (a [`ChatLease`]) while it is subscribed to it,
+//! including while its subscription is parked after a disconnect, and from
+//! any op that starts work until that work is over, so a phone can send a
+//! prompt and lock its screen without stopping the agent.
+
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    io,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::{Arc, mpsc},
+    time::Duration,
+};
+
+use gpui::{
+    App, AppContext, BorrowAppContext, Entity, EntityId, EventEmitter, Global, Subscription, Task,
+};
+use sai_chat::{ApprovalMode, ApprovalState, ChatEvent, Item, ProviderKind, log};
+use sai_link::{
+    EventSink, Host, HostInfo, LinkServer, Pairing, PairingOffer, PairingRequest, Peer, SubGuard,
+    proto::{features, ops, topics},
+};
+use serde_json::{Value, json};
+
+use crate::{
+    app_settings::AppSettings,
+    chat_core::{ChatCore, ChatLease},
+    chat_view::ChatStatus,
+    notifications,
+    project_model::{Answered, ProjectEvent, ProjectModel, Projects},
+};
+
+/// Items a chat snapshot carries; earlier ones come from `chat.page`.
+const SNAPSHOT_ITEMS: usize = 200;
+/// Most items one `chat.page` returns.
+const PAGE_MAX: usize = 1000;
+/// Chats listed per workspace.
+const WORKSPACE_CHATS: usize = 200;
+/// How long a link thread waits for the UI thread to answer.
+const ANSWER_WAIT: Duration = Duration::from_secs(60);
+/// How long the owner has to allow a pairing.
+const PAIRING_WAIT: Duration = Duration::from_secs(120);
+
+/// The running link server, if any, and the channel to its UI loop.
+pub struct LinkHandle(Option<LinkServer>, Option<async_channel::Sender<LinkCall>>);
+
+impl Global for LinkHandle {}
+
+impl Drop for LinkHandle {
+    fn drop(&mut self) {
+        if let Some(server) = self.0.take() {
+            stop_off_thread(server);
+        }
+    }
+}
+
+/// Stopping joins the server's threads, and one may be waiting on the UI
+/// thread: never stop it there.
+fn stop_off_thread(server: LinkServer) {
+    let _ = std::thread::Builder::new()
+        .name("link-stop".into())
+        .spawn(move || server.stop());
+}
+
+/// What the link UI hears about.
+#[allow(dead_code)] // Read by the link settings UI.
+pub enum LinkHostEvent {
+    /// The paired or the connected devices changed.
+    PeersChanged,
+    /// A device wants to pair: show its name, kind and code, then answer.
+    PairingPrompt(PairingRequest, PairingReply),
+}
+
+/// The owner's answer to a [`LinkHostEvent::PairingPrompt`]. Not
+/// answering (dropping every copy) denies it.
+#[derive(Clone)]
+pub struct PairingReply(mpsc::Sender<bool>);
+
+impl PairingReply {
+    #[allow(dead_code)] // Called by the link settings UI.
+    pub fn answer(&self, allow: bool) {
+        let _ = self.0.send(allow);
+    }
+}
+
+/// Emits [`LinkHostEvent`]s to the UI.
+pub struct LinkUi;
+
+impl EventEmitter<LinkHostEvent> for LinkUi {}
+
+struct LinkUiEntity(Entity<LinkUi>);
+
+impl Global for LinkUiEntity {}
+
+impl LinkUi {
+    /// The app's one emitter, made on first use.
+    pub fn global(cx: &mut App) -> Entity<LinkUi> {
+        if let Some(g) = cx.try_global::<LinkUiEntity>() {
+            return g.0.clone();
+        }
+        let e = cx.new(|_| LinkUi);
+        cx.set_global(LinkUiEntity(e.clone()));
+        e
+    }
+}
+
+/// A call from a link thread, answered on the UI thread.
+pub enum LinkCall {
+    Request {
+        peer: Peer,
+        op: String,
+        args: Value,
+        reply: mpsc::Sender<Result<Value, String>>,
+    },
+    Subscribe {
+        topic: String,
+        sink: EventSink,
+        reply: mpsc::Sender<Result<u64, String>>,
+    },
+    Unsubscribe(u64),
+    Prompt(PairingRequest, mpsc::Sender<bool>),
+    PeersChanged,
+    PairingEnded {
+        ok: bool,
+    },
+}
+
+/// The [`Host`] the server calls, on its threads.
+struct AppHost {
+    info: HostInfo,
+    calls: async_channel::Sender<LinkCall>,
+}
+
+impl AppHost {
+    fn ask<T>(&self, call: LinkCall, rx: mpsc::Receiver<Result<T, String>>) -> Result<T, String> {
+        if self.calls.try_send(call).is_err() {
+            return Err("sai-rs is shutting down".into());
+        }
+        match rx.recv_timeout(ANSWER_WAIT) {
+            Ok(r) => r,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err("the desktop didn't answer in time".into()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err("sai-rs is shutting down".into()),
+        }
+    }
+}
+
+/// Ends a subscription on the UI thread when the server drops it.
+struct Unsub {
+    key: u64,
+    calls: async_channel::Sender<LinkCall>,
+}
+
+impl Drop for Unsub {
+    fn drop(&mut self) {
+        let _ = self.calls.try_send(LinkCall::Unsubscribe(self.key));
+    }
+}
+
+impl Host for AppHost {
+    fn info(&self) -> HostInfo {
+        self.info.clone()
+    }
+
+    fn request(&self, peer: &Peer, op: &str, args: Value) -> Result<Value, String> {
+        let (reply, rx) = mpsc::channel();
+        let call = LinkCall::Request {
+            peer: peer.clone(),
+            op: op.to_string(),
+            args,
+            reply,
+        };
+        self.ask(call, rx)
+    }
+
+    fn subscribe(
+        &self,
+        peer: &Peer,
+        topic: &str,
+        args: Value,
+        sink: EventSink,
+    ) -> Result<SubGuard, String> {
+        let (reply, rx) = mpsc::channel();
+        let _ = (peer, args); // No topic takes args in protocol v1.
+        let call = LinkCall::Subscribe {
+            topic: topic.to_string(),
+            sink,
+            reply,
+        };
+        let key = self.ask(call, rx)?;
+        Ok(Box::new(Unsub {
+            key,
+            calls: self.calls.clone(),
+        }))
+    }
+
+    fn approve_pairing(&self, req: PairingRequest) -> bool {
+        let (tx, rx) = mpsc::channel();
+        if self.calls.try_send(LinkCall::Prompt(req, tx)).is_err() {
+            return false;
+        }
+        rx.recv_timeout(PAIRING_WAIT).unwrap_or(false)
+    }
+
+    fn peers_changed(&self) {
+        let _ = self.calls.try_send(LinkCall::PeersChanged);
+    }
+}
+
+/// Where the host reads saved chats and recent projects from.
+#[derive(Clone)]
+struct Sources {
+    chats_dir: PathBuf,
+    recent: fn() -> Vec<PathBuf>,
+}
+
+/// A chat a device holds.
+struct Held {
+    model: Entity<ProjectModel>,
+    _lease: ChatLease,
+}
+
+enum Topic {
+    Workspaces,
+    /// A project, by canonical root.
+    Project(PathBuf),
+    Chat {
+        id: String,
+        held: Held,
+    },
+    Notify,
+}
+
+struct Sub {
+    topic: Topic,
+    sink: EventSink,
+}
+
+struct State {
+    sources: Sources,
+    ui: Entity<LinkUi>,
+    subs: HashMap<u64, Sub>,
+    next: u64,
+    /// Chats held while work a device started runs, by chat id.
+    work: HashMap<String, Held>,
+    watched: HashSet<EntityId>,
+    model_subs: Vec<Subscription>,
+    projects_sub: Option<Subscription>,
+    /// A workspaces refresh is running; `dirty`: run another after it.
+    refreshing: bool,
+    dirty: bool,
+}
+
+type Shared = Rc<RefCell<State>>;
+
+/// Start serving paired devices (when `link.enabled`). Errors are
+/// reported and leave link off.
+pub fn start(cx: &mut App) {
+    if running(cx) {
+        return;
+    }
+    let name = cx
+        .try_global::<AppSettings>()
+        .map(|s| s.file.settings.link.name.clone())
+        .unwrap_or_else(sai_settings::hostname);
+    let sources = Sources {
+        chats_dir: log::chats_dir(),
+        recent: crate::workspace::recent,
+    };
+    let dir = sai_settings::data_dir().join("link");
+    let relay = Some(sai_link::relay_url());
+    if let Err(e) = start_server(cx, name, sources, move |host| {
+        LinkServer::start(dir, host, relay)
+    }) {
+        eprintln!("sai-rs: sai link didn't start: {e}");
+    }
+}
+
+fn running(cx: &App) -> bool {
+    cx.try_global::<LinkHandle>().is_some_and(|h| h.0.is_some())
+}
+
+/// Stop serving: every device is disconnected.
+#[allow(dead_code)] // Called by the link settings UI.
+pub fn stop(cx: &mut App) {
+    if cx.has_global::<LinkHandle>() {
+        let h = cx.global_mut::<LinkHandle>();
+        h.1 = None;
+        if let Some(server) = h.0.take() {
+            stop_off_thread(server);
+        }
+    }
+}
+
+/// Open a pairing (a code and a QR, see [`LinkServer::begin_pairing_with`]).
+/// The server starts for it if link is off; if the pairing fails and link
+/// is still off, it stops again. A pairing that succeeds turns link on.
+/// Both callbacks run on a link thread.
+#[allow(dead_code)] // Called by the link settings UI.
+pub fn begin_pairing(
+    cx: &mut App,
+    on_offer: impl FnOnce(PairingOffer) + Send + 'static,
+    on_result: impl FnOnce(Result<Pairing, String>) + Send + 'static,
+) -> io::Result<()> {
+    if !running(cx) {
+        start(cx);
+    }
+    let Some(LinkHandle(Some(server), calls)) = cx.try_global::<LinkHandle>() else {
+        return Err(io::Error::other("sai link didn't start"));
+    };
+    let calls = calls.clone();
+    server.begin_pairing_with(on_offer, move |r| {
+        if let Some(c) = calls {
+            let _ = c.try_send(LinkCall::PairingEnded { ok: r.is_ok() });
+        }
+        on_result(r);
+    })
+}
+
+/// Forget a paired device and drop its connections.
+#[allow(dead_code)] // Called by the link settings UI.
+pub fn revoke(cx: &mut App, public: &[u8; 32]) -> io::Result<bool> {
+    match cx.try_global::<LinkHandle>().and_then(|h| h.0.as_ref()) {
+        Some(s) => s.revoke(public),
+        None => Ok(false),
+    }
+}
+
+/// Connected devices and how each is connected.
+#[allow(dead_code)] // Called by the link settings UI.
+pub fn peers(cx: &App) -> Vec<(Peer, sai_link::Path)> {
+    cx.try_global::<LinkHandle>()
+        .and_then(|h| h.0.as_ref())
+        .map(LinkServer::peers)
+        .unwrap_or_default()
+}
+
+/// Start a server made by `launch` around this app's host.
+fn start_server(
+    cx: &mut App,
+    name: String,
+    sources: Sources,
+    launch: impl FnOnce(Arc<dyn Host>) -> io::Result<LinkServer>,
+) -> io::Result<()> {
+    let (tx, rx) = async_channel::unbounded::<LinkCall>();
+    let host = AppHost {
+        info: HostInfo {
+            name,
+            os: std::env::consts::OS.to_string(),
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            features: [features::CHAT, features::WORKSPACES, features::NOTIFY]
+                .map(String::from)
+                .to_vec(),
+        },
+        calls: tx.clone(),
+    };
+    let server = launch(Arc::new(host))?;
+    let st: Shared = Rc::new(RefCell::new(State {
+        sources,
+        ui: LinkUi::global(cx),
+        subs: HashMap::new(),
+        next: 0,
+        work: HashMap::new(),
+        watched: HashSet::new(),
+        model_subs: Vec::new(),
+        projects_sub: None,
+        refreshing: false,
+        dirty: false,
+    }));
+    watch_projects(&st, cx);
+    cx.spawn(async move |cx| {
+        while let Ok(call) = rx.recv().await {
+            cx.update(|cx| handle(&st, call, cx));
+        }
+        // The server is gone: let go of every chat it held.
+        cx.update(|cx| release_all(&st, cx));
+    })
+    .detach();
+    cx.set_global(LinkHandle(Some(server), Some(tx)));
+    Ok(())
+}
+
+fn release_all(st: &Shared, cx: &mut App) {
+    let (subs, work) = {
+        let mut s = st.borrow_mut();
+        s.model_subs.clear();
+        s.projects_sub = None;
+        (std::mem::take(&mut s.subs), std::mem::take(&mut s.work))
+    };
+    let mut held: Vec<(String, Held)> = work.into_iter().collect();
+    held.extend(subs.into_values().filter_map(|sub| match sub.topic {
+        Topic::Chat { id, held } => Some((id, held)),
+        _ => None,
+    }));
+    for (id, h) in held {
+        let model = h.model.clone();
+        drop(h);
+        model.update(cx, |m, cx| m.release(&id, cx));
+    }
+}
+
+fn handle(st: &Shared, call: LinkCall, cx: &mut App) {
+    match call {
+        LinkCall::Request {
+            peer,
+            op,
+            args,
+            reply,
+        } => request(st, &peer, &op, args, reply, cx),
+        LinkCall::Subscribe { topic, sink, reply } => subscribe(st, &topic, sink, reply, cx),
+        LinkCall::Unsubscribe(key) => unsubscribe(st, key, cx),
+        LinkCall::Prompt(req, tx) => {
+            let ui = st.borrow().ui.clone();
+            ui.update(cx, |_, cx| {
+                cx.emit(LinkHostEvent::PairingPrompt(req, PairingReply(tx)))
+            });
+        }
+        LinkCall::PeersChanged => {
+            let ui = st.borrow().ui.clone();
+            ui.update(cx, |_, cx| cx.emit(LinkHostEvent::PeersChanged));
+        }
+        LinkCall::PairingEnded { ok } => pairing_ended(ok, cx),
+    }
+}
+
+/// A pairing that worked turns link on; one that didn't stops the server
+/// it was started for.
+fn pairing_ended(ok: bool, cx: &mut App) {
+    let enabled = cx
+        .try_global::<AppSettings>()
+        .map(|s| s.file.settings.link.enabled);
+    if ok {
+        if enabled == Some(false) {
+            let r = cx.update_global::<AppSettings, _>(|s, _| {
+                s.file
+                    .set("link", "enabled", sai_settings::SettingValue::Bool(true))
+            });
+            match r {
+                Ok(()) => crate::app_settings::reapply(cx),
+                Err(e) => eprintln!("sai-rs: couldn't turn sai link on: {e}"),
+            }
+        }
+    } else if enabled != Some(true) {
+        stop(cx);
+    }
+}
+
+// ---- Projects and their events ----
+
+/// Hear every project model's events, including models made later.
+fn watch_projects(st: &Shared, cx: &mut App) {
+    watch_new(st, cx);
+    let weak = Rc::downgrade(st);
+    let sub = cx.observe_global::<Projects>(move |cx| {
+        if let Some(st) = weak.upgrade() {
+            watch_new(&st, cx);
+        }
+    });
+    st.borrow_mut().projects_sub = Some(sub);
+}
+
+fn watch_new(st: &Shared, cx: &mut App) {
+    for model in Projects::list(cx) {
+        if !st.borrow_mut().watched.insert(model.entity_id()) {
+            continue;
+        }
+        let weak = Rc::downgrade(st);
+        let sub = cx.subscribe(&model, move |model, ev: &ProjectEvent, cx| {
+            if let Some(st) = weak.upgrade() {
+                on_project_event(&st, model, ev, cx);
+            }
+        });
+        st.borrow_mut().model_subs.push(sub);
+    }
+}
+
+/// The sinks of the subscriptions to chat `id`.
+fn chat_sinks(st: &Shared, id: &str) -> Vec<EventSink> {
+    st.borrow()
+        .subs
+        .values()
+        .filter(|s| matches!(&s.topic, Topic::Chat { id: c, .. } if c == id))
+        .map(|s| s.sink.clone())
+        .collect()
+}
+
+fn on_project_event(st: &Shared, model: Entity<ProjectModel>, ev: &ProjectEvent, cx: &mut App) {
+    match ev {
+        ProjectEvent::Chat { chat_id, events } => {
+            let data = model
+                .read(cx)
+                .core(chat_id)
+                .map(|c| events_data(events, &c.queued));
+            if let Some(data) = data {
+                for sink in chat_sinks(st, chat_id) {
+                    sink.send(data.clone());
+                }
+            }
+            check_work(st, chat_id, cx);
+        }
+        ProjectEvent::Queued { chat_id } => {
+            let data = model
+                .read(cx)
+                .core(chat_id)
+                .map(|c| events_data(&[], &c.queued));
+            if let Some(data) = data {
+                for sink in chat_sinks(st, chat_id) {
+                    sink.send(data.clone());
+                }
+            }
+            check_work(st, chat_id, cx);
+        }
+        ProjectEvent::ChatReset { chat_id } => {
+            let snap = model.read(cx).core(chat_id).map(chat_snapshot);
+            if let Some(snap) = snap {
+                for sink in chat_sinks(st, chat_id) {
+                    sink.snapshot(snap.clone());
+                }
+            }
+            check_work(st, chat_id, cx);
+        }
+        ProjectEvent::Status { chat_id } => {
+            check_work(st, chat_id, cx);
+            refresh_workspaces(st, cx);
+        }
+        ProjectEvent::ChatsChanged => refresh_workspaces(st, cx),
+        ProjectEvent::Notify {
+            kind,
+            chat_id,
+            title,
+            message,
+        } => {
+            let m = model.read(cx);
+            let kind = match kind {
+                notifications::Kind::Done => "done",
+                notifications::Kind::Failed => "error",
+                notifications::Kind::NeedsYou => needs_kind(m.core(chat_id)),
+                // Not one of protocol v1's kinds.
+                notifications::Kind::Agent => return,
+            };
+            let data = json!({
+                "kind": kind,
+                "project": m.root(),
+                "chat_id": chat_id,
+                "title": title,
+                "message": message,
+            });
+            let sinks: Vec<EventSink> = st
+                .borrow()
+                .subs
+                .values()
+                .filter(|s| matches!(s.topic, Topic::Notify))
+                .map(|s| s.sink.clone())
+                .collect();
+            for sink in sinks {
+                sink.send(data.clone());
+            }
+        }
+    }
+}
+
+/// `approval` or `question`: what the chat waits on (its latest open card).
+fn needs_kind(core: Option<&ChatCore>) -> &'static str {
+    let open = core.and_then(|c| {
+        c.transcript.items.iter().rev().find_map(|i| match i {
+            Item::Approval {
+                state: ApprovalState::Pending,
+                ..
+            } => Some("approval"),
+            Item::Question { answers: None, .. } => Some("question"),
+            _ => None,
+        })
+    });
+    open.unwrap_or("approval")
+}
+
+/// Work a device started on chat `id` is over: stop holding it for that.
+fn check_work(st: &Shared, id: &str, cx: &mut App) {
+    let Some(model) = st.borrow().work.get(id).map(|h| h.model.clone()) else {
+        return;
+    };
+    if model.read(cx).core(id).is_some_and(ChatCore::live) {
+        return;
+    }
+    let held = st.borrow_mut().work.remove(id);
+    drop(held);
+    model.update(cx, |m, cx| m.release(id, cx));
+}
+
+/// Hold chat `id` until the work about to start on it is over. True if
+/// this took the hold.
+fn hold_for_work(st: &Shared, model: &Entity<ProjectModel>, id: &str, cx: &App) -> bool {
+    if st.borrow().work.contains_key(id) {
+        return false;
+    }
+    let Some(lease) = model.read(cx).lease(id) else {
+        return false;
+    };
+    st.borrow_mut().work.insert(
+        id.to_string(),
+        Held {
+            model: model.clone(),
+            _lease: lease,
+        },
+    );
+    true
+}
+
+/// A chat loaded only to answer a request goes again if nothing holds it.
+fn drop_if_unheld(model: &Entity<ProjectModel>, id: &str, cx: &mut App) {
+    let unheld = model.read(cx).core(id).is_some_and(|c| !c.holds.held());
+    if unheld {
+        model.update(cx, |m, cx| m.release(id, cx));
+    }
+}
+
+// ---- Data shapes (docs/link-protocol.md section 12) ----
+
+fn chat_header(core: &ChatCore) -> Value {
+    let header = log::Header {
+        chat_id: core.chat_id.clone(),
+        provider: core.provider.id().into(),
+        project: core.project.clone(),
+        created: core.created,
+        origin: core.origin.clone(),
+    };
+    serde_json::to_value(header).unwrap_or(Value::Null)
+}
+
+fn chat_snapshot(core: &ChatCore) -> Value {
+    let items = &core.transcript.items;
+    let first = items.len().saturating_sub(SNAPSHOT_ITEMS);
+    json!({
+        "header": chat_header(core),
+        "items": &items[first..],
+        "first_index": first,
+        "working": core.transcript.working(),
+        "queued": core.queued,
+    })
+}
+
+/// A `chat/<id>` event: the batch, minus what link doesn't carry, and the
+/// queue after it.
+fn events_data(events: &[ChatEvent], queued: &[String]) -> Value {
+    let events: Vec<&ChatEvent> = events
+        .iter()
+        .filter(|e| !matches!(e, ChatEvent::Subagent { .. }))
+        .collect();
+    json!({ "events": events, "queued": queued })
+}
+
+fn status_text(status: Option<ChatStatus>) -> &'static str {
+    match status {
+        None | Some(ChatStatus::Complete) => "idle",
+        Some(ChatStatus::Running) => "working",
+        Some(ChatStatus::NeedsYou) => "waiting",
+        Some(ChatStatus::Background) => "background",
+    }
+}
+
+/// A chat a project model has in memory.
+struct LiveChat {
+    id: String,
+    title: Option<String>,
+    status: &'static str,
+    origin: Option<String>,
+    created: u64,
+}
+
+/// What the UI thread knows of an open project.
+struct OpenProject {
+    root: PathBuf,
+    chats: Vec<LiveChat>,
+}
+
+fn gather(cx: &App) -> Vec<OpenProject> {
+    Projects::list(cx)
+        .into_iter()
+        .map(|model| {
+            let m = model.read(cx);
+            let mut chats: Vec<LiveChat> = m
+                .chat_ids()
+                .filter_map(|id| m.core(id))
+                .map(|c| LiveChat {
+                    id: c.chat_id.clone(),
+                    title: c.transcript.title(),
+                    status: status_text(c.status()),
+                    origin: c.origin.clone(),
+                    created: c.created,
+                })
+                .collect();
+            chats.sort_by_key(|c| std::cmp::Reverse(c.created));
+            OpenProject {
+                root: m.root().to_path_buf(),
+                chats,
+            }
+        })
+        .collect()
+}
+
+fn canonical(p: &Path) -> PathBuf {
+    dunce::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+fn secs(t: std::time::SystemTime) -> u64 {
+    t.duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Every workspace (open projects, then recent ones), each with its
+/// canonical root. Reads the disk: run it off the UI thread.
+fn build_workspaces(
+    open: Vec<OpenProject>,
+    recent: Vec<PathBuf>,
+    chats_dir: &Path,
+) -> Vec<(PathBuf, Value)> {
+    let saved = log::list(chats_dir);
+    let mut canon: HashMap<PathBuf, PathBuf> = HashMap::new();
+    let mut canon_of = |p: &Path| -> PathBuf {
+        canon
+            .entry(p.to_path_buf())
+            .or_insert_with(|| canonical(p))
+            .clone()
+    };
+    let mut roots: Vec<(PathBuf, PathBuf, Vec<LiveChat>)> = Vec::new();
+    for p in open {
+        let c = canon_of(&p.root);
+        if !roots.iter().any(|(k, ..)| *k == c) {
+            roots.push((c, p.root, p.chats));
+        }
+    }
+    for r in recent {
+        let c = canon_of(&r);
+        if !roots.iter().any(|(k, ..)| *k == c) {
+            roots.push((c, r, Vec::new()));
+        }
+    }
+    let saved: Vec<(PathBuf, log::ChatSummary)> = saved
+        .into_iter()
+        .map(|s| (canon_of(&s.header.project), s))
+        .collect();
+    roots
+        .into_iter()
+        .map(|(key, root, live)| {
+            let status: HashMap<&str, &'static str> =
+                live.iter().map(|c| (c.id.as_str(), c.status)).collect();
+            let on_disk: HashSet<&str> = saved
+                .iter()
+                .filter(|(k, _)| *k == key)
+                .map(|(_, s)| s.header.chat_id.as_str())
+                .collect();
+            // Chats with nothing logged yet come first (they're newest).
+            let mut chats: Vec<Value> = live
+                .iter()
+                .filter(|c| !on_disk.contains(c.id.as_str()))
+                .map(|c| {
+                    chat_entry(
+                        &c.id,
+                        c.title.as_deref().unwrap_or(""),
+                        c.status,
+                        c.created,
+                        c.origin.as_deref(),
+                    )
+                })
+                .collect();
+            chats.extend(saved.iter().filter(|(k, _)| *k == key).map(|(_, s)| {
+                let id = s.header.chat_id.as_str();
+                chat_entry(
+                    id,
+                    &s.title,
+                    status.get(id).copied().unwrap_or("idle"),
+                    secs(s.modified),
+                    s.header.origin.as_deref(),
+                )
+            }));
+            chats.truncate(WORKSPACE_CHATS);
+            let name = root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| root.to_string_lossy().into_owned());
+            let w = json!({ "root": root, "name": name, "chats": chats });
+            (key, w)
+        })
+        .collect()
+}
+
+fn chat_entry(id: &str, title: &str, status: &str, modified: u64, origin: Option<&str>) -> Value {
+    let mut v = json!({ "id": id, "title": title, "status": status, "modified": modified });
+    if let Some(o) = origin {
+        v["origin"] = json!(o);
+    }
+    v
+}
+
+/// The workspaces, built off the UI thread.
+fn workspaces_task(st: &Shared, cx: &mut App) -> Task<Vec<(PathBuf, Value)>> {
+    let open = gather(cx);
+    let sources = st.borrow().sources.clone();
+    cx.background_executor()
+        .spawn(async move { build_workspaces(open, (sources.recent)(), &sources.chats_dir) })
+}
+
+/// Send fresh snapshots to every `workspaces` and `project/<root>`
+/// subscription. Refreshes asked for while one runs fold into one more.
+fn refresh_workspaces(st: &Shared, cx: &mut App) {
+    {
+        let mut s = st.borrow_mut();
+        let wanted = s
+            .subs
+            .values()
+            .any(|x| matches!(x.topic, Topic::Workspaces | Topic::Project(_)));
+        if !wanted {
+            return;
+        }
+        if s.refreshing {
+            s.dirty = true;
+            return;
+        }
+        s.refreshing = true;
+    }
+    let st = st.clone();
+    cx.spawn(async move |cx| {
+        loop {
+            let task = cx.update(|cx| workspaces_task(&st, cx));
+            let all = task.await;
+            let again = cx.update(|_| {
+                let mut s = st.borrow_mut();
+                for sub in s.subs.values() {
+                    match &sub.topic {
+                        Topic::Workspaces => {
+                            sub.sink
+                                .snapshot(all.iter().map(|(_, w)| w.clone()).collect());
+                        }
+                        Topic::Project(root) => {
+                            if let Some((_, w)) = all.iter().find(|(k, _)| k == root) {
+                                sub.sink.snapshot(w.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let again = std::mem::take(&mut s.dirty);
+                s.refreshing = again;
+                again
+            });
+            if !again {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+// ---- Requests ----
+
+fn str_arg(args: &Value, key: &str) -> Result<String, String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| format!("missing or bad argument: {key}"))
+}
+
+fn mode_arg(s: &str) -> Result<ApprovalMode, String> {
+    match s {
+        "ask" => Ok(ApprovalMode::Ask),
+        "auto-edits" => Ok(ApprovalMode::AutoEdits),
+        "bypass" => Ok(ApprovalMode::Bypass),
+        _ => Err(format!("unknown approval mode: {s}")),
+    }
+}
+
+/// A project root a device named: it must be a folder.
+fn project_arg(args: &Value, key: &str) -> Result<PathBuf, String> {
+    let p = PathBuf::from(str_arg(args, key)?);
+    if !p.is_absolute() || !p.is_dir() {
+        return Err(format!("no such project: {}", p.display()));
+    }
+    Ok(p)
+}
+
+type Reply = mpsc::Sender<Result<Value, String>>;
+
+fn request(st: &Shared, peer: &Peer, op: &str, args: Value, reply: Reply, cx: &mut App) {
+    let args = if args.is_null() { json!({}) } else { args };
+    match op {
+        ops::WORKSPACES_LIST => {
+            let task = workspaces_task(st, cx);
+            cx.spawn(async move |_| {
+                let all: Vec<Value> = task.await.into_iter().map(|(_, w)| w).collect();
+                let _ = reply.send(Ok(Value::Array(all)));
+            })
+            .detach();
+        }
+        ops::PROJECT_OPEN => {
+            let root = match project_arg(&args, "path") {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                    return;
+                }
+            };
+            Projects::get_or_create(&root, cx);
+            let key = canonical(&root);
+            let task = workspaces_task(st, cx);
+            cx.spawn(async move |_| {
+                let w = task
+                    .await
+                    .into_iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, w)| w)
+                    .ok_or_else(|| "couldn't open that project".to_string());
+                let _ = reply.send(w);
+            })
+            .detach();
+        }
+        ops::CHAT_NEW => {
+            let _ = reply.send(chat_new(st, peer, &args, cx));
+        }
+        ops::CHAT_SEND
+        | ops::CHAT_QUEUE
+        | ops::CHAT_INJECT
+        | ops::CHAT_INTERRUPT
+        | ops::CHAT_RESPOND
+        | ops::CHAT_ANSWER
+        | ops::CHAT_SET_MODE
+        | ops::CHAT_PAGE => {
+            let id = match str_arg(&args, "chat_id") {
+                Ok(id) => id,
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                    return;
+                }
+            };
+            let op = op.to_string();
+            let st2 = st.clone();
+            with_chat(st, id.clone(), cx, reply, move |model, cx| {
+                chat_op(&st2, &op, &id, &args, model, cx)
+            });
+        }
+        _ => {
+            let _ = reply.send(Err(format!("unknown op: {op}")));
+        }
+    }
+}
+
+fn chat_new(st: &Shared, peer: &Peer, args: &Value, cx: &mut App) -> Result<Value, String> {
+    let root = project_arg(args, "project")?;
+    let provider = str_arg(args, "provider")?;
+    let provider =
+        ProviderKind::from_id(&provider).ok_or_else(|| format!("unknown provider: {provider}"))?;
+    let mode = match args.get("approval_mode").and_then(Value::as_str) {
+        Some(m) => Some(mode_arg(m)?),
+        None => None,
+    };
+    let model = Projects::get_or_create(&root, cx);
+    let id = model.update(cx, |m, cx| {
+        let id = m.new_chat(provider, Some(peer.name.clone()), cx);
+        if let Some(c) = m.core_mut(&id) {
+            c.approvals = mode;
+        }
+        id
+    });
+    // Held until its first turn is over (or link stops).
+    hold_for_work(st, &model, &id, cx);
+    Ok(json!({ "chat_id": id }))
+}
+
+fn chat_op(
+    st: &Shared,
+    op: &str,
+    id: &str,
+    args: &Value,
+    model: Entity<ProjectModel>,
+    cx: &mut App,
+) -> Result<Value, String> {
+    let starts_work = matches!(
+        op,
+        ops::CHAT_SEND | ops::CHAT_QUEUE | ops::CHAT_INJECT | ops::CHAT_RESPOND | ops::CHAT_ANSWER
+    );
+    let took = starts_work && hold_for_work(st, &model, id, cx);
+    let r = run_chat_op(op, id, args, &model, cx);
+    if took {
+        // A request that didn't start anything (bad args, a refused or
+        // expired answer) holds nothing. A hold taken before (a chat a
+        // device just made) stays until its work is over.
+        check_work(st, id, cx);
+    } else if !starts_work {
+        drop_if_unheld(&model, id, cx);
+    }
+    r
+}
+
+fn run_chat_op(
+    op: &str,
+    id: &str,
+    args: &Value,
+    model: &Entity<ProjectModel>,
+    cx: &mut App,
+) -> Result<Value, String> {
+    let working = model
+        .read(cx)
+        .core(id)
+        .is_some_and(|c| c.transcript.working());
+    match op {
+        ops::CHAT_SEND => {
+            let text = str_arg(args, "text")?;
+            if working {
+                model.update(cx, |m, cx| m.queue(id, text, cx));
+                Ok(json!({ "queued": true }))
+            } else {
+                model
+                    .update(cx, |m, cx| m.send(id, text, None, cx))
+                    .map(|()| json!({ "queued": false }))
+            }
+        }
+        ops::CHAT_QUEUE => {
+            let text = str_arg(args, "text")?;
+            // Nothing running to wait for: it goes now.
+            if working {
+                model.update(cx, |m, cx| m.queue(id, text, cx));
+                Ok(json!({}))
+            } else {
+                model
+                    .update(cx, |m, cx| m.send(id, text, None, cx))
+                    .map(|()| json!({}))
+            }
+        }
+        ops::CHAT_INJECT => {
+            let text = str_arg(args, "text")?;
+            match model.update(cx, |m, cx| m.inject(id, &text, cx)) {
+                None => Err("no turn is running".into()),
+                Some(Ok(sai_chat::Injected::Sent)) => Ok(json!({})),
+                // This provider can't take it mid-turn: after the turn.
+                Some(Ok(sai_chat::Injected::Queue)) => {
+                    model.update(cx, |m, cx| m.queue(id, text, cx));
+                    Ok(json!({}))
+                }
+                Some(Err(e)) => Err(e),
+            }
+        }
+        ops::CHAT_INTERRUPT => {
+            if model.update(cx, |m, cx| m.interrupt(id, None, cx)) {
+                Ok(json!({}))
+            } else {
+                Err("no turn is running".into())
+            }
+        }
+        ops::CHAT_RESPOND => {
+            let approval = str_arg(args, "approval_id")?;
+            let allow = args
+                .get("allow")
+                .and_then(Value::as_bool)
+                .ok_or("missing or bad argument: allow")?;
+            answered(model.update(cx, |m, cx| m.respond(id, approval, allow, cx)))
+        }
+        ops::CHAT_ANSWER => {
+            let question = str_arg(args, "question_id")?;
+            let answers: Vec<String> = args
+                .get("answers")
+                .and_then(|a| serde_json::from_value(a.clone()).ok())
+                .ok_or("missing or bad argument: answers")?;
+            let reply = args
+                .get("reply")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            answered(model.update(cx, |m, cx| m.answer(id, question, answers, reply, cx)))
+        }
+        ops::CHAT_SET_MODE => {
+            let mode = mode_arg(&str_arg(args, "mode")?)?;
+            model.update(cx, |m, cx| {
+                if let Some(c) = m.core_mut(id) {
+                    c.approvals = Some(mode);
+                }
+                m.set_approvals(id, mode, cx);
+            });
+            Ok(json!({}))
+        }
+        ops::CHAT_PAGE => {
+            let before = args
+                .get("before")
+                .and_then(Value::as_u64)
+                .ok_or("missing or bad argument: before")? as usize;
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .ok_or("missing or bad argument: limit")? as usize;
+            let m = model.read(cx);
+            let items = &m.core(id).ok_or("unknown chat")?.transcript.items;
+            let end = before.min(items.len());
+            let start = end.saturating_sub(limit.min(PAGE_MAX));
+            Ok(json!({ "items": &items[start..end], "first_index": start }))
+        }
+        _ => Err(format!("unknown op: {op}")),
+    }
+}
+
+fn answered(a: Answered) -> Result<Value, String> {
+    match a {
+        Answered::Sent => Ok(json!({})),
+        Answered::NoAgent => Err("the agent isn't running any more; that request expired".into()),
+        Answered::Failed => Err("the agent couldn't take the answer".into()),
+    }
+}
+
+/// Run `f` on the model holding chat `id`, loading the chat from its log
+/// first if no project has it in memory, and send its result to `reply`.
+fn with_chat(
+    st: &Shared,
+    id: String,
+    cx: &mut App,
+    reply: Reply,
+    f: impl FnOnce(Entity<ProjectModel>, &mut App) -> Result<Value, String> + 'static,
+) {
+    if let Some(model) = find_chat(&id, cx) {
+        let _ = reply.send(f(model, cx));
+        return;
+    }
+    let load = load_chat(st, &id, cx);
+    cx.spawn(async move |cx| {
+        let r = match load.await {
+            Ok(model) => cx.update(|cx| f(model, cx)),
+            Err(e) => Err(e),
+        };
+        let _ = reply.send(r);
+    })
+    .detach();
+}
+
+fn find_chat(id: &str, cx: &App) -> Option<Entity<ProjectModel>> {
+    Projects::list(cx)
+        .into_iter()
+        .find(|m| m.read(cx).core(id).is_some())
+}
+
+/// Load saved chat `id` into its project's model (made if need be).
+fn load_chat(st: &Shared, id: &str, cx: &mut App) -> Task<Result<Entity<ProjectModel>, String>> {
+    let valid = !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !valid {
+        return Task::ready(Err("unknown chat".into()));
+    }
+    let path = st.borrow().sources.chats_dir.join(format!("{id}.jsonl"));
+    let id = id.to_string();
+    cx.spawn(async move |cx| {
+        let p = path.clone();
+        let header = cx
+            .background_executor()
+            .spawn(async move { read_header(&p) })
+            .await
+            .ok_or("unknown chat")?;
+        // Loaded meanwhile?
+        if let Some(model) = cx.update(|cx| find_chat(&id, cx)) {
+            return Ok(model);
+        }
+        let model = cx.update(|cx| Projects::get_or_create(&header.project, cx));
+        let open = cx.update(|cx| model.update(cx, |m, cx| m.open_chat(&path, cx)));
+        let got = open
+            .await
+            .map_err(|e| format!("couldn't open that chat: {e}"))?;
+        if got != id {
+            return Err("unknown chat".into());
+        }
+        Ok(model)
+    })
+}
+
+fn read_header(path: &Path) -> Option<log::Header> {
+    use std::io::BufRead;
+    let f = std::fs::File::open(path).ok()?;
+    let line = std::io::BufReader::new(f).lines().next()?.ok()?;
+    serde_json::from_str(&line).ok()
+}
+
+// ---- Subscriptions ----
+
+fn subscribe(
+    st: &Shared,
+    topic: &str,
+    sink: EventSink,
+    reply: mpsc::Sender<Result<u64, String>>,
+    cx: &mut App,
+) {
+    if topic == topics::WORKSPACES {
+        register(st, Topic::Workspaces, sink, reply, cx);
+        refresh_workspaces(st, cx);
+    } else if topic == topics::NOTIFY {
+        sink.snapshot(Value::Null);
+        register(st, Topic::Notify, sink, reply, cx);
+    } else if let Some(root) = topic.strip_prefix(topics::PROJECT_PREFIX) {
+        let root = PathBuf::from(root);
+        if !root.is_absolute() || !root.is_dir() {
+            let _ = reply.send(Err(format!("no such project: {}", root.display())));
+            return;
+        }
+        Projects::get_or_create(&root, cx);
+        register(st, Topic::Project(canonical(&root)), sink, reply, cx);
+        refresh_workspaces(st, cx);
+    } else if let Some(id) = topic.strip_prefix(topics::CHAT_PREFIX) {
+        let id = id.to_string();
+        let attach = {
+            let (st, id) = (st.clone(), id.clone());
+            move |found: Result<Entity<ProjectModel>, String>, cx: &mut App| {
+                let model = match found {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                        return;
+                    }
+                };
+                let m = model.read(cx);
+                let (Some(core), Some(lease)) = (m.core(&id), m.lease(&id)) else {
+                    let _ = reply.send(Err("unknown chat".into()));
+                    return;
+                };
+                sink.snapshot(chat_snapshot(core));
+                let held = Held {
+                    model: model.clone(),
+                    _lease: lease,
+                };
+                register(&st, Topic::Chat { id, held }, sink, reply, cx);
+            }
+        };
+        if let Some(model) = find_chat(&id, cx) {
+            attach(Ok(model), cx);
+            return;
+        }
+        let load = load_chat(st, &id, cx);
+        cx.spawn(async move |cx| {
+            let found = load.await;
+            cx.update(|cx| attach(found, cx));
+        })
+        .detach();
+    } else {
+        let _ = reply.send(Err(format!("unknown topic: {topic}")));
+    }
+}
+
+/// Add a subscription and tell the server its key. If the server gave
+/// up waiting meanwhile, nobody will end it: end it now.
+fn register(
+    st: &Shared,
+    topic: Topic,
+    sink: EventSink,
+    reply: mpsc::Sender<Result<u64, String>>,
+    cx: &mut App,
+) {
+    let key = {
+        let mut s = st.borrow_mut();
+        s.next += 1;
+        let key = s.next;
+        s.subs.insert(key, Sub { topic, sink });
+        key
+    };
+    if reply.send(Ok(key)).is_err() {
+        unsubscribe(st, key, cx);
+    }
+}
+
+fn unsubscribe(st: &Shared, key: u64, cx: &mut App) {
+    let sub = st.borrow_mut().subs.remove(&key);
+    if let Some(Sub {
+        topic: Topic::Chat { id, held },
+        ..
+    }) = sub
+    {
+        let model = held.model.clone();
+        drop(held);
+        model.update(cx, |m, cx| m.release(&id, cx));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use gpui::TestAppContext;
+    use sai_link::{ClientEvent, Identity, LinkClient, PairingStore, PeerKind, ServerOptions};
+
+    use super::*;
+    use crate::project_model::test_support::ScriptedSession;
+
+    /// Generous bound for anything a test waits on.
+    const T: Duration = Duration::from_secs(15);
+
+    /// A desktop serving one project over LAN loopback (no relay, no
+    /// mDNS), and a paired device connected to it.
+    struct Fx {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        model: Entity<ProjectModel>,
+        client: Arc<LinkClient>,
+    }
+
+    fn setup(cx: &mut TestAppContext) -> Fx {
+        // Link's own threads wake the UI loop: real threads, not the
+        // test scheduler's.
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(dir.path()).unwrap();
+        let (root, chats, desk, dev) = (
+            base.join("app"),
+            base.join("chats"),
+            base.join("desk"),
+            base.join("dev"),
+        );
+        std::fs::create_dir_all(&root).unwrap();
+        let model = cx.new(|_| {
+            let mut m = ProjectModel::new(root.clone());
+            m.chats_dir = chats.clone();
+            m
+        });
+        let (public, port) = cx.update(|cx| {
+            cx.set_global(Projects::default());
+            Projects::insert(model.clone(), cx);
+            let sources = Sources {
+                chats_dir: chats.clone(),
+                recent: Vec::new,
+            };
+            let desk = desk.clone();
+            start_server(cx, "workstation".into(), sources, move |host| {
+                let opts = ServerOptions {
+                    relay_url: None,
+                    lan: true,
+                    mdns: false,
+                    ..ServerOptions::default()
+                };
+                LinkServer::start_with(desk, host, opts)
+            })
+            .unwrap();
+            let s = cx.global::<LinkHandle>().0.as_ref().unwrap();
+            (s.public_key(), s.lan_port().unwrap())
+        });
+        let device = Identity::load_or_create(&dev).unwrap();
+        let mut store = PairingStore::load(&desk).unwrap();
+        store
+            .add(Pairing {
+                name: "Pixel 9".into(),
+                public: device.public,
+                kind: PeerKind::Phone,
+                added: 1,
+                last_seen: None,
+                relay: None,
+                lan_addr: None,
+                may_open_workspaces: false,
+                may_start_agent_chats: false,
+            })
+            .unwrap();
+        cx.update(|cx| {
+            let s = cx.global::<LinkHandle>().0.as_ref().unwrap();
+            s.reload_pairings().unwrap();
+        });
+        let desktop = Pairing {
+            name: "workstation".into(),
+            public,
+            kind: PeerKind::Desktop,
+            added: 1,
+            last_seen: None,
+            relay: Some("ws://127.0.0.1:1".into()),
+            lan_addr: Some(format!("127.0.0.1:{port}")),
+            may_open_workspaces: false,
+            may_start_agent_chats: false,
+        };
+        let client = Arc::new(LinkClient::connect(dev, desktop).unwrap());
+        Fx {
+            _dir: dir,
+            root,
+            model,
+            client,
+        }
+    }
+
+    impl Fx {
+        fn stop(self, cx: &mut TestAppContext) {
+            self.client.close();
+            cx.update(stop);
+        }
+    }
+
+    /// Run the app until `f` has something, or fail after `T`.
+    fn wait<R>(cx: &mut TestAppContext, mut f: impl FnMut() -> Option<R>) -> R {
+        let end = Instant::now() + T;
+        loop {
+            cx.run_until_parked();
+            if let Some(r) = f() {
+                return r;
+            }
+            assert!(Instant::now() < end, "timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Run the app until `f` holds, or fail after `T`.
+    fn until(cx: &mut TestAppContext, mut f: impl FnMut(&mut TestAppContext) -> bool) {
+        let end = Instant::now() + T;
+        loop {
+            cx.run_until_parked();
+            if f(cx) {
+                return;
+            }
+            assert!(Instant::now() < end, "timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A request from the device (it blocks, so off the test thread).
+    fn call(cx: &mut TestAppContext, fx: &Fx, op: &str, args: Value) -> Result<Value, String> {
+        let (tx, rx) = mpsc::channel();
+        let (c, op) = (fx.client.clone(), op.to_string());
+        std::thread::spawn(move || {
+            let _ = tx.send(c.request(&op, args, T));
+        });
+        wait(cx, || rx.try_recv().ok())
+    }
+
+    fn next(cx: &mut TestAppContext, rx: &async_channel::Receiver<ClientEvent>) -> ClientEvent {
+        wait(cx, || rx.try_recv().ok())
+    }
+
+    fn snapshot(cx: &mut TestAppContext, rx: &async_channel::Receiver<ClientEvent>) -> Value {
+        match next(cx, rx) {
+            ClientEvent::Snapshot(v) => v,
+            other => panic!("wanted a snapshot, got {other:?}"),
+        }
+    }
+
+    fn event(cx: &mut TestAppContext, rx: &async_channel::Receiver<ClientEvent>) -> Value {
+        match next(cx, rx) {
+            ClientEvent::Event(v) => v,
+            other => panic!("wanted an event, got {other:?}"),
+        }
+    }
+
+    /// A chat with a scripted agent mid-turn, and the agent's events.
+    fn working_chat(
+        fx: &Fx,
+        cx: &mut TestAppContext,
+    ) -> (String, ScriptedSession, async_channel::Sender<ChatEvent>) {
+        let session = ScriptedSession::default();
+        let (tx, rx) = async_channel::unbounded();
+        let s = session.clone();
+        let id = fx.model.update(cx, |m, cx| {
+            let id = m.new_chat(ProviderKind::Claude, None, cx);
+            m.start_with(&id, Box::new(s), rx, cx);
+            m.push(&id, ChatEvent::User { text: "go".into() }, cx);
+            id
+        });
+        (id, session, tx)
+    }
+
+    /// Hold `id` as a desktop window would.
+    fn hold(fx: &Fx, id: &str, cx: &mut TestAppContext) -> ChatLease {
+        fx.model.read_with(cx, |m, _| m.lease(id).unwrap())
+    }
+
+    fn workspace<'a>(list: &'a Value, root: &Path) -> &'a Value {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["root"] == json!(root))
+            .unwrap_or_else(|| panic!("{} not in {list}", root.display()))
+    }
+
+    fn chat_in<'a>(w: &'a Value, id: &str) -> Option<&'a Value> {
+        w["chats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id)
+    }
+
+    #[gpui::test]
+    fn lists_projects_and_chats(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let (id, _session, _tx) = working_chat(&fx, cx);
+        let _view = hold(&fx, &id, cx);
+        // Logged, so it's a saved chat too.
+        fx.model.update(cx, |m, cx| m.ensure_log(&id, cx));
+        let list = call(cx, &fx, "workspaces.list", Value::Null).unwrap();
+        let w = workspace(&list, &fx.root);
+        assert_eq!(w["name"], "app");
+        let c = chat_in(w, &id).expect("the chat is listed");
+        assert_eq!(c["status"], "working");
+        assert!(c.get("origin").is_none());
+
+        // The topic: a snapshot, then a fresh one when a chat appears.
+        let rx = fx.client.subscribe("workspaces", Value::Null);
+        let snap = snapshot(cx, &rx);
+        assert!(chat_in(workspace(&snap, &fx.root), &id).is_some());
+        let other = fx
+            .model
+            .update(cx, |m, cx| m.new_chat(ProviderKind::Codex, None, cx));
+        let snap = wait(cx, || match rx.try_recv() {
+            Ok(ClientEvent::Snapshot(v)) if chat_in(workspace(&v, &fx.root), &other).is_some() => {
+                Some(v)
+            }
+            Ok(ClientEvent::Snapshot(_)) | Err(_) => None,
+            Ok(e) => panic!("unexpected {e:?}"),
+        });
+        assert_eq!(
+            chat_in(workspace(&snap, &fx.root), &other).unwrap()["status"],
+            "idle"
+        );
+        fx.stop(cx);
+    }
+
+    #[gpui::test]
+    fn chat_new_from_link_has_origin_and_no_window(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let started: Rc<RefCell<Vec<ScriptedSession>>> = Rc::default();
+        let s = started.clone();
+        fx.model.update(cx, |m, _| {
+            m.start_override = Some(Box::new(move || {
+                let session = ScriptedSession::default();
+                s.borrow_mut().push(session.clone());
+                let (_tx, rx) = async_channel::unbounded();
+                (Box::new(session) as Box<dyn sai_chat::Session>, rx)
+            }));
+        });
+        let r = call(
+            cx,
+            &fx,
+            "chat.new",
+            json!({"project": fx.root, "provider": "claude", "approval_mode": "bypass"}),
+        )
+        .unwrap();
+        let id = r["chat_id"].as_str().unwrap().to_string();
+        // A bad request doesn't lose the new chat.
+        assert!(call(cx, &fx, "chat.send", json!({"chat_id": id})).is_err());
+        fx.model.read_with(cx, |m, _| {
+            let c = m.core(&id).expect("the model has it");
+            assert_eq!(c.origin.as_deref(), Some("Pixel 9"));
+            assert_eq!(c.approvals, Some(ApprovalMode::Bypass));
+        });
+        assert!(cx.windows().is_empty(), "no window opens");
+        let r = call(cx, &fx, "chat.send", json!({"chat_id": id, "text": "hi"})).unwrap();
+        assert_eq!(r, json!({"queued": false}));
+        assert_eq!(started.borrow()[0].calls(), ["send hi"]);
+        // The log's header says where it came from.
+        let path = fx
+            .model
+            .read_with(cx, |m, _| m.core(&id).unwrap().log_path.clone());
+        let header = read_header(&path.unwrap()).unwrap();
+        assert_eq!(header.origin.as_deref(), Some("Pixel 9"));
+        let list = call(cx, &fx, "workspaces.list", Value::Null).unwrap();
+        let c = chat_in(workspace(&list, &fx.root), &id).unwrap().clone();
+        assert_eq!(c["origin"], "Pixel 9");
+        assert_eq!(c["title"], "hi");
+        fx.stop(cx);
+    }
+
+    #[gpui::test]
+    fn chat_events_stream_to_subscriber(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let (id, _session, tx) = working_chat(&fx, cx);
+        let rx = fx.client.subscribe(&format!("chat/{id}"), Value::Null);
+        let snap = snapshot(cx, &rx);
+        assert_eq!(snap["header"]["chat_id"], json!(id));
+        assert_eq!(snap["header"]["provider"], "claude");
+        assert_eq!(snap["header"]["project"], json!(fx.root));
+        assert_eq!(snap["items"], json!([{"kind": "user", "value": "go"}]));
+        assert_eq!(snap["first_index"], 0);
+        assert_eq!(snap["working"], true);
+        assert_eq!(snap["queued"], json!([]));
+        tx.try_send(ChatEvent::TextDelta { text: "hi".into() })
+            .unwrap();
+        let ev = event(cx, &rx);
+        assert_eq!(
+            ev,
+            json!({"events": [{"kind": "text_delta", "text": "hi"}], "queued": []})
+        );
+        // Queued messages ride along.
+        fx.model
+            .update(cx, |m, cx| m.queue(&id, "later".into(), cx));
+        assert_eq!(event(cx, &rx), json!({"events": [], "queued": ["later"]}));
+        fx.stop(cx);
+    }
+
+    #[gpui::test]
+    fn chat_snapshot_pages_from_end(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let id = fx.model.update(cx, |m, cx| {
+            let id = m.new_chat(ProviderKind::Claude, None, cx);
+            let t = &mut m.core_mut(&id).unwrap().transcript;
+            for i in 0..500 {
+                t.apply(&ChatEvent::Notice {
+                    text: format!("n{i}"),
+                });
+            }
+            id
+        });
+        let _view = hold(&fx, &id, cx);
+        let rx = fx.client.subscribe(&format!("chat/{id}"), Value::Null);
+        let snap = snapshot(cx, &rx);
+        let items = snap["items"].as_array().unwrap();
+        assert_eq!(items.len(), 200);
+        assert_eq!(snap["first_index"], 300);
+        assert_eq!(items[0], json!({"kind": "notice", "value": "n300"}));
+        let page = call(
+            cx,
+            &fx,
+            "chat.page",
+            json!({"chat_id": id, "before": 300, "limit": 200}),
+        )
+        .unwrap();
+        assert_eq!(page["first_index"], 100);
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), 200);
+        assert_eq!(items[0], json!({"kind": "notice", "value": "n100"}));
+        assert_eq!(items[199], json!({"kind": "notice", "value": "n299"}));
+        fx.stop(cx);
+    }
+
+    #[gpui::test]
+    fn respond_reaches_session(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let (id, session, tx) = working_chat(&fx, cx);
+        let _view = hold(&fx, &id, cx);
+        tx.try_send(ChatEvent::Approval {
+            id: "a1".into(),
+            title: "Allow Bash?".into(),
+            detail: String::new(),
+            tool: "Bash".into(),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let r = call(
+            cx,
+            &fx,
+            "chat.respond",
+            json!({"chat_id": id, "approval_id": "a1", "allow": true}),
+        );
+        assert_eq!(r, Ok(json!({})));
+        assert_eq!(session.calls(), ["respond a1 true"]);
+        let r = call(
+            cx,
+            &fx,
+            "chat.answer",
+            json!({"chat_id": id, "question_id": "q1", "answers": ["Yes", ""], "reply": null}),
+        );
+        assert_eq!(r, Ok(json!({})));
+        assert_eq!(session.calls()[1], "answer q1 [\"Yes\", \"\"] None");
+        fx.stop(cx);
+    }
+
+    #[gpui::test]
+    fn notify_topic_gets_approval(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let (id, _session, tx) = working_chat(&fx, cx);
+        let _view = hold(&fx, &id, cx);
+        let rx = fx.client.subscribe("notify", Value::Null);
+        assert_eq!(snapshot(cx, &rx), Value::Null);
+        tx.try_send(ChatEvent::Approval {
+            id: "a1".into(),
+            title: "Allow Bash?".into(),
+            detail: "cargo test".into(),
+            tool: "Bash".into(),
+        })
+        .unwrap();
+        let ev = event(cx, &rx);
+        assert_eq!(ev["kind"], "approval");
+        assert_eq!(ev["project"], json!(fx.root));
+        assert_eq!(ev["chat_id"], json!(id));
+        assert_eq!(ev["title"], "go");
+        assert_eq!(ev["message"], "Allow Bash?");
+        fx.stop(cx);
+    }
+
+    #[gpui::test]
+    fn unknown_op_is_error_not_crash(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let e = call(cx, &fx, "chat.fly", json!({})).unwrap_err();
+        assert!(e.contains("unknown op"), "{e}");
+        let e = call(
+            cx,
+            &fx,
+            "chat.send",
+            json!({"chat_id": "nope", "text": "x"}),
+        )
+        .unwrap_err();
+        assert!(e.contains("unknown chat"), "{e}");
+        let e = call(cx, &fx, "chat.send", json!({"text": "x"})).unwrap_err();
+        assert!(e.contains("chat_id"), "{e}");
+        let rx = fx.client.subscribe("weather", Value::Null);
+        assert_eq!(next(cx, &rx), ClientEvent::Lost);
+        // Still serving.
+        assert!(call(cx, &fx, "workspaces.list", Value::Null).is_ok());
+        fx.stop(cx);
+    }
+
+    /// A change the chat's events don't carry (here: open cards expiring
+    /// with no agent) reaches a subscriber as a fresh snapshot.
+    #[gpui::test]
+    fn chat_reset_resends_snapshot(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let id = fx.model.update(cx, |m, cx| {
+            let id = m.new_chat(ProviderKind::Claude, None, cx);
+            m.core_mut(&id)
+                .unwrap()
+                .transcript
+                .apply(&ChatEvent::Approval {
+                    id: "a1".into(),
+                    title: "Allow?".into(),
+                    detail: String::new(),
+                    tool: "Bash".into(),
+                });
+            id
+        });
+        let _view = hold(&fx, &id, cx);
+        let rx = fx.client.subscribe(&format!("chat/{id}"), Value::Null);
+        let snap = snapshot(cx, &rx);
+        assert_eq!(snap["items"][0]["value"]["state"], "pending");
+        let r = fx
+            .model
+            .update(cx, |m, cx| m.respond(&id, "a1".into(), true, cx));
+        assert_eq!(r, Answered::NoAgent);
+        // The notice comes as an event, then the whole chat again.
+        assert_eq!(event(cx, &rx)["events"][0]["kind"], "notice");
+        let snap = snapshot(cx, &rx);
+        assert_eq!(snap["items"][0]["value"]["state"], "expired");
+        assert_eq!(snap["items"][1]["kind"], "notice");
+        fx.stop(cx);
+    }
+
+    /// A device's prompt keeps its agent running with nothing subscribed
+    /// and no window, until the turn is over.
+    #[gpui::test]
+    fn sent_chat_runs_until_its_turn_ends(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let agent: Rc<RefCell<Option<async_channel::Sender<ChatEvent>>>> = Rc::default();
+        let a = agent.clone();
+        fx.model.update(cx, |m, _| {
+            m.start_override = Some(Box::new(move || {
+                let (tx, rx) = async_channel::unbounded();
+                *a.borrow_mut() = Some(tx);
+                (
+                    Box::new(ScriptedSession::default()) as Box<dyn sai_chat::Session>,
+                    rx,
+                )
+            }));
+        });
+        let r = call(
+            cx,
+            &fx,
+            "chat.new",
+            json!({"project": fx.root, "provider": "claude"}),
+        )
+        .unwrap();
+        let id = r["chat_id"].as_str().unwrap().to_string();
+        call(cx, &fx, "chat.send", json!({"chat_id": id, "text": "go"})).unwrap();
+        let tx = agent.borrow().clone().unwrap();
+        tx.try_send(ChatEvent::TextDelta { text: "hi".into() })
+            .unwrap();
+        cx.run_until_parked();
+        fx.model.read_with(cx, |m, _| {
+            let c = m.core(&id).expect("still held");
+            assert!(c.live());
+        });
+        tx.try_send(ChatEvent::TurnDone {
+            usage: None,
+            stop_reason: None,
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(
+            fx.model.read_with(cx, |m, _| m.core(&id).is_none()),
+            "let go once the turn ended"
+        );
+        // It's saved, so a device can come back to it.
+        let r = call(
+            cx,
+            &fx,
+            "chat.page",
+            json!({"chat_id": id, "before": 10, "limit": 10}),
+        );
+        assert_eq!(
+            r.unwrap()["items"][0],
+            json!({"kind": "user", "value": "go"})
+        );
+        assert!(
+            fx.model.read_with(cx, |m, _| m.core(&id).is_none()),
+            "loaded just for the page"
+        );
+        fx.stop(cx);
+    }
+
+    /// A subscription holds its chat; ending it lets go.
+    #[gpui::test]
+    fn subscription_holds_chat(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let (id, _session, tx) = working_chat(&fx, cx);
+        let rx = fx.client.subscribe(&format!("chat/{id}"), Value::Null);
+        snapshot(cx, &rx);
+        tx.try_send(ChatEvent::TextDelta { text: "hi".into() })
+            .unwrap();
+        event(cx, &rx);
+        assert!(fx.model.read_with(cx, |m, _| m.core(&id).is_some()));
+        drop(rx);
+        // The client unsubscribes when its receiver goes (on its next poll).
+        tx.try_send(ChatEvent::TextDelta { text: "!".into() })
+            .unwrap();
+        until(cx, |cx| {
+            fx.model.read_with(cx, |m, _| m.core(&id).is_none())
+        });
+        assert!(tx.is_closed(), "its agent stopped");
+        fx.stop(cx);
+    }
+}

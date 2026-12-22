@@ -24,6 +24,7 @@ pub struct Settings {
     pub chat: Chat,
     pub update: Update,
     pub git: Git,
+    pub link: Link,
     /// Extra key bindings, applied after the defaults so they win.
     pub keymap: Vec<KeymapEntry>,
 }
@@ -39,6 +40,52 @@ impl Default for Update {
     fn default() -> Self {
         Self { check: true }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Link {
+    /// Serve chats to paired devices (sai link). Off until the first
+    /// pairing, which turns it on.
+    pub enabled: bool,
+    /// How paired devices see this computer. Empty means its hostname.
+    pub name: String,
+}
+
+impl Default for Link {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            name: hostname(),
+        }
+    }
+}
+
+/// This computer's name, or `sai-rs` when it can't be found.
+pub fn hostname() -> String {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let env = ["COMPUTERNAME", "HOSTNAME"]
+            .iter()
+            .filter_map(|k| std::env::var(k).ok());
+        let files = ["/etc/hostname", "/proc/sys/kernel/hostname"]
+            .iter()
+            .filter_map(|f| fs::read_to_string(f).ok());
+        #[cfg(target_os = "macos")]
+        let mac = std::process::Command::new("scutil")
+            .args(["--get", "ComputerName"])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok());
+        #[cfg(not(target_os = "macos"))]
+        let mac: Option<String> = None;
+        env.chain(mac)
+            .chain(files)
+            .map(|s| s.trim().to_string())
+            .find(|s| !s.is_empty())
+            .unwrap_or_else(|| "sai-rs".into())
+    })
+    .clone()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -279,6 +326,10 @@ impl Settings {
         if self.git.commit_model.is_empty() {
             self.git.commit_model = Git::default().commit_model;
         }
+        self.link.name = self.link.name.trim().to_string();
+        if self.link.name.is_empty() {
+            self.link.name = hostname();
+        }
     }
 }
 
@@ -364,6 +415,10 @@ check = true          # look for new releases on start and every 6 hours
 
 [git]
 commit_model = "haiku"  # the Claude model that writes commit messages
+
+[link]
+enabled = false  # serve chats to paired phones and computers (sai link); pairing turns it on
+name = ""        # how paired devices see this computer; empty = its hostname
 
 # Extra key bindings. "secondary" means cmd on macOS and ctrl elsewhere.
 # The command palette shows every action's id.
@@ -697,6 +752,19 @@ mod tests {
     #[test]
     fn template_parses_to_defaults() {
         assert_eq!(Settings::parse(TEMPLATE).unwrap(), Settings::default());
+    }
+
+    #[test]
+    fn link_is_off_and_named_after_the_host() {
+        let s = Settings::default();
+        assert!(!s.link.enabled);
+        assert_eq!(s.link.name, hostname());
+        assert!(!s.link.name.is_empty());
+        let s = Settings::parse("[link]\nenabled = true\nname = \"  desk  \"\n").unwrap();
+        assert!(s.link.enabled);
+        assert_eq!(s.link.name, "desk");
+        let s = Settings::parse("[link]\nname = \"\"\n").unwrap();
+        assert_eq!(s.link.name, hostname());
     }
 
     #[test]

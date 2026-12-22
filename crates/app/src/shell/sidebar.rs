@@ -383,6 +383,14 @@ impl Shell {
                             .caption(t)
                             .text_color(t.faint)
                             .child(c.header.provider.to_uppercase())
+                            // Started from a paired device (sai link).
+                            .children(c.header.origin.as_ref().map(|o| {
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_color(t.faint)
+                                    .child(format!("from {o}"))
+                            }))
                             .children(status.map(|s| {
                                 let (text, color) = match s {
                                     ChatStatus::NeedsYou => ("● NEEDS YOU", t.red),

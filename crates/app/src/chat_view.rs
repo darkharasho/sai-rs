@@ -835,6 +835,8 @@ impl ChatView {
                 cx.emit(ChatViewEvent::TitleChanged);
                 cx.notify();
             }
+            // The chat changed in place (from another client): redraw.
+            ProjectEvent::ChatReset { .. } | ProjectEvent::Queued { .. } => cx.notify(),
             // Posted by the desktop's notification code.
             ProjectEvent::Notify { .. } => {}
         }
@@ -986,6 +988,8 @@ impl ChatView {
                 self.answer(id, true, cx);
             }
         }
+        // The owner's choice here wins over a mode a device set.
+        self.core_mut(cx, |c| c.approvals = None);
         self.with_model(cx, |m, id, cx| m.set_approvals(id, mode, cx));
     }
 
@@ -1044,7 +1048,7 @@ impl ChatView {
             match (how, running) {
                 // Stop the turn; the message goes first once it ends.
                 (BusySend::Interrupt, true) => {
-                    self.with_model(cx, |m, id, _| m.interrupt(id, Some(text)));
+                    self.with_model(cx, |m, id, cx| m.interrupt(id, Some(text), cx));
                     self.push_local(
                         ChatEvent::Notice {
                             text: "Interrupted".into(),
@@ -1350,7 +1354,9 @@ impl ChatView {
             self.cancel_draft(window, cx);
             return;
         }
-        if self.core(cx).transcript.busy && self.with_model(cx, |m, id, _| m.interrupt(id, None)) {
+        if self.core(cx).transcript.busy
+            && self.with_model(cx, |m, id, cx| m.interrupt(id, None, cx))
+        {
             self.push_local(
                 ChatEvent::Notice {
                     text: "Stopped".into(),
@@ -1625,7 +1631,10 @@ impl ChatView {
         // A mode change made mid-turn that needs a restart lands now.
         let restart = ended
             && core.session.is_some()
-            && core.session_mode != approval_mode(&AppSettings::get(cx).chat.approvals);
+            && core.session_mode
+                != core
+                    .approvals
+                    .unwrap_or_else(|| approval_mode(&AppSettings::get(cx).chat.approvals));
         let send_next = !busy && !core.queued.is_empty();
         let new_len = core.transcript.items.len();
         // Items inside an activity run draw from the run's first item.
@@ -1683,7 +1692,9 @@ impl ChatView {
             self.refresh_open_cards(cx);
         }
         cx.notify();
-        let lost = self.project.update(cx, |m, _| m.take_lost_injected(&id));
+        let lost = self
+            .project
+            .update(cx, |m, cx| m.take_lost_injected(&id, cx));
         if !lost.is_empty() {
             // The agent ended before it read them: nothing is lost.
             let n = lost.len();

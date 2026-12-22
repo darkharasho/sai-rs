@@ -200,6 +200,14 @@ pub struct ChatCore {
     /// subscribers, in order: folded into a fresh transcript they give
     /// this one.
     pub(crate) applied: Vec<ChatEvent>,
+    /// The transcript changed outside `applied` (a non-event change):
+    /// subscribers must take a fresh copy of the chat.
+    pub(crate) reset_due: bool,
+    /// When the chat was started, seconds since the Unix epoch.
+    pub(crate) created: u64,
+    /// This chat's approval mode, set by a remote client; `None` follows
+    /// the `chat.approvals` setting.
+    pub(crate) approvals: Option<ApprovalMode>,
 }
 
 impl ChatCore {
@@ -226,6 +234,9 @@ impl ChatCore {
             holds: Rc::default(),
             handoff: Handoff::default(),
             applied: Vec::new(),
+            reset_due: false,
+            created: log::now_secs(),
+            approvals: None,
         }
     }
 
@@ -252,6 +263,7 @@ impl ChatCore {
     /// End the agent process. Injected messages it hadn't taken in and
     /// queued ones are returned, oldest first, as sent.
     pub(crate) fn stop_session(&mut self) -> Vec<String> {
+        self.reset_due |= !self.transcript.injected.is_empty();
         let mut unsent = std::mem::take(&mut self.transcript.injected);
         unsent.append(&mut self.queued);
         self.session = None;
@@ -272,6 +284,7 @@ impl ChatCore {
     /// End the agent process, keeping injected messages it hadn't taken in
     /// queued (as typed) ahead of the others, for after the next turn.
     pub(crate) fn stop_keeping_queue(&mut self) {
+        self.reset_due |= !self.transcript.injected.is_empty();
         let injected = std::mem::take(&mut self.transcript.injected);
         let mut queued: Vec<String> = injected.iter().map(|t| self.uninject(t)).collect();
         queued.append(&mut self.queued);
@@ -356,6 +369,7 @@ impl ChatCore {
             return; // The view sends the queue and restores lost messages.
         }
         if self.session.is_none() && !self.transcript.injected.is_empty() {
+            self.reset_due = true;
             let lost = std::mem::take(&mut self.transcript.injected);
             self.unsent_notice(lost, "injected");
         }

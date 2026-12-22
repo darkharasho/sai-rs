@@ -20,6 +20,7 @@ sai-buffer.workspace = true
 sai-settings.workspace = true
 sai-ui.workspace = true
 sai-chat.workspace = true
+sai-link.workspace = true
 async-channel = "2"
 uuid = { version = "1", features = ["v4"] }
 ignore = "0.4"
@@ -50,3 +51,4 @@ winresource = "0.1"
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+tempfile = "3"

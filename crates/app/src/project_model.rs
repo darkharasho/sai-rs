@@ -40,6 +40,13 @@ pub enum ProjectEvent {
     /// A chat started or stopped running, needing the user, or working in
     /// the background.
     Status { chat_id: String },
+    /// Chat `chat_id` changed in a way its `Chat` events don't carry (open
+    /// cards expired with no agent, a stop was asked for, a failed send,
+    /// injected messages taken back): take a fresh copy of it. Comes after
+    /// the `Chat` event of the same change.
+    ChatReset { chat_id: String },
+    /// Chat `chat_id`'s queue of messages changed.
+    Queued { chat_id: String },
     /// Worth a notification: a chat needs the user, its turn ended, or its
     /// agent called the `notify` tool.
     Notify {
@@ -71,7 +78,7 @@ pub struct ProjectModel {
     /// Chat panes showing this project, most recently used last.
     windows: Vec<WindowId>,
     /// Where new chat logs go.
-    chats_dir: PathBuf,
+    pub(crate) chats_dir: PathBuf,
     /// Starts sessions in place of the provider CLIs.
     #[cfg(test)]
     pub(crate) start_override: Option<StartFn>,
@@ -136,7 +143,6 @@ impl ProjectModel {
         }
     }
 
-    #[allow(dead_code)] // Served over sai link.
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -220,6 +226,7 @@ impl ProjectModel {
         core.cwd = cwd_for(&header.project, &transcript);
         core.transcript = transcript;
         core.origin = header.origin;
+        core.created = header.created;
         match ChatLog::append_to(&path) {
             Ok(l) => core.log = Some(l),
             Err(e) => core.log_error = Some(e.to_string()),
@@ -227,6 +234,11 @@ impl ProjectModel {
         core.log_path = Some(path);
         self.chats.insert(id.clone(), core);
         id
+    }
+
+    /// The ids of the chats in memory.
+    pub fn chat_ids(&self) -> impl Iterator<Item = &str> {
+        self.chats.keys().map(String::as_str)
     }
 
     pub fn core(&self, id: &str) -> Option<&ChatCore> {
@@ -290,6 +302,13 @@ impl ProjectModel {
                 chat_id: id.to_string(),
             });
         }
+        if let Some(c) = self.chats.get_mut(id)
+            && std::mem::take(&mut c.reset_due)
+        {
+            cx.emit(ProjectEvent::ChatReset {
+                chat_id: id.to_string(),
+            });
+        }
     }
 
     fn status(&self, id: &str) -> Option<ChatStatus> {
@@ -337,7 +356,9 @@ impl ProjectModel {
             return Err("Settings aren't loaded.".into());
         };
         let settings = settings.file.settings.chat.clone();
-        core.session_mode = approval_mode(&settings.approvals);
+        core.session_mode = core
+            .approvals
+            .unwrap_or_else(|| approval_mode(&settings.approvals));
         let (model, extra) = match core.provider {
             ProviderKind::Claude => (&settings.claude_model, &settings.claude_args),
             ProviderKind::Codex => (&settings.codex_model, &settings.codex_args),
@@ -459,7 +480,7 @@ impl ProjectModel {
             chat_id: core.chat_id.clone(),
             provider: core.provider.id().into(),
             project: core.project.clone(),
-            created: log::now_secs(),
+            created: core.created,
             origin: core.origin.clone(),
         };
         match ChatLog::create(&self.chats_dir, &header) {
@@ -502,6 +523,7 @@ impl ProjectModel {
             };
             core.record(&error);
             core.transcript.busy = false;
+            core.reset_due = true;
             self.changed(id, before, cx);
             return Err(message);
         }
@@ -576,6 +598,9 @@ impl ProjectModel {
     pub fn queue(&mut self, id: &str, text: String, cx: &mut Context<Self>) {
         if let Some(c) = self.chats.get_mut(id) {
             c.queued.push(text);
+            cx.emit(ProjectEvent::Queued {
+                chat_id: id.to_string(),
+            });
             cx.notify();
         }
     }
@@ -586,6 +611,9 @@ impl ProjectModel {
             && i < c.queued.len()
         {
             c.queued.remove(i);
+            cx.emit(ProjectEvent::Queued {
+                chat_id: id.to_string(),
+            });
             cx.notify();
         }
     }
@@ -598,7 +626,8 @@ impl ProjectModel {
 
     /// Stop the running turn; `first` goes out ahead of the queue once it
     /// ends. False when no agent is running.
-    pub fn interrupt(&mut self, id: &str, first: Option<String>) -> bool {
+    pub fn interrupt(&mut self, id: &str, first: Option<String>, cx: &mut Context<Self>) -> bool {
+        let before = self.status(id);
         let Some(c) = self.chats.get_mut(id) else {
             return false;
         };
@@ -610,12 +639,15 @@ impl ProjectModel {
         if let Some(text) = first {
             c.queued.insert(0, text);
         }
+        c.reset_due = true;
+        self.changed(id, before, cx);
         true
     }
 
     /// Open cards can't be answered with no agent running.
     fn expire(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(c) = self.chats.get_mut(id) {
+            c.reset_due |= c.transcript.waiting_on_user();
             c.transcript.expire_pending();
         }
         self.push(
@@ -739,11 +771,19 @@ impl ProjectModel {
 
     /// Messages injected into the turn that the agent will never read now
     /// (it isn't running): out of the transcript, as sent.
-    pub fn take_lost_injected(&mut self, id: &str) -> Vec<String> {
-        match self.chats.get_mut(id) {
+    pub fn take_lost_injected(&mut self, id: &str, cx: &mut Context<Self>) -> Vec<String> {
+        let before = self.status(id);
+        let lost = match self.chats.get_mut(id) {
             Some(c) if c.session.is_none() => std::mem::take(&mut c.transcript.injected),
             _ => Vec::new(),
+        };
+        if !lost.is_empty() {
+            if let Some(c) = self.chats.get_mut(id) {
+                c.reset_due = true;
+            }
+            self.changed(id, before, cx);
         }
+        lost
     }
 
     /// The agent called the `notify` tool in chat `id`.
@@ -787,11 +827,18 @@ impl Projects {
         model
     }
 
-    #[allow(dead_code)] // Served over sai link.
     pub fn list(cx: &App) -> Vec<Entity<ProjectModel>> {
         cx.try_global::<Projects>()
             .map(|p| p.0.values().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// Add a model made elsewhere (tests: one writing to a scratch dir).
+    #[cfg(test)]
+    pub fn insert(model: Entity<ProjectModel>, cx: &mut App) {
+        let root = model.read(cx).root.clone();
+        let key = dunce::canonicalize(&root).unwrap_or(root);
+        cx.default_global::<Projects>().0.insert(key, model);
     }
 }
 
@@ -1154,7 +1201,7 @@ mod tests {
             m.answer(&id, "q1".into(), vec!["Yes".into()], None, cx)
         });
         assert_eq!(r, Answered::Sent);
-        assert!(model.update(cx, |m, _| m.interrupt(&id, Some("after".into()))));
+        assert!(model.update(cx, |m, cx| m.interrupt(&id, Some("after".into()), cx)));
         assert_eq!(
             session.calls(),
             ["respond a1 true", "answer q1 [\"Yes\"] None", "interrupt"]
