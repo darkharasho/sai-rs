@@ -127,16 +127,20 @@ pub fn advertise(id: &DesktopId, port: u16, name: &str) -> io::Result<Advert> {
         let daemon = ServiceDaemon::new().map_err(|e| err(&e))?;
         let host = format!("sai-{}.local.", id.0);
         let props = [("id", id.0.as_str())];
-        let info = ServiceInfo::new(
+        let info = match ServiceInfo::new(
             SERVICE,
             &instance_name(id, name),
             &host,
             (),
             port,
             &props[..],
-        )
-        .map_err(|e| err(&e))?
-        .enable_addr_auto();
+        ) {
+            Ok(info) => info.enable_addr_auto(),
+            Err(e) => {
+                shutdown(&daemon);
+                return Err(err(&e));
+            }
+        };
         let fullname = info.get_fullname().to_string();
         if let Err(e) = daemon.register(info) {
             shutdown(&daemon);
