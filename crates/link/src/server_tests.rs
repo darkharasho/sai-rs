@@ -107,6 +107,64 @@ fn pair_with_code_then_ik_connect() {
 }
 
 #[test]
+fn device_cancel_before_allow_stores_nothing_on_either_side() {
+    let (desk, dev) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (host, approvals) = MockHost::new(true);
+    let (allow, gate) = mpsc::channel();
+    *host.gate.lock().unwrap() = Some(gate);
+    let srv = server(desk.path(), &host);
+    let (offer, result) = offer(&srv);
+    let (_p, _sas, confirm) = pair_with_code_over(
+        lan_wire(&srv),
+        dev.path(),
+        &offer.code,
+        "Pixel",
+        PeerKind::Phone,
+    )
+    .unwrap();
+    approvals.recv_timeout(T).unwrap();
+    let cancel = confirm.canceller();
+    let waiting = std::thread::spawn(move || confirm.matches());
+    // pair_confirm is out; the owner hasn't answered.
+    std::thread::sleep(Duration::from_millis(200));
+    let start = Instant::now();
+    cancel.cancel();
+    let e = waiting.join().unwrap().unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::Interrupted);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    // The desktop noticed the close before the owner answered.
+    let r = result.recv_timeout(T).unwrap();
+    assert!(r.is_err(), "{r:?}");
+    allow.send(true).unwrap();
+    assert!(srv.pairings().is_empty());
+    assert!(PairingStore::load(desk.path()).unwrap().list().is_empty());
+    assert!(PairingStore::load(dev.path()).unwrap().list().is_empty());
+    srv.stop();
+}
+
+#[test]
+fn cancel_before_matches_fails_at_once() {
+    let (desk, dev) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (host, _approvals) = MockHost::new(true);
+    let srv = server(desk.path(), &host);
+    let (offer, _result) = offer(&srv);
+    let (_p, _sas, confirm) = pair_with_code_over(
+        lan_wire(&srv),
+        dev.path(),
+        &offer.code,
+        "Pixel",
+        PeerKind::Phone,
+    )
+    .unwrap();
+    confirm.canceller().cancel();
+    let e = confirm.matches().unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::Interrupted);
+    assert!(srv.pairings().is_empty());
+    assert!(PairingStore::load(dev.path()).unwrap().list().is_empty());
+    srv.stop();
+}
+
+#[test]
 fn denied_pairing_stores_nothing() {
     let (desk, dev) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (host, _approvals) = MockHost::new(false);

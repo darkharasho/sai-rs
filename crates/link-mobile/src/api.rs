@@ -12,7 +12,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -22,7 +23,8 @@ use flutter_rust_bridge::frb;
 use serde_json::Value;
 
 use sai_link::{
-    ClientEvent, Confirm, DesktopId, Identity, LinkClient, Pairing, PairingStore, PeerKind,
+    ClientEvent, Confirm, ConfirmCancel, DesktopId, Identity, LinkClient, Pairing, PairingStore,
+    PeerKind,
 };
 
 use crate::frb_generated::StreamSink;
@@ -121,12 +123,14 @@ pub fn public_of(private: Vec<u8>) -> Result<Vec<u8>> {
 pub struct PairAttempt {
     sas: String,
     confirm: Mutex<Option<Confirm>>,
+    cancel: ConfirmCancel,
 }
 
 impl PairAttempt {
     fn new((_, sas, confirm): (Pairing, String, Confirm)) -> PairAttempt {
         PairAttempt {
             sas,
+            cancel: confirm.canceller(),
             confirm: Mutex::new(Some(confirm)),
         }
     }
@@ -148,10 +152,13 @@ impl PairAttempt {
         Ok(info(&p))
     }
 
-    /// They don't match, or the user gave up. Does nothing once `matches`
-    /// has started.
+    /// They don't match, or the user gave up. Also stops a `matches` that
+    /// is waiting for the desktop's Allow: it fails within about 50 ms and
+    /// nothing is stored on either side (unless the Allow landed in that
+    /// same moment; see `sai_link::Confirm::matches`).
     #[frb(sync)]
     pub fn cancel(&self) {
+        self.cancel.cancel();
         if let Some(c) = lock(&self.confirm).take() {
             c.cancel();
         }
@@ -261,16 +268,31 @@ pub fn connect(dev: Device, desktop_id: String, lan_hint: Option<String>) -> Res
     let client = LinkClient::connect_with(id, p)?;
     Ok(Link {
         client,
-        subs: Mutex::default(),
+        subs: Arc::default(),
+        next_sub: AtomicU64::new(0),
     })
 }
 
-/// A live link to one desktop. Closed by `close()`, or when Dart drops it.
+/// One subscription per topic: (generation, receiver). Closing the
+/// receiver ends the subscription.
+type Subs = Arc<Mutex<HashMap<String, (u64, async_channel::Receiver<ClientEvent>)>>>;
+
+/// A live link to one desktop. Closed by `close()`, or when Dart drops it
+/// (that never blocks: see `Drop`).
 #[frb(opaque)]
 pub struct Link {
     client: LinkClient,
-    /// One subscription per topic; closing the receiver ends it.
-    subs: Mutex<HashMap<String, async_channel::Receiver<ClientEvent>>>,
+    subs: Subs,
+    next_sub: AtomicU64,
+}
+
+impl Drop for Link {
+    /// frb drops opaque handles synchronously on the Dart side (dispose,
+    /// GC, isolate shutdown), so this must not wait for the I/O thread,
+    /// which may be in the middle of a connect attempt.
+    fn drop(&mut self) {
+        self.client.close_nowait();
+    }
 }
 
 fn parse_args(args_json: &str) -> Result<Value> {
@@ -311,19 +333,24 @@ impl Link {
     ) -> Result<()> {
         let args = parse_args(&args_json)?;
         let rx = self.client.subscribe(&topic, args);
-        if let Some(old) = lock(&self.subs).insert(topic.clone(), rx.clone()) {
+        let generation = self.next_sub.fetch_add(1, Ordering::SeqCst);
+        let old = lock(&self.subs).insert(topic.clone(), (generation, rx.clone()));
+        if let Some((_, old)) = old {
             old.close();
         }
+        let subs = self.subs.clone();
         std::thread::Builder::new()
             .name(format!("link-sub {topic}"))
             .spawn(move || {
-                // Ends when the subscription is lost, `unsubscribe` closes
-                // the channel, or `f` stops.
-                while let Ok(ev) = rx.recv_blocking() {
-                    let ev = match ev {
-                        ClientEvent::Snapshot(v) => LinkEvent::Snapshot(v.to_string()),
-                        ClientEvent::Event(v) => LinkEvent::Event(v.to_string()),
-                        ClientEvent::Lost => {
+                // Ends when the subscription is lost, `unsubscribe` (or a
+                // newer subscription to the topic) closes the channel, or
+                // `f` stops. Every end but the last says `Lost`, so the Dart
+                // stream always hears it ended.
+                loop {
+                    let ev = match rx.recv_blocking() {
+                        Ok(ClientEvent::Snapshot(v)) => LinkEvent::Snapshot(v.to_string()),
+                        Ok(ClientEvent::Event(v)) => LinkEvent::Event(v.to_string()),
+                        Ok(ClientEvent::Lost) | Err(_) => {
                             f(LinkEvent::Lost);
                             break;
                         }
@@ -332,19 +359,29 @@ impl Link {
                         break;
                     }
                 }
-                // Dropping our receiver closes the channel: the client then
-                // unsubscribes on the desktop.
+                // Closing our receiver makes the client unsubscribe on the
+                // desktop.
                 rx.close();
+                let mut subs = lock(&subs);
+                if subs.get(&topic).is_some_and(|(g, _)| *g == generation) {
+                    subs.remove(&topic);
+                }
             })?;
         Ok(())
     }
 
-    /// End the subscription to `topic`, if any.
+    /// End the subscription to `topic`, if any; its stream gets `Lost`.
     #[frb(sync)]
     pub fn unsubscribe(&self, topic: String) {
-        if let Some(rx) = lock(&self.subs).remove(&topic) {
+        if let Some((_, rx)) = lock(&self.subs).remove(&topic) {
             rx.close();
         }
+    }
+
+    /// Live subscriptions (tests).
+    #[cfg(test)]
+    pub(crate) fn sub_count(&self) -> usize {
+        lock(&self.subs).len()
     }
 
     /// `"lan"` or `"relay"`: the transport in use (or last used).
@@ -373,7 +410,6 @@ impl Link {
     /// Disconnect for good; subscriptions get `Lost`.
     pub fn close(&self) {
         self.client.close();
-        lock(&self.subs).clear();
     }
 }
 

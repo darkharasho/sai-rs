@@ -346,6 +346,19 @@ impl LinkClient {
         }
     }
 
+    /// `close` without waiting: the I/O thread finishes on its own (after
+    /// at most one connect attempt). For callers that must not block, like
+    /// a drop on a UI thread. Subscriptions still get `Lost`.
+    pub fn close_nowait(&self) {
+        {
+            let mut s = lock(&self.shared.state);
+            s.closed = true;
+            self.shared.cv.notify_all();
+        }
+        // Detach it; a later `close` (or drop) then has nothing to join.
+        drop(lock(&self.thread).take());
+    }
+
     /// Tests: drop the transport and keep it down until the guard drops.
     #[cfg(test)]
     pub(crate) fn drop_transport_and_hold(&self) -> Hold {

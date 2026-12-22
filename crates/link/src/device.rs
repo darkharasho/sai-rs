@@ -6,6 +6,8 @@
 
 use std::io;
 use std::path::{Path as FsPath, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -110,7 +112,27 @@ pub struct Confirm {
     channel: SecureChannel,
     pairing: Pairing,
     dir: PathBuf,
+    cancel: Arc<AtomicBool>,
 }
+
+/// Stops a [`Confirm`] from another thread, including one blocked in
+/// [`Confirm::matches`].
+#[derive(Clone, Debug)]
+pub struct ConfirmCancel(Arc<AtomicBool>);
+
+impl ConfirmCancel {
+    /// A pending or later `matches` closes the connection, stores nothing
+    /// and fails with `Interrupted` (within [`CANCEL_POLL`]). The desktop
+    /// sees the close and stores nothing either, unless the owner's Allow
+    /// was already in: then it stored us a moment before (see
+    /// `Confirm::matches`).
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// How often a waiting `matches` checks for a cancel.
+pub const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 impl std::fmt::Debug for Confirm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -119,10 +141,26 @@ impl std::fmt::Debug for Confirm {
 }
 
 impl Confirm {
+    /// A handle that cancels this pairing from another thread.
+    pub fn canceller(&self) -> ConfirmCancel {
+        ConfirmCancel(self.cancel.clone())
+    }
+
     /// The user saw the same SAS on both screens. Sends `pair_confirm` and
     /// waits for the desktop's `hello` (the owner has up to 120 s to Allow).
     /// On success the desktop is stored in the device's pairings.
+    ///
+    /// A cancel while waiting stores nothing here. The desktop stores the
+    /// pairing once the owner allows and then sends its hello; a cancel in
+    /// the moment between the two leaves the device stored on the desktop
+    /// only (the owner can remove it; the device can't connect without its
+    /// own entry).
     pub fn matches(mut self) -> io::Result<Pairing> {
+        let cancelled = || io::Error::new(io::ErrorKind::Interrupted, "link: pairing cancelled");
+        if self.cancel.load(Ordering::SeqCst) {
+            self.channel.close();
+            return Err(cancelled());
+        }
         send_msg(&mut self.channel, &Msg::PairConfirm)?;
         let end = Instant::now() + CONFIRM_WINDOW + Duration::from_secs(10);
         let refused = || {
@@ -132,11 +170,15 @@ impl Confirm {
             )
         };
         loop {
+            if self.cancel.load(Ordering::SeqCst) {
+                self.channel.close();
+                return Err(cancelled());
+            }
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "link: no answer"));
             }
-            match recv_msg(&mut self.channel, Some(left)) {
+            match recv_msg(&mut self.channel, Some(left.min(CANCEL_POLL))) {
                 Ok(Some(Msg::Hello {
                     version,
                     min_version,
@@ -203,6 +245,7 @@ fn finish_device(
         channel,
         pairing: pairing.clone(),
         dir: dir.to_path_buf(),
+        cancel: Arc::default(),
     };
     Ok((pairing, sas, confirm))
 }

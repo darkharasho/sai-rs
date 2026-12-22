@@ -22,6 +22,8 @@ pub const T: Duration = Duration::from_secs(15);
 /// sends a snapshot `{"n":-1}` on subscribe; `push` sends `{"n":i}`.
 pub struct MockHost {
     pub approve: Mutex<bool>,
+    /// When set, `approve_pairing` waits for the answer here instead.
+    pub gate: Mutex<Option<mpsc::Receiver<bool>>>,
     pub requests: Mutex<Vec<PairingRequest>>,
     pub approvals: mpsc::Sender<PairingRequest>,
     pub peers_changed: AtomicU64,
@@ -35,6 +37,7 @@ impl MockHost {
         let (tx, rx) = mpsc::channel();
         let h = Arc::new(MockHost {
             approve: Mutex::new(approve),
+            gate: Mutex::default(),
             requests: Mutex::default(),
             approvals: tx,
             peers_changed: AtomicU64::new(0),
@@ -118,7 +121,11 @@ impl Host for MockRef {
     fn approve_pairing(&self, req: PairingRequest) -> bool {
         self.0.requests.lock().unwrap().push(req.clone());
         let _ = self.0.approvals.send(req);
-        *self.0.approve.lock().unwrap()
+        let gate = self.0.gate.lock().unwrap().take();
+        match gate {
+            Some(rx) => rx.recv().unwrap_or(false),
+            None => *self.0.approve.lock().unwrap(),
+        }
     }
 
     fn peers_changed(&self) {

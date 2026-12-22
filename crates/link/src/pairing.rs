@@ -28,9 +28,9 @@ use crate::wire::{ConnCtl, ConnWire};
 use crate::{DesktopId, Pairing, Path, PeerKind, SecureChannel, Wire, noise, pake};
 
 pub use crate::device::{
-    Confirm, QrOffer, normalize_code, pair_with_code, pair_with_code_as, pair_with_code_over,
-    pair_with_code_over_as, pair_with_qr, pair_with_qr_as, pair_with_qr_over, pair_with_qr_over_as,
-    parse_qr,
+    CANCEL_POLL, Confirm, ConfirmCancel, QrOffer, normalize_code, pair_with_code,
+    pair_with_code_as, pair_with_code_over, pair_with_code_over_as, pair_with_qr, pair_with_qr_as,
+    pair_with_qr_over, pair_with_qr_over_as, parse_qr,
 };
 pub use crate::wire::ModeWire;
 
@@ -653,6 +653,10 @@ fn confirm(
             }
         }
     }
+    // The device may have cancelled as the owner allowed: a close already
+    // here means no pairing. (One still in flight can't be told apart; the
+    // device then has no entry and the owner can remove ours.)
+    recv_msg(&mut ch, Some(Duration::from_millis(1)))?;
     let now = now_secs();
     let pairing = Pairing {
         name,

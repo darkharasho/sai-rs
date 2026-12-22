@@ -23,6 +23,8 @@ const T: Duration = Duration::from_secs(15);
 struct MockHost {
     sinks: Mutex<HashMap<u64, EventSink>>,
     next: AtomicU64,
+    /// When set, `approve_pairing` reports on `.0` and waits for `.1`.
+    gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<bool>)>>,
 }
 
 impl MockHost {
@@ -82,7 +84,14 @@ impl Host for MockRef {
     }
 
     fn approve_pairing(&self, _req: PairingRequest) -> bool {
-        true
+        let gate = self.0.gate.lock().unwrap().take();
+        match gate {
+            Some((asked, allow)) => {
+                let _ = asked.send(());
+                allow.recv().unwrap_or(false)
+            }
+            None => true,
+        }
     }
 
     fn peers_changed(&self) {}
@@ -252,11 +261,25 @@ fn pair_code_then_connect_roundtrip() {
         rx.recv_timeout(T).unwrap(),
         LinkEvent::Event(r#"{"n":1}"#.into())
     );
-    // Unsubscribing ends the desktop's subscription; nothing more arrives.
+    // Subscribing to the topic again replaces it: the old stream ends.
+    let (tx2, rx2) = mpsc::channel();
+    link.subscribe_with("count".into(), "{}".into(), move |e| tx2.send(e).is_ok())
+        .unwrap();
+    assert_eq!(rx.recv_timeout(T).unwrap(), LinkEvent::Lost);
+    assert!(matches!(
+        rx2.recv_timeout(T).unwrap(),
+        LinkEvent::Snapshot(_)
+    ));
+    assert!(eventually(|| host.live() == 1));
+    assert_eq!(link.sub_count(), 1);
+    // Unsubscribing ends the desktop's subscription and the stream, and
+    // nothing more arrives.
     link.unsubscribe("count".into());
+    assert_eq!(rx2.recv_timeout(T).unwrap(), LinkEvent::Lost);
     assert!(eventually(|| host.live() == 0));
     host.push(2);
-    assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+    assert!(rx2.recv_timeout(Duration::from_millis(200)).is_err());
+    assert_eq!(link.sub_count(), 0);
 
     // Closing reports Lost to live subscriptions.
     let (tx, rx) = mpsc::channel();
@@ -268,6 +291,8 @@ fn pair_code_then_connect_roundtrip() {
     ));
     link.close();
     assert_eq!(rx.recv_timeout(T).unwrap(), LinkEvent::Lost);
+    // A lost subscription's entry goes away with it.
+    assert!(eventually(|| link.sub_count() == 0));
     assert!(link.request("echo".into(), "1".into(), 1000).is_err());
     assert!(eventually(|| srv.peers().is_empty()));
 
@@ -340,4 +365,83 @@ fn public_b64_bytes(s: &str) -> [u8; 32] {
         .unwrap()
         .try_into()
         .unwrap()
+}
+
+/// Pair `dev` with `srv` over the LAN, relay pointed at `relay`.
+fn paired(srv: &LinkServer, dev: &Device, relay: &str) -> String {
+    let code = offer(srv).code;
+    let wire = sai_link::lan::dial(loopback(srv).parse().unwrap(), T).unwrap();
+    pair_code_over(dev, wire, &code, "Pixel", "phone")
+        .unwrap()
+        .matches()
+        .unwrap();
+    let dir = std::path::Path::new(&dev.dir);
+    let mut s = PairingStore::load(dir).unwrap();
+    for mut p in s.list().to_vec() {
+        p.relay = Some(relay.into());
+        s.add(p).unwrap();
+    }
+    srv.desktop_id().0
+}
+
+#[test]
+fn dropping_a_reconnecting_link_returns_at_once() {
+    let (desk, phone) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (srv, _host) = server(desk.path());
+    let dev = device(phone.path());
+    // A "relay" that accepts TCP and never answers: a reconnect attempt
+    // hangs on it for the whole dial timeout.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = format!("ws://{}", silent.local_addr().unwrap());
+    let did = paired(&srv, &dev, &relay);
+    let link = connect(dev, did, Some(loopback(&srv))).unwrap();
+    assert_eq!(link.path(), "lan");
+    srv.stop();
+    // Past the first backoff: the I/O thread is now stuck dialing.
+    std::thread::sleep(Duration::from_millis(900));
+    let start = Instant::now();
+    drop(link);
+    let took = start.elapsed();
+    assert!(took < Duration::from_millis(100), "{took:?}");
+}
+
+#[test]
+fn cancel_while_waiting_for_allow_stores_nothing() {
+    let (desk, phone) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (srv, host) = server(desk.path());
+    let (asked_tx, asked) = mpsc::channel();
+    let (allow, allow_rx) = mpsc::channel();
+    *host.gate.lock().unwrap() = Some((asked_tx, allow_rx));
+    let dev = device(phone.path());
+    let (otx, orx) = mpsc::channel();
+    let (rtx, result) = mpsc::channel();
+    srv.begin_pairing_with(
+        move |o| otx.send(o).unwrap(),
+        move |r| {
+            let _ = rtx.send(r);
+        },
+    )
+    .unwrap();
+    let code = orx.recv_timeout(T).unwrap().code;
+    let wire = sai_link::lan::dial(loopback(&srv).parse().unwrap(), T).unwrap();
+    let attempt = Arc::new(pair_code_over(&dev, wire, &code, "Pixel", "phone").unwrap());
+    asked.recv_timeout(T).unwrap();
+    let a = attempt.clone();
+    let waiting = std::thread::spawn(move || a.matches());
+    // pair_confirm is out; the owner hasn't answered.
+    std::thread::sleep(Duration::from_millis(200));
+    let start = Instant::now();
+    attempt.cancel();
+    assert!(waiting.join().unwrap().is_err());
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+    // The owner allows after all: too late, nothing is stored anywhere.
+    allow.send(true).unwrap();
+    assert!(result.recv_timeout(T).unwrap().is_err());
+    assert!(srv.pairings().is_empty());
+    assert!(pairings(dev).unwrap().is_empty());
+    srv.stop();
 }
