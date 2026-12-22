@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -25,7 +25,7 @@ use crate::session::{self, Resume};
 use crate::wire::{ConnCtl, ConnWire};
 use crate::{DesktopId, Identity, Pairing, PairingStore, Path, PeerKind, Wire, lan, noise};
 
-pub use crate::session::{EventSink, RESUME_EVENTS};
+pub use crate::session::{EventSink, RESUME_BYTES, RESUME_EVENTS};
 
 /// Most authenticated (live) sessions at once.
 pub const MAX_SESSIONS: usize = 8;
@@ -195,6 +195,8 @@ pub(crate) struct Inner {
     threads: Mutex<Vec<JoinHandle<()>>>,
     pub(crate) lan_port: Option<u16>,
     advert: Mutex<Option<lan::Advert>>,
+    /// Held while serving: one server per link dir (see [`lock_dir`]).
+    dir_lock: Mutex<Option<std::fs::File>>,
 }
 
 /// A connection's place in the pre-auth gate, then (once authenticated) in
@@ -246,6 +248,60 @@ impl Drop for Upgrade {
     }
 }
 
+/// Server side of an IK connection: closing it before it went live sends
+/// the plaintext refusal frame `[0xFF, reason]` first. A connection killed
+/// meanwhile is refused as busy (evicted), or as shutting down when the
+/// server is stopping. Unauthenticated, so it's a hint for the device's UI
+/// and nothing more.
+struct Refusing {
+    inner: ConnWire,
+    reason: Arc<AtomicU8>,
+    srv: Arc<Inner>,
+    done: bool,
+}
+
+impl Refusing {
+    /// Never send a refusal (the connection went live).
+    const DISARMED: u8 = 0xFF;
+}
+
+impl Wire for Refusing {
+    fn send(&mut self, frame: &[u8]) -> io::Result<()> {
+        self.inner.send(frame)
+    }
+
+    fn recv(&mut self, timeout: Option<Duration>) -> io::Result<Option<Vec<u8>>> {
+        self.inner.recv(timeout)
+    }
+
+    fn close(&mut self) {
+        if std::mem::replace(&mut self.done, true) {
+            return;
+        }
+        let reason = match self.reason.load(Ordering::SeqCst) {
+            Self::DISARMED => 0,
+            0 if self.inner.killed() => {
+                if self.srv.stopped() {
+                    pairing::REFUSED_SHUTTING_DOWN
+                } else {
+                    pairing::REFUSED_BUSY
+                }
+            }
+            r => r,
+        };
+        if reason != 0 {
+            let _ = self.inner.send_raw(&[pairing::REFUSAL, reason]);
+        }
+        self.inner.close();
+    }
+}
+
+impl Drop for Refusing {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 /// The desktop's link server. Dropping it stops it.
 pub struct LinkServer {
     inner: Arc<Inner>,
@@ -256,6 +312,28 @@ impl std::fmt::Debug for LinkServer {
         f.debug_struct("LinkServer")
             .field("id", &DesktopId::of(&self.inner.id.public).0)
             .finish_non_exhaustive()
+    }
+}
+
+/// What a second server on the same link dir fails with.
+pub const DIR_IN_USE: &str =
+    "Another sai on this computer is already serving link from the same data folder";
+
+/// Take the link dir's exclusive lock (`link.lock`), so two processes on one
+/// data dir never fight over the relay socket and the LAN port. The OS
+/// drops it if the process dies.
+fn lock_dir(dir: &std::path::Path) -> io::Result<std::fs::File> {
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("link.lock"))?;
+    match f.try_lock() {
+        Ok(()) => Ok(f),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            Err(io::Error::new(io::ErrorKind::ResourceBusy, DIR_IN_USE))
+        }
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
     }
 }
 
@@ -306,6 +384,7 @@ impl LinkServer {
         opts: ServerOptions,
     ) -> io::Result<LinkServer> {
         std::fs::create_dir_all(&dir)?;
+        let dir_lock = lock_dir(&dir)?;
         let id = Identity::load_or_create(&dir)?;
         let store = PairingStore::load(&dir)?;
         let listener = if opts.lan {
@@ -331,6 +410,7 @@ impl LinkServer {
             threads: Mutex::default(),
             lan_port,
             advert: Mutex::new(None),
+            dir_lock: Mutex::new(Some(dir_lock)),
         });
         if let Some(l) = listener {
             if inner.opts.mdns {
@@ -574,7 +654,12 @@ impl Inner {
                         Ok(Some(HostEvent::Closed)) => break,
                         Ok(None) => {}
                         Err(e) => {
-                            refused = e.kind() == io::ErrorKind::PermissionDenied;
+                            // Refused proof, or another host for this
+                            // desktop took over: retrying fast can't help.
+                            refused = matches!(
+                                e.kind(),
+                                io::ErrorKind::PermissionDenied | io::ErrorKind::AddrInUse
+                            );
                             eprintln!("sai-link: relay host: {e}");
                             break;
                         }
@@ -586,7 +671,6 @@ impl Inner {
                 }
             }
             if refused {
-                // The relay refused our proof: retrying fast can't help.
                 backoff = RELAY_BACKOFF_MAX;
             } else if started.elapsed() >= RELAY_STABLE {
                 backoff = RELAY_BACKOFF_MIN;
@@ -683,6 +767,8 @@ impl Inner {
     }
 
     /// IK reconnect: known key, the device's `hello`, our `hello`, serve.
+    /// Until the connection is live, closing it tells the device why with
+    /// a refusal frame (section 3).
     fn serve_ik(
         self: &Arc<Self>,
         w: ConnWire,
@@ -691,14 +777,28 @@ impl Inner {
         ctl: &Arc<ConnCtl>,
         adm: &Admission,
     ) {
-        let known = |k: &[u8; 32]| lock(&self.store).find(k).is_some();
+        let reason = Arc::new(AtomicU8::new(0));
+        let w = Refusing {
+            inner: w,
+            reason: reason.clone(),
+            srv: self.clone(),
+            done: false,
+        };
+        let known = |k: &[u8; 32]| {
+            let ok = lock(&self.store).find(k).is_some();
+            if !ok {
+                reason.store(pairing::REFUSED_NOT_PAIRED, Ordering::SeqCst);
+            }
+            ok
+        };
         let Ok((mut ch, remote)) = noise::connect_responder(Box::new(w), &self.id, &known) else {
             return;
         };
         // A known key: out of the pre-auth gate. At the live cap the
-        // connection is closed (after the handshake, so the device doesn't
-        // mistake it for a refusal of its key).
+        // connection is refused as busy.
         if !adm.promote(ctl) {
+            reason.store(pairing::REFUSED_BUSY, Ordering::SeqCst);
+            ch.close();
             return;
         }
         // IK message 1 can be replayed: nothing counts until the device's
@@ -712,6 +812,8 @@ impl Inner {
             return;
         };
         let Some(pairing) = lock(&self.store).find(&remote).cloned() else {
+            reason.store(pairing::REFUSED_NOT_PAIRED, Ordering::SeqCst);
+            ch.close();
             return;
         };
         let peer = Peer {
@@ -726,11 +828,16 @@ impl Inner {
             return;
         }
         if let Err(e) = verdict {
+            reason.store(Refusing::DISARMED, Ordering::SeqCst);
             session::refuse_version(&mut ch, &version_text(e));
             return;
         }
         if self.go_live(&peer, path, ctl) {
+            reason.store(Refusing::DISARMED, Ordering::SeqCst);
             session::serve(self, ch, peer, ctl.clone());
+        } else {
+            reason.store(pairing::REFUSED_NOT_PAIRED, Ordering::SeqCst);
+            ch.close();
         }
     }
 
@@ -817,6 +924,7 @@ impl Inner {
         }
         drop(lock(&self.advert).take());
         self.resume.clear();
+        drop(lock(&self.dir_lock).take());
     }
 }
 

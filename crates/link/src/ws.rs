@@ -25,6 +25,48 @@ pub(crate) const POLL: Duration = Duration::from_millis(20);
 /// Idle sockets send a ping this often so middleboxes keep them open.
 pub(crate) const KEEPALIVE: Duration = Duration::from_secs(30);
 
+/// Pings an idle socket every `keepalive`, and calls the peer dead when
+/// nothing at all (data, ping or pong) has arrived for 2.5 × `keepalive`:
+/// a live peer answers our pings, so silence that long means the network
+/// path is gone even though TCP hasn't noticed.
+pub(crate) struct Liveness {
+    keepalive: Duration,
+    last_ping: Instant,
+    last_heard: Instant,
+}
+
+impl Liveness {
+    pub(crate) fn new(keepalive: Duration) -> Liveness {
+        let now = Instant::now();
+        Liveness {
+            keepalive,
+            last_ping: now,
+            last_heard: now,
+        }
+    }
+
+    /// Something arrived from the peer.
+    pub(crate) fn heard(&mut self) {
+        self.last_heard = Instant::now();
+    }
+
+    /// On an idle read: ping when due. True when the peer is dead.
+    pub(crate) fn idle(&mut self, ws: &mut Ws) -> bool {
+        if self.last_heard.elapsed() >= self.keepalive * 5 / 2 {
+            return true;
+        }
+        if self.last_ping.elapsed() >= self.keepalive {
+            self.last_ping = Instant::now();
+            let _ = ws.send(Message::Ping(Vec::new().into()));
+        }
+        false
+    }
+}
+
+pub(crate) fn dead_peer() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "link: the peer stopped answering")
+}
+
 pub(crate) fn config() -> WebSocketConfig {
     WebSocketConfig::default()
         .max_message_size(Some(FRAME_MAX + 64))
@@ -242,8 +284,10 @@ pub(crate) fn accept(tcp: TcpStream, timeout: Duration) -> io::Result<Ws> {
 pub(crate) enum Got {
     Binary(Vec<u8>),
     Text(String),
-    /// Nothing whole arrived within [`POLL`] (or only a control frame).
+    /// Nothing whole arrived within [`POLL`].
     Idle,
+    /// Only a control frame (ping or pong) arrived: the peer is alive.
+    Alive,
     /// The connection ended; the close code if the peer sent one.
     Closed(Option<u16>),
 }
@@ -258,7 +302,7 @@ pub(crate) fn read(ws: &mut Ws) -> Got {
             let _ = ws.flush();
             Got::Closed(f.map(|f| u16::from(f.code)))
         }
-        Ok(_) => Got::Idle,
+        Ok(_) => Got::Alive,
         Err(Error::Io(e))
             if matches!(
                 e.kind(),
@@ -298,15 +342,19 @@ pub(crate) fn is_relay_control(text: &str) -> bool {
 pub(crate) struct WsWire {
     ws: Option<Ws>,
     relay: bool,
-    last_ping: Instant,
+    live: Liveness,
 }
 
 impl WsWire {
     pub(crate) fn new(ws: Ws, relay: bool) -> WsWire {
+        Self::with_keepalive(ws, relay, KEEPALIVE)
+    }
+
+    pub(crate) fn with_keepalive(ws: Ws, relay: bool, keepalive: Duration) -> WsWire {
         WsWire {
             ws: Some(ws),
             relay,
-            last_ping: Instant::now(),
+            live: Liveness::new(keepalive),
         }
     }
 }
@@ -331,7 +379,11 @@ impl Wire for WsWire {
         let deadline = timeout.map(|t| Instant::now() + t);
         loop {
             let ws = self.ws.as_mut().ok_or_else(aborted)?;
-            match read(ws) {
+            let got = read(ws);
+            if !matches!(got, Got::Idle) {
+                self.live.heard();
+            }
+            match got {
                 Got::Binary(b) => return Ok(Some(b)),
                 Got::Text(t) if self.relay && is_relay_control(&t) => {}
                 Got::Text(_) => {
@@ -341,10 +393,10 @@ impl Wire for WsWire {
                         "link: text frame from the peer",
                     ));
                 }
-                Got::Idle => {
-                    if self.last_ping.elapsed() >= KEEPALIVE {
-                        self.last_ping = Instant::now();
-                        let _ = ws.send(Message::Ping(Vec::new().into()));
+                Got::Idle | Got::Alive => {
+                    if self.live.idle(ws) {
+                        self.close();
+                        return Err(dead_peer());
                     }
                     if deadline.is_some_and(|d| Instant::now() >= d) {
                         return Ok(None);
@@ -368,5 +420,69 @@ impl Wire for WsWire {
 impl Drop for WsWire {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A local WebSocket peer. With `answer` it keeps reading (so it answers
+    /// pings) until `stop`; without, it accepts and then goes silent.
+    pub(crate) fn peer(
+        answer: bool,
+        stop: Arc<AtomicBool>,
+    ) -> (SocketAddr, std::thread::JoinHandle<()>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let t = std::thread::spawn(move || {
+            let (tcp, _) = l.accept().unwrap();
+            let mut ws = accept(tcp, Duration::from_secs(5)).unwrap();
+            while !stop.load(Ordering::SeqCst) {
+                if answer {
+                    if let Got::Closed(_) = read(&mut ws) {
+                        break;
+                    }
+                } else {
+                    std::thread::sleep(POLL);
+                }
+            }
+        });
+        (addr, t)
+    }
+
+    #[test]
+    fn silent_peer_is_dead_after_two_and_a_half_keepalives() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (addr, t) = peer(false, stop.clone());
+        let ws = connect_addr(addr, Duration::from_secs(5)).unwrap();
+        let ka = Duration::from_millis(100);
+        let mut w = WsWire::with_keepalive(ws, false, ka);
+        let start = Instant::now();
+        let e = w.recv(Some(Duration::from_secs(10))).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        let took = start.elapsed();
+        assert!(
+            took >= ka * 5 / 2 && took < Duration::from_secs(5),
+            "{took:?}"
+        );
+        stop.store(true, Ordering::SeqCst);
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn answering_peer_stays_alive() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (addr, t) = peer(true, stop.clone());
+        let ws = connect_addr(addr, Duration::from_secs(5)).unwrap();
+        let ka = Duration::from_millis(100);
+        let mut w = WsWire::with_keepalive(ws, false, ka);
+        // Ten keepalives of silence apart from pongs: still up.
+        assert!(w.recv(Some(ka * 10)).unwrap().is_none());
+        stop.store(true, Ordering::SeqCst);
+        w.close();
+        t.join().unwrap();
     }
 }

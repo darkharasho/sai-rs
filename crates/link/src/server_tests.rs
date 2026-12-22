@@ -7,7 +7,8 @@ use serde_json::json;
 
 use super::*;
 use crate::pairing::{
-    MODE_CODE, MODE_QR, ModeWire, WRONG_ATTEMPTS, pair_with_code_over, pair_with_qr_over, parse_qr,
+    MODE_CODE, MODE_IK, MODE_QR, ModeWire, REFUSAL, REFUSED_NOT_PAIRED, WRONG_ATTEMPTS,
+    pair_with_code_over, pair_with_qr_over, parse_qr,
 };
 use crate::proto::Msg;
 use crate::testkit::*;
@@ -85,7 +86,9 @@ fn pair_with_code_then_ik_connect() {
     // The device kept the desktop.
     let d = PairingStore::load(dev.path()).unwrap();
     assert_eq!(d.find(&srv.public_key()).unwrap().name, "workstation");
-    assert!(host.peers_changed.load(Ordering::SeqCst) >= 1);
+    // The desktop goes live after sending its hello, so this can trail
+    // `matches()` by a moment.
+    assert!(eventually(|| host.peers_changed.load(Ordering::SeqCst) >= 1));
 
     let mut dp = desktop_pairing(&srv);
     dp.name = p.name;
@@ -267,7 +270,27 @@ fn unknown_key_refused() {
     let e = LinkClient::connect(dev.path().to_path_buf(), desktop_pairing(&srv))
         .err()
         .unwrap();
-    assert_ne!(e.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+    // On the wire: the refusal frame comes back instead of IK message 2.
+    let id = Identity::load_or_create(dev.path()).unwrap();
+    let (a, b) = mem_pair();
+    srv.accept_wire(Box::new(a), Path::Relay);
+    let mut w = ModeWire::new(Box::new(b), MODE_IK);
+    let mut hs = snow::Builder::new("Noise_IK_25519_ChaChaPoly_BLAKE2s".parse().unwrap())
+        .local_private_key(&id.private)
+        .unwrap()
+        .remote_public_key(&srv.public_key())
+        .unwrap()
+        .build_initiator()
+        .unwrap();
+    let mut buf = vec![0u8; 1024];
+    let n = hs.write_message(&[], &mut buf).unwrap();
+    w.send(&buf[..n]).unwrap();
+    assert_eq!(
+        w.recv(Some(T)).unwrap().unwrap(),
+        vec![REFUSAL, REFUSED_NOT_PAIRED]
+    );
+    assert!(w.recv(Some(T)).is_err());
     assert!(srv.peers().is_empty());
     assert_eq!(host.peers_changed.load(Ordering::SeqCst), 0);
     srv.stop();
@@ -294,6 +317,47 @@ fn replayed_ik_without_hello_is_never_connected() {
     assert_eq!(host.peers_changed.load(Ordering::SeqCst), 0);
     drop(ch);
     srv.stop();
+}
+
+#[test]
+fn stopping_refuses_handshakes_in_flight_as_shutting_down() {
+    let (desk, dev) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (host, _approvals) = MockHost::new(true);
+    let srv = server(desk.path(), &host);
+    pre_pair(&srv, desk.path(), dev.path());
+    let id = Identity::load_or_create(dev.path()).unwrap();
+    let (a, b) = mem_pair();
+    srv.accept_wire(Box::new(a), Path::Relay);
+    // Handshake done, hello not sent yet: then the desktop stops.
+    let w = ModeWire::new(Box::new(crate::wire::RefusalWire(Box::new(b))), MODE_IK);
+    let mut ch = noise::connect_initiator(Box::new(w), &id, &srv.public_key()).unwrap();
+    srv.stop();
+    let e = ch.recv(Some(T)).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused, "{e}");
+    assert!(e.to_string().contains("shutting"), "{e}");
+}
+
+#[test]
+fn one_server_per_link_dir() {
+    let desk = tempfile::tempdir().unwrap();
+    let (host, _approvals) = MockHost::new(true);
+    let srv = server(desk.path(), &host);
+    let e = LinkServer::start_with(
+        desk.path().to_path_buf(),
+        Arc::new(MockRef(host.clone())),
+        opts(),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(e.kind(), io::ErrorKind::ResourceBusy);
+    assert_eq!(e.to_string(), DIR_IN_USE);
+    // Stopping (not just dropping) gives the dir up.
+    srv.stop();
+    let again = server(desk.path(), &host);
+    drop(again);
+    drop(srv);
+    // And dropping does too.
+    let _third = server(desk.path(), &host);
 }
 
 #[test]
@@ -464,8 +528,9 @@ fn live_session_cap() {
         .collect();
     let last = devs[MAX_SESSIONS].path().to_path_buf();
     let e = LinkClient::connect(last.clone(), p.clone()).err().unwrap();
-    // Full is not the same as refused.
-    assert_ne!(e.kind(), io::ErrorKind::PermissionDenied);
+    // Full is not the same as refused: the refusal frame says busy.
+    assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused, "{e}");
+    assert!(e.to_string().contains("busy"), "{e}");
     clients[0].close();
     assert!(eventually(|| srv.peers().len() < MAX_SESSIONS));
     let c = LinkClient::connect(last, p).unwrap();
@@ -583,7 +648,7 @@ fn qr_still_works_after_wrong_code() {
     let srv = server(desk.path(), &host);
     let (offer, result) = offer(&srv);
     wrong_tries(&srv, dev.path(), &offer.code, 1);
-    // A wrong QR secret is just closed; it doesn't spend the budget.
+    // A wrong QR secret fails at message 3; it doesn't spend the budget.
     let mut bad = offer.qr.clone();
     let s = bad.find("&s=").unwrap() + 3;
     let flip = if &bad[s..s + 1] == "A" { "B" } else { "A" };
@@ -606,17 +671,32 @@ fn qr_still_works_after_wrong_code() {
 }
 
 #[test]
-fn bad_qr_secrets_do_not_end_offer() {
-    let (desk, dev) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+fn bad_qr_attempts_do_not_end_offer() {
+    let (desk, dev, dev2) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
     let (host, _approvals) = MockHost::new(true);
     let srv = server(desk.path(), &host);
     let (offer, result) = offer(&srv);
-    // Bare (and short) QR frames over the relay client route.
-    for frame in [vec![MODE_QR], vec![MODE_QR, 1, 2], vec![MODE_QR]] {
+    // A mode frame with anything after the mode byte is closed at once.
+    for frame in [vec![MODE_QR, 1, 2], vec![MODE_QR; 33]] {
         let (a, mut b) = mem_pair();
         srv.accept_wire(Box::new(a), Path::Relay);
         b.send(&frame).unwrap();
         assert!(b.recv(Some(T)).is_err());
+    }
+    // Wrong secrets are wrong-psk handshakes: they fail at message 3 and,
+    // however many, never spend the budget.
+    let id = Identity::load_or_create(dev2.path()).unwrap();
+    for i in 0..WRONG_ATTEMPTS + 2 {
+        let mut w = lan_wire(&srv);
+        w.send(&[MODE_QR]).unwrap();
+        let psk = crate::pairing::blake(&[i as u8; 32]);
+        if let Ok(mut p) = noise::pair_initiator(w, &id, &psk) {
+            assert!(p.channel.recv(Some(T)).is_err());
+        }
     }
     let (_p, _sas, confirm) = pair_with_qr_over(
         lan_wire(&srv),
@@ -629,6 +709,38 @@ fn bad_qr_secrets_do_not_end_offer() {
     assert!(confirm.matches().is_ok());
     assert!(result.recv_timeout(T).unwrap().is_ok());
     srv.stop();
+}
+
+/// Nothing secret goes on the wire: the QR mode frame is the mode byte
+/// alone, and no later frame carries the secret or its psk.
+#[test]
+fn qr_mode_frame_carries_no_secret() {
+    let dev = tempfile::tempdir().unwrap();
+    let pk = Identity::load_or_create(tempfile::tempdir().unwrap().path())
+        .unwrap()
+        .public;
+    let secret = [0x5Au8; 32];
+    let enc =
+        |b: &[u8]| base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, b);
+    let uri = format!(
+        "sai-link:1?id={}&pk={}&s={}&r=ws%3A%2F%2F127.0.0.1%3A1",
+        DesktopId::of(&pk).0,
+        enc(&pk),
+        enc(&secret)
+    );
+    let (a, mut b) = mem_pair();
+    let t = std::thread::spawn({
+        let dir = dev.path().to_path_buf();
+        move || pair_with_qr_over(Box::new(a), &dir, &uri, "x", PeerKind::Phone).err()
+    });
+    assert_eq!(b.recv(Some(T)).unwrap().unwrap(), vec![MODE_QR]);
+    let msg1 = b.recv(Some(T)).unwrap().unwrap();
+    let psk = crate::pairing::blake(&secret);
+    for needle in [&secret[..], &psk[..]] {
+        assert!(!msg1.windows(32).any(|w| w == needle));
+    }
+    drop(b);
+    assert!(t.join().unwrap().is_some());
 }
 
 #[test]

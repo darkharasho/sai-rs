@@ -18,6 +18,7 @@ use crate::pairing::{MODE_IK, ModeWire};
 use crate::proto::{self, Msg};
 use crate::server::{lock, version_text};
 use crate::session::{recv_msg, send_msg};
+use crate::wire::RefusalWire;
 use crate::{DesktopId, Identity, Pairing, Path, SecureChannel, dial_any, noise, relay, relay_url};
 
 const DIAL: Duration = Duration::from_secs(5);
@@ -139,15 +140,11 @@ struct Target {
 
 /// IK over `w`, then the hello exchange and the version check.
 fn handshake(w: Box<dyn crate::Wire>, t: &Target) -> io::Result<SecureChannel> {
-    // The desktop closes without answering IK message 1 when it doesn't
-    // know our key; the transport itself was fine (we're past the dial).
-    let mut ch = noise::connect_initiator(Box::new(ModeWire::new(w, MODE_IK)), &t.id, &t.p.public)
-        .map_err(|e| match e.kind() {
-            io::ErrorKind::ConnectionAborted => {
-                io::Error::new(io::ErrorKind::PermissionDenied, NOT_PAIRED)
-            }
-            _ => e,
-        })?;
+    // A desktop that won't serve us says why in a plaintext refusal frame
+    // before closing; only "not paired" reads as `PermissionDenied`. A bare
+    // close is just a dropped connection.
+    let w = ModeWire::new(Box::new(RefusalWire(w)), MODE_IK);
+    let mut ch = noise::connect_initiator(Box::new(w), &t.id, &t.p.public)?;
     send_msg(&mut ch, &device_hello(&device_name(), None))?;
     let end = Instant::now() + HELLO;
     loop {

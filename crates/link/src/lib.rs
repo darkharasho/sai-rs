@@ -25,13 +25,15 @@ pub use dial::{Path, dial_any};
 pub use identity::{DesktopId, Identity, Pairing, PairingStore, PeerKind};
 pub use noise::{Paired, sas};
 pub use pairing::{
-    BAD_CODE, Confirm, MODE_CODE, MODE_IK, MODE_QR, ModeWire, PairingOffer, QrOffer,
-    normalize_code, pair_with_code, pair_with_code_over, pair_with_qr, pair_with_qr_over, parse_qr,
+    BAD_CODE, Confirm, MODE_CODE, MODE_IK, MODE_QR, ModeWire, PairingOffer, QrOffer, REFUSAL,
+    REFUSED_BUSY, REFUSED_NOT_PAIRED, REFUSED_SHUTTING_DOWN, normalize_code, pair_with_code,
+    pair_with_code_over, pair_with_qr, pair_with_qr_over, parse_qr,
 };
 pub use pake::{Side, code, exchange};
 pub use server::{
-    EventSink, HANDSHAKE_DEADLINE, Host, HostInfo, LinkServer, MAX_PREAUTH, MAX_SESSIONS,
-    PREAUTH_DEADLINE, PairingRequest, Peer, RESUME_EVENTS, ServerOptions, SubGuard,
+    DIR_IN_USE, EventSink, HANDSHAKE_DEADLINE, Host, HostInfo, LinkServer, MAX_PREAUTH,
+    MAX_SESSIONS, PREAUTH_DEADLINE, PairingRequest, Peer, RESUME_BYTES, RESUME_EVENTS,
+    ServerOptions, SubGuard,
 };
 pub use wire::{MemWire, Wire, mem_pair};
 

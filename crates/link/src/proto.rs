@@ -152,6 +152,9 @@ mod tests {
         let mut n = 0;
         for e in std::fs::read_dir(&dir).unwrap() {
             let path = e.unwrap().path();
+            if !path.is_file() {
+                continue;
+            }
             let text = std::fs::read_to_string(&path).unwrap();
             let want: Value = serde_json::from_str(&text).unwrap();
             let msg: Msg = serde_json::from_str(&text).unwrap();
@@ -179,6 +182,26 @@ mod tests {
         assert_eq!(items.len(), 8);
         let header: sai_chat::log::Header = serde_json::from_value(snap["header"].clone()).unwrap();
         assert_eq!(header.origin.as_deref(), Some("Pixel 9"));
+    }
+
+    #[test]
+    fn plaintext_frame_fixtures() {
+        use crate::pairing::*;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/v1/frames/plaintext.json");
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let hex = |k: &str| v[k].as_str().unwrap().to_string();
+        let enc = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        assert_eq!(hex("mode_qr"), enc(&[MODE_QR]));
+        assert_eq!(
+            hex("refusal_not_paired"),
+            enc(&[REFUSAL, REFUSED_NOT_PAIRED])
+        );
+        assert_eq!(hex("refusal_busy"), enc(&[REFUSAL, REFUSED_BUSY]));
+        assert_eq!(
+            hex("refusal_shutting_down"),
+            enc(&[REFUSAL, REFUSED_SHUTTING_DOWN])
+        );
     }
 
     #[test]

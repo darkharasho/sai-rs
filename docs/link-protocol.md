@@ -68,7 +68,16 @@ proven host replaces the previous one.
 Relay close codes: 4000 `replaced` (host superseded), 4001 `kicked`, 4003
 `unproven` (no valid proof within 10 s), 1001 host gone or replaced (sent to
 clients), 1003 text frame from a client. Host connects and client connects
-share the 30/min/IP limit.
+share the 30/min/IP limit. A desktop closed with 4000 or 4003 reconnects
+only after its longest backoff (60 s): another host holding the desktop's key
+took over, or the proof can't succeed, so retrying fast can't help.
+
+**Keepalive.** Each endpoint sends a WebSocket ping on a socket that has
+been idle for 30 seconds, and answers pings with pongs (both are WebSocket
+control frames, not link frames). An endpoint that receives nothing at all
+on a socket (no frame, ping or pong) for 75 seconds (2.5 × 30) MUST treat
+the peer as gone and close it: the desktop then reconnects its relay host
+socket, a device reconnects and resumes (section 9).
 
 A device SHOULD try the LAN and the relay at the same time and keep whichever
 connects first. If the LAN path drops it falls back to the relay and resumes
@@ -81,10 +90,36 @@ The **first frame** of every connection starts with a 1-byte mode:
 | Mode | Meaning | Rest of the first frame |
 |---|---|---|
 | `0x01` | IK connect (paired device) | the first IK handshake message |
-| `0x02` | QR pairing | the 32 raw secret bytes (the decoded `s` field of the QR, section 4.1) |
+| `0x02` | QR pairing | nothing: the frame is the mode byte alone |
 | `0x03` | code pairing | the device's SPAKE2 message |
 
-The device sends it. An unknown mode byte closes the connection.
+The device sends it. An unknown mode byte closes the connection, and so
+does a mode-`0x02` frame with anything after the mode byte.
+
+**No secret on the wire.** No secret material (the QR secret, the typed
+code, a psk, or anything derived from them) ever appears on the wire
+outside a Noise payload. A pairing secret is only ever proven by completing
+a Noise handshake keyed with it. (SPAKE2 messages reveal nothing about the
+code by design.)
+
+**Refusal frame.** When the desktop won't serve an IK connection (section
+5) it sends one plaintext frame of exactly two bytes, `0xFF` and a reason,
+before closing:
+
+| Reason | Meaning |
+|---|---|
+| `1` | not paired: the device's key is unknown or was revoked |
+| `2` | busy: every live slot is taken, or the connection was dropped to make room |
+| `3` | shutting down: link is stopping on the desktop |
+
+It is sent instead of IK message 2, or instead of the desktop's `hello`
+(whichever the device is waiting for), and never once the connection is
+live. No other frame is two bytes long (Noise messages and ciphertexts are
+longer), so a device checks every frame it receives before decrypting:
+a two-byte frame starting with `0xFF` is a refusal. The frame is
+unauthenticated, so it only informs the UI: a device MUST NOT forget the
+pairing because of it. An unknown reason reads as a generic refusal. A
+bare close without a refusal frame is a dropped connection, not a refusal.
 
 After the mode frame, every handshake message is its own frame. Handshake
 messages are at most 65535 bytes, not counting the mode byte (so the IK
@@ -121,10 +156,10 @@ QR code and a 9-digit code, shown grouped (`482 913 557`) and valid for
   - `l` (optional): a LAN address hint, `host:port`.
 
   The device checks that `id` is the hash of `pk`, then `psk =
-  BLAKE2s-256(secret)` over the 32 raw secret bytes. It opens with mode
-  `0x02` and the 32 raw secret bytes as the rest of the first frame (not
-  base64). The desktop compares them in constant time, and a QR is
-  single-use.
+  BLAKE2s-256(secret)` over the 32 raw secret bytes. It opens with the
+  mode frame `0x02` (the mode byte alone, section 3) and runs XXpsk3 with
+  that psk; the secret itself is never sent. A device that scanned a
+  different QR fails at message 3 (its psk is wrong). A QR is single-use.
 - **Code pairing.** The typed code is too weak to be a key, so both sides
   first run SPAKE2:
   - Group Ed25519; the `spake2` crate's `Ed25519Group` (Dart port must match).
@@ -142,9 +177,11 @@ QR code and a 9-digit code, shown grouped (`482 913 557`) and valid for
   itself. While a pairing is open the desktop also accepts a mode-`0x03`
   connection for the code on its LAN listener. Mode `0x03` is accepted only
   there and in the relay's pairing room, never on the relay host route
-  (`/v1/link/client/<id>`): the desktop closes it. The relay's rooms are
-  single use, so a wrong code typed against the relay uses up that room; the
-  QR and the LAN still work.
+  (`/v1/link/client/<id>`): the desktop closes it. A wrong code typed
+  against the relay names a room that doesn't exist (404) and spends
+  nothing. A room is single use: the first join takes it, and only a join
+  that finds the room in the wrong state (its desktop socket gone) ends it
+  unused. Either way the QR and the LAN still work.
 - **One winner.** The QR and the typed code of one pairing race. Attempts may
   run at the same time; the first device to *authenticate* (its XXpsk3
   message 3 decrypts, so it knows the psk) claims the pairing, and every
@@ -154,8 +191,9 @@ QR code and a 9-digit code, shown grouped (`482 913 557`) and valid for
   doesn't decrypt (a wrong psk). The third ends the pairing. An attempt
   that stalls, disconnects, or sends malformed SPAKE2 or Noise data before
   message 3 is just closed (at the latest by the pre-auth deadline, section
-  3) and costs nothing. So is a QR attempt with a wrong or short secret:
-  the 256-bit secret can't be guessed, so it never spends the budget.
+  3) and costs nothing. So is a QR attempt with a wrong psk (it fails at
+  message 3): the 256-bit secret can't be guessed, so it never spends the
+  budget.
 - **Typed codes.** A device MAY strip anything but digits from what the user
   typed, and MUST refuse anything that isn't then exactly 9 digits without
   connecting.
@@ -221,13 +259,15 @@ message 1 and checks it against its paired devices.
 1. device to desktop: mode byte `0x01` followed by `e, es, s, ss`
 2. desktop to device: `e, ee, se`
 
-An unknown device key is refused: the desktop closes the connection
-without answering message 1. A desktop at its session cap answers message 1
-and then closes, so a device can tell "full" from "refused". A device that
-is refused three times in a row SHOULD stop retrying and tell the user it is
-no longer paired. Revoking
-a device on the desktop closes its live connections at once and later
-connects are refused. A responder's handshake success does not prove the peer
+An unknown device key is refused: instead of message 2 the desktop sends
+the refusal frame with reason `1` (section 3) and closes. A desktop at its
+session cap answers message 1, then sends the refusal frame with reason `2`
+instead of its `hello`; one stopping link sends reason `3`. A device that is
+refused with reason `1` three times in a row SHOULD stop retrying and tell
+the user it is no longer paired (with a way to try again: the frame is
+unauthenticated). Other reasons, and connections that just close, never
+count toward that. Revoking a device on the desktop closes its live
+connections at once and later connects are refused with reason `1`. A responder's handshake success does not prove the peer
 is live (message 1 can be replayed); treat the connection as established only
 after the first application frame.
 
@@ -330,7 +370,8 @@ Sent once by the device during pairing, after the user taps **Matches**
   subscription treats it as ended.
 - `ev` carries `data` (any JSON, shape per topic). `seq` is an unsigned
   integer that grows by at least 1 per event on a topic for that device and
-  survives reconnects while the desktop app runs. `snapshot` is `true` when
+  survives reconnects while link is serving on the desktop (turning link off
+  or quitting the app starts over). `snapshot` is `true` when
   `data` is the topic's full state, which replaces whatever the subscriber
   has; it is `false` (or absent) for an incremental event.
 - `unsub` ends a subscription. Events for an ended or unknown `sub` are
@@ -359,7 +400,9 @@ do not change the version; receivers ignore what they don't know.
 ## 9. Resume
 
 The desktop keeps, per (device key, topic), the last 2048 events with their
-`seq`. A reconnecting device re-sends every `sub` with `since` set to the last
+`seq`, and at most 8 MiB of them (as JSON): past either limit the oldest
+go. Once a subscription ends (`unsub`, or a failed `sub`) its buffer is
+dropped. A reconnecting device re-sends every `sub` with `since` set to the last
 `seq` it received on that topic. If the desktop still holds every event after
 `since`, it replays them in order with `snapshot:false`. Otherwise it sends a
 fresh snapshot (`snapshot:true`). A device MUST apply a snapshot by replacing
@@ -402,7 +445,9 @@ absolute desktop paths. `args` is a JSON object.
 - `chat.send`: sends a user message and starts a turn. If a turn is
   running the desktop MAY queue it; `queued` tells which. Background work
   alone (no turn running) does not make it queue.
-- `chat.queue`: adds the message to the chat's queue, sent when the turn ends.
+- `chat.queue`: adds the message to the chat's queue, sent when the turn
+  ends. With no turn running it is sent at once, like `chat.send` (and it
+  fails the same way if the agent can't start).
 - `chat.inject`: adds the message to the running turn. With a provider
   that can't take messages mid-turn, the desktop queues it instead (sent
   when the turn ends) and still answers `{}`; the change shows in the
@@ -626,3 +671,6 @@ unsubscribing and subscribing again without `since`.
 of each `Item` kind) and `chat_snapshot_expired` (expired approval, skipped
 question). Each file is one
 application message. Decode it, re-encode it, and compare as JSON values.
+
+`frames/plaintext.json` is not a message: it holds the plaintext frames of
+section 3 as hex (the QR mode frame and the three refusal frames).

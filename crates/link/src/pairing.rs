@@ -19,7 +19,6 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use blake2::{Blake2s256, Digest};
-use subtle::ConstantTimeEq;
 
 use crate::proto::{self, Msg};
 use crate::relay::PairRoom;
@@ -38,6 +37,17 @@ pub use crate::wire::ModeWire;
 pub const MODE_IK: u8 = 0x01;
 pub const MODE_QR: u8 = 0x02;
 pub const MODE_CODE: u8 = 0x03;
+
+/// First byte of the desktop's plaintext refusal frame `[0xFF, reason]`
+/// (section 3), sent before it closes an IK connection it won't serve.
+pub const REFUSAL: u8 = 0xFF;
+/// The device's key isn't paired (or was revoked).
+pub const REFUSED_NOT_PAIRED: u8 = 1;
+/// Every live slot is taken, or the connection was evicted from the
+/// pre-auth gate.
+pub const REFUSED_BUSY: u8 = 2;
+/// The desktop is stopping link.
+pub const REFUSED_SHUTTING_DOWN: u8 = 3;
 
 /// How long a pairing offer (code and QR) stays valid.
 pub const PAIRING_TTL: Duration = Duration::from_secs(10 * 60);
@@ -85,7 +95,7 @@ pub(crate) fn kind_str(k: PeerKind) -> &'static str {
 
 // ---------------------------------------------------------------- desktop
 
-/// Wrong codes (or QR secrets) an offer survives; the next one ends it.
+/// Wrong typed codes an offer survives; the next one ends it.
 pub const WRONG_ATTEMPTS: u32 = 3;
 
 enum Phase {
@@ -372,26 +382,24 @@ fn current(inner: &Inner) -> Option<Arc<PairCtl>> {
     lock(&inner.pairing).clone().filter(|p| p.is_open())
 }
 
-/// Mode `0x02` on the LAN or the relay host route.
+/// Mode `0x02` on the LAN or the relay host route. The mode frame is the
+/// mode byte alone; the device proves it scanned the QR by completing
+/// XXpsk3 with `psk = BLAKE2s(secret)`. A wrong psk fails at message 3 and,
+/// like any other QR attempt, never spends the budget: 256 random bits
+/// can't be guessed, so counting it would only let anyone end the offer.
 pub(crate) fn accept_qr(
     inner: &Arc<Inner>,
     mut w: ConnWire,
-    secret: Vec<u8>,
+    rest: Vec<u8>,
     conn: u64,
     path: Path,
     ctl: &Arc<ConnCtl>,
     adm: &Admission,
 ) {
-    let Some(pc) = current(inner) else {
+    let Some(pc) = current(inner).filter(|_| rest.is_empty()) else {
         w.close();
         return;
     };
-    // A wrong or short secret is just closed: 256 random bits can't be
-    // guessed, so counting it would only let anyone end the offer.
-    if !bool::from(secret.as_slice().ct_eq(&pc.secret[..])) {
-        w.close();
-        return;
-    }
     let psk = blake(&pc.secret);
     attempt(
         inner,
@@ -561,7 +569,7 @@ fn run_pairing(
         remote_public,
     } = noise::pair_responder(Box::new(cw), &inner.id, &psk).map_err(|e| {
         // Messages 1 and 3 read; message 3 not decrypting means the psk,
-        // so the code, was wrong. (A QR's secret was already checked.)
+        // so the code, was wrong. (A wrong QR psk is never a guess.)
         if typed && reads.load(Ordering::SeqCst) == 2 && e.kind() == io::ErrorKind::InvalidData {
             Failed::WrongCode(e)
         } else {

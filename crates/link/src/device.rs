@@ -273,10 +273,9 @@ pub fn pair_with_qr_over(
 ) -> io::Result<(Pairing, String, Confirm)> {
     let q = parse_qr(uri)?;
     let id = Identity::load_or_create(dir)?;
-    let mut first = Vec::with_capacity(33);
-    first.push(MODE_QR);
-    first.extend_from_slice(&q.secret);
-    wire.send(&first)?;
+    // The mode frame is the mode byte alone: the secret never leaves the
+    // device; only a handshake keyed with its hash proves we scanned it.
+    wire.send(&[MODE_QR])?;
     let psk = blake(&q.secret);
     let (mut p, sas, mut c) = finish_device(wire, dir, &id, &psk, name, kind, Some(q.public))?;
     p.relay = Some(q.relay);

@@ -167,6 +167,64 @@ impl ConnWire {
     pub(crate) fn push_back(&mut self, frame: Vec<u8>) {
         self.pushed = Some(frame);
     }
+
+    /// Send even when killed (a refusal frame on the way out).
+    pub(crate) fn send_raw(&mut self, frame: &[u8]) -> io::Result<()> {
+        self.inner.send(frame)
+    }
+
+    pub(crate) fn killed(&self) -> bool {
+        self.ctl.killed()
+    }
+}
+
+/// Device side: turns the desktop's plaintext refusal frame `[0xFF, reason]`
+/// (docs/link-protocol.md section 3) into an error and closes. No real frame
+/// is two bytes long (Noise messages and ciphertexts are longer), so the
+/// check never hides one.
+pub(crate) struct RefusalWire(pub(crate) Box<dyn Wire>);
+
+/// The error a refusal frame with `reason` reads as. Only "not paired" is
+/// `PermissionDenied`, the kind `LinkClient` counts toward giving up.
+pub(crate) fn refusal_error(reason: u8) -> io::Error {
+    use crate::pairing::{REFUSED_BUSY, REFUSED_NOT_PAIRED, REFUSED_SHUTTING_DOWN};
+    match reason {
+        REFUSED_NOT_PAIRED => {
+            io::Error::new(io::ErrorKind::PermissionDenied, crate::client::NOT_PAIRED)
+        }
+        REFUSED_BUSY => io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "link: the desktop is busy (too many devices connected)",
+        ),
+        REFUSED_SHUTTING_DOWN => io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "link: the desktop is shutting link down",
+        ),
+        _ => io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "link: the desktop refused the connection",
+        ),
+    }
+}
+
+impl Wire for RefusalWire {
+    fn send(&mut self, frame: &[u8]) -> io::Result<()> {
+        self.0.send(frame)
+    }
+
+    fn recv(&mut self, timeout: Option<Duration>) -> io::Result<Option<Vec<u8>>> {
+        match self.0.recv(timeout)? {
+            Some(f) if f.len() == 2 && f[0] == crate::pairing::REFUSAL => {
+                self.0.close();
+                Err(refusal_error(f[1]))
+            }
+            f => Ok(f),
+        }
+    }
+
+    fn close(&mut self) {
+        self.0.close();
+    }
 }
 
 impl Wire for ConnWire {
@@ -184,8 +242,9 @@ impl Wire for ConnWire {
         }
         let until = timeout.map(|t| Instant::now() + t);
         loop {
+            // Left open: the owner closes it, and may first send a last
+            // frame (an IK refusal) with `send_raw`.
             if self.ctl.killed() {
-                self.inner.close();
                 return Err(aborted());
             }
             let now = Instant::now();

@@ -1,0 +1,7 @@
+{
+  "comment": "Plaintext frames (section 3), hex. Mode frames go device to desktop; refusal frames desktop to device.",
+  "mode_qr": "02",
+  "refusal_not_paired": "ff01",
+  "refusal_busy": "ff02",
+  "refusal_shutting_down": "ff03"
+}

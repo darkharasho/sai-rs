@@ -45,6 +45,9 @@ const WRITE_BATCH: usize = 64;
 /// Close code of a host whose proof the relay refused.
 const UNPROVEN: u16 = 4003;
 
+/// Close code of a host another proven host for the same desktop replaced.
+const REPLACED: u16 = 4000;
+
 fn url_for(base: &str, path: &str) -> String {
     format!("{}{path}", base.trim_end_matches('/'))
 }
@@ -75,7 +78,7 @@ fn control(
     deadline: Option<Instant>,
     cancel: Option<&AtomicBool>,
 ) -> io::Result<serde_json::Value> {
-    let mut last_ping = Instant::now();
+    let mut live = ws::Liveness::new(ws::KEEPALIVE);
     loop {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             ws::close(ws);
@@ -84,7 +87,11 @@ fn control(
                 "link relay: cancelled",
             ));
         }
-        match ws::read(ws) {
+        let got = ws::read(ws);
+        if !matches!(got, Got::Idle) {
+            live.heard();
+        }
+        match got {
             Got::Text(t) => {
                 if !ws::is_relay_control(&t) {
                     return Err(bad_data("unexpected text frame"));
@@ -92,10 +99,10 @@ fn control(
                 return serde_json::from_str(&t).map_err(|_| bad_data("bad control frame"));
             }
             Got::Binary(_) => return Err(bad_data("binary frame before the relay was ready")),
-            Got::Idle => {
-                if last_ping.elapsed() >= ws::KEEPALIVE {
-                    last_ping = Instant::now();
-                    let _ = ws.send(Message::Ping(Vec::new().into()));
+            Got::Idle | Got::Alive => {
+                if live.idle(ws) {
+                    ws::close(ws);
+                    return Err(ws::dead_peer());
                 }
                 if deadline.is_some_and(|d| Instant::now() >= d) {
                     return Err(io::Error::new(
@@ -202,7 +209,7 @@ impl Host {
         let flag = stop.clone();
         let thread = std::thread::Builder::new()
             .name("link-relay-host".into())
-            .spawn(move || host_loop(socket, ev_tx, flag))?;
+            .spawn(move || host_loop(socket, ev_tx, flag, ws::KEEPALIVE))?;
         Ok(Host {
             events,
             stop,
@@ -212,7 +219,9 @@ impl Host {
     }
 
     /// Wait for the next device or the end of the socket. After `Closed` (or
-    /// a `PermissionDenied` error) every call returns `Closed`.
+    /// an error) every call returns `Closed`. A refused proof is
+    /// `PermissionDenied`; being replaced by another host for this desktop
+    /// (close 4000) is `AddrInUse`.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> io::Result<HostEvent> {
         self.next_timeout(None)
@@ -242,6 +251,12 @@ impl Host {
                         "link relay: host proof refused",
                     ));
                 }
+                if code == Some(REPLACED) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        "link relay: another host for this desktop replaced this one",
+                    ));
+                }
                 Ok(Some(HostEvent::Closed))
             }
             Err(RecvTimeoutError::Disconnected) => {
@@ -261,11 +276,13 @@ impl Drop for Host {
     }
 }
 
-/// The host socket's owner thread.
-fn host_loop(mut socket: Ws, events: Sender<Ev>, stop: Arc<AtomicBool>) {
+/// The host socket's owner thread. A relay that stops answering (nothing,
+/// not even a pong, for 2.5 × `keepalive`) ends it like a close, so the
+/// server reconnects.
+fn host_loop(mut socket: Ws, events: Sender<Ev>, stop: Arc<AtomicBool>, keepalive: Duration) {
     let chans: Chans = Arc::default();
     let (out_tx, out) = mpsc::channel::<Out>();
-    let mut last_ping = Instant::now();
+    let mut live = ws::Liveness::new(keepalive);
     let end = 'run: loop {
         if stop.load(Ordering::Relaxed) {
             ws::close(&mut socket);
@@ -296,7 +313,11 @@ fn host_loop(mut socket: Ws, events: Sender<Ev>, stop: Arc<AtomicBool>) {
         if wrote && socket.flush().is_err() {
             break None;
         }
-        match ws::read(&mut socket) {
+        let got = ws::read(&mut socket);
+        if !matches!(got, Got::Idle) {
+            live.heard();
+        }
+        match got {
             Got::Binary(b) => {
                 if b.len() < 4 {
                     continue;
@@ -343,10 +364,11 @@ fn host_loop(mut socket: Ws, events: Sender<Ev>, stop: Arc<AtomicBool>) {
                     _ => {}
                 }
             }
-            Got::Idle => {
-                if last_ping.elapsed() >= ws::KEEPALIVE {
-                    last_ping = Instant::now();
-                    let _ = socket.send(Message::Ping(Vec::new().into()));
+            Got::Idle | Got::Alive => {
+                if live.idle(&mut socket) {
+                    eprintln!("sai-link: relay host socket stopped answering");
+                    ws::close(&mut socket);
+                    break None;
                 }
             }
             Got::Closed(code) => break code,
@@ -500,6 +522,59 @@ mod tests {
 
     fn hex(b: &[u8]) -> String {
         b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    fn host_loop_on(answer: bool) -> (Receiver<Ev>, Arc<AtomicBool>, JoinHandle<()>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (addr, _peer) = crate::ws::tests::peer(answer, stop.clone());
+        let socket = ws::connect_addr(addr, Duration::from_secs(5)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let flag = Arc::new(AtomicBool::new(false));
+        let f = flag.clone();
+        let t = std::thread::spawn(move || {
+            host_loop(socket, tx, f, Duration::from_millis(100));
+            stop.store(true, Ordering::SeqCst);
+        });
+        (rx, flag, t)
+    }
+
+    #[test]
+    fn replaced_host_is_addr_in_use() {
+        let (tx, events) = mpsc::channel();
+        let mut h = Host {
+            events,
+            stop: Arc::default(),
+            thread: None,
+            ended: false,
+        };
+        tx.send(Ev::End(Some(REPLACED))).unwrap();
+        let e = h.next().err().unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::AddrInUse);
+        assert!(matches!(h.next(), Ok(HostEvent::Closed)));
+    }
+
+    #[test]
+    fn host_socket_ends_when_the_relay_stops_answering() {
+        let (rx, _flag, t) = host_loop_on(false);
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ev::End(None)) => {}
+            Ok(Ev::End(c)) => panic!("closed with {c:?}"),
+            Ok(Ev::Joined(_)) => panic!("joined"),
+            Err(e) => panic!("host loop still running: {e}"),
+        }
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn host_socket_stays_up_while_the_relay_answers() {
+        let (rx, flag, t) = host_loop_on(true);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(1)),
+            Err(RecvTimeoutError::Timeout)
+        ));
+        flag.store(true, Ordering::Relaxed);
+        assert!(matches!(rx.recv_timeout(T.unwrap()), Ok(Ev::End(None))));
+        t.join().unwrap();
     }
 
     /// Pinned in relay/test/link.test.ts too, so both sides agree.

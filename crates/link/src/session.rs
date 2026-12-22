@@ -2,8 +2,8 @@
 //! (docs/link-protocol.md section 9).
 //!
 //! Resume: per (device key, topic) the server keeps the last
-//! [`RESUME_EVENTS`] events and a `seq` that only grows while the process
-//! runs. When a connection ends its subscriptions are *parked*: the host
+//! [`RESUME_EVENTS`] events (at most [`RESUME_BYTES`] of them) and a `seq`
+//! that only grows while the server runs. When a connection ends its subscriptions are *parked*: the host
 //! subscription stays alive and its events keep filling the buffer, so a
 //! device that comes back with `sub{since}` gets exactly what it missed.
 //! Parked subscriptions are dropped after [`PARK_TTL`].
@@ -23,6 +23,9 @@ use crate::wire::ConnCtl;
 
 /// Events kept per (device, topic) for resume.
 pub const RESUME_EVENTS: usize = 2048;
+/// Most bytes of event data (as JSON) kept per (device, topic); past it the
+/// oldest events go, so an older `since` gets a snapshot instead.
+pub const RESUME_BYTES: usize = 8 << 20;
 /// How long a disconnected device's subscriptions are kept alive.
 const PARK_TTL: Duration = Duration::from_secs(10 * 60);
 /// How often an idle session wakes to flush outgoing events.
@@ -184,7 +187,10 @@ struct TopicLog {
     seq: u64,
     /// The buffer holds every event after `base`.
     base: u64,
-    buf: VecDeque<(u64, Value)>,
+    /// (seq, data, data's JSON size)
+    buf: VecDeque<(u64, Value, usize)>,
+    /// Sum of the sizes in `buf`.
+    bytes: usize,
     /// Bumped whenever the host subscription is replaced or ended, so a
     /// stale sink's events are ignored.
     epoch: u64,
@@ -194,7 +200,33 @@ struct TopicLog {
     parked_at: Option<Instant>,
 }
 
+impl TopicLog {
+    /// Forget the buffered events: only a snapshot can follow.
+    fn reset(&mut self) {
+        self.buf = VecDeque::new();
+        self.bytes = 0;
+        self.base = self.seq;
+    }
+}
+
 type Log = Arc<Mutex<TopicLog>>;
+
+/// How many bytes `v` takes as JSON, without building the text.
+fn json_size(v: &Value) -> usize {
+    struct Count(usize);
+    impl io::Write for Count {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.0 += b.len();
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut c = Count(0);
+    let _ = serde_json::to_writer(&mut c, v);
+    c.0
+}
 
 /// Hands a host subscription's events to the device (and its resume
 /// buffer).
@@ -230,14 +262,17 @@ impl EventSink {
         l.seq += 1;
         let seq = l.seq;
         if snapshot {
-            l.buf.clear();
-            l.base = seq;
+            l.reset();
         } else {
-            l.buf.push_back((seq, data.clone()));
-            while l.buf.len() > RESUME_EVENTS {
-                if let Some((s, _)) = l.buf.pop_front() {
-                    l.base = s;
-                }
+            let size = json_size(&data);
+            l.buf.push_back((seq, data.clone(), size));
+            l.bytes += size;
+            while l.buf.len() > RESUME_EVENTS || l.bytes > RESUME_BYTES {
+                let Some((s, _, n)) = l.buf.pop_front() else {
+                    break;
+                };
+                l.base = s;
+                l.bytes -= n;
             }
         }
         let gone = l.live.as_ref().is_some_and(|live| {
@@ -312,7 +347,7 @@ impl Resume {
             && s <= l.seq
         {
             // Under the lock, so no event slips between replay and live.
-            for (seq, data) in l.buf.iter().filter(|(q, _)| *q > s) {
+            for (seq, data, _) in l.buf.iter().filter(|(q, _, _)| *q > s) {
                 let _ = out.send(Msg::Ev {
                     sub: id,
                     seq: *seq,
@@ -353,6 +388,8 @@ impl Resume {
                 if l.epoch == epoch {
                     l.epoch += 1;
                     l.live = None;
+                    l.args = Value::Null;
+                    l.reset();
                 }
                 Err(e)
             }
@@ -375,6 +412,8 @@ impl Resume {
             }
             l.live = None;
             l.epoch += 1;
+            l.args = Value::Null;
+            l.reset();
             l.guard.take()
         };
         drop(guard);
@@ -406,8 +445,8 @@ impl Resume {
             if l.parked_at.is_some_and(|t| t.elapsed() >= PARK_TTL) {
                 l.parked_at = None;
                 l.epoch += 1;
-                l.buf.clear();
-                l.base = l.seq;
+                l.args = Value::Null;
+                l.reset();
                 guards.extend(l.guard.take());
             }
         }
@@ -439,5 +478,128 @@ impl Resume {
             guards.extend(l.guard.take());
         }
         drop(guards);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PeerKind;
+    use crate::testkit::{MockHost, MockRef};
+    use serde_json::json;
+
+    fn peer() -> Peer {
+        Peer {
+            public: [3; 32],
+            name: "p".into(),
+            kind: PeerKind::Phone,
+            conn: 1,
+        }
+    }
+
+    fn state(r: &Resume, topic: &str) -> (usize, usize, u64, u64) {
+        let log = r.log(&peer().public, topic);
+        let l = lock(&log);
+        (l.buf.len(), l.bytes, l.base, l.seq)
+    }
+
+    #[test]
+    fn unsubscribe_and_failed_subscribe_drop_the_buffer() {
+        let (host, _a) = MockHost::new(true);
+        let host = MockRef(host);
+        let r = Resume::default();
+        let (out, _rx) = mpsc::channel();
+        r.subscribe(&host, &peer(), &out, 1, "count", None, json!(null))
+            .unwrap();
+        for i in 0..10 {
+            host.0.push(i);
+        }
+        let (n, bytes, _, seq) = state(&r, "count");
+        assert_eq!((n, seq), (10, 11));
+        assert!(bytes > 0);
+        r.unsubscribe(&peer().public, "count", 1, 1);
+        assert_eq!(state(&r, "count"), (0, 0, 11, 11));
+        assert_eq!(host.0.live_sinks(), 0);
+
+        // A failed subscribe on a topic with buffered events (a resume the
+        // buffer can't serve, and the host then refuses) leaves none either.
+        r.subscribe(&host, &peer(), &out, 2, "count", None, json!(null))
+            .unwrap();
+        host.0.push(1);
+        r.park(&peer().public, 1);
+        assert_eq!(state(&r, "count").0, 1);
+        assert!(
+            r.subscribe(&Refuse, &peer(), &out, 2, "count", Some(0), json!(null))
+                .is_err()
+        );
+        let (n, bytes, base, seq) = state(&r, "count");
+        assert_eq!((n, bytes, base), (0, 0, seq));
+        assert_eq!(host.0.live_sinks(), 0);
+    }
+
+    /// A host that refuses every subscription.
+    struct Refuse;
+
+    impl Host for Refuse {
+        fn info(&self) -> crate::HostInfo {
+            unreachable!()
+        }
+        fn request(&self, _: &Peer, _: &str, _: Value) -> Result<Value, String> {
+            Err("no".into())
+        }
+        fn subscribe(&self, _: &Peer, _: &str, _: Value, _: EventSink) -> Result<SubGuard, String> {
+            Err("no".into())
+        }
+        fn approve_pairing(&self, _: crate::PairingRequest) -> bool {
+            false
+        }
+        fn peers_changed(&self) {}
+    }
+
+    #[test]
+    fn byte_cap_drops_oldest_and_old_since_gets_a_snapshot() {
+        let (host, _a) = MockHost::new(true);
+        let host = MockRef(host);
+        let r = Resume::default();
+        let (out, rx) = mpsc::channel();
+        r.subscribe(&host, &peer(), &out, 1, "count", None, json!(null))
+            .unwrap();
+        let big = "x".repeat(1 << 20);
+        let sinks: Vec<EventSink> = {
+            let log = r.log(&peer().public, "count");
+            let epoch = lock(&log).epoch;
+            vec![EventSink { log, epoch }]
+        };
+        for _ in 0..12 {
+            sinks[0].send(json!({ "n": 0, "pad": big }));
+        }
+        let (n, bytes, base, seq) = state(&r, "count");
+        assert!(bytes <= RESUME_BYTES, "{bytes}");
+        assert!((7..12).contains(&n), "{n}");
+        assert!(base > 1);
+        assert_eq!(seq, 13);
+        // Parked, then back with a `since` the buffer no longer covers: a
+        // fresh host subscription (snapshot), not a partial replay.
+        r.park(&peer().public, 1);
+        while rx.try_recv().is_ok() {}
+        let before = host.0.subscribes.load(std::sync::atomic::Ordering::SeqCst);
+        r.subscribe(&host, &peer(), &out, 1, "count", Some(1), json!(null))
+            .unwrap();
+        assert_eq!(
+            host.0.subscribes.load(std::sync::atomic::Ordering::SeqCst),
+            before + 1
+        );
+        assert!(matches!(rx.try_recv(), Ok(Msg::Ev { snapshot: true, .. })));
+        // A `since` it still covers replays.
+        for _ in 0..3 {
+            host.0.push(5);
+        }
+        r.park(&peer().public, 1);
+        while rx.try_recv().is_ok() {}
+        let seq = state(&r, "count").3;
+        r.subscribe(&host, &peer(), &out, 1, "count", Some(seq - 2), json!(null))
+            .unwrap();
+        let replay: Vec<Msg> = rx.try_iter().collect();
+        assert_eq!(replay.len(), 2);
     }
 }
