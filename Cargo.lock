@@ -5611,6 +5611,7 @@ dependencies = [
 name = "sai-link"
 version = "0.5.6"
 dependencies = [
+ "async-channel",
  "base32",
  "base64 0.22.1",
  "blake2 0.10.6",

@@ -129,6 +129,17 @@ QR code and a 9-digit code, shown grouped (`482 913 557`) and valid for
 
   A wrong code gives an unrelated psk, so the next step fails.
 
+  The code normally comes from the relay's pairing room (section 2). A
+  desktop without a relay makes the code itself, and while a pairing is
+  open it also accepts a mode-`0x03` connection on its LAN listener (or
+  relay host route) for that code. Either way a code is single use: the
+  first device to try it claims the pairing, right or wrong.
+- **One winner.** The QR and the typed code of one pairing race: the first
+  device to arrive with either claims the pairing, and every later attempt
+  with the code or the QR is refused (closed). A device should type the
+  code without spaces or dashes; it MAY strip anything but digits, and it
+  MUST refuse anything that isn't then exactly 9 digits without connecting.
+
 ### 4.2 Noise XXpsk3
 
 Pattern `Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s`, with the psk in slot 3. The
@@ -157,14 +168,20 @@ After the XXpsk3 handshake finishes, over the new secure channel:
 1. The **device sends `hello`** first, with the optional field `kind`
    (`phone`, `tablet` or `desktop`) set. The desktop shows the device's
    `name`, `kind` and the SAS to its owner; the device shows the SAS too.
+   If the versions are incompatible (section 8) the desktop refuses here,
+   before asking its owner or storing anything: it sends its own `hello`
+   (so the device can tell which side is too old) and closes. A device
+   therefore MUST run `negotiate` on the desktop's `hello` before treating
+   it as success (step 4).
 2. The device user taps **Matches**: the device sends `{"t":"pair_confirm"}`.
    The desktop owner clicks **Allow** on the desktop.
 3. Only when the desktop has **both** `pair_confirm` and the owner's Allow
    does it store the pairing (device name, kind, public key, dates). Then it
    sends its own `hello`.
-4. The device treats **receiving the desktop's `hello`** as success: it
-   stores the desktop's public key and id. That `hello` also proves the psk
-   was right, since an initiator can't tell before then.
+4. The device treats **receiving the desktop's `hello`** (with a version it
+   can use) as success: it stores the desktop's public key and id. That
+   `hello` also proves the psk was right, since an initiator can't tell
+   before then.
 
 Failure: if the owner clicks Deny, the device user cancels (the device just
 closes), the code or QR was wrong, or 120 seconds pass without both

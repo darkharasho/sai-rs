@@ -3,8 +3,10 @@
 //! by tests.
 
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// A framed transport. Frames arrive whole and in order.
 pub trait Wire: Send {
@@ -66,6 +68,150 @@ impl Wire for MemWire {
     fn close(&mut self) {
         self.tx = None;
         self.rx = None;
+    }
+}
+
+/// Device side: prefixes the connection's first frame with its mode byte
+/// (docs/link-protocol.md section 3).
+pub struct ModeWire {
+    inner: Box<dyn Wire>,
+    mode: Option<u8>,
+}
+
+impl ModeWire {
+    pub fn new(inner: Box<dyn Wire>, mode: u8) -> ModeWire {
+        ModeWire {
+            inner,
+            mode: Some(mode),
+        }
+    }
+}
+
+impl Wire for ModeWire {
+    fn send(&mut self, frame: &[u8]) -> io::Result<()> {
+        match self.mode.take() {
+            Some(m) => {
+                let mut f = Vec::with_capacity(frame.len() + 1);
+                f.push(m);
+                f.extend_from_slice(frame);
+                self.inner.send(&f)
+            }
+            None => self.inner.send(frame),
+        }
+    }
+
+    fn recv(&mut self, timeout: Option<Duration>) -> io::Result<Option<Vec<u8>>> {
+        self.inner.recv(timeout)
+    }
+
+    fn close(&mut self) {
+        self.inner.close();
+    }
+}
+
+/// How often a [`ConnWire`] wakes to check for a kill or its deadline.
+const SLICE: Duration = Duration::from_millis(25);
+
+/// Control shared with a server-side connection: a kill switch and an
+/// optional overall deadline, both honoured by every read.
+#[derive(Debug, Default)]
+pub(crate) struct ConnCtl {
+    kill: AtomicBool,
+    deadline: Mutex<Option<Instant>>,
+}
+
+impl ConnCtl {
+    pub(crate) fn new(deadline: Option<Instant>) -> Arc<ConnCtl> {
+        Arc::new(ConnCtl {
+            kill: AtomicBool::new(false),
+            deadline: Mutex::new(deadline),
+        })
+    }
+
+    pub(crate) fn kill(&self) {
+        self.kill.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn killed(&self) -> bool {
+        self.kill.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_deadline(&self, d: Option<Instant>) {
+        *self.deadline.lock().unwrap_or_else(|p| p.into_inner()) = d;
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        *self.deadline.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+/// Server side: a wire that can hand back a first frame already read (the
+/// part after the mode byte), and that dies when its [`ConnCtl`] is killed or
+/// its deadline passes, even while a read is blocked.
+pub(crate) struct ConnWire {
+    inner: Box<dyn Wire>,
+    pushed: Option<Vec<u8>>,
+    ctl: Arc<ConnCtl>,
+}
+
+impl ConnWire {
+    pub(crate) fn new(inner: Box<dyn Wire>, ctl: Arc<ConnCtl>) -> ConnWire {
+        ConnWire {
+            inner,
+            pushed: None,
+            ctl,
+        }
+    }
+
+    /// The next `recv` returns `frame`.
+    pub(crate) fn push_back(&mut self, frame: Vec<u8>) {
+        self.pushed = Some(frame);
+    }
+}
+
+impl Wire for ConnWire {
+    fn send(&mut self, frame: &[u8]) -> io::Result<()> {
+        if self.ctl.killed() {
+            self.inner.close();
+            return Err(aborted());
+        }
+        self.inner.send(frame)
+    }
+
+    fn recv(&mut self, timeout: Option<Duration>) -> io::Result<Option<Vec<u8>>> {
+        if let Some(f) = self.pushed.take() {
+            return Ok(Some(f));
+        }
+        let until = timeout.map(|t| Instant::now() + t);
+        loop {
+            if self.ctl.killed() {
+                self.inner.close();
+                return Err(aborted());
+            }
+            let now = Instant::now();
+            let dl = self.ctl.deadline();
+            if dl.is_some_and(|d| now >= d) {
+                self.inner.close();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "link: connection deadline passed",
+                ));
+            }
+            let mut slice = SLICE;
+            for t in [until, dl].into_iter().flatten() {
+                slice = slice.min(t.saturating_duration_since(now));
+            }
+            if let Some(f) = self.inner.recv(Some(slice))? {
+                return Ok(Some(f));
+            }
+            if until.is_some_and(|u| Instant::now() >= u) {
+                return Ok(None);
+            }
+        }
+    }
+
+    fn close(&mut self) {
+        self.inner.close();
     }
 }
 

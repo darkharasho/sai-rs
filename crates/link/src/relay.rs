@@ -70,9 +70,20 @@ pub(crate) fn host_proof(private: &[u8; 32], eph: &[u8; 32]) -> io::Result<[u8; 
 /// Read until a `relay.*` text frame arrives (or `deadline` passes, or the
 /// socket closes), pinging while idle. Binary frames before it are a
 /// protocol error.
-fn control(ws: &mut Ws, deadline: Option<Instant>) -> io::Result<serde_json::Value> {
+fn control(
+    ws: &mut Ws,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<serde_json::Value> {
     let mut last_ping = Instant::now();
     loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            ws::close(ws);
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "link relay: cancelled",
+            ));
+        }
         match ws::read(ws) {
             Got::Text(t) => {
                 if !ws::is_relay_control(&t) {
@@ -166,7 +177,7 @@ impl Host {
     pub fn connect(url: &str, id: &Identity) -> io::Result<Host> {
         let did = DesktopId::of(&id.public);
         let mut socket = ws::connect(&url_for(url, &format!("/v1/link/host/{}", did.0)), CONNECT)?;
-        let challenge = control(&mut socket, Some(Instant::now() + CHALLENGE))?;
+        let challenge = control(&mut socket, Some(Instant::now() + CHALLENGE), None)?;
         if kind(&challenge) != "relay.challenge" {
             return Err(bad_data("expected relay.challenge"));
         }
@@ -405,25 +416,64 @@ pub fn dial(url: &str, id: &DesktopId, timeout: Duration) -> io::Result<Box<dyn 
 
 /// Open a code-pairing room. Calls `on_code` with the 9-digit code once the
 /// relay issues it, then blocks until a device joins (or the room expires
-/// after 10 minutes, which reads as `ConnectionAborted`).
+/// after 10 minutes, which reads as `ConnectionAborted`). See [`PairRoom`]
+/// for a cancellable version.
 pub fn pair_host(url: &str, on_code: impl FnOnce(&str)) -> io::Result<Box<dyn Wire>> {
-    let mut socket = ws::connect(&url_for(url, "/v1/link/pair/host"), CONNECT)?;
-    let mut on_code = Some(on_code);
-    loop {
-        let v = control(&mut socket, None)?;
-        match kind(&v) {
-            "relay.code" => {
-                let code = v
-                    .get("code")
-                    .and_then(|c| c.as_str())
-                    .ok_or_else(|| bad_data("relay.code without a code"))?;
-                if let Some(f) = on_code.take() {
-                    f(code);
+    let room = PairRoom::open(url)?;
+    on_code(room.code());
+    room.wait(&AtomicBool::new(false))
+}
+
+/// A code-pairing room the relay has issued a code for.
+pub struct PairRoom {
+    socket: Ws,
+    code: String,
+}
+
+impl std::fmt::Debug for PairRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairRoom").finish_non_exhaustive()
+    }
+}
+
+impl PairRoom {
+    /// Open `/v1/link/pair/host` and wait (bounded) for the relay's code.
+    pub fn open(url: &str) -> io::Result<PairRoom> {
+        let mut socket = ws::connect(&url_for(url, "/v1/link/pair/host"), CONNECT)?;
+        let deadline = Instant::now() + CONNECT;
+        loop {
+            let v = control(&mut socket, Some(deadline), None)?;
+            match kind(&v) {
+                "relay.code" => {
+                    let code = v
+                        .get("code")
+                        .and_then(|c| c.as_str())
+                        .ok_or_else(|| bad_data("relay.code without a code"))?;
+                    return Ok(PairRoom {
+                        socket,
+                        code: code.to_string(),
+                    });
                 }
+                "relay.peer_left" => return Err(aborted()),
+                _ => {}
             }
-            "relay.peer_joined" => return Ok(Box::new(WsWire::new(socket, true))),
-            "relay.peer_left" => return Err(aborted()),
-            _ => {}
+        }
+    }
+
+    pub fn code(&self) -> &str {
+        &self.code
+    }
+
+    /// Block until a device joins. Setting `cancel` closes the room within
+    /// one poll and returns `Interrupted`.
+    pub fn wait(mut self, cancel: &AtomicBool) -> io::Result<Box<dyn Wire>> {
+        loop {
+            let v = control(&mut self.socket, None, Some(cancel))?;
+            match kind(&v) {
+                "relay.peer_joined" => return Ok(Box::new(WsWire::new(self.socket, true))),
+                "relay.peer_left" => return Err(aborted()),
+                _ => {}
+            }
         }
     }
 }

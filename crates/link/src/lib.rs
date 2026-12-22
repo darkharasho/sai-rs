@@ -1,22 +1,38 @@
-//! sai link: machine identity, paired-device storage, Noise handshakes and
-//! the encrypted channel. UI-free.
+//! sai link: machine identity, paired-device storage, Noise handshakes, the
+//! encrypted channel, and the desktop server / device client on top. UI-free.
 
 mod channel;
+mod client;
+mod device;
 mod dial;
 mod identity;
 pub mod lan;
 pub mod noise;
+mod pairing;
 mod pake;
 pub mod proto;
 pub mod relay;
+mod server;
+mod session;
+#[cfg(test)]
+mod testkit;
 mod wire;
 mod ws;
 
 pub use channel::SecureChannel;
+pub use client::{ClientEvent, LinkClient};
 pub use dial::{Path, dial_any};
 pub use identity::{DesktopId, Identity, Pairing, PairingStore, PeerKind};
 pub use noise::{Paired, sas};
+pub use pairing::{
+    BAD_CODE, Confirm, MODE_CODE, MODE_IK, MODE_QR, ModeWire, PairingOffer, QrOffer,
+    normalize_code, pair_with_code, pair_with_code_over, pair_with_qr, pair_with_qr_over, parse_qr,
+};
 pub use pake::{Side, code, exchange};
+pub use server::{
+    EventSink, HANDSHAKE_DEADLINE, Host, HostInfo, LinkServer, MAX_SESSIONS, PairingRequest, Peer,
+    RESUME_EVENTS, ServerOptions, SubGuard,
+};
 pub use wire::{MemWire, Wire, mem_pair};
 
 pub const DEFAULT_RELAY: &str = "wss://sai-assist-relay.project96.workers.dev";
