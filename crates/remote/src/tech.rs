@@ -422,7 +422,7 @@ fn run(
                     let why = if reason.is_empty() {
                         "the person ended the session".to_string()
                     } else {
-                        format!("the person ended the session: {reason}")
+                        format!("the person ended the session ({reason})")
                     };
                     break (why.clone(), TechError::Ended(why));
                 }

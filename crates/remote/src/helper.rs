@@ -262,7 +262,7 @@ fn run(
                 }
                 Cmd::End => {
                     let bye = Frame::Bye {
-                        reason: "the other person ended the session".into(),
+                        reason: "they ended it in sai-assist".into(),
                     };
                     let _ = net::send(&mut ws, bye.to_json());
                     break 'session "You ended the session.".into();
