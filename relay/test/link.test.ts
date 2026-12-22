@@ -256,14 +256,13 @@ describe("link", () => {
     h.ws.close();
   });
 
-  it("assist rooms forward binary too", async () => {
+  it("assist rooms stay text only: binary closes with 1003", async () => {
     const h = await open("/v1/helper");
     const { code } = await h.text();
     const t = await open(`/v1/tech/${code}`, "9.9.8.8");
     await h.text();
     t.ws.send(new Uint8Array([4, 5]));
-    expect(bytes(await h.raw())).toEqual([4, 5]);
+    expect(await t.closed).toBe(1003);
     h.ws.close();
-    t.ws.close();
   });
 });

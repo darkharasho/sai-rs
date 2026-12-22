@@ -126,7 +126,8 @@ export class Room extends DurableObject<Env> {
       const ttl = pair ? PAIR_UNPAIRED_MS : UNPAIRED_MS;
       await this.ctx.storage.setAlarm(Date.now() + ttl);
       const ws = new WebSocketPair();
-      this.ctx.acceptWebSocket(ws[1], ["helper"]);
+      // The second tag marks a link pairing room: only those carry binary.
+      this.ctx.acceptWebSocket(ws[1], pair ? ["helper", "link"] : ["helper"]);
       send(ws[1], { t: "relay.code", code, expires_in: ttl / 1000 });
       return new Response(null, { status: 101, webSocket: ws[0] });
     }
@@ -141,7 +142,7 @@ export class Room extends DurableObject<Env> {
       await this.ctx.storage.put("phase", "paired" satisfies Phase);
       await this.ctx.storage.setAlarm(Date.now() + PAIRED_MS);
       const ws = new WebSocketPair();
-      this.ctx.acceptWebSocket(ws[1], ["tech"]);
+      this.ctx.acceptWebSocket(ws[1], pair ? ["tech", "link"] : ["tech"]);
       send(helper, { t: "relay.peer_joined" });
       return new Response(null, { status: 101, webSocket: ws[0] });
     }
@@ -149,8 +150,11 @@ export class Room extends DurableObject<Env> {
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    const [mine, kind] = this.ctx.getTags(ws);
     if (typeof message !== "string") {
-      // Binary frames (link pairing) are forwarded as is.
+      // Binary frames are forwarded as is in link pairing rooms only; assist
+      // rooms stay text only.
+      if (kind !== "link") return closeQuiet(ws, 1003, "text only");
       if (message.byteLength > MAX_FRAME) return closeQuiet(ws, 1009, "frame too large");
     } else {
       if (message.length > MAX_FRAME || new TextEncoder().encode(message).byteLength > MAX_FRAME) {
@@ -164,7 +168,6 @@ export class Room extends DurableObject<Env> {
         // not JSON: forwarded as is
       }
     }
-    const mine = this.ctx.getTags(ws)[0];
     const other = this.ctx.getWebSockets(mine === "helper" ? "tech" : "helper")[0];
     if (!other) return;
     try {
