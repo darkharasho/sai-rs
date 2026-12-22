@@ -81,6 +81,18 @@ The Flatpak pulls the GNOME runtime from Flathub and runs your own tools from th
 
 The other builds update themselves. When a new release is out, the status bar shows `update <version> available`; click it, then click `restart to update`. To turn the check off, set `[update] check = false`. See [docs/RELEASING.md](docs/RELEASING.md) for how releases are cut.
 
+## sai-assist: remote help for a friend
+
+`sai-assist` is a small helper a friend runs so you can work on their computer from a sai-rs chat. It is one portable file: no installer, no admin rights, nothing left behind. Send them the link for their system:
+
+- [Windows](https://github.com/darkharasho/sai-rs/releases/latest/download/sai-assist-windows.exe) (signed exe)
+- [Linux](https://github.com/darkharasho/sai-rs/releases/latest/download/sai-assist-linux.AppImage) (`chmod +x`, then run)
+- [macOS](https://github.com/darkharasho/sai-rs/releases/latest/download/sai-assist-macos.zip) (unzip and open `sai-assist.app`)
+
+They open it and read you the code it shows. In sai-rs the agent connects with `remote_connect`. **Nothing happens until the friend clicks Allow.** They see every action as it runs, can turn on "Ask me before each action", and can end the session at any time (the End session button or closing the window); ending it stops anything still running. Commands run as their own user, never elevated. See the [design](docs/superpowers/specs/2026-12-21-remote-assist-design.md).
+
+![sai-assist waiting for the friend to read out the code](docs/screenshots/assist-code.png)
+
 ## Signing in
 
 The first launch asks you to sign in to GitHub (for settings sync) and then to at least one AI provider. Claude, Codex and Antigravity each sign in with their own CLI's login, which sai-rs runs for you: the page opens in your browser and the CLI keeps the token, so sai-rs never sees it. If Claude shows a code instead of returning to the app, copy it and click **Paste code**. The dot next to the provider in the chat footer shows whether it's signed in.

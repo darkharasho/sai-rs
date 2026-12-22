@@ -1,0 +1,4 @@
+#!/bin/sh
+# AppImage entry point for sai-assist.
+HERE="$(dirname "$(readlink -f "$0")")"
+exec "$HERE/usr/bin/sai-assist" "$@"

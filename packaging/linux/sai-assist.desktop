@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=sai-assist
+GenericName=Remote help
+Comment=Let a friend help with your computer
+Exec=sai-assist
+Icon=sai-assist
+Terminal=false
+Categories=Utility;
+StartupWMClass=sai-assist

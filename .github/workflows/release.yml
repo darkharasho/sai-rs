@@ -65,11 +65,13 @@ jobs:
           CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
           CARGO_PROFILE_RELEASE_STRIP: none
         run: |
-          cargo build --release -p sai-app --locked
+          cargo build --release -p sai-app -p sai-assist --locked
           b=target/release/sai-rs
           objcopy --only-keep-debug "$b" sai-rs.debug
           objcopy --strip-all --add-gnu-debuglink=sai-rs.debug "$b"
           ls -la "$b" sai-rs.debug
+          # sai-assist ships stripped, without a separate debug asset.
+          strip --strip-all target/release/sai-assist
       - name: Package tarball and AppImage
         run: |
           mkdir -p dist
@@ -101,6 +103,21 @@ jobs:
           SUMS
           chmod +x appimagetool
           ARCH=x86_64 ./appimagetool --no-appstream --runtime-file runtime-x86_64 "$app" "dist/sai-rs-$VERSION-x86_64.AppImage"
+
+          # sai-assist: the friend's helper, its own AppImage.
+          assist=AppDirAssist
+          install -Dm755 target/release/sai-assist "$assist/usr/bin/sai-assist"
+          install -Dm755 packaging/linux/AppRun.assist "$assist/AppRun"
+          install -Dm644 packaging/linux/sai-assist.desktop "$assist/sai-assist.desktop"
+          install -Dm644 packaging/linux/sai-assist.desktop "$assist/usr/share/applications/sai-assist.desktop"
+          install -Dm644 assets/icons/icon_512.png "$assist/sai-assist.png"
+          for s in 48 64 128 256 512; do
+            install -Dm644 "assets/icons/icon_$s.png" "$assist/usr/share/icons/hicolor/${s}x${s}/apps/sai-assist.png"
+          done
+          desktop-file-validate "$assist/sai-assist.desktop"
+          ARCH=x86_64 ./appimagetool --no-appstream --runtime-file runtime-x86_64 "$assist" "dist/sai-assist-$VERSION-x86_64.AppImage"
+          # Same file under a fixed name, for releases/latest/download links.
+          cp "dist/sai-assist-$VERSION-x86_64.AppImage" dist/sai-assist-linux.AppImage
       - name: Flatpak bundle
         run: |
           sudo apt-get install -y --no-install-recommends flatpak
@@ -135,7 +152,7 @@ jobs:
         shell: bash
         run: rustup toolchain install --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo build --release -p sai-app --locked
+      - run: cargo build --release -p sai-app -p sai-assist --locked
       - name: Sign sai-rs.exe
         uses: Azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
         with:
@@ -157,6 +174,25 @@ jobs:
           $sig = Get-AuthenticodeSignature target\release\sai-rs.exe
           Write-Host "sai-rs.exe: $($sig.Status)"
           if ($sig.Status -ne 'Valid') { Write-Error "sai-rs.exe is not validly signed"; exit 1 }
+      - name: Sign sai-assist.exe
+        uses: Azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: https://eus.codesigning.azure.net/
+          signing-account-name: darkharasho-signing
+          certificate-profile-name: public-trust
+          files: ${{ github.workspace }}\target\release\sai-assist.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Verify sai-assist.exe is signed
+        shell: pwsh
+        run: |
+          $sig = Get-AuthenticodeSignature target\release\sai-assist.exe
+          Write-Host "sai-assist.exe: $($sig.Status)"
+          if ($sig.Status -ne 'Valid') { Write-Error "sai-assist.exe is not validly signed"; exit 1 }
       - name: Package zip
         shell: pwsh
         run: |
@@ -164,6 +200,10 @@ jobs:
           New-Item -ItemType Directory -Force -Path "pkg\$name", dist | Out-Null
           Copy-Item target\release\sai-rs.exe, README.md "pkg\$name\"
           Compress-Archive -Path "pkg\$name" -DestinationPath "dist\$name.zip"
+          # sai-assist is one portable signed exe, also under a fixed name for
+          # releases/latest/download links.
+          Copy-Item target\release\sai-assist.exe "dist\sai-assist-$env:VERSION-windows-x86_64.exe"
+          Copy-Item target\release\sai-assist.exe dist\sai-assist-windows.exe
           Get-ChildItem dist
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
         with:
@@ -198,12 +238,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build universal binary
         run: |
-          cargo build --release -p sai-app --locked --target x86_64-apple-darwin
-          cargo build --release -p sai-app --locked --target aarch64-apple-darwin
-          lipo -create -output sai-rs \
-            target/x86_64-apple-darwin/release/sai-rs \
-            target/aarch64-apple-darwin/release/sai-rs
-          lipo -info sai-rs
+          cargo build --release -p sai-app -p sai-assist --locked --target x86_64-apple-darwin
+          cargo build --release -p sai-app -p sai-assist --locked --target aarch64-apple-darwin
+          for bin in sai-rs sai-assist; do
+            lipo -create -output "$bin" \
+              "target/x86_64-apple-darwin/release/$bin" \
+              "target/aarch64-apple-darwin/release/$bin"
+            lipo -info "$bin"
+          done
       - name: Assemble sai-rs.app
         run: |
           app=sai-rs.app
@@ -217,6 +259,12 @@ jobs:
             cp "assets/icons/icon_$((s * 2)).png" "$iconset/icon_${s}x${s}@2x.png"
           done
           iconutil -c icns "$iconset" -o "$app/Contents/Resources/sai-rs.icns"
+
+          assist=sai-assist.app
+          mkdir -p "$assist/Contents/MacOS" "$assist/Contents/Resources"
+          cp sai-assist "$assist/Contents/MacOS/sai-assist"
+          sed "s/@VERSION@/$VERSION/g" packaging/macos/Info-assist.plist > "$assist/Contents/Info.plist"
+          cp "$app/Contents/Resources/sai-rs.icns" "$assist/Contents/Resources/sai-assist.icns"
       - name: Import signing certificate
         uses: apple-actions/import-codesign-certs@288b8ec97b82c66b6f2a6baaf7acc8dfbcbe331c # v7.2.0
         with:
@@ -245,7 +293,17 @@ jobs:
           notarize notarize.zip
           xcrun stapler staple sai-rs.app
 
+          sign sai-assist.app
+          codesign --verify --strict --deep sai-assist.app
+          ditto -c -k --keepParent sai-assist.app notarize-assist.zip
+          notarize notarize-assist.zip
+          xcrun stapler staple sai-assist.app
+
           mkdir -p dist
+          ditto -c -k --keepParent sai-assist.app "dist/sai-assist-$VERSION-macos-universal.zip"
+          # Same file under a fixed name, for releases/latest/download links.
+          cp "dist/sai-assist-$VERSION-macos-universal.zip" dist/sai-assist-macos.zip
+
           # The zip is what the in-app updater downloads.
           ditto -c -k --keepParent sai-rs.app "dist/sai-rs-$VERSION-macos-universal.zip"
 
@@ -286,7 +344,13 @@ jobs:
       - name: Publish release
         run: |
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --draft --title "sai-rs $TAG" --generate-notes
+            cat > notes.md <<'NOTES'
+          **sai-assist** is the small helper a friend runs so darkharasho can help with their computer. It's a single file with no install: download it, open it, read the code to the person helping, and click **Allow**. Nothing happens until they click Allow, and they can end the session at any time.
+
+          Links to send a friend: [Windows](https://github.com/darkharasho/sai-rs/releases/latest/download/sai-assist-windows.exe), [Linux](https://github.com/darkharasho/sai-rs/releases/latest/download/sai-assist-linux.AppImage), [macOS](https://github.com/darkharasho/sai-rs/releases/latest/download/sai-assist-macos.zip).
+
+          NOTES
+            gh release create "$TAG" --draft --title "sai-rs $TAG" --notes-file notes.md --generate-notes
           fi
           gh release upload "$TAG" dist/* --clobber
           gh release edit "$TAG" --draft=false --latest

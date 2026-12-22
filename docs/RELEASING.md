@@ -18,6 +18,9 @@ doesn't publish. Use it to try the pipeline.
 | Linux x86_64 (Flatpak) | `sai-rs-<v>-x86_64.flatpak` (single-file bundle, `io.github.darkharasho.SaiRs`; updated by `flatpak update`, not the in-app updater) | none |
 | Windows x86_64 | `sai-rs-<v>-windows-x86_64.zip` | Azure Artifact Signing (`darkharasho-signing` / `public-trust`) |
 | macOS universal | `sai-rs-<v>-macos-universal.dmg`, `.zip` | Developer ID, notarized and stapled |
+| sai-assist (helper app) | `sai-assist-<v>-windows-x86_64.exe` (signed like sai-rs.exe), `sai-assist-<v>-x86_64.AppImage`, `sai-assist-<v>-macos-universal.zip` (signed, notarized), plus unversioned copies `sai-assist-windows.exe`, `sai-assist-linux.AppImage`, `sai-assist-macos.zip` for `releases/latest/download/` links | as above |
+
+The in-app updater only considers assets named `sai-rs-*`, so the sai-assist files never get picked up as sai-rs updates.
 
 The Linux builds use the system's GTK 3 and WebKitGTK 4.1, which most desktop distros have.
 The Flatpak uses the `org.gnome.Platform//50` runtime instead.

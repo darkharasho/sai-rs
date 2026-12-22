@@ -141,7 +141,7 @@ fn pick(json: &serde_json::Value, current: &str, install: &Install) -> Option<Re
         })
     };
     let suffix = asset_suffix(install);
-    let (asset_name, asset_url) = url_of(&|n| n.ends_with(suffix))?;
+    let (asset_name, asset_url) = url_of(&|n| n.starts_with("sai-rs-") && n.ends_with(suffix))?;
     let (_, sums_url) = url_of(&|n| n == "SHA256SUMS")?;
     Some(Release {
         version,
@@ -554,6 +554,15 @@ mod tests {
         });
         let r = pick(&json, "0.1.0", &Install::AppImage("/x".into())).unwrap();
         assert_eq!(r.asset_url, "https://x/a");
+        // The sai-assist assets share the suffixes; they are never picked.
+        let mut with_assist = json.clone();
+        let assets = with_assist["assets"].as_array_mut().unwrap();
+        assets.insert(0, serde_json::json!({"name": "sai-assist-0.2.0-x86_64.AppImage", "browser_download_url": "https://x/aa"}));
+        assets.insert(0, serde_json::json!({"name": "sai-assist-0.2.0-macos-universal.zip", "browser_download_url": "https://x/am"}));
+        let r = pick(&with_assist, "0.1.0", &Install::AppImage("/x".into())).unwrap();
+        assert_eq!(r.asset_url, "https://x/a");
+        let r = pick(&with_assist, "0.1.0", &Install::MacBundle("/x".into())).unwrap();
+        assert_eq!(r.asset_url, "https://x/m");
         assert_eq!(r.sums_url, "https://x/s");
         let r = pick(&json, "0.1.0", &Install::MacBundle("/x".into())).unwrap();
         assert_eq!(r.asset_url, "https://x/m");
