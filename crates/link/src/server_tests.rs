@@ -879,7 +879,8 @@ fn relay_code_pairing_then_ik_connect() {
     )
     .unwrap();
     let (offer, result) = offer(&srv);
-    assert!(offer.qr.contains("&r=ws%3A%2F%2F"));
+    // ws:// under wrangler dev, wss:// against the deployed relay.
+    assert!(offer.qr.contains("&r=ws%3A%2F%2F") || offer.qr.contains("&r=wss%3A%2F%2F"));
     let (_p, sas, confirm) =
         crate::pair_with_code(dev.path(), &url, &offer.code, "Pixel", PeerKind::Phone).unwrap();
     assert_eq!(approvals.recv_timeout(T).unwrap().sas, sas);
