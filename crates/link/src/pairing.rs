@@ -456,8 +456,36 @@ enum Psk {
 /// Where a pairing failed: before the device proved the psk (never ends the
 /// offer by itself) or after it claimed the offer.
 enum Failed {
+    /// A real guess at the code that was wrong: the SPAKE2 exchange
+    /// completed and Noise message 3 then didn't decrypt.
+    WrongCode(io::Error),
     PreAuth(io::Error),
     Claimed(io::Error),
+}
+
+/// Counts the frames read through it, so a Noise failure can be pinned to
+/// message 3.
+struct CountWire {
+    inner: ConnWire,
+    reads: Arc<AtomicU32>,
+}
+
+impl Wire for CountWire {
+    fn send(&mut self, frame: &[u8]) -> io::Result<()> {
+        self.inner.send(frame)
+    }
+
+    fn recv(&mut self, timeout: Option<Duration>) -> io::Result<Option<Vec<u8>>> {
+        let r = self.inner.recv(timeout);
+        if matches!(r, Ok(Some(_))) {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+        }
+        r
+    }
+
+    fn close(&mut self) {
+        self.inner.close();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -487,14 +515,16 @@ fn attempt(
                 session::serve(inner, ch, peer, ctl.clone());
             }
         }
-        Err(Failed::PreAuth(e)) => {
-            // A wrong code shows up as undecryptable data (SPAKE or Noise);
-            // a silent or vanished peer doesn't count.
-            if e.kind() == io::ErrorKind::InvalidData
-                && let Some(p) = &pc
-            {
+        Err(Failed::WrongCode(e)) => {
+            if let Some(p) = &pc {
                 p.wrong_attempt();
             }
+            if let Some(d) = done {
+                let _ = d.send(Err(e));
+            }
+        }
+        // Stalled, closed or malformed before a real guess: just closed.
+        Err(Failed::PreAuth(e)) => {
             if let Some(d) = done {
                 let _ = d.send(Err(e));
             }
@@ -512,15 +542,31 @@ fn run_pairing(
     adm: &Admission,
     pc: Option<&PairCtl>,
 ) -> Result<(SecureChannel, Pairing), Failed> {
-    let psk = match psk {
-        Psk::Key(k) => k,
-        Psk::Code(c) => pake::exchange(&mut w, &c, pake::Side::Desktop).map_err(Failed::PreAuth)?,
+    let (psk, typed) = match psk {
+        Psk::Key(k) => (k, false),
+        Psk::Code(c) => (
+            pake::exchange(&mut w, &c, pake::Side::Desktop).map_err(Failed::PreAuth)?,
+            true,
+        ),
+    };
+    let reads = Arc::new(AtomicU32::new(0));
+    let cw = CountWire {
+        inner: w,
+        reads: reads.clone(),
     };
     let noise::Paired {
         channel: ch,
         sas,
         remote_public,
-    } = noise::pair_responder(Box::new(w), &inner.id, &psk).map_err(Failed::PreAuth)?;
+    } = noise::pair_responder(Box::new(cw), &inner.id, &psk).map_err(|e| {
+        // Messages 1 and 3 read; message 3 not decrypting means the psk,
+        // so the code, was wrong. (A QR's secret was already checked.)
+        if typed && reads.load(Ordering::SeqCst) == 2 && e.kind() == io::ErrorKind::InvalidData {
+            Failed::WrongCode(e)
+        } else {
+            Failed::PreAuth(e)
+        }
+    })?;
     // Message 3 decrypted: the device knows the psk. Now (and only now) it
     // may take a live slot and claim the offer; a later arrival loses.
     if !adm.promote(ctl) {

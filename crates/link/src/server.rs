@@ -426,6 +426,12 @@ impl LinkServer {
         self.inner.accept(wire, path);
     }
 
+    /// Connections waiting in the pre-auth gate.
+    #[cfg(test)]
+    pub(crate) fn preauth_len(&self) -> usize {
+        lock(&self.inner.preauth).len()
+    }
+
     /// Remove a pairing and drop its live connections at once.
     pub fn revoke(&self, public: &[u8; 32]) -> io::Result<bool> {
         self.inner.revoke(public)

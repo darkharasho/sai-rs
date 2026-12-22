@@ -388,11 +388,13 @@ fn preauth_gate_evicts_oldest_and_stop_is_prompt() {
     let (host, _approvals) = MockHost::new(true);
     let srv = server(desk.path(), &host);
     // Eight silent connections fill the pre-auth gate.
+    // One at a time, so the gate's order is known.
     let mut held = Vec::new();
-    for _ in 0..MAX_PREAUTH {
+    for i in 0..MAX_PREAUTH {
         let (a, b) = mem_pair();
         srv.accept_wire(Box::new(a), Path::Relay);
         held.push(b);
+        assert!(eventually(|| srv.preauth_len() == i + 1));
     }
     // A ninth pushes out the oldest rather than being refused.
     let (a, mut ninth) = mem_pair();
@@ -501,12 +503,40 @@ fn bogus_code_does_not_cancel_offer() {
     let (host, _approvals) = MockHost::new(true);
     let srv = server(desk.path(), &host);
     let (offer, result) = offer(&srv);
-    // The bare mode byte: the desktop answers with its SPAKE message, then
-    // closes on the empty one. That's one wrong try, not the end.
-    let mut w = lan_wire(&srv);
-    w.send(&[MODE_CODE]).unwrap();
-    while w.recv(Some(T)).is_ok() {}
-    wrong_tries(&srv, dev2.path(), &offer.code, WRONG_ATTEMPTS as usize - 2);
+    wrong_tries(&srv, dev2.path(), &offer.code, WRONG_ATTEMPTS as usize - 1);
+    let (_p, _sas, confirm) = pair_with_code_over(
+        lan_wire(&srv),
+        dev.path(),
+        &offer.code,
+        "Pixel",
+        PeerKind::Phone,
+    )
+    .unwrap();
+    assert!(confirm.matches().is_ok());
+    assert!(result.recv_timeout(T).unwrap().is_ok());
+    srv.stop();
+}
+
+#[test]
+fn bare_mode_bytes_do_not_spend_budget() {
+    let (desk, dev) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (host, _approvals) = MockHost::new(true);
+    let srv = server(desk.path(), &host);
+    let (offer, result) = offer(&srv);
+    // Bare mode bytes (malformed SPAKE2), and full SPAKE2 exchanges followed
+    // by a truncated Noise message 1: none of them is a guess at the code.
+    for i in 0..5 {
+        if i % 2 == 1 {
+            let mut w = lan_wire(&srv);
+            w.send(&[MODE_CODE]).unwrap();
+            while w.recv(Some(T)).is_ok() {}
+        } else {
+            let mut w = ModeWire::new(lan_wire(&srv), MODE_CODE);
+            pake::exchange(&mut w, "123456789", pake::Side::Device).unwrap();
+            w.send(&[0xAB; 10]).unwrap();
+            while w.recv(Some(T)).is_ok() {}
+        }
+    }
     let (_p, _sas, confirm) = pair_with_code_over(
         lan_wire(&srv),
         dev.path(),
