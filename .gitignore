@@ -1,3 +1,4 @@
 /target
 *.swp
 /.sai/canvas/*.tmp
+relay/node_modules

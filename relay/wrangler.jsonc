@@ -1,0 +1,21 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "sai-assist-relay",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-25",
+  "workers_dev": true,
+  // No observability on purpose: nothing about sessions is persisted.
+  "observability": { "enabled": false },
+  "durable_objects": {
+    "bindings": [{ "name": "ROOM", "class_name": "Room" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }],
+  // Tech joins: 10 per minute per client IP.
+  "ratelimits": [
+    {
+      "name": "TECH_LIMITER",
+      "namespace_id": "9611",
+      "simple": { "limit": 10, "period": 60 }
+    }
+  ]
+}
