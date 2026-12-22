@@ -7,15 +7,27 @@
   // No observability on purpose: nothing about sessions is persisted.
   "observability": { "enabled": false },
   "durable_objects": {
-    "bindings": [{ "name": "ROOM", "class_name": "Room" }]
+    "bindings": [
+      { "name": "ROOM", "class_name": "Room" },
+      { "name": "LINK", "class_name": "LinkRoom" }
+    ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Room"] },
+    { "tag": "v2", "new_sqlite_classes": ["LinkRoom"] }
+  ],
   // Tech joins: 10 per minute per client IP.
   "ratelimits": [
     {
       "name": "TECH_LIMITER",
       "namespace_id": "9611",
       "simple": { "limit": 10, "period": 60 }
+    },
+    // Link connects (pairing and device clients): 30 per minute per client IP.
+    {
+      "name": "LINK_LIMITER",
+      "namespace_id": "9612",
+      "simple": { "limit": 30, "period": 60 }
     }
   ]
 }

@@ -1,4 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
+import { LinkRoom } from "./link";
+
+export { LinkRoom };
 
 // sai-assist pairing relay. A helper opens a room and gets a 9-digit code; one
 // tech joins with it; frames are forwarded verbatim between the two. Rooms are
@@ -6,11 +9,14 @@ import { DurableObject } from "cloudflare:workers";
 
 export interface Env {
   ROOM: DurableObjectNamespace<Room>;
+  LINK: DurableObjectNamespace<LinkRoom>;
   TECH_LIMITER: RateLimit;
+  LINK_LIMITER: RateLimit;
 }
 
 const MAX_FRAME = 1024 * 1024;
 const UNPAIRED_MS = 15 * 60 * 1000;
+const PAIR_UNPAIRED_MS = 10 * 60 * 1000;
 const PAIRED_MS = 4 * 60 * 60 * 1000;
 const CODE_ATTEMPTS = 8;
 
@@ -44,17 +50,32 @@ function closeQuiet(ws: WebSocket, code: number, reason: string): void {
 
 const isUpgrade = (r: Request) => r.headers.get("Upgrade")?.toLowerCase() === "websocket";
 
+// Link pairing rooms live in their own namespace so a link device can never
+// reach an assist helper's room, nor the other way round.
+function roomFor(env: Env, code: string, link: boolean) {
+  return env.ROOM.get(env.ROOM.idFromName(link ? `link:${code}` : code));
+}
+
+async function limited(request: Request, limiter: RateLimit): Promise<boolean> {
+  const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
+  return (await limiter.limit({ key: ip })).success;
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/") return new Response("sai-assist relay\n");
 
-    if (url.pathname === "/v1/helper") {
+    if (url.pathname === "/v1/helper" || url.pathname === "/v1/link/pair/host") {
       if (!isUpgrade(request)) return new Response("not found", { status: 404 });
+      const link = url.pathname !== "/v1/helper";
+      if (link && !(await limited(request, env.LINK_LIMITER))) {
+        return new Response("rate limited", { status: 429 });
+      }
       for (let i = 0; i < CODE_ATTEMPTS; i++) {
         const code = randomCode();
-        const res = await env.ROOM.get(env.ROOM.idFromName(code)).fetch(
-          new Request(`https://room/helper/${code}`, request),
+        const res = await roomFor(env, code, link).fetch(
+          new Request(`https://room/helper/${code}${link ? "?pair=1" : ""}`, request),
         );
         if (res.status !== 409) return res;
       }
@@ -64,12 +85,28 @@ export default {
     const m = /^\/v1\/tech\/(\d{9})$/.exec(url.pathname);
     if (m) {
       if (!isUpgrade(request)) return new Response("not found", { status: 404 });
-      const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
-      const { success } = await env.TECH_LIMITER.limit({ key: ip });
-      if (!success) return new Response("rate limited", { status: 429 });
-      return env.ROOM.get(env.ROOM.idFromName(m[1])).fetch(
-        new Request(`https://room/tech/${m[1]}`, request),
-      );
+      if (!(await limited(request, env.TECH_LIMITER))) {
+        return new Response("rate limited", { status: 429 });
+      }
+      return roomFor(env, m[1], false).fetch(new Request(`https://room/tech/${m[1]}`, request));
+    }
+
+    const p = /^\/v1\/link\/pair\/(\d{9})$/.exec(url.pathname);
+    if (p) {
+      if (!isUpgrade(request)) return new Response("not found", { status: 404 });
+      if (!(await limited(request, env.LINK_LIMITER))) {
+        return new Response("rate limited", { status: 429 });
+      }
+      return roomFor(env, p[1], true).fetch(new Request(`https://room/tech/${p[1]}?pair=1`, request));
+    }
+
+    const l = /^\/v1\/link\/(host|client)\/([a-z2-7]{26})$/.exec(url.pathname);
+    if (l) {
+      if (!isUpgrade(request)) return new Response("not found", { status: 404 });
+      if (l[1] === "client" && !(await limited(request, env.LINK_LIMITER))) {
+        return new Response("rate limited", { status: 429 });
+      }
+      return env.LINK.get(env.LINK.idFromName(l[2])).fetch(new Request(`https://link/${l[1]}`, request));
     }
     return new Response("not found", { status: 404 });
   },
@@ -77,46 +114,55 @@ export default {
 
 export class Room extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
-    const role = new URL(request.url).pathname.split("/")[1];
+    const u = new URL(request.url);
+    const role = u.pathname.split("/")[1];
+    const pair = u.searchParams.get("pair") === "1";
     const phase = await this.ctx.storage.get<Phase>("phase");
 
     if (role === "helper") {
       if (phase !== undefined) return new Response("taken", { status: 409 });
       const code = new URL(request.url).pathname.split("/")[2];
       await this.ctx.storage.put("phase", "waiting" satisfies Phase);
-      await this.ctx.storage.setAlarm(Date.now() + UNPAIRED_MS);
-      const pair = new WebSocketPair();
-      this.ctx.acceptWebSocket(pair[1], ["helper"]);
-      send(pair[1], { t: "relay.code", code, expires_in: UNPAIRED_MS / 1000 });
-      return new Response(null, { status: 101, webSocket: pair[0] });
+      const ttl = pair ? PAIR_UNPAIRED_MS : UNPAIRED_MS;
+      await this.ctx.storage.setAlarm(Date.now() + ttl);
+      const ws = new WebSocketPair();
+      this.ctx.acceptWebSocket(ws[1], ["helper"]);
+      send(ws[1], { t: "relay.code", code, expires_in: ttl / 1000 });
+      return new Response(null, { status: 101, webSocket: ws[0] });
     }
 
     if (role === "tech") {
       const helper = this.ctx.getWebSockets("helper")[0];
       if (phase !== "waiting" || !helper || helper.readyState !== WebSocket.OPEN) {
+        // A pair room is single use: a join in the wrong state spends it.
+        if (pair && phase === "waiting") await this.end(undefined);
         return new Response("not found", { status: 404 });
       }
       await this.ctx.storage.put("phase", "paired" satisfies Phase);
       await this.ctx.storage.setAlarm(Date.now() + PAIRED_MS);
-      const pair = new WebSocketPair();
-      this.ctx.acceptWebSocket(pair[1], ["tech"]);
+      const ws = new WebSocketPair();
+      this.ctx.acceptWebSocket(ws[1], ["tech"]);
       send(helper, { t: "relay.peer_joined" });
-      return new Response(null, { status: 101, webSocket: pair[0] });
+      return new Response(null, { status: 101, webSocket: ws[0] });
     }
     return new Response("not found", { status: 404 });
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    if (typeof message !== "string") return closeQuiet(ws, 1003, "text only");
-    if (message.length > MAX_FRAME || new TextEncoder().encode(message).byteLength > MAX_FRAME) {
-      return closeQuiet(ws, 1009, "frame too large");
-    }
-    // Peers may not forge relay control frames.
-    try {
-      const t = (JSON.parse(message) as { t?: unknown } | null)?.t;
-      if (typeof t === "string" && t.startsWith("relay.")) return;
-    } catch {
-      // not JSON: forwarded as is
+    if (typeof message !== "string") {
+      // Binary frames (link pairing) are forwarded as is.
+      if (message.byteLength > MAX_FRAME) return closeQuiet(ws, 1009, "frame too large");
+    } else {
+      if (message.length > MAX_FRAME || new TextEncoder().encode(message).byteLength > MAX_FRAME) {
+        return closeQuiet(ws, 1009, "frame too large");
+      }
+      // Peers may not forge relay control frames.
+      try {
+        const t = (JSON.parse(message) as { t?: unknown } | null)?.t;
+        if (typeof t === "string" && t.startsWith("relay.")) return;
+      } catch {
+        // not JSON: forwarded as is
+      }
     }
     const mine = this.ctx.getTags(ws)[0];
     const other = this.ctx.getWebSockets(mine === "helper" ? "tech" : "helper")[0];
