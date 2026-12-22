@@ -1,0 +1,27 @@
+[package]
+name = "sai-link-mobile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "sai link's device side for the phone app, through flutter_rust_bridge"
+
+[lib]
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[dependencies]
+anyhow = "1"
+async-channel = "2"
+base64 = "0.22"
+# Codegen (mobile/, Task 4) must use this exact version.
+flutter_rust_bridge = "=2.13.0"
+serde_json = "1"
+# No Rust mDNS on the phone: the app finds desktops itself and passes a LAN
+# hint in.
+sai-link = { workspace = true, default-features = false }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }

@@ -197,17 +197,22 @@ impl LinkClient {
     /// Connect to the paired desktop `p` with the identity in `dir`. Fails if
     /// the first connect fails; after that the client reconnects on its own.
     pub fn connect(dir: PathBuf, p: Pairing) -> io::Result<LinkClient> {
-        Self::connect_with(dir, p, false)
+        Self::start(Identity::load_or_create(&dir)?, p, false)
+    }
+
+    /// `connect` with an identity the caller holds (a phone keeps its key
+    /// in the keychain, never in a file).
+    pub fn connect_with(id: Identity, p: Pairing) -> io::Result<LinkClient> {
+        Self::start(id, p, false)
     }
 
     /// `connect` that only uses the relay.
     #[doc(hidden)]
     pub fn connect_relay_only(dir: PathBuf, p: Pairing) -> io::Result<LinkClient> {
-        Self::connect_with(dir, p, true)
+        Self::start(Identity::load_or_create(&dir)?, p, true)
     }
 
-    fn connect_with(dir: PathBuf, p: Pairing, relay_only: bool) -> io::Result<LinkClient> {
-        let id = Identity::load_or_create(&dir)?;
+    fn start(id: Identity, p: Pairing, relay_only: bool) -> io::Result<LinkClient> {
         let did = DesktopId::of(&p.public);
         let t = Target {
             id,

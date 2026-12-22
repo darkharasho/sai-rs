@@ -28,8 +28,9 @@ use crate::wire::{ConnCtl, ConnWire};
 use crate::{DesktopId, Pairing, Path, PeerKind, SecureChannel, Wire, noise, pake};
 
 pub use crate::device::{
-    Confirm, QrOffer, normalize_code, pair_with_code, pair_with_code_over, pair_with_qr,
-    pair_with_qr_over, parse_qr,
+    Confirm, QrOffer, normalize_code, pair_with_code, pair_with_code_as, pair_with_code_over,
+    pair_with_code_over_as, pair_with_qr, pair_with_qr_as, pair_with_qr_over, pair_with_qr_over_as,
+    parse_qr,
 };
 pub use crate::wire::ModeWire;
 

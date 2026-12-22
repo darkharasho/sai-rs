@@ -218,9 +218,24 @@ pub fn pair_with_code(
     name: &str,
     kind: PeerKind,
 ) -> io::Result<(Pairing, String, Confirm)> {
+    normalize_code(code)?;
+    let id = Identity::load_or_create(dir)?;
+    pair_with_code_as(&id, dir, relay_url, code, name, kind)
+}
+
+/// [`pair_with_code`] as `id`, a key the caller holds; `dir` only keeps
+/// `pairings.json`.
+pub fn pair_with_code_as(
+    id: &Identity,
+    dir: &FsPath,
+    relay_url: &str,
+    code: &str,
+    name: &str,
+    kind: PeerKind,
+) -> io::Result<(Pairing, String, Confirm)> {
     let code = normalize_code(code)?;
     let w = relay::pair_join(relay_url, &code)?;
-    let (mut p, sas, mut c) = pair_with_code_over(w, dir, &code, name, kind)?;
+    let (mut p, sas, mut c) = pair_with_code_over_as(w, id, dir, &code, name, kind)?;
     p.relay = Some(relay_url.to_string());
     c.pairing.relay = p.relay.clone();
     Ok((p, sas, c))
@@ -235,11 +250,24 @@ pub fn pair_with_code_over(
     name: &str,
     kind: PeerKind,
 ) -> io::Result<(Pairing, String, Confirm)> {
-    let code = normalize_code(code)?;
+    normalize_code(code)?;
     let id = Identity::load_or_create(dir)?;
+    pair_with_code_over_as(wire, &id, dir, code, name, kind)
+}
+
+/// [`pair_with_code_over`] as `id`.
+pub fn pair_with_code_over_as(
+    wire: Box<dyn Wire>,
+    id: &Identity,
+    dir: &FsPath,
+    code: &str,
+    name: &str,
+    kind: PeerKind,
+) -> io::Result<(Pairing, String, Confirm)> {
+    let code = normalize_code(code)?;
     let mut w = ModeWire::new(wire, MODE_CODE);
     let psk = pake::exchange(&mut w, &code, pake::Side::Device)?;
-    finish_device(Box::new(w), dir, &id, &psk, name, kind, None)
+    finish_device(Box::new(w), dir, id, &psk, name, kind, None)
 }
 
 /// Pair from a scanned QR: the LAN hint first when it has one, else (or
@@ -250,34 +278,67 @@ pub fn pair_with_qr(
     name: &str,
     kind: PeerKind,
 ) -> io::Result<(Pairing, String, Confirm)> {
+    parse_qr(uri)?;
+    let id = Identity::load_or_create(dir)?;
+    pair_with_qr_as(&id, dir, uri, name, kind, None)
+}
+
+/// [`pair_with_qr`] as `id`. `lan_hint` (an address the caller found
+/// itself, say by its own mDNS browse) is tried before the QR's.
+pub fn pair_with_qr_as(
+    id: &Identity,
+    dir: &FsPath,
+    uri: &str,
+    name: &str,
+    kind: PeerKind,
+    lan_hint: Option<&str>,
+) -> io::Result<(Pairing, String, Confirm)> {
     let q = parse_qr(uri)?;
-    let lan_wire = q
-        .lan
-        .as_deref()
-        .and_then(|l| l.parse().ok())
-        .and_then(|a| lan::dial(a, Duration::from_secs(3)).ok());
+    let mut addrs: Vec<&str> = lan_hint.into_iter().collect();
+    if let Some(l) = q.lan.as_deref()
+        && Some(l) != lan_hint
+    {
+        addrs.push(l);
+    }
+    let lan_wire = addrs
+        .iter()
+        .filter_map(|l| l.parse().ok())
+        .find_map(|a| lan::dial(a, Duration::from_secs(3)).ok());
     let w = match lan_wire {
         Some(w) => w,
         None => relay::dial(&q.relay, &q.id, DIAL)?,
     };
-    pair_with_qr_over(w, dir, uri, name, kind)
+    pair_with_qr_over_as(w, id, dir, uri, name, kind)
 }
 
 /// [`pair_with_qr`] over a wire already connected to the desktop.
 pub fn pair_with_qr_over(
+    wire: Box<dyn Wire>,
+    dir: &FsPath,
+    uri: &str,
+    name: &str,
+    kind: PeerKind,
+) -> io::Result<(Pairing, String, Confirm)> {
+    parse_qr(uri)?;
+    let id = Identity::load_or_create(dir)?;
+    pair_with_qr_over_as(wire, &id, dir, uri, name, kind)
+}
+
+/// [`pair_with_qr_over`] as `id`.
+pub fn pair_with_qr_over_as(
     mut wire: Box<dyn Wire>,
+    id: &Identity,
     dir: &FsPath,
     uri: &str,
     name: &str,
     kind: PeerKind,
 ) -> io::Result<(Pairing, String, Confirm)> {
     let q = parse_qr(uri)?;
-    let id = Identity::load_or_create(dir)?;
     // The mode frame is the mode byte alone: the secret never leaves the
     // device; only a handshake keyed with its hash proves we scanned it.
     wire.send(&[MODE_QR])?;
     let psk = blake(&q.secret);
-    let (mut p, sas, mut c) = finish_device(wire, dir, &id, &psk, name, kind, Some(q.public))?;
+    let (mut p, sas, mut c) = finish_device(wire, dir, id, &psk, name, kind, Some(q.public))?;
     p.relay = Some(q.relay);
     p.lan_addr = q.lan;
     c.pairing.relay = p.relay.clone();

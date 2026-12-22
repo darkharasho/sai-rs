@@ -67,20 +67,34 @@ impl Identity {
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 std::fs::create_dir_all(dir)?;
-                let kp = snow::Builder::new(NOISE_PATTERN.parse().map_err(other)?)
-                    .generate_keypair()
-                    .map_err(other)?;
-                let mut private = [0u8; 32];
-                let mut public = [0u8; 32];
-                private.copy_from_slice(&kp.private);
-                public.copy_from_slice(&kp.public);
+                let id = Identity::generate()?;
                 let mut bytes = Vec::with_capacity(64);
-                bytes.extend_from_slice(&private);
-                bytes.extend_from_slice(&public);
+                bytes.extend_from_slice(&id.private);
+                bytes.extend_from_slice(&id.public);
                 write_atomic(&path, &bytes, true)?;
-                Ok(Identity { private, public })
+                Ok(id)
             }
             Err(e) => Err(e),
+        }
+    }
+
+    /// A fresh keypair, kept in memory only.
+    pub fn generate() -> io::Result<Identity> {
+        let kp = snow::Builder::new(NOISE_PATTERN.parse().map_err(other)?)
+            .generate_keypair()
+            .map_err(other)?;
+        let mut private = [0u8; 32];
+        private.copy_from_slice(&kp.private);
+        Ok(Identity::from_private(&private))
+    }
+
+    /// The identity whose X25519 private key is `private` (kept elsewhere,
+    /// e.g. a phone's keychain). Nothing touches the disk.
+    pub fn from_private(private: &[u8; 32]) -> Identity {
+        let public = curve25519_dalek::montgomery::MontgomeryPoint::mul_base_clamped(*private);
+        Identity {
+            private: *private,
+            public: public.to_bytes(),
         }
     }
 }
@@ -244,6 +258,20 @@ mod tests {
             let m = std::fs::metadata(tmp.path().join("identity.key")).unwrap();
             assert_eq!(m.permissions().mode() & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn from_private_derives_the_snow_public_key() {
+        for _ in 0..8 {
+            let kp = snow::Builder::new(NOISE_PATTERN.parse().unwrap())
+                .generate_keypair()
+                .unwrap();
+            let id = Identity::from_private(&kp.private.clone().try_into().unwrap());
+            assert_eq!(id.public.to_vec(), kp.public);
+        }
+        let g = Identity::generate().unwrap();
+        assert_eq!(Identity::from_private(&g.private).public, g.public);
+        assert_ne!(g.private, Identity::generate().unwrap().private);
     }
 
     #[test]

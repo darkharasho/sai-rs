@@ -3,14 +3,21 @@
 //! id>`; devices browse for that id, or use the last known address, and dial.
 //!
 //! mDNS is best effort: every failure (no multicast, sandbox, daemon error,
-//! even a panic inside the library) reads as "not found".
+//! even a panic inside the library) reads as "not found". Without the `mdns`
+//! feature advertising fails with `NotFound` and browsing finds nothing.
 
 use std::io;
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+#[cfg(feature = "mdns")]
+use std::net::IpAddr;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+#[cfg(feature = "mdns")]
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(feature = "mdns")]
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "mdns")]
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 
 use crate::ws::{self, WsWire};
@@ -70,6 +77,7 @@ impl Pending {
 
 /// A live mDNS advertisement; dropping it withdraws it.
 pub struct Advert {
+    #[cfg(feature = "mdns")]
     daemon: ServiceDaemon,
     fullname: String,
 }
@@ -82,6 +90,7 @@ impl std::fmt::Debug for Advert {
     }
 }
 
+#[cfg(feature = "mdns")]
 impl Drop for Advert {
     fn drop(&mut self) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -94,6 +103,7 @@ impl Drop for Advert {
     }
 }
 
+#[cfg(feature = "mdns")]
 fn shutdown(daemon: &ServiceDaemon) {
     if let Ok(rx) = daemon.shutdown() {
         let _ = rx.recv_timeout(Duration::from_secs(1));
@@ -102,6 +112,7 @@ fn shutdown(daemon: &ServiceDaemon) {
 
 /// The instance name: the display name (trimmed to fit a DNS label) plus a
 /// short id, so two desktops with the same name don't collide.
+#[cfg_attr(not(feature = "mdns"), allow(dead_code))]
 fn instance_name(id: &DesktopId, name: &str) -> String {
     let short = &id.0[..id.0.len().min(8)];
     let mut n: String = name
@@ -121,6 +132,16 @@ fn instance_name(id: &DesktopId, name: &str) -> String {
 }
 
 /// Advertise this desktop's listener on the LAN.
+#[cfg(not(feature = "mdns"))]
+pub fn advertise(_id: &DesktopId, _port: u16, _name: &str) -> io::Result<Advert> {
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "mdns: not in this build",
+    ))
+}
+
+/// Advertise this desktop's listener on the LAN.
+#[cfg(feature = "mdns")]
 pub fn advertise(id: &DesktopId, port: u16, name: &str) -> io::Result<Advert> {
     let err = |e: &dyn std::fmt::Display| io::Error::other(format!("mdns: {e}"));
     catch_unwind(AssertUnwindSafe(|| {
@@ -156,7 +177,18 @@ pub fn browse(id: &DesktopId, timeout: Duration) -> Option<SocketAddr> {
     browse_until(id, Instant::now() + timeout, &AtomicBool::new(false))
 }
 
+/// `browse` without mDNS: nothing to find.
+#[cfg(not(feature = "mdns"))]
+pub(crate) fn browse_until(
+    _id: &DesktopId,
+    _deadline: Instant,
+    _cancel: &AtomicBool,
+) -> Option<SocketAddr> {
+    None
+}
+
 /// `browse` that also gives up as soon as `cancel` is set.
+#[cfg(feature = "mdns")]
 pub(crate) fn browse_until(
     id: &DesktopId,
     deadline: Instant,
@@ -245,6 +277,17 @@ mod tests {
             io::ErrorKind::ConnectionAborted
         );
         server.join().unwrap();
+    }
+
+    #[cfg(not(feature = "mdns"))]
+    #[test]
+    fn without_mdns_advertise_and_browse_find_nothing() {
+        let id = DesktopId::of(&[4; 32]);
+        let e = advertise(&id, 1234, "desk").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        let start = Instant::now();
+        assert_eq!(browse(&id, Duration::from_secs(5)), None);
+        assert!(start.elapsed() < Duration::from_millis(100));
     }
 
     #[test]
