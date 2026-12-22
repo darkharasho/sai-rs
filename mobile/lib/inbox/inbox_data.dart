@@ -238,8 +238,12 @@ class _Subs {
   final LinkHandle link;
   StreamSubscription<LinkEvent>? workspaces;
   StreamSubscription<LinkEvent>? notify;
+  final retry = <String, Timer>{};
 
   void cancel() {
+    for (final t in retry.values) {
+      t.cancel();
+    }
     unawaited(workspaces?.cancel());
     unawaited(notify?.cancel());
   }
@@ -293,45 +297,94 @@ class Inbox extends Notifier<InboxState> {
     }
   }
 
+  /// How long to wait before subscribing again after a topic was lost
+  /// on a link that is still up.
+  static const resubscribeAfter = Duration(seconds: 2);
+
   void _subscribe(String id, LinkHandle link) {
     final s = _Subs(link);
     _subs[id] = s;
+    _listen(id, s, 'workspaces');
+    _listen(id, s, 'notify');
+  }
+
+  /// Listen to [topic] on [s]'s link. A topic that is lost while the link
+  /// is still this computer's current one (the desktop ended it, or
+  /// something else subscribed to it on the same link) is subscribed to
+  /// again after [resubscribeAfter]; a closed link is left to [_sync],
+  /// which subscribes on the next link.
+  void _listen(String id, _Subs s, String topic) {
     bool mine() => identical(_subs[id], s) && ref.mounted;
+    void again() {
+      s.retry[topic]?.cancel();
+      s.retry[topic] = Timer(resubscribeAfter, () {
+        if (mine()) _listen(id, s, topic);
+      });
+    }
+
+    final Stream<LinkEvent> stream;
     try {
-      s.workspaces = link.subscribe('workspaces').listen((e) {
-        if (!mine() || e is! LinkEvent_Snapshot) return;
-        final list = Workspace.listFrom(_decode(e.field0));
-        _update(
-          id,
-          (f) => f.copyWith(
-            workspaces: list,
-            received: true,
-            workspacesSeq: ++_seq,
-          ),
-        );
-      }, onError: (Object e) => debugPrint('sai inbox: workspaces: $e'));
-      s.notify = link.subscribe('notify').listen(
-        (e) {
-          if (!mine() || e is! LinkEvent_Event) return;
-          final n = Notice.from(_decode(e.field0), seq: ++_seq);
-          if (n == null) return;
-          _update(id, (f) {
-            final notices = Map.of(f.notices);
-            if (n.pending) {
-              notices[n.chatId] = n;
-            } else {
-              notices.remove(n.chatId);
-            }
-            return f.copyWith(notices: notices);
-          });
-        },
-        // Older computers have no `notify`: chats still show `waiting`.
-        onError: (Object e) => debugPrint('sai inbox: notify: $e'),
-      );
+      stream = s.link.subscribe(topic);
     } on LinkError catch (e) {
       // The link closed under us; the next one resubscribes.
-      debugPrint('sai inbox: subscribe: $e');
+      debugPrint('sai inbox: subscribe $topic: $e');
+      return;
     }
+    final sub = stream.listen(
+      (e) {
+        if (!mine()) return;
+        switch (e) {
+          case LinkEvent_Lost():
+            again();
+          case LinkEvent_Snapshot(:final field0) when topic == 'workspaces':
+            _workspaces(id, Workspace.listFrom(_decode(field0)));
+          case LinkEvent_Event(:final field0) when topic == 'notify':
+            _notice(id, Notice.from(_decode(field0), seq: ++_seq));
+          default:
+            break;
+        }
+      },
+      // Older computers have no `notify`: chats still show `waiting`.
+      onError: (Object e) => debugPrint('sai inbox: $topic: $e'),
+    );
+    if (topic == 'workspaces') {
+      s.workspaces = sub;
+    } else {
+      s.notify = sub;
+    }
+  }
+
+  void _workspaces(String id, List<Workspace> list) {
+    final chats = {
+      for (final w in list)
+        for (final c in w.chats) c.id,
+    };
+    _update(id, (f) {
+      // Notices of chats the computer no longer lists go.
+      final notices = {
+        for (final e in f.notices.entries)
+          if (chats.contains(e.key)) e.key: e.value,
+      };
+      return f.copyWith(
+        workspaces: list,
+        received: true,
+        workspacesSeq: ++_seq,
+        notices: notices,
+      );
+    });
+  }
+
+  void _notice(String id, Notice? n) {
+    if (n == null) return;
+    _update(id, (f) {
+      final notices = Map.of(f.notices);
+      if (n.pending) {
+        notices[n.chatId] = n;
+      } else {
+        notices.remove(n.chatId);
+      }
+      return f.copyWith(notices: notices);
+    });
   }
 
   static Object? _decode(String s) {

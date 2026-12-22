@@ -1,6 +1,7 @@
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../link/connections.dart';
 import 'views.dart';
 
 /// Where the user is: the computer and project, the chat, the view, and
@@ -71,7 +72,15 @@ class ShellState {
 /// place.
 class Shell extends Notifier<ShellState> {
   @override
-  ShellState build() => const ShellState();
+  ShellState build() {
+    // A computer that was forgotten (here, or its pairing went away) takes
+    // the place with it: back to the inbox.
+    ref.listen(connectionsProvider, (_, next) {
+      final id = state.machineId;
+      if (id != null && next.loaded && next.of(id) == null) home();
+    });
+    return const ShellState();
+  }
 
   /// Back to the inbox.
   void home() => state = ShellState(view: state.view, centre: state.centre);
@@ -144,6 +153,7 @@ abstract final class ShellKeys {
   static const root = ValueKey('shell');
   static const topBar = ValueKey('shell-top-bar');
   static const back = ValueKey('shell-back');
+  static const menu = ValueKey('shell-menu');
   static const bottomStrip = ValueKey('shell-bottom-strip');
   static const drawer = ValueKey('shell-drawer');
   static const listPane = ValueKey('shell-list-pane');

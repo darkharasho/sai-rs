@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
@@ -63,16 +64,26 @@ class _ShellShortcutsState extends State<ShellShortcuts> {
     PhysicalKeyboardKey.metaRight,
   };
 
-  /// ⌘ (on Linux the same key reports as Super, not Meta).
+  /// On Linux (GTK) the ⌘/Windows key reports as Super on the physical
+  /// Meta keys; elsewhere ⌘ is Meta and Super is something else.
+  static bool get _linux => defaultTargetPlatform == TargetPlatform.linux;
+
   static bool _isMeta(KeyEvent e) =>
-      _metaKeys.contains(e.physicalKey) ||
+      e.logicalKey == LogicalKeyboardKey.metaLeft ||
+      e.logicalKey == LogicalKeyboardKey.metaRight ||
       e.logicalKey == LogicalKeyboardKey.meta ||
-      e.logicalKey == LogicalKeyboardKey.superKey;
+      (_linux &&
+          (_metaKeys.contains(e.physicalKey) ||
+              e.logicalKey == LogicalKeyboardKey.superKey));
 
   static bool get _metaDown {
     final kb = HardwareKeyboard.instance;
-    return kb.isMetaPressed || kb.physicalKeysPressed.any(_metaKeys.contains);
+    return kb.isMetaPressed ||
+        (_linux && kb.physicalKeysPressed.any(_metaKeys.contains));
   }
+
+  /// The app went away (or came back) mid-hold: the key-up may never come.
+  late final AppLifecycleListener _lifecycle;
 
   void _hide() {
     _hold?.cancel();
@@ -84,6 +95,7 @@ class _ShellShortcutsState extends State<ShellShortcuts> {
   void initState() {
     super.initState();
     HardwareKeyboard.instance.addHandler(_onKey);
+    _lifecycle = AppLifecycleListener(onStateChange: (_) => _hide());
   }
 
   bool _onKey(KeyEvent e) {
@@ -103,9 +115,12 @@ class _ShellShortcutsState extends State<ShellShortcuts> {
       }
       return false;
     }
-    if (e is! KeyDownEvent || !_metaDown) {
+    if (!_metaDown) {
+      // ⌘ was let go somewhere we didn't hear it.
+      _hide();
       return false;
     }
+    if (e is! KeyDownEvent) return false;
     _hide();
     final digit = {
       LogicalKeyboardKey.digit1: 0,
@@ -127,6 +142,7 @@ class _ShellShortcutsState extends State<ShellShortcuts> {
   @override
   void dispose() {
     HardwareKeyboard.instance.removeHandler(_onKey);
+    _lifecycle.dispose();
     _hold?.cancel();
     super.dispose();
   }

@@ -1,12 +1,16 @@
 import 'dart:ui';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sai_rs/layout/breakpoints.dart';
 import 'package:sai_rs/layout/shell_state.dart';
+import 'package:sai_rs/kit/kit.dart';
 import 'package:sai_rs/layout/views.dart';
+import 'package:sai_rs/link/connections.dart';
+import 'package:sai_rs/pairing/pair_screen.dart';
 
 import '../support/fake_link_api.dart';
 import '../support/link_harness.dart';
@@ -344,6 +348,7 @@ void main() {
   });
 
   testWidgets('super_key_counts_as_cmd_on_linux', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
     await pumpShell(tester, oneDesk(), ipad);
     final c = container(tester);
     // GTK reports the ⌘/Windows key as Super (logical) on Meta Left
@@ -380,5 +385,228 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(c.read(shellProvider).view, SaiView.files);
+    debugDefaultTargetPlatformOverride = null;
+  });
+
+  testWidgets('super_is_not_cmd_off_linux', (tester) async {
+    await pumpShell(tester, oneDesk(), ipad);
+    final c = container(tester);
+    void send(KeyEvent e) => HardwareKeyboard.instance.handleKeyEvent(e);
+    send(
+      const KeyDownEvent(
+        physicalKey: PhysicalKeyboardKey.metaLeft,
+        logicalKey: LogicalKeyboardKey.superKey,
+        timeStamp: Duration.zero,
+      ),
+    );
+    send(
+      const KeyDownEvent(
+        physicalKey: PhysicalKeyboardKey.digit2,
+        logicalKey: LogicalKeyboardKey.digit2,
+        character: '2',
+        timeStamp: Duration.zero,
+      ),
+    );
+    send(
+      const KeyUpEvent(
+        physicalKey: PhysicalKeyboardKey.digit2,
+        logicalKey: LogicalKeyboardKey.digit2,
+        timeStamp: Duration.zero,
+      ),
+    );
+    send(
+      const KeyUpEvent(
+        physicalKey: PhysicalKeyboardKey.metaLeft,
+        logicalKey: LogicalKeyboardKey.superKey,
+        timeStamp: Duration.zero,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(c.read(shellProvider).view, SaiView.chat);
+  });
+
+  testWidgets('cmd_hold_overlay_hides_on_lifecycle_change', (tester) async {
+    await pumpShell(tester, oneDesk(), ipad);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(find.byKey(ShellKeys.shortcuts), findsOneWidget);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await tester.pump();
+    expect(find.byKey(ShellKeys.shortcuts), findsNothing);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+  });
+
+  testWidgets('menu_button_opens_drawer', (tester) async {
+    await pumpShell(tester, oneDesk(), phone);
+    expect(
+      find.bySemanticsLabel('Open projects, chats and files'),
+      findsOneWidget,
+    );
+    await tester.tap(find.byKey(ShellKeys.menu));
+    await tester.pumpAndSettle();
+    expect(find.byKey(ShellKeys.drawer), findsOneWidget);
+  });
+
+  testWidgets('medium_strip_lists_only_available_views', (tester) async {
+    await pumpShell(tester, oneDesk(), foldable);
+    final list = find.byKey(ShellKeys.listPane);
+    for (final v in ['CHAT', 'FILES', 'CANVAS']) {
+      expect(find.descendant(of: list, matching: find.text(v)), findsOneWidget);
+    }
+    for (final v in ['TERMINAL', 'GIT', 'SEARCH']) {
+      expect(find.descendant(of: list, matching: find.text(v)), findsNothing);
+    }
+  });
+
+  testWidgets('forgetting_the_current_machine_goes_home', (tester) async {
+    final api = FakeLinkApi();
+    FakeDesktops(api)
+      ..add('d1', 'studio', [
+        wsJson('/home/u/code/app', [chatJson('c1', 'fix the build')]),
+      ])
+      ..add('d2', 'laptop', [
+        wsJson('/home/u/notes', [chatJson('n1', 'weekly summary')]),
+      ]);
+    await pumpShell(tester, api, phone);
+    await tester.tap(find.text('fix the build'));
+    await tester.pumpAndSettle();
+    final c = container(tester);
+    expect(c.read(shellProvider).machineId, 'd1');
+
+    // Forgetting another computer keeps the place.
+    await c.read(connectionsProvider.notifier).forget('d2');
+    await tester.pumpAndSettle();
+    expect(c.read(shellProvider).chatId, 'c1');
+
+    await c.read(connectionsProvider.notifier).forget('d1');
+    await tester.pumpAndSettle();
+    final s = c.read(shellProvider);
+    expect(s.machineId, isNull);
+    expect(s.project, isNull);
+    expect(s.chatId, isNull);
+    // The pairing screen takes over (no computers left).
+    expect(find.byType(PairScreen), findsOneWidget);
+  });
+
+  group('hinge', () {
+    void feature(WidgetTester tester, Rect bounds, DisplayFeatureType type) {
+      tester.view.displayFeatures = [
+        DisplayFeature(
+          bounds: bounds,
+          type: type,
+          // Cutouts have no posture.
+          state: type == DisplayFeatureType.cutout
+              ? DisplayFeatureState.unknown
+              : DisplayFeatureState.postureHalfOpened,
+        ),
+      ];
+      addTearDown(tester.view.resetDisplayFeatures);
+    }
+
+    testWidgets('horizontal_hinge_in_medium_stacks_panes', (tester) async {
+      const hinge = Rect.fromLTWH(0, 547, 884, 10);
+      feature(tester, hinge, DisplayFeatureType.hinge);
+      await pumpShell(tester, oneDesk(), foldable);
+      final list = rectOf(tester, ShellKeys.listPane);
+      final content = rectOf(tester, ShellKeys.contentPane);
+      expect(list.top, 0);
+      expect(list.bottom, lessThanOrEqualTo(hinge.top));
+      expect(list.width, foldable.width);
+      expect(content.top, greaterThanOrEqualTo(hinge.bottom));
+      expect(content.bottom, foldable.height);
+    });
+
+    testWidgets('horizontal_hinge_in_expanded_puts_chat_below', (tester) async {
+      const size = Size(1104, 884);
+      const hinge = Rect.fromLTWH(0, 437, 1104, 10);
+      feature(tester, hinge, DisplayFeatureType.fold);
+      await pumpShell(tester, oneDesk(), size);
+      expect(
+        rectOf(tester, ShellKeys.sidebar).bottom,
+        lessThanOrEqualTo(hinge.top),
+      );
+      expect(
+        rectOf(tester, ShellKeys.centre).bottom,
+        lessThanOrEqualTo(hinge.top),
+      );
+      final chat = rectOf(tester, ShellKeys.chatPane);
+      expect(chat.top, greaterThanOrEqualTo(hinge.bottom));
+      expect(chat.width, size.width);
+    });
+
+    testWidgets('a_cutout_does_not_split_panes', (tester) async {
+      feature(
+        tester,
+        const Rect.fromLTWH(400, 0, 84, 30),
+        DisplayFeatureType.cutout,
+      );
+      await pumpShell(tester, oneDesk(), foldable);
+      final list = rectOf(tester, ShellKeys.listPane);
+      expect(list.width, 320);
+      expect(rectOf(tester, ShellKeys.contentPane).right, foldable.width);
+    });
+  });
+
+  testWidgets('shortcuts_leave_a_focused_text_field_alone', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    final text = TextEditingController();
+    addTearDown(text.dispose);
+    final copied = <String>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copied.add((call.arguments as Map)['text'] as String);
+        }
+        return null;
+      },
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      ),
+    );
+    useScreen(tester, ipad, ratio: 2);
+    await tester.pumpWidget(
+      shellApp(
+        oneDesk(),
+        overrides: [
+          viewSlotsProvider.overrideWithValue({
+            SaiView.chat: ViewSlot(
+              content: (context, place) => Center(
+                child: SizedBox(
+                  width: 300,
+                  child: SaiTextField(controller: text),
+                ),
+              ),
+            ),
+          }),
+        ],
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('fix the build'));
+    await tester.pumpAndSettle();
+    final c = container(tester);
+    await tester.tap(find.byType(SaiTextField));
+    await tester.enterText(find.byType(SaiTextField), '123');
+    // Plain digits go to the field, not the views.
+    await tester.sendKeyEvent(LogicalKeyboardKey.digit2);
+    await tester.pumpAndSettle();
+    expect(c.read(shellProvider).view, SaiView.chat);
+    expect(text.text, '123');
+
+    // ⌘C still copies.
+    text.selection = const TextSelection(baseOffset: 0, extentOffset: 3);
+    await tester.pump();
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyC);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await tester.pumpAndSettle();
+    expect(copied, ['123']);
+    expect(c.read(shellProvider).view, SaiView.chat);
+    debugDefaultTargetPlatformOverride = null;
   });
 }

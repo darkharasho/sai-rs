@@ -103,6 +103,16 @@ typedef SlotBuilder = Widget Function(BuildContext context, ShellPlace place);
 /// - [list]: the view's own list (the file tree, the canvases), for the
 ///   medium list pane, the compact drawer's section and the expanded
 ///   sidebar. Null for chat, whose list is the inbox.
+///
+/// Rules for slot widgets:
+///
+/// - Don't subscribe to `workspaces` or `notify`: the inbox owns them (a
+///   second subscription on the same link replaces the inbox's). Read
+///   [inboxProvider] or [ShellPlace.workspace] instead.
+/// - Slot widgets are rebuilt from scratch when the layout changes
+///   (rotating, unfolding, resizing a split): keep drafts, scroll
+///   positions and open subscriptions in providers keyed by the place,
+///   not in widget state.
 @immutable
 class ViewSlot {
   const ViewSlot({required this.content, this.list});

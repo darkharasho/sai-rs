@@ -88,6 +88,39 @@ class _Link extends StatelessWidget {
   }
 }
 
+/// Opens the compact drawer: three hairlines, for those who don't know
+/// the left-edge swipe (and for screen readers).
+class _MenuButton extends StatelessWidget {
+  const _MenuButton({required this.onTap});
+
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = SaiTheme.of(context).colors;
+    return SaiPressable(
+      key: ShellKeys.menu,
+      label: 'Open projects, chats and files',
+      onTap: onTap,
+      builder: (context, pressed) => SizedBox(
+        width: 16,
+        height: 11,
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            for (var i = 0; i < 3; i++)
+              SizedBox(
+                height: 1.5,
+                width: 16,
+                child: ColoredBox(color: pressed ? c.fg : c.muted),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 /// The place's name; tapping it opens the switcher.
 class _PlaceName extends ConsumerWidget {
   const _PlaceName();
@@ -323,6 +356,8 @@ class _CompactState extends ConsumerState<_Compact>
       key: ShellKeys.topBar,
       child: PaneRow(
         children: [
+          _MenuButton(onTap: _open),
+          const SizedBox(width: SaiSpace.s),
           if (home) ...[
             SaiLabel('01/', color: c.accent),
             const SizedBox(width: SaiSpace.xs),
@@ -579,9 +614,14 @@ class _Medium extends ConsumerWidget {
                 ),
               ],
             ),
+            // Only the views there are: at 320 dp the faint ones would
+            // crowd the strip (compact and expanded still list them).
             ViewBar(
               strip: true,
-              views: SaiView.values,
+              views: [
+                for (final v in SaiView.values)
+                  if (v.available) v,
+              ],
               active: view,
               onView: shell.setView,
             ),

@@ -196,7 +196,7 @@ class InboxList extends ConsumerWidget {
           _ProjectHeader(
             key: ValueKey('project-${m.id}-${w.root}'),
             workspace: w,
-            selected: place.project == w.root,
+            selected: place.machineId == m.id && place.project == w.root,
             onTap: () {
               shell.openProject(m.id, w.root);
               opened();

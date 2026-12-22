@@ -4,6 +4,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:sai_rs/inbox/inbox_data.dart';
 import 'package:sai_rs/inbox/inbox_list.dart';
 import 'package:sai_rs/inbox/machines_screen.dart';
+import 'package:sai_rs/kit/kit.dart';
+import 'package:sai_rs/layout/shell_state.dart';
 import 'package:sai_rs/link/link_api.dart';
 import 'package:sai_rs/pairing/pair_screen.dart';
 
@@ -233,5 +235,90 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(PairScreen), findsOneWidget);
     expect(find.text('CLOSE'), findsOneWidget);
+  });
+
+  testWidgets('lost_topics_are_subscribed_again', (tester) async {
+    final api = FakeLinkApi();
+    final desks = FakeDesktops(api)
+      ..add('d1', 'studio', [
+        wsJson('/a/app', [chatJson('c1', 'first chat')]),
+      ]);
+    await pumpPhone(tester, api);
+    final ws = api.link('d1').topic('workspaces');
+    expect(ws.subscribes, hasLength(1));
+
+    // The desktop ends the subscription (the link stays up).
+    desks.workspaces['d1'] = [
+      wsJson('/a/app', [chatJson('c1', 'first chat'), chatJson('c2', 'new')]),
+    ];
+    ws
+      ..snapshotOnSubscribe(desks.workspaces['d1'])
+      ..lose();
+    await tester.pump();
+    expect(ws.subscribes, hasLength(1));
+    await tester.pump(Inbox.resubscribeAfter);
+    await tester.pumpAndSettle();
+    expect(ws.subscribes, hasLength(2));
+    expect(find.text('new'), findsOneWidget);
+
+    api.link('d1').topic('notify').lose();
+    await tester.pump(Inbox.resubscribeAfter);
+    await tester.pumpAndSettle();
+    expect(api.link('d1').topic('notify').subscribes, hasLength(2));
+  });
+
+  testWidgets('notices_of_gone_chats_are_dropped', (tester) async {
+    final api = FakeLinkApi();
+    FakeDesktops(api).add('d1', 'studio', [
+      wsJson('/a/app', [chatJson('c1', 'first chat')]),
+    ]);
+    await pumpPhone(tester, api);
+    final link = api.link('d1');
+    link.topic('notify').event({
+      'kind': 'approval',
+      'project': '/a/app',
+      'chat_id': 'c1',
+      'title': 'first chat',
+      'message': 'rm x',
+    });
+    await tester.pumpAndSettle();
+    final c = containerOf(tester);
+    expect(c.read(inboxProvider).of('d1').notices.keys, ['c1']);
+    link.topic('workspaces').snapshot([
+      wsJson('/a/app', [chatJson('c9', 'another')]),
+    ]);
+    await tester.pumpAndSettle();
+    expect(c.read(inboxProvider).of('d1').notices, isEmpty);
+  });
+
+  testWidgets('project_selection_matches_the_machine', (tester) async {
+    final api = FakeLinkApi();
+    FakeDesktops(api)
+      ..add('d1', 'alpha', [
+        wsJson('/same/app', [chatJson('a1', 'alpha chat')]),
+      ])
+      ..add('d2', 'beta', [
+        wsJson('/same/app', [chatJson('b1', 'beta chat')]),
+      ]);
+    // Expanded: the sidebar lists the projects with their headers.
+    useScreen(tester, const Size(1366, 1024), ratio: 2);
+    await tester.pumpWidget(shellApp(api));
+    await tester.pumpAndSettle();
+    containerOf(tester)
+        .read(shellProvider.notifier)
+        .openProject('d1', '/same/app');
+    await tester.pumpAndSettle();
+    bool selected(String key) => tester
+        .widget<SaiPressable>(
+          find
+              .descendant(
+                of: find.byKey(ValueKey(key)),
+                matching: find.byType(SaiPressable),
+              )
+              .first,
+        )
+        .selected!;
+    expect(selected('project-d1-/same/app'), isTrue);
+    expect(selected('project-d2-/same/app'), isFalse);
   });
 }

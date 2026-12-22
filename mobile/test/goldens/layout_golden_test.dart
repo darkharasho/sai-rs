@@ -29,11 +29,12 @@ Future<void> _loadFonts() async {
 
 /// Text antialiasing can differ a little between Flutter releases and
 /// hosts (CI pins an older Flutter): allow a tiny share of pixels to
-/// differ, so only real layout changes fail.
+/// differ. 0.02 % is under what a small real change makes (a new 16 px
+/// top-bar glyph on the phone moved 0.13 %).
 class _TolerantComparator extends LocalFileComparator {
   _TolerantComparator(super.testFile);
 
-  static const tolerance = 0.005;
+  static const tolerance = 0.0002;
 
   @override
   Future<bool> compare(Uint8List imageBytes, Uri golden) async {
