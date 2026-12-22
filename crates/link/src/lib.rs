@@ -4,11 +4,13 @@
 mod channel;
 mod identity;
 pub mod noise;
+mod pake;
 mod wire;
 
 pub use channel::SecureChannel;
 pub use identity::{DesktopId, Identity, Pairing, PairingStore, PeerKind};
 pub use noise::{Paired, sas};
+pub use pake::{Side, code, exchange};
 pub use wire::{MemWire, Wire, mem_pair};
 
 pub const DEFAULT_RELAY: &str = "wss://sai-assist-relay.project96.workers.dev";
