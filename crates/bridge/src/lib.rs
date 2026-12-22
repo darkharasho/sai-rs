@@ -8,6 +8,7 @@
 //! over a channel and answered when it replies.
 
 mod http;
+mod remote;
 
 use std::{
     io,
@@ -67,6 +68,14 @@ impl ToolResult {
 
 /// Tool definitions advertised to providers.
 pub fn tools() -> Value {
+    let mut all = base_tools();
+    if let Some(list) = all.as_array_mut() {
+        list.extend(remote::tools());
+    }
+    all
+}
+
+fn base_tools() -> Value {
     let s = |props: Value, required: &[&str]| json!({ "type": "object", "properties": props, "required": required });
     json!([
         {
@@ -136,6 +145,20 @@ pub fn serve() -> io::Result<(BridgeInfo, async_channel::Receiver<ToolCall>)> {
         token: uuid::Uuid::new_v4().simple().to_string(),
     };
     let (tx, rx) = async_channel::unbounded();
+    // Remote assist sessions end on their own (the friend closes their
+    // window), so the app hears about them as a status-bar notice.
+    let notices = tx.clone();
+    sai_remote::tech::set_observer(move |status| {
+        if let Some(message) = remote::notice(status) {
+            let (reply, _) = async_channel::bounded(1);
+            let _ = notices.send_blocking(ToolCall {
+                window: None,
+                name: "notify".into(),
+                args: json!({ "message": message }),
+                reply,
+            });
+        }
+    });
     let token = Arc::new(info.token.clone());
     thread::Builder::new()
         .name("mcp-http-accept".into())
@@ -169,7 +192,7 @@ fn respond(
             "protocolVersion": msg.pointer("/params/protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL_VERSION),
             "capabilities": { "tools": {} },
             "serverInfo": { "name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION") },
-            "instructions": "sai-rs editor tools: show HTML, Mermaid diagrams and web pages in editor tabs, and keep live Markdown canvases (plans, checklists) the user can tick, and follow GitHub Actions runs in live chat cards.",
+            "instructions": "sai-rs editor tools: show HTML, Mermaid diagrams and web pages in editor tabs, and keep live Markdown canvases (plans, checklists) the user can tick, and follow GitHub Actions runs in live chat cards. remote_* tools work on another person's computer with their consent: they run sai-assist, read you a 9-digit code, call remote_connect with it and click Allow; then remote_run (PowerShell on Windows, sh elsewhere), remote_read_file, remote_write_file, remote_list_dir and remote_system_info act as their user while they watch every step. Tell them what you are about to do, keep changes small, and call remote_disconnect when done.",
         }),
         "ping" => json!({}),
         "tools/list" => json!({ "tools": tools() }),
@@ -183,6 +206,15 @@ fn respond(
                 .pointer("/params/arguments")
                 .cloned()
                 .unwrap_or(json!({}));
+            if remote::is_remote(&name) {
+                // Blocks (waits for the friend), so it stays on this thread.
+                let r = remote::call(&name, &args);
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "content": [{ "type": "text", "text": r.text }], "isError": r.is_error },
+                }));
+            }
             let (reply, wait) = async_channel::bounded(1);
             let r = if tx
                 .send_blocking(ToolCall {
@@ -393,6 +425,70 @@ mod tests {
         );
         assert_eq!(r.status, 400);
         assert_eq!(r.json()["error"]["code"], -32700);
+    }
+
+    #[test]
+    fn remote_tools_run_on_the_connection_thread() {
+        let (info, rx) = serve().unwrap();
+        let r = post(
+            &info,
+            "/mcp/1",
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        );
+        let names: Vec<String> = r.json()["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        for n in [
+            "remote_connect",
+            "remote_run",
+            "remote_read_file",
+            "remote_write_file",
+            "remote_list_dir",
+            "remote_system_info",
+            "remote_status",
+            "remote_disconnect",
+        ] {
+            assert!(names.iter().any(|x| x == n), "{n}");
+        }
+        let call = |name: &str, args: Value| {
+            post(
+                &info,
+                "/mcp/1",
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":args}}),
+            )
+            .json()["result"]
+                .clone()
+        };
+        let r = call("remote_status", json!({}));
+        assert_eq!(r["isError"], false);
+        assert!(
+            r["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("not connected")
+        );
+        let r = call("remote_run", json!({"command":"echo hi"}));
+        assert_eq!(r["isError"], true);
+        assert!(
+            r["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("remote_connect")
+        );
+        let r = call("remote_connect", json!({"code":"12"}));
+        assert_eq!(r["isError"], true);
+        let r = call("remote_connect", json!({}));
+        assert!(
+            r["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("missing `code`")
+        );
+        // Never handed to the UI thread.
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
