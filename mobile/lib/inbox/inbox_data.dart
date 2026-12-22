@@ -323,6 +323,8 @@ class Inbox extends Notifier<InboxState> {
     var delivered = false;
     void lost() {
       final l = s.link;
+      // Every topic's first event is a snapshot (`notify`'s is `null`:
+      // docs/link-protocol.md §11), so nothing delivered means rejected.
       if (!delivered || !l.isConnected || l.isRefused) {
         debugPrint('sai inbox: $topic ended on ${l.path} link');
         return;

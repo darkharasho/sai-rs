@@ -32,13 +32,12 @@ Map<String, Object?> wsJson(
   String? name,
 }) => {'root': root, 'name': name ?? root.split('/').last, 'chats': chats};
 
-/// Desktops the fake serves: each paired, with a `workspaces` snapshot and
-/// an empty `notify` snapshot on every link it hands out.
+/// Desktops the fake serves: each paired, with a `workspaces` snapshot on
+/// every link it hands out (`notify` sends its empty snapshot by itself).
 class FakeDesktops {
   FakeDesktops(this.api) {
     api.setupLink = (id, link) {
       link.topic('workspaces').snapshotOnSubscribe(workspaces[id] ?? []);
-      link.topic('notify').snapshotOnSubscribe(null);
       setup?.call(id, link);
     };
   }

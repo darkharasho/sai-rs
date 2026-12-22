@@ -253,8 +253,15 @@ class FakeLink implements LinkHandle {
   List<FakeRequest> sent(String op) =>
       requests.where((r) => r.op == op).toList();
 
-  /// The topic [name] (made if missing).
-  FakeTopic topic(String name) => _topics.putIfAbsent(name, FakeTopic.new);
+  /// The topic [name] (made if missing). `notify` starts with the empty
+  /// snapshot (`data: null`) the desktop always sends first
+  /// (docs/link-protocol.md, `notify`); set its [FakeTopic.hasInitial] to
+  /// false to fake a desktop that rejects the topic.
+  FakeTopic topic(String name) => _topics.putIfAbsent(name, () {
+    final t = FakeTopic();
+    if (name == 'notify') t.snapshotOnSubscribe(null);
+    return t;
+  });
 
   @override
   Future<String> request(

@@ -326,6 +326,48 @@ void main() {
     expect(notify.subscribes, hasLength(1));
   });
 
+  testWidgets('notify_lost_after_initial_snapshot_is_resubscribed', (
+    tester,
+  ) async {
+    final api = FakeLinkApi();
+    FakeDesktops(api).add('d1', 'studio', []);
+    await pumpPhone(tester, api);
+    final notify = api.link('d1').topic('notify');
+    // Only the initial empty snapshot has come: still a healthy topic.
+    expect(notify.subscribes, hasLength(1));
+    notify.lose();
+    await tester.pump(Inbox.resubscribeAfter);
+    await tester.pumpAndSettle();
+    expect(notify.subscribes, hasLength(2));
+    expect(notify.isLive, isTrue);
+  });
+
+  testWidgets('notify_lost_twice_is_resubscribed_twice', (tester) async {
+    final api = FakeLinkApi();
+    FakeDesktops(api).add('d1', 'studio', []);
+    await pumpPhone(tester, api);
+    final notify = api.link('d1').topic('notify');
+    for (final n in [2, 3]) {
+      // Each resubscribe gets a fresh initial snapshot first.
+      notify.lose();
+      await tester.pump(Inbox.resubscribeAfter);
+      await tester.pumpAndSettle();
+      expect(notify.subscribes, hasLength(n));
+    }
+    // And it still carries notices.
+    notify.event({
+      'kind': 'question',
+      'project': '/a',
+      'chat_id': 'c1',
+      'title': 't',
+      'message': 'm',
+    });
+    await tester.pumpAndSettle();
+    expect(containerOf(tester).read(inboxProvider).of('d1').notices.keys, [
+      'c1',
+    ]);
+  });
+
   testWidgets('closed_or_refused_link_is_not_retried', (tester) async {
     final api = FakeLinkApi();
     FakeDesktops(api).add('d1', 'studio', []);
