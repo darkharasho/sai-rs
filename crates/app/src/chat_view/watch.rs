@@ -56,6 +56,7 @@ impl ChatView {
     pub(super) fn start_watches(&mut self, cx: &mut Context<Self>) {
         let calls: Vec<(String, serde_json::Value)> = self
             .chat
+            .core
             .transcript
             .items
             .iter()
@@ -97,7 +98,7 @@ impl ChatView {
         let (branch, workflow) = (s("branch"), s("workflow"));
         // During a live turn the run was just started: skip older ones for
         // a while. In a reopened chat, show the newest.
-        let after = if self.chat.transcript.busy {
+        let after = if self.chat.core.transcript.busy {
             unix_now().saturating_sub(120)
         } else {
             0
@@ -214,6 +215,7 @@ impl ChatView {
         }
         if let Some(ix) = self
             .chat
+            .core
             .transcript
             .items
             .iter()

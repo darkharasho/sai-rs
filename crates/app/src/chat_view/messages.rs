@@ -36,6 +36,7 @@ impl ChatView {
     /// The agent reply to the user message at `user_ix`.
     pub(super) fn reply_to(&self, user_ix: usize) -> Option<usize> {
         self.chat
+            .core
             .transcript
             .items
             .iter()
@@ -119,7 +120,7 @@ impl ChatView {
                     t,
                     markdown::Hooks {
                         on_link: Some(on_link),
-                        base_dir: Some(self.chat.cwd.clone()),
+                        base_dir: Some(self.chat.core.cwd.clone()),
                         select: Some(markdown::Select {
                             reg: self.sel.clone(),
                             item: ix,
@@ -212,7 +213,7 @@ impl ChatView {
         let hooks = markdown::Hooks {
             on_link: Some(on_link),
             on_preview: Some(on_preview),
-            base_dir: Some(self.chat.cwd.clone()),
+            base_dir: Some(self.chat.core.cwd.clone()),
             on_run: Some(on_run),
             select: None,
         };

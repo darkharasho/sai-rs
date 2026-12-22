@@ -55,7 +55,7 @@ impl ChatView {
             }
             return;
         };
-        let (chat_id, project) = (self.chat.chat_id.clone(), self.chat.project.clone());
+        let (chat_id, project) = (self.chat.chat_id.clone(), self.chat.core.project.clone());
         cx.spawn(async move |this, cx| {
             let wt = dir.clone();
             let work = cx
@@ -79,7 +79,7 @@ impl ChatView {
 
     /// The worktree card's MERGE/DISCARD can run now.
     fn can_close_worktree(&self) -> bool {
-        !self.chat.transcript.busy
+        !self.chat.core.transcript.busy
             && !self.held.preparing(&self.chat.chat_id)
             && !self.closing.contains(&self.chat.chat_id)
     }
@@ -100,7 +100,7 @@ impl ChatView {
         let title = self
             .chat_title()
             .unwrap_or_else(|| format!("sai-rs chat {label}"));
-        let project = self.chat.project.clone();
+        let project = self.chat.core.project.clone();
         self.close_worktree(dir.clone(), cx, move || {
             let fail = |text: String| Closed {
                 notices: vec![text],
@@ -153,7 +153,7 @@ impl ChatView {
             return;
         }
         let label = self.branch_label();
-        let project = self.chat.project.clone();
+        let project = self.chat.core.project.clone();
         self.close_worktree(dir.clone(), cx, move || {
             let r = sai_git::repo_root(&project)
                 .ok_or_else(|| std::io::Error::other("not a git repository"))
@@ -180,7 +180,7 @@ impl ChatView {
         // No agent may keep running in a folder about to be deleted.
         self.stop_session();
         let chat_id = self.chat.chat_id.clone();
-        let log_path = self.chat.log_path.clone();
+        let log_path = self.chat.core.log_path.clone();
         self.closing.insert(chat_id.clone());
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -208,7 +208,7 @@ impl ChatView {
                 }
                 if this.worktree_dir().is_none() {
                     this.stop_session();
-                    let project = this.chat.project.clone();
+                    let project = this.chat.core.project.clone();
                     this.set_cwd(project, cx);
                 }
                 this.work = None;
@@ -232,8 +232,8 @@ impl ChatView {
             return; // One prepare per chat; this one waits on it.
         }
         let chat_id = self.chat.chat_id.clone();
-        let project = self.chat.project.clone();
-        let provider = self.chat.provider;
+        let project = self.chat.core.project.clone();
+        let provider = self.chat.core.provider;
         cx.spawn(async move |this, cx| {
             let (id, root) = (chat_id.clone(), project.clone());
             let result = cx
@@ -273,7 +273,7 @@ impl ChatView {
                     &Header {
                         chat_id: chat_id.to_string(),
                         provider: provider.id().into(),
-                        project: self.chat.project.clone(),
+                        project: self.chat.core.project.clone(),
                         created: log::now_secs(),
                         origin: None,
                     },

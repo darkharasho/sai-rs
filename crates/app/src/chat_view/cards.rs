@@ -48,7 +48,7 @@ impl ChatView {
     /// yet, under the transcript: dimmed, marked, in the order sent. Each
     /// moves into the transcript as a normal message where it's read.
     pub(super) fn injected_rows(&self, t: &Theme, _cx: &App) -> Option<AnyElement> {
-        let injected = &self.chat.transcript.injected;
+        let injected = &self.chat.core.transcript.injected;
         if injected.is_empty() {
             return None;
         }
@@ -168,8 +168,15 @@ impl ChatView {
             self.chat.expanded.insert(ix);
         }
         // Items inside a run draw from the run's first item.
-        let head = if self.chat.transcript.items.get(ix).is_some_and(is_activity) {
-            run_start(&self.chat.transcript.items, ix)
+        let head = if self
+            .chat
+            .core
+            .transcript
+            .items
+            .get(ix)
+            .is_some_and(is_activity)
+        {
+            run_start(&self.chat.core.transcript.items, ix)
         } else {
             ix
         };
@@ -184,14 +191,14 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = *cx.global::<Theme>();
-        let Some(item) = self.chat.transcript.items.get(ix) else {
+        let Some(item) = self.chat.core.transcript.items.get(ix) else {
             return div().into_any_element();
         };
         let user = matches!(item, Item::User(_));
         let (speaker, body): (Option<(SharedString, gpui::Rgba)>, AnyElement) = if is_activity(item)
         {
             // A run of thinking and tool calls draws once, from its first item.
-            if run_start(&self.chat.transcript.items, ix) != ix {
+            if run_start(&self.chat.core.transcript.items, ix) != ix {
                 return div().into_any_element();
             }
             (None, self.activity(ix, &t, cx))
@@ -207,13 +214,17 @@ impl ChatView {
                 Item::Assistant(_) => {
                     // Name the speaker once per turn: not again after another
                     // reply with only tool activity in between.
-                    let again = self.chat.transcript.items[..ix]
+                    let again = self.chat.core.transcript.items[..ix]
                         .iter()
                         .rev()
                         .find(|i| !is_activity(i))
                         .is_some_and(|i| matches!(i, Item::Assistant(_)));
-                    let speaker = (!again)
-                        .then(|| (SharedString::from(self.chat.provider.label()), t.accent));
+                    let speaker = (!again).then(|| {
+                        (
+                            SharedString::from(self.chat.core.provider.label()),
+                            t.accent,
+                        )
+                    });
                     (speaker, self.item_body(ix, cx))
                 }
                 _ => (None, self.item_body(ix, cx)),
@@ -260,7 +271,7 @@ impl ChatView {
     /// The collapsed line for a run of thinking and tool calls, plus the
     /// items themselves when it's open.
     fn activity(&mut self, head: usize, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let items = &self.chat.transcript.items;
+        let items = &self.chat.core.transcript.items;
         let end = run_end(items, head);
         let open = self.chat.open_runs.contains(&head);
         let run = &items[head..end];
@@ -280,7 +291,7 @@ impl ChatView {
         let background = run
             .iter()
             .filter(|i| {
-                matches!(i, Item::Tool { id, .. } if self.chat.transcript.background_task(id).is_some())
+                matches!(i, Item::Tool { id, .. } if self.chat.core.transcript.background_task(id).is_some())
             })
             .count();
         let line = div()
@@ -500,7 +511,7 @@ impl ChatView {
     fn item_body(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.global::<Theme>();
         let font_size = cx.global::<Theme>().ty.sm();
-        let Some(item) = self.chat.transcript.items.get(ix) else {
+        let Some(item) = self.chat.core.transcript.items.get(ix) else {
             return div().into_any_element();
         };
         let expanded = self.chat.expanded.contains(&ix);
@@ -549,7 +560,7 @@ impl ChatView {
                 output,
                 status,
             } => {
-                let in_background = self.chat.transcript.background_task(id).is_some();
+                let in_background = self.chat.core.transcript.background_task(id).is_some();
                 let color = match status {
                     _ if in_background => t.accent,
                     ToolStatus::Running => t.accent,
@@ -739,11 +750,12 @@ impl ChatView {
                 // latest turn.
                 let last_user = self
                     .chat
+                    .core
                     .transcript
                     .items
                     .iter()
                     .rposition(|i| matches!(i, Item::User(_)));
-                let retry = !self.chat.transcript.busy && last_user.is_some_and(|u| u < ix);
+                let retry = !self.chat.core.transcript.busy && last_user.is_some_and(|u| u < ix);
                 let copy = text.clone();
                 let button = |id: &'static str, text: &'static str| {
                     div()

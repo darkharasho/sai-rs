@@ -5,11 +5,12 @@
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
-use gpui::Task;
-use sai_chat::{ApprovalMode, ChatEvent, Item, ProviderKind, Session, Transcript, log::ChatLog};
+use sai_chat::{ChatEvent, Item, ProviderKind, Transcript};
+
+use crate::chat_core::ChatCore;
 
 use crate::notifications;
 
@@ -76,28 +77,8 @@ pub(super) fn auto_allowed(ev: &ChatEvent) -> Option<&str> {
 /// resumes the provider session.
 pub(super) struct ChatState {
     pub(super) chat_id: String,
-    pub(super) provider: ProviderKind,
-    /// The user chose this chat's provider (don't switch it for them).
-    pub(super) provider_pinned: bool,
-    pub(super) transcript: Transcript,
-    pub(super) session: Option<Box<dyn Session>>,
-    /// Forwards the session's events to the view.
-    pub(super) events: Option<Task<()>>,
-    pub(super) log: Option<ChatLog>,
-    pub(super) log_path: Option<PathBuf>,
-    /// The first failure to write the chat log, shown until the chat closes.
-    pub(super) log_error: Option<String>,
-    /// The main project root (what the chat log records as its project).
-    pub(super) project: PathBuf,
-    /// Where the agent runs: the chat's worktree, or `project`.
-    pub(super) cwd: PathBuf,
-    /// Approval mode the running session uses.
-    pub(super) session_mode: ApprovalMode,
-    pub(super) turn_started: Option<Instant>,
-    /// How long the last finished turn took ("✻ Worked for 12s").
-    pub(super) last_turn: Option<Duration>,
-    /// Messages typed while a turn was running; sent in order afterwards.
-    pub(super) queued: Vec<String>,
+    /// The agent's side: session, transcript, log, queue.
+    pub(super) core: ChatCore,
     /// Comments on the agent's output, pending or already sent.
     pub(super) comments: Vec<Comment>,
     /// Files and images to send with the next message.
@@ -114,31 +95,14 @@ pub(super) struct ChatState {
     pub(super) open_runs: HashSet<usize>,
     /// Options picked on pending questions: question id → per question.
     pub(super) picks: HashMap<String, Vec<Vec<usize>>>,
-    /// Background work just ended between turns; Claude reports on it in a
-    /// turn of its own, so a parked agent must live until that turn is done.
-    report_due: bool,
-    /// Said once that this provider can't take messages mid-turn.
-    pub(super) inject_noticed: bool,
 }
 
 impl ChatState {
     pub(super) fn new(provider: ProviderKind, project: PathBuf) -> Self {
+        let chat_id = uuid::Uuid::new_v4().to_string();
         Self {
-            chat_id: uuid::Uuid::new_v4().to_string(),
-            provider,
-            provider_pinned: false,
-            transcript: Transcript::default(),
-            session: None,
-            events: None,
-            log: None,
-            log_path: None,
-            log_error: None,
-            cwd: project.clone(),
-            project,
-            session_mode: ApprovalMode::Ask,
-            turn_started: None,
-            last_turn: None,
-            queued: Vec::new(),
+            core: ChatCore::new(chat_id.clone(), provider, project),
+            chat_id,
             comments: Vec::new(),
             attachments: Vec::new(),
             canvas_updates: Vec::new(),
@@ -147,15 +111,12 @@ impl ChatState {
             expanded: HashSet::new(),
             open_runs: HashSet::new(),
             picks: HashMap::new(),
-            report_due: false,
-            inject_noticed: false,
         }
     }
 
     /// Still has something to do or show (worth keeping the agent alive).
     pub(super) fn live(&self) -> bool {
-        self.session.is_some()
-            && (self.transcript.working() || self.report_due || !self.queued.is_empty())
+        self.core.live()
     }
 
     /// Holds work the user hasn't sent yet (worth keeping out of view).
@@ -169,14 +130,8 @@ impl ChatState {
     /// End the agent process (the transcript and unsent work stay; injected
     /// and queued messages go back to the composer).
     pub(super) fn stop_session(&mut self) {
-        let mut unsent = std::mem::take(&mut self.transcript.injected);
-        unsent.append(&mut self.queued);
+        let unsent = self.core.stop_session();
         self.restore_unsent(unsent);
-        self.session = None;
-        self.events = None;
-        self.turn_started = None;
-        self.last_turn = None;
-        self.report_due = false;
     }
 
     /// An injected message the agent didn't take, as typed: its comments
@@ -198,12 +153,12 @@ impl ChatState {
     /// at it once it becomes an item.
     pub(super) fn before_apply(&mut self, ev: &ChatEvent) {
         let landing = match ev {
-            ChatEvent::InjectDelivered { text } => self.transcript.injected.contains(text),
+            ChatEvent::InjectDelivered { text } => self.core.transcript.injected.contains(text),
             ChatEvent::User { .. } => true,
             _ => false,
         };
         if landing {
-            let at = self.transcript.items.len();
+            let at = self.core.transcript.items.len();
             for c in &mut self.comments {
                 if c.sent_in == Some(WITH_INJECTED) {
                     c.sent_in = Some(at);
@@ -223,7 +178,7 @@ impl ChatState {
             .collect();
         for (i, text) in refused.iter().enumerate() {
             let text = self.uninject(text);
-            self.queued.insert(i, text);
+            self.core.queued.insert(i, text);
         }
     }
 
@@ -261,7 +216,7 @@ impl ChatState {
     pub(super) fn on_events(&mut self, events: Vec<ChatEvent>) {
         for ev in &events {
             if let Some(id) = auto_allowed(ev) {
-                if let Some(s) = self.session.as_mut()
+                if let Some(s) = self.core.session.as_mut()
                     && s.respond(id, true).is_ok()
                 {
                     self.record(&ChatEvent::ApprovalAnswered {
@@ -273,42 +228,46 @@ impl ChatState {
             }
             match ev {
                 ChatEvent::Exited { .. } => {
-                    self.session = None;
-                    self.events = None;
-                    self.report_due = false;
+                    self.core.session = None;
+                    self.core.events = None;
+                    self.core.report_due = false;
                 }
                 ChatEvent::BackgroundTasks { tasks }
                     if tasks.is_empty()
-                        && !self.transcript.background.is_empty()
-                        && !self.transcript.busy =>
+                        && !self.core.transcript.background.is_empty()
+                        && !self.core.transcript.busy =>
                 {
-                    self.report_due = true;
+                    self.core.report_due = true;
                 }
-                ChatEvent::TurnDone { .. } => self.report_due = false,
+                ChatEvent::TurnDone { .. } => self.core.report_due = false,
                 _ => {}
             }
             self.record(ev);
         }
         self.requeue_refused(&events);
-        if self.session.is_none() && !self.transcript.injected.is_empty() {
-            let lost = std::mem::take(&mut self.transcript.injected);
+        if self.core.session.is_none() && !self.core.transcript.injected.is_empty() {
+            let lost = std::mem::take(&mut self.core.transcript.injected);
             self.unsent_notice(lost, "injected");
         }
-        if self.transcript.busy && self.turn_started.is_none() {
+        if self.core.transcript.busy && self.core.turn_started.is_none() {
             // A turn the agent started by itself.
-            self.turn_started = Some(Instant::now());
+            self.core.turn_started = Some(Instant::now());
         }
-        if !self.transcript.busy {
-            self.turn_started = None;
-            if !self.queued.is_empty() {
-                let next = self.queued.remove(0);
-                let sent = self.session.as_mut().is_some_and(|s| s.send(&next).is_ok());
+        if !self.core.transcript.busy {
+            self.core.turn_started = None;
+            if !self.core.queued.is_empty() {
+                let next = self.core.queued.remove(0);
+                let sent = self
+                    .core
+                    .session
+                    .as_mut()
+                    .is_some_and(|s| s.send(&next).is_ok());
                 if sent {
                     self.record(&ChatEvent::User { text: next });
-                    self.turn_started = Some(Instant::now());
+                    self.core.turn_started = Some(Instant::now());
                 } else {
                     let mut unsent = vec![next];
-                    unsent.append(&mut self.queued);
+                    unsent.append(&mut self.core.queued);
                     self.unsent_notice(unsent, "queued");
                 }
             }
@@ -340,17 +299,12 @@ impl ChatState {
     fn record(&mut self, ev: &ChatEvent) {
         self.before_apply(ev);
         self.log_event(ev);
-        self.transcript.apply(ev);
+        self.core.transcript.apply(ev);
     }
 
     /// Write `ev` to the chat log, remembering the first failure.
     pub(super) fn log_event(&mut self, ev: &ChatEvent) {
-        if let Some(log) = self.log.as_mut()
-            && let Err(e) = log.record(ev)
-            && self.log_error.is_none()
-        {
-            self.log_error = Some(e.to_string());
-        }
+        self.core.log_event(ev);
     }
 }
 
@@ -472,6 +426,8 @@ mod tests {
         sync::{Arc, Mutex},
     };
 
+    use sai_chat::Session;
+
     use super::*;
 
     /// Records what the chat asked the agent to do.
@@ -492,9 +448,11 @@ mod tests {
 
     fn parked(fake: &Fake) -> ChatState {
         let mut p = ChatState::new(ProviderKind::Claude, PathBuf::new());
-        p.transcript.apply(&ChatEvent::User { text: "go".into() });
-        p.session = Some(Box::new(fake.clone()));
-        p.turn_started = Some(Instant::now());
+        p.core
+            .transcript
+            .apply(&ChatEvent::User { text: "go".into() });
+        p.core.session = Some(Box::new(fake.clone()));
+        p.core.turn_started = Some(Instant::now());
         p
     }
 
@@ -536,7 +494,7 @@ mod tests {
         p.on_events(vec![ChatEvent::BackgroundTasks { tasks: vec![] }]);
         assert!(p.live(), "Claude reports on it next");
         p.on_events(vec![ChatEvent::TurnStarted]);
-        assert!(p.turn_started.is_some());
+        assert!(p.core.turn_started.is_some());
         p.on_events(vec![
             ChatEvent::Text {
                 text: "done".into(),
@@ -550,7 +508,7 @@ mod tests {
     fn background_chat_sends_queued_messages() {
         let fake = Fake::default();
         let mut p = parked(&fake);
-        p.queued = vec!["next".into()];
+        p.core.queued = vec!["next".into()];
         p.on_events(vec![done()]);
         assert_eq!(*fake.0.lock().unwrap(), ["send next"]);
         assert!(p.live(), "the queued message started a new turn");
@@ -634,7 +592,7 @@ mod tests {
     fn background_chat_keeps_queued_messages_when_the_agent_exits() {
         let fake = Fake::default();
         let mut p = parked(&fake);
-        p.queued = vec!["one".into(), "two".into()];
+        p.core.queued = vec!["one".into(), "two".into()];
         p.composer = "typed".into();
         p.on_events(vec![ChatEvent::Exited {
             code: Some(1),
@@ -642,11 +600,11 @@ mod tests {
         }]);
         assert!(fake.0.lock().unwrap().is_empty(), "nothing sent");
         assert!(!p.live());
-        assert!(p.queued.is_empty());
+        assert!(p.core.queued.is_empty());
         assert_eq!(p.composer, "one\n\ntwo\n\ntyped");
         assert!(p.has_unsent(), "kept until reopened");
         assert!(matches!(
-            p.transcript.items.last(),
+            p.core.transcript.items.last(),
             Some(Item::Notice(n)) if n.starts_with("2 queued messages")
         ));
     }
@@ -764,11 +722,11 @@ mod tests {
         );
         p.comments
             .push(Comment::sent("q", "c", Some(WITH_INJECTED)));
-        p.queued = vec!["later".into()];
+        p.core.queued = vec!["later".into()];
         p.on_events(vec![ChatEvent::Injected { text: text.clone() }]);
         p.on_events(vec![ChatEvent::InjectFailed { text }, done()]);
         assert_eq!(*fake.0.lock().unwrap(), ["send also this"]);
-        assert_eq!(p.queued, ["later"]);
+        assert_eq!(p.core.queued, ["later"]);
         assert_eq!(p.comments[0].sent_in, None);
         assert!(p.live());
     }
@@ -779,7 +737,7 @@ mod tests {
     fn background_chat_waits_for_an_injected_message_before_its_queue() {
         let fake = Fake::default();
         let mut p = parked(&fake);
-        p.queued = vec!["later".into()];
+        p.core.queued = vec!["later".into()];
         p.on_events(vec![ChatEvent::Injected {
             text: "more".into(),
         }]);
@@ -807,10 +765,10 @@ mod tests {
             code: Some(1),
             stderr_tail: String::new(),
         }]);
-        assert!(p.transcript.injected.is_empty());
+        assert!(p.core.transcript.injected.is_empty());
         assert_eq!(p.composer, "more");
         assert!(matches!(
-            p.transcript.items.last(),
+            p.core.transcript.items.last(),
             Some(Item::Notice(n)) if n.starts_with("An injected message")
         ));
     }
@@ -824,19 +782,20 @@ mod tests {
             .push(Comment::sent("q", "c", Some(WITH_INJECTED)));
         p.on_events(vec![ChatEvent::Injected { text: "x".into() }]);
         p.on_events(vec![ChatEvent::TextDelta { text: "hi".into() }]);
-        let at = p.transcript.items.len();
+        let at = p.core.transcript.items.len();
         p.on_events(vec![ChatEvent::InjectDelivered { text: "x".into() }]);
         assert_eq!(p.comments[0].sent_in, Some(at));
-        assert_eq!(p.transcript.items[at], Item::User("x".into()));
+        assert_eq!(p.core.transcript.items[at], Item::User("x".into()));
     }
 
     #[test]
     fn stopping_a_chat_returns_injected_messages_first() {
         let fake = Fake::default();
         let mut p = parked(&fake);
-        p.transcript
+        p.core
+            .transcript
             .apply(&ChatEvent::Injected { text: "now".into() });
-        p.queued = vec!["later".into()];
+        p.core.queued = vec!["later".into()];
         p.stop_session();
         assert_eq!(p.composer, "now\n\nlater");
     }
@@ -845,9 +804,9 @@ mod tests {
     fn stopping_a_chat_out_of_view_keeps_its_queue() {
         let fake = Fake::default();
         let mut p = parked(&fake);
-        p.queued = vec!["later".into()];
+        p.core.queued = vec!["later".into()];
         p.stop_session();
-        assert!(p.session.is_none());
+        assert!(p.core.session.is_none());
         assert_eq!(p.composer, "later");
         assert!(p.has_unsent());
     }

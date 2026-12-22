@@ -266,7 +266,7 @@ impl ChatView {
         let path = path.strip_prefix("./").unwrap_or(path);
         let path = match path.strip_prefix("~/") {
             Some(rest) => std::env::home_dir().unwrap_or_default().join(rest),
-            None => self.chat.cwd.join(path),
+            None => self.chat.core.cwd.join(path),
         };
         if path.is_file() && is_image_path(&path.to_string_lossy()) {
             cx.emit(ChatViewEvent::OpenImage {
@@ -299,13 +299,13 @@ impl ChatView {
             cx.observe_global_in::<crate::provider_auth::ProviderAuth>(
                 window,
                 |this, window, cx| {
-                    if this.chat.transcript.items.is_empty()
-                        && this.chat.session.is_none()
-                        && !this.chat.provider_pinned
+                    if this.chat.core.transcript.items.is_empty()
+                        && this.chat.core.session.is_none()
+                        && !this.chat.core.provider_pinned
                     {
                         let p = default_provider(cx);
-                        if p != this.chat.provider {
-                            this.chat.provider = p;
+                        if p != this.chat.core.provider {
+                            this.chat.core.provider = p;
                             cx.notify();
                         }
                     }
@@ -418,7 +418,7 @@ impl ChatView {
 
     /// The chat has messages saved in the log (worth reopening).
     pub fn has_history(&self) -> bool {
-        !self.chat.transcript.items.is_empty() && self.chat.log_path.is_some()
+        !self.chat.core.transcript.items.is_empty() && self.chat.core.log_path.is_some()
     }
 
     pub fn chat_id(&self) -> &str {
@@ -428,17 +428,18 @@ impl ChatView {
     /// The main project root.
     #[allow(dead_code)] // Reserved for panels that show the main project.
     pub fn project(&self) -> &Path {
-        &self.chat.project
+        &self.chat.core.project
     }
 
     /// The folder the agent works in (the chat's worktree, or the project).
     pub fn active_root(&self) -> &Path {
-        &self.chat.cwd
+        &self.chat.core.cwd
     }
 
     /// The chat's worktree, if it has one on disk.
     pub fn worktree_dir(&self) -> Option<&Path> {
         self.chat
+            .core
             .transcript
             .worktree
             .as_ref()
@@ -449,6 +450,7 @@ impl ChatView {
     /// The chat's worktree branch, if the worktree is on disk.
     pub fn worktree_branch(&self) -> Option<&str> {
         self.chat
+            .core
             .transcript
             .worktree
             .as_ref()
@@ -459,11 +461,11 @@ impl ChatView {
     /// Move the agent to another folder. An idle session restarts there
     /// on the next message.
     fn set_cwd(&mut self, cwd: PathBuf, cx: &mut Context<Self>) {
-        if cwd == self.chat.cwd {
+        if cwd == self.chat.core.cwd {
             return;
         }
-        self.chat.cwd = cwd;
-        if !self.chat.transcript.busy {
+        self.chat.core.cwd = cwd;
+        if !self.chat.core.transcript.busy {
             self.stop_session();
         }
         cx.emit(ChatViewEvent::RootChanged);
@@ -488,7 +490,7 @@ impl ChatView {
     /// The chat's title: its summarized one, else its first message.
     fn chat_title(&self) -> Option<String> {
         sai_chat::title::read(&log::chats_dir(), &self.chat.chat_id)
-            .or_else(|| self.chat.transcript.title())
+            .or_else(|| self.chat.core.transcript.title())
             .filter(|t| !t.trim().is_empty())
     }
 
@@ -502,6 +504,7 @@ impl ChatView {
 
     fn has_user_messages(&self) -> bool {
         self.chat
+            .core
             .transcript
             .items
             .iter()
@@ -511,26 +514,25 @@ impl ChatView {
     /// Start over with an empty chat (the old one stays in history). A new
     /// chat left with unsent text comes back.
     pub fn new_chat(&mut self, cx: &mut Context<Self>) {
-        if self.chat.log_path.is_none() && self.chat.transcript.items.is_empty() {
+        if self.chat.core.log_path.is_none() && self.chat.core.transcript.items.is_empty() {
             self.opening = None;
             return; // Already a new chat.
         }
-        let next = self
-            .fresh
-            .take()
-            .unwrap_or_else(|| ChatState::new(default_provider(cx), self.chat.project.clone()));
+        let next = self.fresh.take().unwrap_or_else(|| {
+            ChatState::new(default_provider(cx), self.chat.core.project.clone())
+        });
         self.switch_to(next, cx);
     }
 
     /// Load a saved chat. The provider session resumes on the next message.
     pub fn open_saved(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if self.chat.log_path.as_deref() == Some(path) {
+        if self.chat.core.log_path.as_deref() == Some(path) {
             return; // Already showing it.
         }
         if let Some(id) = self
             .parked
             .iter()
-            .find(|(_, p)| p.log_path.as_deref() == Some(path))
+            .find(|(_, p)| p.core.log_path.as_deref() == Some(path))
             .map(|(id, _)| id.clone())
         {
             let p = self.parked.remove(&id).expect("found above");
@@ -540,7 +542,7 @@ impl ChatView {
         // Read the log off the UI thread; the last chat clicked wins.
         let path = path.to_path_buf();
         self.opening = Some(path.clone());
-        let fallback = self.chat.provider;
+        let fallback = self.chat.core.provider;
         cx.spawn(async move |this, cx| {
             let p = path.clone();
             let loaded = cx
@@ -559,13 +561,13 @@ impl ChatView {
                             header.project.clone(),
                         );
                         st.chat_id = header.chat_id;
-                        st.cwd = Self::cwd_for(&header.project, &transcript);
-                        st.transcript = transcript;
+                        st.core.cwd = Self::cwd_for(&header.project, &transcript);
+                        st.core.transcript = transcript;
                         match ChatLog::append_to(&path) {
-                            Ok(l) => st.log = Some(l),
-                            Err(e) => st.log_error = Some(e.to_string()),
+                            Ok(l) => st.core.log = Some(l),
+                            Err(e) => st.core.log_error = Some(e.to_string()),
                         }
-                        st.log_path = Some(path);
+                        st.core.log_path = Some(path);
                         this.switch_to(st, cx);
                     }
                     Err(e) => this.push_local(
@@ -591,7 +593,7 @@ impl ChatView {
         if !old.live() {
             old.stop_session();
         }
-        if old.session.is_some() || (old.has_unsent() && old.log_path.is_some()) {
+        if old.core.session.is_some() || (old.has_unsent() && old.core.log_path.is_some()) {
             self.parked.insert(old.chat_id.clone(), old);
         } else if old.has_unsent() {
             self.fresh = Some(old);
@@ -599,14 +601,14 @@ impl ChatView {
         let text = std::mem::take(&mut self.chat.composer);
         self.composer.update(cx, |c, cx| c.set_text(&text, cx));
         self.completed.remove(&self.chat.chat_id);
-        self.list.reset(self.chat.transcript.items.len());
+        self.list.reset(self.chat.core.transcript.items.len());
         self.list.scroll_to_end();
         self.sel.borrow_mut().reset();
         self.md_blocks.clear();
         self.menu = None;
         self.watches.clear();
         self.start_watches(cx);
-        if self.chat.transcript.busy {
+        if self.chat.core.transcript.busy {
             self.start_ticker(cx);
         }
         cx.emit(ChatViewEvent::RootChanged);
@@ -620,11 +622,11 @@ impl ChatView {
     /// A turn is running.
     /// An approval is waiting on the user.
     pub fn needs_approval(&self) -> bool {
-        Self::waiting_on_user(&self.chat.transcript)
+        Self::waiting_on_user(&self.chat.core.transcript)
             || self
                 .parked
                 .values()
-                .any(|p| Self::waiting_on_user(&p.transcript))
+                .any(|p| Self::waiting_on_user(&p.core.transcript))
     }
 
     fn waiting_on_user(transcript: &Transcript) -> bool {
@@ -634,6 +636,7 @@ impl ChatView {
     /// The question waiting on an answer, if any.
     fn pending_question(&self) -> Option<String> {
         self.chat
+            .core
             .transcript
             .items
             .iter()
@@ -649,16 +652,17 @@ impl ChatView {
     /// This chat, or one switched away from, is running a turn or has
     /// background work going.
     pub fn busy(&self) -> bool {
-        self.chat.transcript.working() || self.parked.values().any(|p| p.transcript.working())
+        self.chat.core.transcript.working()
+            || self.parked.values().any(|p| p.core.transcript.working())
     }
 
     /// What the chat with this id is doing, if it's open or running out
     /// of view (for the chat list).
     pub fn chat_status(&self, chat_id: &str) -> Option<ChatStatus> {
         let transcript = if chat_id == self.chat.chat_id {
-            &self.chat.transcript
+            &self.chat.core.transcript
         } else if let Some(p) = self.parked.get(chat_id) {
-            &p.transcript
+            &p.core.transcript
         } else {
             // Finished out of view: its agent is gone, only the mark is left.
             return self
@@ -686,31 +690,37 @@ impl ChatView {
             return;
         }
         self.extra_dirs = dirs;
-        if !self.chat.transcript.working() && self.chat.session.is_some() {
+        if !self.chat.core.transcript.working() && self.chat.core.session.is_some() {
             self.stop_session();
         }
     }
 
     /// Events from an agent, routed to whichever chat it belongs to.
     fn route_events(&mut self, chat_id: &str, events: Vec<ChatEvent>, cx: &mut Context<Self>) {
-        if chat_id == self.chat.chat_id && self.chat.session.is_some() {
-            let more = !self.chat.queued.is_empty();
+        if chat_id == self.chat.chat_id && self.chat.core.session.is_some() {
+            let more = !self.chat.core.queued.is_empty();
             self.on_events(events.clone(), cx);
-            if let Some((kind, message)) = notification_for(&events, &self.chat.transcript, more) {
-                let title = title_of(&self.chat.chat_id, &self.chat.transcript);
+            if let Some((kind, message)) =
+                notification_for(&events, &self.chat.core.transcript, more)
+            {
+                let title = title_of(&self.chat.chat_id, &self.chat.core.transcript);
                 self.post_notification(kind, chat_id, &title, &message, cx);
             }
             self.announce_statuses(cx);
             return;
         }
-        let Some(p) = self.parked.get_mut(chat_id).filter(|p| p.session.is_some()) else {
+        let Some(p) = self
+            .parked
+            .get_mut(chat_id)
+            .filter(|p| p.core.session.is_some())
+        else {
             return;
         };
         p.on_events(events.clone());
         if let Some((kind, message)) =
-            notification_for(&events, &p.transcript, !p.queued.is_empty())
+            notification_for(&events, &p.core.transcript, !p.core.queued.is_empty())
         {
-            let title = title_of(chat_id, &p.transcript);
+            let title = title_of(chat_id, &p.core.transcript);
             self.post_notification(kind, chat_id, &title, &message, cx);
         }
         let Some(p) = self.parked.get_mut(chat_id) else {
@@ -764,9 +774,9 @@ impl ChatView {
         };
         let chat = std::iter::once(&self.chat)
             .chain(self.parked.values())
-            .find(|c| calling(&c.transcript))
+            .find(|c| calling(&c.core.transcript))
             .unwrap_or(&self.chat);
-        let title = title_of(&chat.chat_id, &chat.transcript);
+        let title = title_of(&chat.chat_id, &chat.core.transcript);
         self.post_notification(
             notifications::Kind::Agent,
             &chat.chat_id,
@@ -800,7 +810,7 @@ impl ChatView {
                 // Only the status line moves: redraw it, not the chat.
                 let busy = this.update(cx, |this, cx| {
                     this.live.update(cx, |_, cx| cx.notify());
-                    this.chat.transcript.busy
+                    this.chat.core.transcript.busy
                 });
                 if !matches!(busy, Ok(true)) {
                     break;
@@ -813,11 +823,11 @@ impl ChatView {
     /// hadn't taken in, stay queued (shown above the composer) and go out
     /// after the next turn.
     fn stop_session(&mut self) {
-        let injected = std::mem::take(&mut self.chat.transcript.injected);
+        let injected = std::mem::take(&mut self.chat.core.transcript.injected);
         let mut queued: Vec<String> = injected.iter().map(|t| self.chat.uninject(t)).collect();
-        queued.append(&mut self.chat.queued);
+        queued.append(&mut self.chat.core.queued);
         self.chat.stop_session();
-        self.chat.queued = queued;
+        self.chat.core.queued = queued;
         self._ticker = None;
     }
 
@@ -852,6 +862,7 @@ impl ChatView {
             // Don't leave cards waiting for what bypass would allow.
             let pending: Vec<String> = self
                 .chat
+                .core
                 .transcript
                 .items
                 .iter()
@@ -868,70 +879,70 @@ impl ChatView {
                 self.answer(id, true, cx);
             }
         }
-        if mode == self.chat.session_mode {
+        if mode == self.chat.core.session_mode {
             return;
         }
-        let Some(session) = self.chat.session.as_mut() else {
-            self.chat.session_mode = mode;
+        let Some(session) = self.chat.core.session.as_mut() else {
+            self.chat.core.session_mode = mode;
             return;
         };
         if session.set_approvals(mode) {
-            self.chat.session_mode = mode;
-        } else if !self.chat.transcript.working() {
+            self.chat.core.session_mode = mode;
+        } else if !self.chat.core.transcript.working() {
             self.stop_session();
         }
     }
 
     fn cycle_provider(&mut self, _: &CycleProvider, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.chat.transcript.items.is_empty() {
+        if !self.chat.core.transcript.items.is_empty() {
             return; // A chat stays with its provider.
         }
         let all = ProviderKind::ALL;
         let i = all
             .iter()
-            .position(|p| *p == self.chat.provider)
+            .position(|p| *p == self.chat.core.provider)
             .unwrap_or(0);
-        self.chat.provider = all[(i + 1) % all.len()];
-        self.chat.provider_pinned = true;
+        self.chat.core.provider = all[(i + 1) % all.len()];
+        self.chat.core.provider_pinned = true;
         self.stop_session();
         cx.notify();
     }
 
     fn ensure_session(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.chat.session.is_some() {
+        if self.chat.core.session.is_some() {
             return true;
         }
         let settings = &AppSettings::get(cx).chat;
-        self.chat.session_mode = approval_mode(&settings.approvals);
-        let (model, extra) = match self.chat.provider {
+        self.chat.core.session_mode = approval_mode(&settings.approvals);
+        let (model, extra) = match self.chat.core.provider {
             ProviderKind::Claude => (&settings.claude_model, &settings.claude_args),
             ProviderKind::Codex => (&settings.codex_model, &settings.codex_args),
             ProviderKind::Antigravity => (&settings.antigravity_model, &settings.antigravity_args),
         };
         let mut extra_args = extra.clone();
         if settings.style_hint {
-            extra_args = sai_chat::style_hint::with_style_hint(self.chat.provider, extra_args);
+            extra_args = sai_chat::style_hint::with_style_hint(self.chat.core.provider, extra_args);
         }
-        let (bridge, mut env) = bridge_args(self.chat.provider, self.window_id, cx);
+        let (bridge, mut env) = bridge_args(self.chat.core.provider, self.window_id, cx);
         extra_args.extend(bridge);
-        if self.chat.cwd != self.chat.project {
-            env.extend(chat_worktree::build_env(&self.chat.project));
+        if self.chat.core.cwd != self.chat.core.project {
+            env.extend(chat_worktree::build_env(&self.chat.core.project));
         }
         let opts = StartOptions {
-            cwd: self.chat.cwd.clone(),
-            resume: self.chat.transcript.session_id.clone(),
+            cwd: self.chat.core.cwd.clone(),
+            resume: self.chat.core.transcript.session_id.clone(),
             model: (!model.is_empty()).then(|| model.clone()),
-            approvals: self.chat.session_mode,
+            approvals: self.chat.core.session_mode,
             extra_args,
             extra_dirs: self.extra_dirs.clone(),
             env,
         };
         let (tx, rx) = async_channel::unbounded::<ChatEvent>();
-        match providers::start(self.chat.provider, opts, tx) {
+        match providers::start(self.chat.core.provider, opts, tx) {
             Ok(session) => {
-                self.chat.session = Some(session);
+                self.chat.core.session = Some(session);
                 let chat_id = self.chat.chat_id.clone();
-                self.chat.events = Some(cx.spawn(async move |this, cx| {
+                self.chat.core.events = Some(cx.spawn(async move |this, cx| {
                     while let Ok(ev) = rx.recv().await {
                         // Drain whatever else arrived so a burst of deltas is one update.
                         let mut batch = vec![ev];
@@ -961,24 +972,27 @@ impl ChatView {
     }
 
     fn ensure_log(&mut self) {
-        if self.chat.log.is_some() {
+        if self.chat.core.log.is_some() {
             return;
         }
         let header = Header {
             chat_id: self.chat.chat_id.clone(),
-            provider: self.chat.provider.id().into(),
-            project: self.chat.project.clone(),
+            provider: self.chat.core.provider.id().into(),
+            project: self.chat.core.project.clone(),
             created: log::now_secs(),
-            origin: None,
+            origin: self.chat.core.origin.clone(),
         };
         let dir = log::chats_dir();
         match ChatLog::create(&dir, &header) {
             Ok(l) => {
-                self.chat.log_path = Some(dir.join(format!("{}.jsonl", self.chat.chat_id)));
-                self.chat.log = Some(l);
+                self.chat.core.log_path = Some(dir.join(format!("{}.jsonl", self.chat.chat_id)));
+                self.chat.core.log = Some(l);
             }
             Err(e) => {
-                self.chat.log_error.get_or_insert_with(|| e.to_string());
+                self.chat
+                    .core
+                    .log_error
+                    .get_or_insert_with(|| e.to_string());
             }
         }
     }
@@ -1003,14 +1017,14 @@ impl ChatView {
             self.answer_question(id, Vec::new(), Some(text), cx);
             return;
         }
-        if self.chat.transcript.busy {
+        if self.chat.core.transcript.busy {
             let how = BusySend::for_setting(&AppSettings::get(cx).chat.send_while_busy, alt);
-            match (how, self.chat.session.as_mut()) {
+            match (how, self.chat.core.session.as_mut()) {
                 // Stop the turn; the message goes first once it ends.
                 (BusySend::Interrupt, Some(s)) => {
                     s.interrupt();
-                    self.chat.transcript.stop_requested = true;
-                    self.chat.queued.insert(0, text);
+                    self.chat.core.transcript.stop_requested = true;
+                    self.chat.core.queued.insert(0, text);
                     self.push_local(
                         ChatEvent::Notice {
                             text: "Interrupted".into(),
@@ -1019,7 +1033,7 @@ impl ChatView {
                     );
                 }
                 (BusySend::Inject, Some(_)) => self.inject(text, cx),
-                _ => self.chat.queued.push(text),
+                _ => self.chat.core.queued.push(text),
             }
             cx.notify();
             return;
@@ -1031,9 +1045,9 @@ impl ChatView {
     /// step without stopping. It waits under the transcript until then.
     /// Where the provider can't take it, it's queued.
     fn inject(&mut self, text: String, cx: &mut Context<Self>) {
-        let provider = self.chat.provider;
+        let provider = self.chat.core.provider;
         if !provider.can_inject() {
-            if !std::mem::replace(&mut self.chat.inject_noticed, true) {
+            if !std::mem::replace(&mut self.chat.core.inject_noticed, true) {
                 self.push_local(
                     ChatEvent::Notice {
                         text: format!(
@@ -1044,7 +1058,7 @@ impl ChatView {
                     cx,
                 );
             }
-            self.chat.queued.push(text);
+            self.chat.core.queued.push(text);
             return;
         }
         // Comments travel with it, as with any message.
@@ -1052,7 +1066,7 @@ impl ChatView {
         if text.trim().is_empty() {
             return;
         }
-        let Some(s) = self.chat.session.as_mut() else {
+        let Some(s) = self.chat.core.session.as_mut() else {
             return self.restore_to_composer(text, cx);
         };
         match s.inject(&text) {
@@ -1060,7 +1074,7 @@ impl ChatView {
             // No turn to steer just now (Codex): after this one, as typed.
             Ok(Injected::Queue) => {
                 let text = self.chat.uninject(&text);
-                self.chat.queued.push(text);
+                self.chat.core.queued.push(text);
             }
             Err(e) => {
                 self.push_local(
@@ -1085,7 +1099,7 @@ impl ChatView {
         let enabled = AppSettings::get(cx).chat.worktrees;
         match chat_worktree::plan(
             enabled,
-            self.chat.transcript.worktree.as_ref(),
+            self.chat.core.transcript.worktree.as_ref(),
             self.has_user_messages(),
         ) {
             Plan::Use(path) => {
@@ -1097,7 +1111,7 @@ impl ChatView {
                         let _ = chat_worktree::claim_once(&claim);
                     })
                     .detach();
-                let cwd = chat_worktree::cwd_in(&self.chat.project, &path);
+                let cwd = chat_worktree::cwd_in(&self.chat.core.project, &path);
                 self.set_cwd(cwd, cx);
             }
             Plan::Create(at) => return self.prepare_worktree(text, at, cx),
@@ -1120,7 +1134,7 @@ impl ChatView {
             if self.held.preparing(&self.chat.chat_id) {
                 self.held.hold(&self.chat.chat_id, text);
             } else {
-                self.chat.queued.push(text);
+                self.chat.core.queued.push(text);
             }
         }
     }
@@ -1137,8 +1151,8 @@ impl ChatView {
         if ready.texts.is_empty() {
             return;
         }
-        if self.chat.transcript.busy {
-            self.chat.queued.extend(ready.texts);
+        if self.chat.core.transcript.busy {
+            self.chat.core.queued.extend(ready.texts);
         } else {
             self.send_held(ready.texts, !ready.failed, cx);
         }
@@ -1162,21 +1176,21 @@ impl ChatView {
             self.generate_title(&text, cx);
         }
         self.push_local(ChatEvent::User { text: text.clone() }, cx);
-        if let Some(s) = self.chat.session.as_mut()
+        if let Some(s) = self.chat.core.session.as_mut()
             && let Err(e) = s.send(&text)
         {
-            self.chat.session = None;
+            self.chat.core.session = None;
             self.push_local(
                 ChatEvent::Error {
                     message: format!("Couldn't send: {e}"),
                 },
                 cx,
             );
-            self.chat.transcript.busy = false;
+            self.chat.core.transcript.busy = false;
             return;
         }
-        self.chat.turn_started = Some(Instant::now());
-        self.chat.last_turn = None;
+        self.chat.core.turn_started = Some(Instant::now());
+        self.chat.core.last_turn = None;
         self.start_ticker(cx);
     }
 
@@ -1201,7 +1215,7 @@ impl ChatView {
         if sai_chat::title::read(&dir, &chat_id).is_some() {
             return;
         }
-        let (message, cwd) = (first_message.to_string(), self.chat.cwd.clone());
+        let (message, cwd) = (first_message.to_string(), self.chat.core.cwd.clone());
         cx.spawn(async move |this, cx| {
             let title = cx
                 .background_executor()
@@ -1261,7 +1275,7 @@ impl ChatView {
 
     /// The raw text of a user or assistant message.
     fn message_text(&self, ix: usize) -> Option<String> {
-        match self.chat.transcript.items.get(ix)? {
+        match self.chat.core.transcript.items.get(ix)? {
             Item::User(s) | Item::Assistant(s) => Some(s.clone()),
             _ => None,
         }
@@ -1364,11 +1378,11 @@ impl ChatView {
             self.cancel_draft(window, cx);
             return;
         }
-        if self.chat.transcript.busy
-            && let Some(s) = self.chat.session.as_mut()
+        if self.chat.core.transcript.busy
+            && let Some(s) = self.chat.core.session.as_mut()
         {
             s.interrupt();
-            self.chat.transcript.stop_requested = true;
+            self.chat.core.transcript.stop_requested = true;
             self.push_local(
                 ChatEvent::Notice {
                     text: "Stopped".into(),
@@ -1380,8 +1394,8 @@ impl ChatView {
 
     /// An answer with no agent to take it: the card can't be answered.
     fn expire_cards(&mut self, cx: &mut Context<Self>) {
-        self.chat.transcript.expire_pending();
-        self.list.reset(self.chat.transcript.items.len());
+        self.chat.core.transcript.expire_pending();
+        self.list.reset(self.chat.core.transcript.items.len());
         self.push_local(
             ChatEvent::Notice {
                 text: "That request expired: the agent isn't running any more.".into(),
@@ -1392,10 +1406,10 @@ impl ChatView {
 
     /// The newest approval card still waiting, by item index.
     fn newest_pending_approval(&self) -> Option<usize> {
-        if !self.chat.transcript.waiting_on_user() {
+        if !self.chat.core.transcript.waiting_on_user() {
             return None;
         }
-        self.chat.transcript.items.iter().rposition(|i| {
+        self.chat.core.transcript.items.iter().rposition(|i| {
             matches!(
                 i,
                 Item::Approval {
@@ -1410,7 +1424,7 @@ impl ChatView {
         let Some(ix) = self.newest_pending_approval() else {
             return;
         };
-        if let Some(Item::Approval { id, .. }) = self.chat.transcript.items.get(ix) {
+        if let Some(Item::Approval { id, .. }) = self.chat.core.transcript.items.get(ix) {
             let id = id.clone();
             self.answer(id, allow, cx);
         }
@@ -1425,7 +1439,7 @@ impl ChatView {
     }
 
     fn answer(&mut self, id: String, allow: bool, cx: &mut Context<Self>) {
-        let Some(s) = self.chat.session.as_mut() else {
+        let Some(s) = self.chat.core.session.as_mut() else {
             return self.expire_cards(cx);
         };
         if let Err(e) = s.respond(&id, allow) {
@@ -1442,11 +1456,12 @@ impl ChatView {
 
     /// Send the last message again (after an error ended its turn).
     fn retry(&mut self, cx: &mut Context<Self>) {
-        if self.chat.transcript.busy || self.closing.contains(&self.chat.chat_id) {
+        if self.chat.core.transcript.busy || self.closing.contains(&self.chat.chat_id) {
             return;
         }
         let Some(text) = self
             .chat
+            .core
             .transcript
             .items
             .iter()
@@ -1472,7 +1487,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         self.chat.picks.remove(&id);
-        let Some(s) = self.chat.session.as_mut() else {
+        let Some(s) = self.chat.core.session.as_mut() else {
             return self.expire_cards(cx);
         };
         if let Err(e) = s.answer_questions(&id, &answers, reply.as_deref()) {
@@ -1491,6 +1506,7 @@ impl ChatView {
     fn pick(&mut self, id: &str, q: usize, opt: usize, cx: &mut Context<Self>) {
         let Some(Item::Question { questions, .. }) = self
             .chat
+            .core
             .transcript
             .items
             .iter()
@@ -1528,6 +1544,7 @@ impl ChatView {
     fn submit_picks(&mut self, id: String, cx: &mut Context<Self>) {
         let Some(Item::Question { questions, .. }) = self
             .chat
+            .core
             .transcript
             .items
             .iter()
@@ -1578,13 +1595,13 @@ impl ChatView {
     }
 
     fn on_events(&mut self, events: Vec<ChatEvent>, cx: &mut Context<Self>) {
-        let old_len = self.chat.transcript.items.len();
+        let old_len = self.chat.core.transcript.items.len();
         let first_changed = old_len.saturating_sub(1);
         // Earlier items redrawn in place (tool results, answered cards).
         let mut touched: Vec<usize> = Vec::new();
         if events.iter().any(|e| matches!(e, ChatEvent::Error { .. })) {
             // Errors are often an expired login; the sign-in bar shows if so.
-            crate::provider_auth::refresh(self.chat.provider, cx);
+            crate::provider_auth::refresh(self.chat.core.provider, cx);
         }
         for ev in &events {
             // Auto-allowed sai-rs tools don't need a card (answered below).
@@ -1593,11 +1610,12 @@ impl ChatView {
             }
             self.chat.before_apply(ev);
             self.chat.log_event(ev);
-            if let Some(activity) = crate::follow_view::ToolActivity::from_event(ev, &self.chat.cwd)
+            if let Some(activity) =
+                crate::follow_view::ToolActivity::from_event(ev, &self.chat.core.cwd)
             {
                 cx.emit(ChatViewEvent::Tool(activity));
             }
-            let items = &self.chat.transcript.items;
+            let items = &self.chat.core.transcript.items;
             let find = |pred: &dyn Fn(&Item) -> bool| items.iter().rposition(pred);
             match ev {
                 ChatEvent::ToolEnd { id, .. } | ChatEvent::ToolOutputDelta { id, .. } => {
@@ -1636,7 +1654,7 @@ impl ChatView {
             if let ChatEvent::BackgroundTasks { tasks } = ev {
                 let ids: HashSet<&str> = tasks
                     .iter()
-                    .chain(self.chat.transcript.background.iter())
+                    .chain(self.chat.core.transcript.background.iter())
                     .filter_map(|t| t.tool_id.as_deref())
                     .collect();
                 touched.extend(items.iter().enumerate().filter_map(|(ix, i)| {
@@ -1644,14 +1662,15 @@ impl ChatView {
                 }));
             }
             if let ChatEvent::Exited { .. } = ev {
-                self.chat.session = None;
-                self.chat.events = None;
+                self.chat.core.session = None;
+                self.chat.core.events = None;
             }
-            self.chat.transcript.apply(ev);
+            self.chat.core.transcript.apply(ev);
             // A CI card starts following its run once the call names it.
             if let ChatEvent::ToolStart { id, .. } | ChatEvent::ToolEnd { id, .. } = ev
                 && let Some(Item::Tool { name, input, .. }) = self
                     .chat
+                    .core
                     .transcript
                     .items
                     .iter()
@@ -1664,19 +1683,20 @@ impl ChatView {
                 self.ensure_watch(&id, &input, cx);
             }
         }
-        if self.chat.transcript.busy && self.chat.turn_started.is_none() {
+        if self.chat.core.transcript.busy && self.chat.core.turn_started.is_none() {
             // A turn the agent started by itself (a background task ended).
-            self.chat.turn_started = Some(Instant::now());
-            self.chat.last_turn = None;
+            self.chat.core.turn_started = Some(Instant::now());
+            self.chat.core.last_turn = None;
             self.start_ticker(cx);
         }
-        if !self.chat.transcript.busy
-            && let Some(started) = self.chat.turn_started.take()
+        if !self.chat.core.transcript.busy
+            && let Some(started) = self.chat.core.turn_started.take()
         {
-            self.chat.last_turn = Some(started.elapsed());
+            self.chat.core.last_turn = Some(started.elapsed());
             // A mode change made mid-turn that needs a restart lands now.
-            if self.chat.session.is_some()
-                && self.chat.session_mode != approval_mode(&AppSettings::get(cx).chat.approvals)
+            if self.chat.core.session.is_some()
+                && self.chat.core.session_mode
+                    != approval_mode(&AppSettings::get(cx).chat.approvals)
             {
                 let this = cx.entity().downgrade();
                 cx.defer(move |cx| {
@@ -1692,12 +1712,12 @@ impl ChatView {
         }
         // Refused by the turn (it ended first): next in line, as typed.
         self.chat.requeue_refused(&events);
-        let lost = if self.chat.session.is_none() {
-            std::mem::take(&mut self.chat.transcript.injected)
+        let lost = if self.chat.core.session.is_none() {
+            std::mem::take(&mut self.chat.core.transcript.injected)
         } else {
             Vec::new()
         };
-        let send_next = !self.chat.transcript.busy && !self.chat.queued.is_empty();
+        let send_next = !self.chat.core.transcript.busy && !self.chat.core.queued.is_empty();
         for id in events.iter().filter_map(auto_allowed) {
             let id = id.to_string();
             let this = cx.entity().downgrade();
@@ -1705,8 +1725,8 @@ impl ChatView {
                 let _ = this.update(cx, |this, cx| this.answer(id, true, cx));
             });
         }
-        let new_len = self.chat.transcript.items.len();
-        let items = &self.chat.transcript.items;
+        let new_len = self.chat.core.transcript.items.len();
+        let items = &self.chat.core.transcript.items;
         // Items inside an activity run draw from the run's first item.
         let head = |ix: usize| {
             if items.get(ix).is_some_and(is_activity) {
@@ -1747,7 +1767,7 @@ impl ChatView {
             );
         }
         if send_next {
-            let next = self.chat.queued.remove(0);
+            let next = self.chat.core.queued.remove(0);
             self.send_text(next, cx);
         }
     }
@@ -1767,7 +1787,7 @@ impl Render for ChatView {
             crate::actions::keys_for(window, &AllowPending, cx),
             crate::actions::keys_for(window, &DenyPending, cx),
         );
-        let empty = self.chat.transcript.items.is_empty();
+        let empty = self.chat.core.transcript.items.is_empty();
         let off = self.chat_off(cx);
         self.showed_no_provider |= off;
         if self
@@ -1782,7 +1802,7 @@ impl Render for ChatView {
             .title
             .as_ref()
             .and_then(|(_, t)| t.clone())
-            .or_else(|| self.chat.transcript.title())
+            .or_else(|| self.chat.core.transcript.title())
             .unwrap_or_else(|| "Chat".into())
             .into();
         div()
@@ -1810,7 +1830,7 @@ impl Render for ChatView {
             .flex()
             .flex_col()
             .child(panel_header(&t, "01", &title, Some(keycap(&t, keys))))
-            .children(self.chat.log_error.as_ref().map(|e| {
+            .children(self.chat.core.log_error.as_ref().map(|e| {
                 div()
                     .flex_none()
                     .px(px(space::M))
@@ -1846,7 +1866,7 @@ impl Render for ChatView {
                     })
                     .child(
                         div().caption(&t).text_color(t.faint).child(
-                            std::iter::once(&self.chat.cwd)
+                            std::iter::once(&self.chat.core.cwd)
                                 .chain(&self.extra_dirs)
                                 .map(|d| d.display().to_string())
                                 .collect::<Vec<_>>()

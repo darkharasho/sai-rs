@@ -8,6 +8,7 @@ mod account;
 mod actions;
 mod app_settings;
 mod canvas_view;
+mod chat_core;
 mod chat_view;
 mod chat_worktree;
 mod crash;

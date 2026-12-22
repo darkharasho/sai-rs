@@ -73,7 +73,7 @@ impl BackgroundRows {
     fn tasks(&self, cx: &App) -> Vec<sai_chat::BackgroundTask> {
         self.chat
             .upgrade()
-            .map(|c| c.read(cx).chat.transcript.background.clone())
+            .map(|c| c.read(cx).chat.core.transcript.background.clone())
             .unwrap_or_default()
     }
 
@@ -285,8 +285,13 @@ impl ChatView {
                 String::new(),
             ));
         }
-        let Some(started) = self.chat.turn_started.filter(|_| self.chat.transcript.busy) else {
-            return self.chat.last_turn.map(|d| {
+        let Some(started) = self
+            .chat
+            .core
+            .turn_started
+            .filter(|_| self.chat.core.transcript.busy)
+        else {
+            return self.chat.core.last_turn.map(|d| {
                 row(
                     "✻".into(),
                     t.faint,
@@ -297,7 +302,7 @@ impl ChatView {
         };
         let elapsed = started.elapsed();
         // This turn: everything since the last thing you sent.
-        let items = &self.chat.transcript.items;
+        let items = &self.chat.core.transcript.items;
         let turn_start = items
             .iter()
             .rposition(|i| matches!(i, Item::User(_)))
@@ -360,7 +365,7 @@ impl ChatView {
             CancelSignIn, OpenSignInPage, PasteSignInCode, ProviderAuth, sign_in_action,
         };
         let auth = cx.try_global::<ProviderAuth>()?;
-        let kind = self.chat.provider;
+        let kind = self.chat.core.provider;
         let pending = auth.pending_for(kind);
         let status = auth.status(kind);
         if pending.is_none() && !matches!(status, Some(AuthStatus::SignedOut)) {
@@ -455,9 +460,9 @@ impl ChatView {
         let s = AppSettings::get(cx);
         let approvals = approval_mode(&s.chat.approvals);
         let composer_focused = self.composer.focus_handle(cx).is_focused(window);
-        let busy = self.chat.transcript.busy;
-        let can_switch = self.chat.transcript.items.is_empty();
-        let usage = self.chat.transcript.last_usage.clone();
+        let busy = self.chat.core.transcript.busy;
+        let can_switch = self.chat.core.transcript.items.is_empty();
+        let usage = self.chat.core.transcript.last_usage.clone();
         let meter = usage.and_then(|u| {
             let used = u
                 .context_tokens
@@ -466,7 +471,7 @@ impl ChatView {
         });
         let auth_color = match cx
             .try_global::<crate::provider_auth::ProviderAuth>()
-            .and_then(|a| a.status(self.chat.provider))
+            .and_then(|a| a.status(self.chat.core.provider))
         {
             Some(AuthStatus::SignedIn { .. }) => t.green,
             Some(AuthStatus::SignedOut) => t.red,
@@ -481,10 +486,10 @@ impl ChatView {
             .flex_col()
             .children(self.auth_bar(t, cx))
             .children(comments_bar)
-            .when(!self.chat.transcript.background.is_empty(), |d| {
+            .when(!self.chat.core.transcript.background.is_empty(), |d| {
                 d.child(self.bg_rows.clone())
             })
-            .children(self.chat.queued.iter().enumerate().map(|(i, q)| {
+            .children(self.chat.core.queued.iter().enumerate().map(|(i, q)| {
                 div()
                     .px(px(space::M))
                     .h(px(t.ty.row()))
@@ -512,8 +517,8 @@ impl ChatView {
                             .cursor_pointer()
                             .hover(|d| d.text_color(t.red))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if i < this.chat.queued.len() {
-                                    this.chat.queued.remove(i);
+                                if i < this.chat.core.queued.len() {
+                                    this.chat.core.queued.remove(i);
                                 }
                                 cx.notify();
                             }))
@@ -568,7 +573,7 @@ impl ChatView {
                                 )
                             })
                             .child(div().text_color(auth_color).child("●"))
-                            .child(label(t, self.chat.provider.label(), t.fg))
+                            .child(label(t, self.chat.core.provider.label(), t.fg))
                             .when(can_switch, |d| {
                                 d.child(div().text_color(t.faint).child("⇄"))
                             }),
@@ -634,12 +639,12 @@ impl ChatView {
                             )
                             .child(format!("{} / {}", fmt_tokens(used), fmt_tokens(window)))
                     }))
-                    .when(self.chat.transcript.total_cost_usd > 0., |d| {
+                    .when(self.chat.core.transcript.total_cost_usd > 0., |d| {
                         d.child(
                             div()
                                 .px(px(space::S))
                                 .text_color(t.faint)
-                                .child(format!("${:.3}", self.chat.transcript.total_cost_usd)),
+                                .child(format!("${:.3}", self.chat.core.transcript.total_cost_usd)),
                         )
                     })
                     .child(div().flex_1())
@@ -686,7 +691,7 @@ impl ChatView {
             "ctrl-ENTER"
         };
         let setting = &AppSettings::get(cx).chat.send_while_busy;
-        let provider = self.chat.provider;
+        let provider = self.chat.core.provider;
         let enter_busy = BusySend::for_setting(setting, false).verb(provider);
         let alt_busy = BusySend::for_setting(setting, true).verb(provider);
         let hint = |keys: String, what: String| {
@@ -707,7 +712,7 @@ impl ChatView {
             .child(
                 div()
                     .text_color(t.muted)
-                    .child(self.chat.provider.label().to_uppercase()),
+                    .child(self.chat.core.provider.label().to_uppercase()),
             )
             .child(hint(
                 "ENTER".into(),

@@ -162,7 +162,8 @@ impl ChatView {
             return text;
         }
         let atts = std::mem::take(&mut self.chat.attachments);
-        if self.chat.provider == ProviderKind::Antigravity && atts.iter().any(Attachment::is_image)
+        if self.chat.core.provider == ProviderKind::Antigravity
+            && atts.iter().any(Attachment::is_image)
         {
             self.push_local(
                 ChatEvent::Notice {

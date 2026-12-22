@@ -85,13 +85,17 @@ impl QuestionRail {
             return;
         };
         let chat = chat.read(cx);
-        let key = (chat.chat.chat_id.clone(), chat.chat.transcript.items.len());
+        let key = (
+            chat.chat.chat_id.clone(),
+            chat.chat.core.transcript.items.len(),
+        );
         if key == self.users_key {
             return;
         }
         let switched = key.0 != self.users_key.0;
         self.users = chat
             .chat
+            .core
             .transcript
             .items
             .iter()
