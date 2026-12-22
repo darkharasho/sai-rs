@@ -25,14 +25,18 @@ pub(crate) const POLL: Duration = Duration::from_millis(20);
 /// Idle sockets send a ping this often so middleboxes keep them open.
 pub(crate) const KEEPALIVE: Duration = Duration::from_secs(30);
 
-/// Pings an idle socket every `keepalive`, and calls the peer dead when
-/// nothing at all (data, ping or pong) has arrived for 2.5 × `keepalive`:
-/// a live peer answers our pings, so silence that long means the network
-/// path is gone even though TCP hasn't noticed.
+/// Pings an idle socket every `keepalive`, and calls the peer dead only when
+/// our own pings went unanswered: at least two pings sent since anything
+/// last arrived, and nothing (data, ping or pong) for 2.5 × `keepalive`.
+/// A gap longer than `keepalive` between the owner's `idle` calls means the
+/// owner wasn't reading (so it sent no pings and couldn't see pongs); that
+/// says nothing about the peer, so it restarts the count.
 pub(crate) struct Liveness {
     keepalive: Duration,
     last_ping: Instant,
     last_heard: Instant,
+    last_idle: Instant,
+    pings: u32,
 }
 
 impl Liveness {
@@ -42,21 +46,35 @@ impl Liveness {
             keepalive,
             last_ping: now,
             last_heard: now,
+            last_idle: now,
+            pings: 0,
         }
     }
 
     /// Something arrived from the peer.
     pub(crate) fn heard(&mut self) {
-        self.last_heard = Instant::now();
+        let now = Instant::now();
+        self.last_heard = now;
+        self.last_idle = now;
+        self.pings = 0;
     }
 
     /// On an idle read: ping when due. True when the peer is dead.
     pub(crate) fn idle(&mut self, ws: &mut Ws) -> bool {
-        if self.last_heard.elapsed() >= self.keepalive * 5 / 2 {
+        let now = Instant::now();
+        if now.duration_since(self.last_idle) > self.keepalive {
+            // The owner wasn't reading: not evidence about the peer.
+            self.last_heard = now;
+            self.last_ping = now;
+            self.pings = 0;
+        }
+        self.last_idle = now;
+        if self.pings >= 2 && self.last_heard.elapsed() >= self.keepalive * 5 / 2 {
             return true;
         }
         if self.last_ping.elapsed() >= self.keepalive {
             self.last_ping = Instant::now();
+            self.pings += 1;
             let _ = ws.send(Message::Ping(Vec::new().into()));
         }
         false
@@ -483,6 +501,37 @@ pub(crate) mod tests {
         assert!(w.recv(Some(ka * 10)).unwrap().is_none());
         stop.store(true, Ordering::SeqCst);
         w.close();
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn liveness_ignores_own_silence() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (addr, t) = peer(true, stop.clone());
+        let ws = connect_addr(addr, Duration::from_secs(5)).unwrap();
+        let ka = Duration::from_millis(100);
+        let mut w = WsWire::with_keepalive(ws, false, ka);
+        // The owner isn't reading for 3 keepalives (a SAS confirm wait).
+        std::thread::sleep(ka * 3);
+        // Then reads against a peer that answers pings: still alive.
+        assert!(w.recv(Some(ka * 6)).unwrap().is_none());
+        stop.store(true, Ordering::SeqCst);
+        w.close();
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn liveness_detects_unanswered_pings() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (addr, t) = peer(false, stop.clone());
+        let ws = connect_addr(addr, Duration::from_secs(5)).unwrap();
+        let ka = Duration::from_millis(100);
+        let mut w = WsWire::with_keepalive(ws, false, ka);
+        let start = Instant::now();
+        let e = w.recv(Some(Duration::from_secs(10))).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() <= ka * 5 / 2 + Duration::from_secs(1));
+        stop.store(true, Ordering::SeqCst);
         t.join().unwrap();
     }
 }
