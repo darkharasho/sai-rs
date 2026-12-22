@@ -98,8 +98,14 @@ darkharasho doesn't want Tailwind.
 
 UI-free crate with the protocol types, the secure session and the transports.
 It is used by the desktop host, by desktop-as-client and by the agent tools.
-The Flutter app implements the same protocol in Dart, against
-`docs/link-protocol.md`, which this crate's tests keep honest. Fixtures go in
+The Flutter app reuses this crate for pairing, encryption and transport,
+through a thin FFI crate (`crates/link-mobile`, flutter_rust_bridge). Dart
+handles the app-level JSON (ops, topics, transcript folding) against
+`docs/link-protocol.md`, so screens and chat handling still update over the
+air; a change to the connection layer itself needs an App Store build
+(decided by darkharasho on 2026-12-22, replacing a pure-Dart
+reimplementation: no maintained Dart SPAKE2 exists, and hand-written crypto
+is the riskiest code to get subtly wrong). Fixtures go in
 `crates/link/fixtures/*.json`, and both Rust and Dart tests decode them.
 
 **Identity and pairing**
@@ -448,7 +454,7 @@ Each phase gets its own implementation plan.
 
 - Exact message field names beyond those above.
 - The chunk size, resume buffer size and reconnect backoff.
-- The Dart Noise implementation choice.
+- How the FFI surface of `crates/link-mobile` is shaped.
 - Visual detail of each mobile view within the sai-rs look.
 - Whether link keeps serving with every window closed.
 - How highlight-span requests are batched.
