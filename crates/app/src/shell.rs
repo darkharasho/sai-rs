@@ -285,7 +285,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let chat = cx.new(|cx| ChatView::new(root.clone(), window, cx));
+        // Chats live in the project's model, shared with the project's other
+        // windows and remote clients; the pane is a view on them.
+        let project = crate::project_model::Projects::get_or_create(&root, cx);
+        let chat = cx.new(|cx| ChatView::new(project, root.clone(), window, cx));
         let git = cx.new(|cx| GitPanel::new(root.clone(), window, cx));
         let search = cx.new(|cx| SearchPanel::new(root.clone(), window, cx));
         let plugins =
@@ -360,7 +363,7 @@ impl Shell {
                     cx.notify();
                 }
                 ChatViewEvent::RootChanged => {
-                    let root = chat.read(cx).active_root().to_path_buf();
+                    let root = chat.read(cx).active_root(cx).to_path_buf();
                     this.set_active_root(root, cx);
                     if let Some(f) = this.follow_tab() {
                         f.update(cx, |f, cx| f.reset(cx));
@@ -448,7 +451,7 @@ impl Shell {
         crate::session::Session {
             files,
             active,
-            chat: chat.has_history().then(|| chat.chat_id().to_string()),
+            chat: chat.has_history(cx).then(|| chat.chat_id().to_string()),
             sidebar_visible: Some(self.sidebar_visible),
             sidebar: Some(self.sidebar.id().into()),
             sidebar_width: Some(self.sidebar_width),
@@ -577,7 +580,7 @@ impl Shell {
         let all = self.tree.all_folders();
         self.git.update(cx, |g, cx| g.set_folders(&all, cx));
         self.search.update(cx, |s, cx| s.set_roots(all, cx));
-        self.chat.update(cx, |c, _| c.set_extra_dirs(folders));
+        self.chat.update(cx, |c, cx| c.set_extra_dirs(folders, cx));
         cx.notify();
     }
 

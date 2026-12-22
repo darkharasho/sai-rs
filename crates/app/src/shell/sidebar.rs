@@ -312,7 +312,7 @@ impl Shell {
             // Stable sort: `list` is already newest first.
             chats.sort_by_cached_key(|c| {
                 let busy = matches!(
-                    chat.chat_status(&c.header.chat_id),
+                    chat.chat_status(&c.header.chat_id, cx),
                     Some(ChatStatus::Running | ChatStatus::Background | ChatStatus::NeedsYou)
                 );
                 std::cmp::Reverse(list_time(&mut order, &c.header.chat_id, c.modified, busy))
@@ -351,7 +351,7 @@ impl Shell {
             })
             .children(chats.into_iter().enumerate().map(|(i, c)| {
                 let on = c.header.chat_id == current;
-                let status = self.chat.read(cx).chat_status(&c.header.chat_id);
+                let status = self.chat.read(cx).chat_status(&c.header.chat_id, cx);
                 let path = c.path.clone();
                 let title = c.title.clone();
                 div()

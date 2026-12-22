@@ -1,7 +1,7 @@
 //! User and assistant message bodies, with assistant markdown cached
 //! per item.
 
-use gpui::{AnyElement, Context, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, SharedString, div, prelude::*, px};
 use sai_chat::Item;
 use sai_theme::{Theme, space};
 use sai_ui::TypeExt;
@@ -34,9 +34,8 @@ pub(super) struct BlockCache {
 
 impl ChatView {
     /// The agent reply to the user message at `user_ix`.
-    pub(super) fn reply_to(&self, user_ix: usize) -> Option<usize> {
-        self.chat
-            .core
+    pub(super) fn reply_to(&self, user_ix: usize, cx: &App) -> Option<usize> {
+        self.core(cx)
             .transcript
             .items
             .iter()
@@ -120,7 +119,7 @@ impl ChatView {
                     t,
                     markdown::Hooks {
                         on_link: Some(on_link),
-                        base_dir: Some(self.chat.core.cwd.clone()),
+                        base_dir: Some(self.core(cx).cwd.clone()),
                         select: Some(markdown::Select {
                             reg: self.sel.clone(),
                             item: ix,
@@ -213,7 +212,7 @@ impl ChatView {
         let hooks = markdown::Hooks {
             on_link: Some(on_link),
             on_preview: Some(on_preview),
-            base_dir: Some(self.chat.core.cwd.clone()),
+            base_dir: Some(self.core(cx).cwd.clone()),
             on_run: Some(on_run),
             select: None,
         };

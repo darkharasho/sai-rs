@@ -130,11 +130,11 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let c = chat.read(cx);
-        let Some(dir) = c.worktree_dir().map(Path::to_path_buf) else {
+        let Some(dir) = c.worktree_dir(cx).map(Path::to_path_buf) else {
             return;
         };
         let label = c.branch_label();
-        let branch = c.worktree_branch().unwrap_or_default().to_string();
+        let branch = c.worktree_branch(cx).unwrap_or_default().to_string();
         let chat_id = c.chat_id().to_string();
         if action == WorktreeAction::Diff {
             let Some(work) = c.work().cloned() else {

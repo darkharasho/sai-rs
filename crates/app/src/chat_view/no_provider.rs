@@ -60,7 +60,7 @@ impl ChatView {
     /// No provider is signed in, and this chat has no session running, so
     /// there's nothing a composer could send to.
     pub(super) fn chat_off(&self, cx: &App) -> bool {
-        self.chat.core.session.is_none() && crate::provider_auth::chat_ready(cx) == Some(false)
+        self.core(cx).session.is_none() && crate::provider_auth::chat_ready(cx) == Some(false)
     }
 
     /// The sign-in panel shown in place of the composer.

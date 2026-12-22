@@ -28,6 +28,7 @@ mod onboarding;
 mod open_files;
 mod palette;
 mod plugins_panel;
+mod project_model;
 mod prompt;
 mod provider_auth;
 mod reply_layout;
@@ -205,6 +206,8 @@ fn main() {
             prompt::init(cx);
             provider_auth::init(cx);
             notifications::init(cx);
+            // Every open project's chats, apart from its windows.
+            cx.set_global(project_model::Projects::default());
             onboarding::init(cx);
             cx.on_action(|_: &actions::Quit, cx| host::quit(cx, |cx| cx.quit()));
             cx.on_action(|_: &actions::OpenFolder, cx| {

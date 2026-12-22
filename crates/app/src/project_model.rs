@@ -1,0 +1,1091 @@
+//! A project's chats, apart from any window. The desktop's chat panes and
+//! remote (sai link) clients are views on the same [`ProjectModel`]: a
+//! chat keeps running and logging with no window showing it, and nothing
+//! one client opens pops up in another.
+
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+use async_channel::Receiver;
+use gpui::{App, AppContext, Context, Entity, EventEmitter, Global, Task};
+use sai_chat::{
+    ApprovalMode, ChatEvent, Injected, ProviderKind, StartOptions, Transcript,
+    log::{self, ChatLog, Header},
+    providers,
+};
+
+use crate::{
+    app_settings::AppSettings,
+    chat_core::{ChatCore, ChatLease, Handoff, approval_mode, notification_for, title_of},
+    chat_view::ChatStatus,
+    chat_worktree, notifications,
+};
+
+/// The id agent tool calls are routed by: a window's chat pane.
+pub type WindowId = u64;
+
+#[derive(Clone, Debug)]
+pub enum ProjectEvent {
+    /// The agent's events (or the user's, from any client), after they
+    /// were applied to the chat's core.
+    Chat {
+        chat_id: String,
+        events: Vec<ChatEvent>,
+    },
+    /// A chat appeared in the list or got its title.
+    ChatsChanged,
+    /// A chat started or stopped running, needing the user, or working in
+    /// the background.
+    Status { chat_id: String },
+    /// Worth a notification: a chat needs the user, its turn ended, or its
+    /// agent called the `notify` tool.
+    Notify {
+        kind: notifications::Kind,
+        chat_id: String,
+        title: String,
+        message: String,
+    },
+}
+
+/// What answering an approval or a question did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answered {
+    Sent,
+    /// No agent is running to take it: open cards expired.
+    NoAgent,
+    /// The agent couldn't take it (an error is in the chat).
+    Failed,
+}
+
+#[cfg(test)]
+type StartFn = Box<dyn Fn() -> (Box<dyn sai_chat::Session>, Receiver<ChatEvent>)>;
+
+pub struct ProjectModel {
+    root: PathBuf,
+    chats: HashMap<String, ChatCore>,
+    /// The workspace's other folders, passed to agents as extra dirs.
+    extra_dirs: Vec<PathBuf>,
+    /// Chat panes showing this project, most recently used last.
+    windows: Vec<WindowId>,
+    /// Where new chat logs go.
+    chats_dir: PathBuf,
+    /// Starts sessions in place of the provider CLIs.
+    #[cfg(test)]
+    pub(crate) start_override: Option<StartFn>,
+}
+
+impl EventEmitter<ProjectEvent> for ProjectModel {}
+
+/// Where a loaded chat runs: its worktree if that's still on disk.
+fn cwd_for(project: &Path, transcript: &Transcript) -> PathBuf {
+    match &transcript.worktree {
+        Some(w) if w.path.exists() => chat_worktree::cwd_in(project, &w.path),
+        _ => project.to_path_buf(),
+    }
+}
+
+/// Args and env that give a provider the sai-rs MCP tools (canvases,
+/// previews…). They reach the app's MCP server over localhost HTTP, so no
+/// helper process starts. Inside the Flatpak this works too: the sandbox
+/// shares the host's network (`--share=network`), so host CLIs reach it.
+/// Without a window there's nowhere to show them, so no tools.
+fn bridge_args(
+    provider: ProviderKind,
+    window: Option<WindowId>,
+    cx: &App,
+) -> (Vec<String>, Vec<(String, String)>) {
+    let (Some(window), Some(crate::Bridge(info))) = (window, cx.try_global::<crate::Bridge>())
+    else {
+        return Default::default();
+    };
+    match provider {
+        ProviderKind::Claude => {
+            let path = sai_settings::data_dir()
+                .join(format!("mcp-bridge-{}-{window}.json", std::process::id()));
+            let json = sai_bridge::claude_mcp_config(info, window).to_string();
+            if sai_settings::write_private(&path, json.as_bytes()).is_err() {
+                return Default::default();
+            }
+            (
+                vec!["--mcp-config".into(), path.to_string_lossy().into_owned()],
+                Vec::new(),
+            )
+        }
+        ProviderKind::Codex => (
+            sai_bridge::codex_overrides(info, window),
+            vec![(sai_bridge::TOKEN_ENV.into(), info.token.clone())],
+        ),
+        // agy only supports persistent `agy mcp add`; don't touch the user's config.
+        ProviderKind::Antigravity => Default::default(),
+    }
+}
+
+impl ProjectModel {
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            chats: HashMap::new(),
+            extra_dirs: Vec::new(),
+            windows: Vec::new(),
+            chats_dir: log::chats_dir(),
+            #[cfg(test)]
+            start_override: None,
+        }
+    }
+
+    #[allow(dead_code)] // Served over sai link.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn extra_dirs(&self) -> &[PathBuf] {
+        &self.extra_dirs
+    }
+
+    /// The workspace's folders changed. True if they did.
+    pub fn set_extra_dirs(&mut self, dirs: Vec<PathBuf>) -> bool {
+        if dirs == self.extra_dirs {
+            return false;
+        }
+        self.extra_dirs = dirs;
+        true
+    }
+
+    /// A chat pane shows this project (it's the most recent one now).
+    pub fn add_window(&mut self, window: WindowId) {
+        self.windows.retain(|w| *w != window);
+        self.windows.push(window);
+    }
+
+    pub fn remove_window(&mut self, window: WindowId) {
+        self.windows.retain(|w| *w != window);
+    }
+
+    /// The most recently used chat pane of this project.
+    pub fn recent_window(&self) -> Option<WindowId> {
+        self.windows.last().copied()
+    }
+
+    /// Start a chat (nothing is written until its first message).
+    pub fn new_chat(
+        &mut self,
+        provider: ProviderKind,
+        origin: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut core = ChatCore::new(id.clone(), provider, self.root.clone());
+        core.origin = origin;
+        self.chats.insert(id.clone(), core);
+        cx.emit(ProjectEvent::ChatsChanged);
+        id
+    }
+
+    /// The chat saved at `path`, its log read off the UI thread unless the
+    /// chat is held already. The provider session resumes on its next
+    /// message.
+    pub fn open_chat(
+        &mut self,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<String>> {
+        if let Some(c) = self
+            .chats
+            .values()
+            .find(|c| c.log_path.as_deref() == Some(path))
+        {
+            return Task::ready(Ok(c.chat_id.clone()));
+        }
+        let path = path.to_path_buf();
+        cx.spawn(async move |this, cx| {
+            let p = path.clone();
+            let (header, transcript) = cx
+                .background_executor()
+                .spawn(async move { log::load(&p) })
+                .await?;
+            this.update(cx, |this, _| this.insert_loaded(header, transcript, path))
+        })
+    }
+
+    fn insert_loaded(&mut self, header: Header, transcript: Transcript, path: PathBuf) -> String {
+        let id = header.chat_id.clone();
+        if self.chats.contains_key(&id) {
+            return id; // Opened meanwhile.
+        }
+        let provider = ProviderKind::from_id(&header.provider).unwrap_or(ProviderKind::Claude);
+        let mut core = ChatCore::new(id.clone(), provider, header.project.clone());
+        core.cwd = cwd_for(&header.project, &transcript);
+        core.transcript = transcript;
+        core.origin = header.origin;
+        match ChatLog::append_to(&path) {
+            Ok(l) => core.log = Some(l),
+            Err(e) => core.log_error = Some(e.to_string()),
+        }
+        core.log_path = Some(path);
+        self.chats.insert(id.clone(), core);
+        id
+    }
+
+    pub fn core(&self, id: &str) -> Option<&ChatCore> {
+        self.chats.get(id)
+    }
+
+    pub(crate) fn core_mut(&mut self, id: &str) -> Option<&mut ChatCore> {
+        self.chats.get_mut(id)
+    }
+
+    /// Hold the chat: it stays here while the lease lives.
+    pub fn lease(&self, id: &str) -> Option<ChatLease> {
+        self.chats.get(id).map(|c| ChatLease::new(c.holds.clone()))
+    }
+
+    /// A view is done with the chat (its lease is dropped). The chat goes
+    /// when its agent has nothing left to do and nothing holds it.
+    pub fn release(&mut self, id: &str) {
+        if self
+            .chats
+            .get(id)
+            .is_some_and(|c| !c.holds.held() && !c.live())
+        {
+            self.chats.remove(id);
+        }
+    }
+
+    /// What the core did that a view holding the chat must apply.
+    pub(crate) fn take_handoff(&mut self, id: &str) -> Handoff {
+        self.chats
+            .get_mut(id)
+            .map(|c| std::mem::take(&mut c.handoff))
+            .unwrap_or_default()
+    }
+
+    /// After a change to chat `id`: tell subscribers about `events` and
+    /// about a status that moved off `before`.
+    fn changed(
+        &self,
+        id: &str,
+        before: Option<ChatStatus>,
+        events: Vec<ChatEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        if !events.is_empty() {
+            cx.emit(ProjectEvent::Chat {
+                chat_id: id.to_string(),
+                events,
+            });
+        }
+        let after = self.chats.get(id).and_then(ChatCore::status);
+        if after != before {
+            cx.emit(ProjectEvent::Status {
+                chat_id: id.to_string(),
+            });
+        }
+    }
+
+    fn status(&self, id: &str) -> Option<ChatStatus> {
+        self.chats.get(id).and_then(ChatCore::status)
+    }
+
+    /// Apply an event that comes from a client (the user's message, local
+    /// notices and errors).
+    pub fn push(&mut self, id: &str, ev: ChatEvent, cx: &mut Context<Self>) {
+        let before = self.status(id);
+        let Some(core) = self.chats.get_mut(id) else {
+            return;
+        };
+        core.record(&ev);
+        self.changed(id, before, vec![ev], cx);
+    }
+
+    /// Start the chat's agent if it isn't running. Tool calls show in
+    /// `window`, else in the project's most recent one. On failure the
+    /// error is in the chat too.
+    pub fn ensure_session(
+        &mut self,
+        id: &str,
+        window: Option<WindowId>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if let Some(w) = window {
+            self.add_window(w);
+        }
+        let window = window.or_else(|| self.recent_window());
+        let Some(core) = self.chats.get_mut(id) else {
+            return Err("That chat isn't open.".into());
+        };
+        if core.session.is_some() {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if let Some(start) = &self.start_override {
+            let (session, rx) = start();
+            core.session = Some(session);
+            core.events = Some(Self::forward(id.to_string(), rx, cx));
+            return Ok(());
+        }
+        let Some(settings) = cx.try_global::<AppSettings>() else {
+            return Err("Settings aren't loaded.".into());
+        };
+        let settings = settings.file.settings.chat.clone();
+        core.session_mode = approval_mode(&settings.approvals);
+        let (model, extra) = match core.provider {
+            ProviderKind::Claude => (&settings.claude_model, &settings.claude_args),
+            ProviderKind::Codex => (&settings.codex_model, &settings.codex_args),
+            ProviderKind::Antigravity => (&settings.antigravity_model, &settings.antigravity_args),
+        };
+        let mut extra_args = extra.clone();
+        if settings.style_hint {
+            extra_args = sai_chat::style_hint::with_style_hint(core.provider, extra_args);
+        }
+        let (bridge, mut env) = bridge_args(core.provider, window, cx);
+        extra_args.extend(bridge);
+        if core.cwd != core.project {
+            env.extend(chat_worktree::build_env(&core.project));
+        }
+        let opts = StartOptions {
+            cwd: core.cwd.clone(),
+            resume: core.transcript.session_id.clone(),
+            model: (!model.is_empty()).then(|| model.clone()),
+            approvals: core.session_mode,
+            extra_args,
+            extra_dirs: self.extra_dirs.clone(),
+            env,
+        };
+        let (tx, rx) = async_channel::unbounded::<ChatEvent>();
+        match providers::start(core.provider, opts, tx) {
+            Ok(session) => {
+                core.session = Some(session);
+                core.events = Some(Self::forward(id.to_string(), rx, cx));
+                Ok(())
+            }
+            Err(e) => {
+                let message = e.to_string();
+                self.push(
+                    id,
+                    ChatEvent::Error {
+                        message: message.clone(),
+                    },
+                    cx,
+                );
+                Err(message)
+            }
+        }
+    }
+
+    /// Forward a session's events to the chat, a burst at a time.
+    fn forward(id: String, rx: Receiver<ChatEvent>, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            while let Ok(ev) = rx.recv().await {
+                // Drain whatever else arrived so a burst of deltas is one update.
+                let mut batch = vec![ev];
+                while let Ok(more) = rx.try_recv() {
+                    batch.push(more);
+                }
+                if this
+                    .update(cx, |this, cx| this.on_agent_events(&id, batch, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+    }
+
+    /// Run `session` as chat `id`'s agent, its events coming from `rx`.
+    #[cfg(test)]
+    pub fn start_with(
+        &mut self,
+        id: &str,
+        session: Box<dyn sai_chat::Session>,
+        rx: Receiver<ChatEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(core) = self.chats.get_mut(id) {
+            core.session = Some(session);
+            core.events = Some(Self::forward(id.to_string(), rx, cx));
+        }
+    }
+
+    /// Events from a chat's agent.
+    fn on_agent_events(&mut self, id: &str, events: Vec<ChatEvent>, cx: &mut Context<Self>) {
+        let before = self.status(id);
+        let Some(core) = self.chats.get_mut(id).filter(|c| c.session.is_some()) else {
+            return;
+        };
+        let shown = core.holds.shown();
+        let more_before = !core.queued.is_empty();
+        core.apply_agent(&events, shown);
+        let more = if shown {
+            more_before
+        } else {
+            !core.queued.is_empty()
+        };
+        let notify = notification_for(&events, &core.transcript, more)
+            .map(|(kind, message)| (kind, message, title_of(id, &core.transcript)));
+        if !shown && !core.live() {
+            // Turn over out of view: the log has it all; stop the agent.
+            core.stop_to_composer();
+        }
+        self.changed(id, before, events, cx);
+        if let Some((kind, message, title)) = notify {
+            cx.emit(ProjectEvent::Notify {
+                kind,
+                chat_id: id.to_string(),
+                title,
+                message,
+            });
+        }
+        self.release(id);
+    }
+
+    /// Write the chat's log from here on, if it isn't yet.
+    pub fn ensure_log(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(core) = self.chats.get_mut(id) else {
+            return;
+        };
+        if core.log.is_some() {
+            return;
+        }
+        let header = Header {
+            chat_id: core.chat_id.clone(),
+            provider: core.provider.id().into(),
+            project: core.project.clone(),
+            created: log::now_secs(),
+            origin: core.origin.clone(),
+        };
+        match ChatLog::create(&self.chats_dir, &header) {
+            Ok(l) => {
+                core.log_path = Some(self.chats_dir.join(format!("{}.jsonl", core.chat_id)));
+                core.log = Some(l);
+                cx.emit(ProjectEvent::ChatsChanged);
+            }
+            Err(e) => {
+                core.log_error.get_or_insert_with(|| e.to_string());
+            }
+        }
+    }
+
+    /// Send the user's message, starting the agent first if it isn't
+    /// running. `Err` when it didn't go out (the error is in the chat).
+    pub fn send(
+        &mut self,
+        id: &str,
+        text: String,
+        window: Option<WindowId>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.ensure_session(id, window, cx)?;
+        self.ensure_log(id, cx);
+        let before = self.status(id);
+        let Some(core) = self.chats.get_mut(id) else {
+            return Err("That chat isn't open.".into());
+        };
+        let first = !core.has_user_messages();
+        let user = ChatEvent::User { text: text.clone() };
+        core.record(&user);
+        if let Some(s) = core.session.as_mut()
+            && let Err(e) = s.send(&text)
+        {
+            core.session = None;
+            let message = format!("Couldn't send: {e}");
+            let error = ChatEvent::Error {
+                message: message.clone(),
+            };
+            core.record(&error);
+            core.transcript.busy = false;
+            self.changed(id, before, vec![user, error], cx);
+            return Err(message);
+        }
+        core.turn_started = Some(Instant::now());
+        core.last_turn = None;
+        let cwd = core.cwd.clone();
+        self.changed(id, before, vec![user], cx);
+        let auto_title = cx
+            .try_global::<AppSettings>()
+            .is_some_and(|s| s.file.settings.chat.auto_title);
+        if first && auto_title {
+            self.generate_title(id, &text, cwd, cx);
+        }
+        Ok(())
+    }
+
+    /// Name the chat from its first message, in the background. The title
+    /// lands beside the log even if nothing shows the chat any more.
+    fn generate_title(&self, id: &str, first_message: &str, cwd: PathBuf, cx: &mut Context<Self>) {
+        let dir = self.chats_dir.clone();
+        if sai_chat::title::read(&dir, id).is_some() {
+            return;
+        }
+        let (chat_id, message) = (id.to_string(), first_message.to_string());
+        cx.spawn(async move |this, cx| {
+            let written = cx
+                .background_executor()
+                .spawn(async move {
+                    let title = sai_chat::title::generate(&message, &cwd)?;
+                    sai_chat::title::write(&dir, &chat_id, &title).ok()
+                })
+                .await;
+            if written.is_some() {
+                let _ = this.update(cx, |_, cx| cx.emit(ProjectEvent::ChatsChanged));
+            }
+        })
+        .detach();
+    }
+
+    /// Add a message to the running turn. `None` when no agent is running.
+    /// Sent: it waits under the transcript until the agent reads it.
+    /// Failed: the error is in the chat.
+    pub fn inject(
+        &mut self,
+        id: &str,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<Result<Injected, String>> {
+        let s = self.chats.get_mut(id)?.session.as_mut()?;
+        let result = s.inject(text).map_err(|e| e.to_string());
+        match &result {
+            Ok(Injected::Sent) => self.push(
+                id,
+                ChatEvent::Injected {
+                    text: text.to_string(),
+                },
+                cx,
+            ),
+            Ok(Injected::Queue) => {}
+            Err(e) => self.push(
+                id,
+                ChatEvent::Error {
+                    message: format!("Couldn't send: {e}"),
+                },
+                cx,
+            ),
+        }
+        Some(result)
+    }
+
+    /// Send `text` after the running turn.
+    pub fn queue(&mut self, id: &str, text: String, cx: &mut Context<Self>) {
+        if let Some(c) = self.chats.get_mut(id) {
+            c.queued.push(text);
+            cx.notify();
+        }
+    }
+
+    /// Take queued message `i` back.
+    pub fn unqueue(&mut self, id: &str, i: usize, cx: &mut Context<Self>) {
+        if let Some(c) = self.chats.get_mut(id)
+            && i < c.queued.len()
+        {
+            c.queued.remove(i);
+            cx.notify();
+        }
+    }
+
+    /// The next queued message, to send now.
+    pub fn pop_queued(&mut self, id: &str) -> Option<String> {
+        let c = self.chats.get_mut(id)?;
+        (!c.queued.is_empty()).then(|| c.queued.remove(0))
+    }
+
+    /// Stop the running turn; `first` goes out ahead of the queue once it
+    /// ends. False when no agent is running.
+    pub fn interrupt(&mut self, id: &str, first: Option<String>) -> bool {
+        let Some(c) = self.chats.get_mut(id) else {
+            return false;
+        };
+        let Some(s) = c.session.as_mut() else {
+            return false;
+        };
+        s.interrupt();
+        c.transcript.stop_requested = true;
+        if let Some(text) = first {
+            c.queued.insert(0, text);
+        }
+        true
+    }
+
+    /// Open cards can't be answered with no agent running.
+    fn expire(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(c) = self.chats.get_mut(id) {
+            c.transcript.expire_pending();
+        }
+        self.push(
+            id,
+            ChatEvent::Notice {
+                text: "That request expired: the agent isn't running any more.".into(),
+            },
+            cx,
+        );
+    }
+
+    /// Answer an approval.
+    pub fn respond(
+        &mut self,
+        id: &str,
+        approval: String,
+        allow: bool,
+        cx: &mut Context<Self>,
+    ) -> Answered {
+        let Some(s) = self.chats.get_mut(id).and_then(|c| c.session.as_mut()) else {
+            self.expire(id, cx);
+            return Answered::NoAgent;
+        };
+        if let Err(e) = s.respond(&approval, allow) {
+            let message = format!("Couldn't answer: {e}");
+            self.push(id, ChatEvent::Error { message }, cx);
+            return Answered::Failed;
+        }
+        self.push(
+            id,
+            ChatEvent::ApprovalAnswered {
+                id: approval,
+                allow,
+            },
+            cx,
+        );
+        Answered::Sent
+    }
+
+    /// Answer a question: one answer per question (empty = skipped), or a
+    /// typed reply.
+    pub fn answer(
+        &mut self,
+        id: &str,
+        question: String,
+        answers: Vec<String>,
+        reply: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Answered {
+        let Some(s) = self.chats.get_mut(id).and_then(|c| c.session.as_mut()) else {
+            self.expire(id, cx);
+            return Answered::NoAgent;
+        };
+        if let Err(e) = s.answer_questions(&question, &answers, reply.as_deref()) {
+            let message = format!("Couldn't answer: {e}");
+            self.push(id, ChatEvent::Error { message }, cx);
+            return Answered::Failed;
+        }
+        self.push(
+            id,
+            ChatEvent::QuestionAnswered {
+                id: question,
+                answers,
+                reply,
+            },
+            cx,
+        );
+        Answered::Sent
+    }
+
+    /// Bring the chat's session in line with approval `mode`: live where
+    /// the provider allows it, else by restarting (resumed) when idle.
+    pub fn set_approvals(&mut self, id: &str, mode: ApprovalMode, cx: &mut Context<Self>) {
+        let Some(c) = self.chats.get_mut(id) else {
+            return;
+        };
+        if mode == c.session_mode {
+            return;
+        }
+        let Some(session) = c.session.as_mut() else {
+            c.session_mode = mode;
+            return;
+        };
+        if session.set_approvals(mode) {
+            c.session_mode = mode;
+        } else if !c.transcript.working() {
+            self.stop_session(id, true, cx);
+        }
+    }
+
+    /// End the chat's agent. Injected messages it hadn't taken in and
+    /// queued ones stay queued (`keep_queue`) or go back to the composer.
+    pub fn stop_session(&mut self, id: &str, keep_queue: bool, cx: &mut Context<Self>) {
+        let before = self.status(id);
+        let Some(c) = self.chats.get_mut(id) else {
+            return;
+        };
+        if keep_queue {
+            c.stop_keeping_queue();
+        } else {
+            c.stop_to_composer();
+        }
+        self.changed(id, before, Vec::new(), cx);
+    }
+
+    /// Run the chat's agent in `cwd` from its next message (an idle one
+    /// restarts). False if it runs there already.
+    pub fn set_cwd(&mut self, id: &str, cwd: PathBuf, cx: &mut Context<Self>) -> bool {
+        let Some(c) = self.chats.get_mut(id) else {
+            return false;
+        };
+        if c.cwd == cwd {
+            return false;
+        }
+        c.cwd = cwd;
+        if !c.transcript.busy {
+            self.stop_session(id, true, cx);
+        }
+        true
+    }
+
+    /// Messages injected into the turn that the agent will never read now
+    /// (it isn't running): out of the transcript, as sent.
+    pub fn take_lost_injected(&mut self, id: &str) -> Vec<String> {
+        match self.chats.get_mut(id) {
+            Some(c) if c.session.is_none() => std::mem::take(&mut c.transcript.injected),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The agent called the `notify` tool in chat `id`.
+    pub fn notify(
+        &mut self,
+        kind: notifications::Kind,
+        id: &str,
+        message: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let title = self
+            .chats
+            .get(id)
+            .map(|c| title_of(id, &c.transcript))
+            .unwrap_or_default();
+        cx.emit(ProjectEvent::Notify {
+            kind,
+            chat_id: id.to_string(),
+            title,
+            message: message.to_string(),
+        });
+    }
+}
+
+/// Every open project's model, by canonical root.
+#[derive(Default)]
+pub struct Projects(HashMap<PathBuf, Entity<ProjectModel>>);
+
+impl Global for Projects {}
+
+impl Projects {
+    /// The model of the project at `root`, made on first use.
+    pub fn get_or_create(root: &Path, cx: &mut App) -> Entity<ProjectModel> {
+        let key = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        if let Some(model) = cx.default_global::<Projects>().0.get(&key) {
+            return model.clone();
+        }
+        let model = cx.new(|_| ProjectModel::new(root.to_path_buf()));
+        notifications::watch(&model, cx);
+        cx.default_global::<Projects>().0.insert(key, model.clone());
+        model
+    }
+
+    #[allow(dead_code)] // Served over sai link.
+    pub fn list(cx: &App) -> Vec<Entity<ProjectModel>> {
+        cx.try_global::<Projects>()
+            .map(|p| p.0.values().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
+/// A scripted agent for tests (here and in link's).
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::{
+        io,
+        sync::{Arc, Mutex},
+    };
+
+    use sai_chat::{ApprovalMode, Injected, Session};
+
+    /// A `Session` that records what it was asked to do.
+    #[derive(Clone, Default)]
+    pub(crate) struct ScriptedSession {
+        pub(crate) calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ScriptedSession {
+        pub(crate) fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        fn note(&self, call: String) {
+            self.calls.lock().unwrap().push(call);
+        }
+    }
+
+    impl Session for ScriptedSession {
+        fn send(&mut self, text: &str) -> io::Result<()> {
+            self.note(format!("send {text}"));
+            Ok(())
+        }
+        fn inject(&mut self, text: &str) -> io::Result<Injected> {
+            self.note(format!("inject {text}"));
+            Ok(Injected::Sent)
+        }
+        fn interrupt(&mut self) {
+            self.note("interrupt".into());
+        }
+        fn respond(&mut self, id: &str, allow: bool) -> io::Result<()> {
+            self.note(format!("respond {id} {allow}"));
+            Ok(())
+        }
+        fn set_approvals(&mut self, mode: ApprovalMode) -> bool {
+            self.note(format!("set_approvals {mode:?}"));
+            true
+        }
+        fn answer_questions(
+            &mut self,
+            id: &str,
+            answers: &[String],
+            reply: Option<&str>,
+        ) -> io::Result<()> {
+            self.note(format!("answer {id} {answers:?} {reply:?}"));
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use async_channel::Sender;
+    use gpui::TestAppContext;
+
+    use super::{test_support::ScriptedSession, *};
+
+    fn done() -> ChatEvent {
+        ChatEvent::TurnDone {
+            usage: None,
+            stop_reason: None,
+        }
+    }
+
+    fn model(cx: &mut TestAppContext) -> Entity<ProjectModel> {
+        let dir = std::env::temp_dir().join(format!("sai-project-model-{}", uuid::Uuid::new_v4()));
+        cx.new(|_| {
+            let mut m = ProjectModel::new(dir.clone());
+            m.chats_dir = dir.join("chats");
+            m
+        })
+    }
+
+    /// Everything the model emits, in order.
+    fn record(
+        model: &Entity<ProjectModel>,
+        cx: &mut TestAppContext,
+    ) -> Rc<RefCell<Vec<ProjectEvent>>> {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let s = seen.clone();
+        cx.update(|cx| {
+            cx.subscribe(model, move |_, ev: &ProjectEvent, _| {
+                s.borrow_mut().push(ev.clone())
+            })
+            .detach()
+        });
+        seen
+    }
+
+    /// A chat with a scripted agent mid-turn, and the agent's event channel.
+    fn working_chat(
+        model: &Entity<ProjectModel>,
+        cx: &mut TestAppContext,
+    ) -> (String, ScriptedSession, Sender<ChatEvent>) {
+        let session = ScriptedSession::default();
+        let (tx, rx) = async_channel::unbounded();
+        let s = session.clone();
+        let id = model.update(cx, |m, cx| {
+            let id = m.new_chat(ProviderKind::Claude, None, cx);
+            m.start_with(&id, Box::new(s), rx, cx);
+            m.core_mut(&id)
+                .unwrap()
+                .transcript
+                .apply(&ChatEvent::User { text: "go".into() });
+            id
+        });
+        (id, session, tx)
+    }
+
+    fn chat_events(seen: &[ProjectEvent], id: &str) -> Vec<Vec<ChatEvent>> {
+        seen.iter()
+            .filter_map(|e| match e {
+                ProjectEvent::Chat { chat_id, events } if chat_id == id => Some(events.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[gpui::test]
+    fn events_apply_and_emit_without_a_view(cx: &mut TestAppContext) {
+        let model = model(cx);
+        let seen = record(&model, cx);
+        let (id, _, tx) = working_chat(&model, cx);
+        let _lease = model.read_with(cx, |m, _| m.lease(&id).unwrap());
+        tx.try_send(ChatEvent::TextDelta { text: "hi".into() })
+            .unwrap();
+        tx.try_send(done()).unwrap();
+        cx.run_until_parked();
+        model.read_with(cx, |m, _| {
+            let t = &m.core(&id).unwrap().transcript;
+            assert_eq!(
+                t.items.last(),
+                Some(&sai_chat::Item::Assistant("hi".into()))
+            );
+            assert!(!t.busy);
+        });
+        let got: Vec<ChatEvent> = chat_events(&seen.borrow(), &id).concat();
+        assert_eq!(got, [ChatEvent::TextDelta { text: "hi".into() }, done()]);
+    }
+
+    #[gpui::test]
+    fn released_chat_is_dropped_only_when_idle(cx: &mut TestAppContext) {
+        let model = model(cx);
+        let (id, _, tx) = working_chat(&model, cx);
+        let lease = model.read_with(cx, |m, _| m.lease(&id).unwrap());
+        drop(lease);
+        model.update(cx, |m, _| m.release(&id));
+        assert!(
+            model.read_with(cx, |m, _| m.core(&id).is_some()),
+            "still working"
+        );
+        tx.try_send(ChatEvent::TextDelta { text: "hi".into() })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(model.read_with(cx, |m, _| m.core(&id).is_some()));
+        tx.try_send(done()).unwrap();
+        cx.run_until_parked();
+        assert!(
+            model.read_with(cx, |m, _| m.core(&id).is_none()),
+            "gone once idle"
+        );
+    }
+
+    #[gpui::test]
+    fn send_restarts_stopped_session(cx: &mut TestAppContext) {
+        let model = model(cx);
+        let started: Rc<RefCell<Vec<ScriptedSession>>> = Rc::default();
+        let s = started.clone();
+        let id = model.update(cx, |m, cx| {
+            m.start_override = Some(Box::new(move || {
+                let session = ScriptedSession::default();
+                s.borrow_mut().push(session.clone());
+                let (_tx, rx) = async_channel::unbounded();
+                (Box::new(session) as Box<dyn sai_chat::Session>, rx)
+            }));
+            m.new_chat(ProviderKind::Claude, None, cx)
+        });
+        let _lease = model.read_with(cx, |m, _| m.lease(&id).unwrap());
+        model
+            .update(cx, |m, cx| m.send(&id, "one".into(), None, cx))
+            .unwrap();
+        assert_eq!(started.borrow().len(), 1);
+        model.update(cx, |m, cx| m.stop_session(&id, true, cx));
+        assert!(model.read_with(cx, |m, _| m.core(&id).unwrap().session.is_none()));
+        model
+            .update(cx, |m, cx| m.send(&id, "two".into(), None, cx))
+            .unwrap();
+        let started = started.borrow();
+        assert_eq!(started.len(), 2, "a new agent for the stopped one");
+        assert_eq!(started[0].calls(), ["send one"]);
+        assert_eq!(started[1].calls(), ["send two"]);
+        model.read_with(cx, |m, _| {
+            let c = m.core(&id).unwrap();
+            assert!(c.log_path.as_ref().is_some_and(|p| p.is_file()), "logged");
+        });
+    }
+
+    #[gpui::test]
+    fn two_views_see_same_chat(cx: &mut TestAppContext) {
+        let model = model(cx);
+        let (id, _, tx) = working_chat(&model, cx);
+        let (a, b) = model.read_with(cx, |m, _| (m.lease(&id).unwrap(), m.lease(&id).unwrap()));
+        let first = record(&model, cx);
+        let second = record(&model, cx);
+        tx.try_send(ChatEvent::TextDelta { text: "hi".into() })
+            .unwrap();
+        cx.run_until_parked();
+        let want = vec![vec![ChatEvent::TextDelta { text: "hi".into() }]];
+        assert_eq!(chat_events(&first.borrow(), &id), want);
+        assert_eq!(chat_events(&second.borrow(), &id), want);
+        drop(a);
+        model.update(cx, |m, _| m.release(&id));
+        tx.try_send(done()).unwrap();
+        cx.run_until_parked();
+        assert!(
+            model.read_with(cx, |m, _| m.core(&id).is_some()),
+            "the other view still holds it"
+        );
+        drop(b);
+        model.update(cx, |m, _| m.release(&id));
+        assert!(model.read_with(cx, |m, _| m.core(&id).is_none()));
+    }
+
+    #[gpui::test]
+    fn notify_event_on_approval(cx: &mut TestAppContext) {
+        let model = model(cx);
+        let seen = record(&model, cx);
+        let (id, _, tx) = working_chat(&model, cx);
+        let _lease = model.read_with(cx, |m, _| m.lease(&id).unwrap());
+        tx.try_send(ChatEvent::Approval {
+            id: "a1".into(),
+            title: "Allow Bash?".into(),
+            detail: String::new(),
+            tool: "Bash".into(),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let notes: Vec<_> = seen
+            .borrow()
+            .iter()
+            .filter_map(|e| match e {
+                ProjectEvent::Notify {
+                    kind,
+                    chat_id,
+                    message,
+                    ..
+                } => Some((*kind, chat_id.clone(), message.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            notes,
+            [(
+                notifications::Kind::NeedsYou,
+                id.clone(),
+                "Allow Bash?".into()
+            )]
+        );
+        assert!(
+            seen.borrow()
+                .iter()
+                .any(|e| matches!(e, ProjectEvent::Status { chat_id } if *chat_id == id)),
+            "the chat needs the user now"
+        );
+    }
+
+    /// The panel's answers reach the agent through the model.
+    #[gpui::test]
+    fn respond_and_answer_reach_the_session(cx: &mut TestAppContext) {
+        let model = model(cx);
+        let (id, session, _tx) = working_chat(&model, cx);
+        let _lease = model.read_with(cx, |m, _| m.lease(&id).unwrap());
+        let r = model.update(cx, |m, cx| m.respond(&id, "a1".into(), true, cx));
+        assert_eq!(r, Answered::Sent);
+        let r = model.update(cx, |m, cx| {
+            m.answer(&id, "q1".into(), vec!["Yes".into()], None, cx)
+        });
+        assert_eq!(r, Answered::Sent);
+        assert!(model.update(cx, |m, _| m.interrupt(&id, Some("after".into()))));
+        assert_eq!(
+            session.calls(),
+            ["respond a1 true", "answer q1 [\"Yes\"] None", "interrupt"]
+        );
+        model.read_with(cx, |m, _| {
+            let c = m.core(&id).unwrap();
+            assert_eq!(c.queued, ["after"]);
+            assert!(c.transcript.stop_requested);
+        });
+    }
+}

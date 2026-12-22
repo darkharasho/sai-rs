@@ -49,13 +49,13 @@ fn card_line(label: &str, w: &WorkSummary) -> String {
 impl ChatView {
     /// Recount the worktree's changes off the UI thread.
     pub(super) fn refresh_work(&mut self, cx: &mut Context<Self>) {
-        let Some(dir) = self.worktree_dir().map(Path::to_path_buf) else {
+        let Some(dir) = self.worktree_dir(cx).map(Path::to_path_buf) else {
             if self.work.take().is_some() {
                 cx.notify();
             }
             return;
         };
-        let (chat_id, project) = (self.chat.chat_id.clone(), self.chat.core.project.clone());
+        let (chat_id, project) = (self.chat.chat_id.clone(), self.core(cx).project.clone());
         cx.spawn(async move |this, cx| {
             let wt = dir.clone();
             let work = cx
@@ -68,7 +68,7 @@ impl ChatView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 // The user may have moved to another chat meanwhile.
-                if this.chat.chat_id == chat_id && this.worktree_dir() == Some(dir.as_path()) {
+                if this.chat.chat_id == chat_id && this.worktree_dir(cx) == Some(dir.as_path()) {
                     this.work = work;
                     cx.notify();
                 }
@@ -78,8 +78,8 @@ impl ChatView {
     }
 
     /// The worktree card's MERGE/DISCARD can run now.
-    fn can_close_worktree(&self) -> bool {
-        !self.chat.core.transcript.busy
+    fn can_close_worktree(&self, cx: &gpui::App) -> bool {
+        !self.core(cx).transcript.busy
             && !self.held.preparing(&self.chat.chat_id)
             && !self.closing.contains(&self.chat.chat_id)
     }
@@ -88,19 +88,19 @@ impl ChatView {
     /// checkout's branch, then remove the worktree and branch.
     pub fn merge(&mut self, cx: &mut Context<Self>) {
         let (Some(dir), Some(branch)) = (
-            self.worktree_dir().map(Path::to_path_buf),
-            self.worktree_branch().map(str::to_string),
+            self.worktree_dir(cx).map(Path::to_path_buf),
+            self.worktree_branch(cx).map(str::to_string),
         ) else {
             return;
         };
-        if !self.can_close_worktree() {
+        if !self.can_close_worktree(cx) {
             return;
         }
         let label = self.branch_label();
         let title = self
-            .chat_title()
+            .chat_title(cx)
             .unwrap_or_else(|| format!("sai-rs chat {label}"));
-        let project = self.chat.core.project.clone();
+        let project = self.core(cx).project.clone();
         self.close_worktree(dir.clone(), cx, move || {
             let fail = |text: String| Closed {
                 notices: vec![text],
@@ -144,16 +144,16 @@ impl ChatView {
     /// Delete the chat's worktree and branch, work and all.
     pub fn discard(&mut self, cx: &mut Context<Self>) {
         let (Some(dir), Some(branch)) = (
-            self.worktree_dir().map(Path::to_path_buf),
-            self.worktree_branch().map(str::to_string),
+            self.worktree_dir(cx).map(Path::to_path_buf),
+            self.worktree_branch(cx).map(str::to_string),
         ) else {
             return;
         };
-        if !self.can_close_worktree() {
+        if !self.can_close_worktree(cx) {
             return;
         }
         let label = self.branch_label();
-        let project = self.chat.core.project.clone();
+        let project = self.core(cx).project.clone();
         self.close_worktree(dir.clone(), cx, move || {
             let r = sai_git::repo_root(&project)
                 .ok_or_else(|| std::io::Error::other("not a git repository"))
@@ -178,9 +178,9 @@ impl ChatView {
         job: impl FnOnce() -> Closed + Send + 'static,
     ) {
         // No agent may keep running in a folder about to be deleted.
-        self.stop_session();
+        self.stop_session(cx);
         let chat_id = self.chat.chat_id.clone();
-        let log_path = self.chat.core.log_path.clone();
+        let log_path = self.core(cx).log_path.clone();
         self.closing.insert(chat_id.clone());
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -206,9 +206,9 @@ impl ChatView {
                 for text in notices {
                     this.notice(text, cx);
                 }
-                if this.worktree_dir().is_none() {
-                    this.stop_session();
-                    let project = this.chat.core.project.clone();
+                if this.worktree_dir(cx).is_none() {
+                    this.stop_session(cx);
+                    let project = this.core(cx).project.clone();
                     this.set_cwd(project, cx);
                 }
                 this.work = None;
@@ -232,8 +232,8 @@ impl ChatView {
             return; // One prepare per chat; this one waits on it.
         }
         let chat_id = self.chat.chat_id.clone();
-        let project = self.chat.core.project.clone();
-        let provider = self.chat.core.provider;
+        let project = self.core(cx).project.clone();
+        let provider = self.core(cx).provider;
         cx.spawn(async move |this, cx| {
             let (id, root) = (chat_id.clone(), project.clone());
             let result = cx
@@ -263,6 +263,25 @@ impl ChatView {
             if !self.held.finish_away(chat_id, result.is_err()) && result.is_err() {
                 return;
             }
+            // Still in the project model (running, held, or parked): record
+            // it through the chat's core, which has its log open.
+            if self.project.read(cx).core(chat_id).is_some() {
+                if let Ok(p) = result {
+                    self.project.update(cx, |m, cx| {
+                        m.ensure_log(chat_id, cx);
+                        m.push(
+                            chat_id,
+                            ChatEvent::Worktree {
+                                path: p.path,
+                                branch: p.branch,
+                            },
+                            cx,
+                        );
+                    });
+                }
+                cx.notify();
+                return;
+            }
             let dir = log::chats_dir();
             let path = dir.join(format!("{chat_id}.jsonl"));
             let log = if path.exists() {
@@ -273,7 +292,7 @@ impl ChatView {
                     &Header {
                         chat_id: chat_id.to_string(),
                         provider: provider.id().into(),
-                        project: self.chat.core.project.clone(),
+                        project: self.core(cx).project.clone(),
                         created: log::now_secs(),
                         origin: None,
                     },
@@ -292,7 +311,7 @@ impl ChatView {
         match result {
             Ok(p) => {
                 self.set_cwd(p.cwd, cx);
-                self.ensure_log();
+                self.ensure_log(cx);
                 self.push_local(
                     ChatEvent::Worktree {
                         path: p.path,
@@ -323,9 +342,9 @@ impl ChatView {
     /// `SAI/3F2A  4 files  +120 −18   [DIFF] [MERGE] [DISCARD]` above the
     /// composer while the chat's worktree holds work.
     pub(super) fn worktree_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.worktree_dir()?;
+        self.worktree_dir(cx)?;
         let work = self.work()?;
-        let enabled = self.can_close_worktree();
+        let enabled = self.can_close_worktree(cx);
         let button = |id: &'static str, text: &'static str, action, on: bool| {
             div()
                 .id(id)

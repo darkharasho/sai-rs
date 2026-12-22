@@ -73,7 +73,7 @@ impl ChatView {
     /// Put pending comments ahead of `text` and mark them sent with the
     /// user message about to be added.
     pub(super) fn attach_comments(&mut self, text: String, cx: &mut Context<Self>) -> String {
-        let at = self.chat.core.transcript.items.len();
+        let at = self.core(cx).transcript.items.len();
         self.attach_comments_at(text, at, cx)
     }
 
@@ -199,8 +199,8 @@ impl ChatView {
         if !self.has_pending_comments() || self.closing.contains(&self.chat.chat_id) {
             return;
         }
-        if self.chat.core.transcript.busy {
-            self.chat.core.queued.push(String::new());
+        if self.core(cx).transcript.busy {
+            self.with_model(cx, |m, id, cx| m.queue(id, String::new(), cx));
             cx.notify();
             return;
         }
@@ -214,7 +214,7 @@ impl ChatView {
         t: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let reply = c.sent_in.and_then(|u| self.reply_to(u));
+        let reply = c.sent_in.and_then(|u| self.reply_to(u, cx));
         div()
             .mt(px(space::XS))
             .px(px(space::M))

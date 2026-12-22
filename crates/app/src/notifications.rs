@@ -6,9 +6,13 @@
 
 use std::{cell::RefCell, collections::HashMap};
 
-use gpui::{AnyWindowHandle, App, SharedString, SystemNotification, WeakEntity};
+use gpui::{AnyWindowHandle, App, Entity, SharedString, SystemNotification, WeakEntity};
 
-use crate::{app_settings::AppSettings, chat_view::ChatView};
+use crate::{
+    app_settings::AppSettings,
+    chat_view::ChatView,
+    project_model::{ProjectEvent, ProjectModel},
+};
 
 /// The id GPUI gives the app (Windows' AppUserModelID; the app name on
 /// Linux); matches the Flatpak and desktop entry id.
@@ -104,6 +108,47 @@ pub fn init(cx: &mut App) {
 /// Remember the chat pane of a window (`id` is the pane's window id).
 pub fn register(id: u64, window: AnyWindowHandle, view: WeakEntity<ChatView>) {
     REGISTRY.with(|r| r.borrow_mut().views.insert(id, (window, view)));
+}
+
+/// Post the notifications a project's chats call for, in the window that
+/// shows the chat, else one that holds it, else the project's most recent
+/// one (none open: no notification, as there's nowhere to show the chat).
+pub fn watch(model: &Entity<ProjectModel>, cx: &mut App) {
+    cx.subscribe(model, |model, ev: &ProjectEvent, cx| {
+        let ProjectEvent::Notify {
+            kind,
+            chat_id,
+            title,
+            message,
+        } = ev
+        else {
+            return;
+        };
+        let recent = model.read(cx).recent_window();
+        let views: Vec<(u64, WeakEntity<ChatView>)> = REGISTRY.with(|r| {
+            r.borrow()
+                .views
+                .iter()
+                .map(|(id, (_, v))| (*id, v.clone()))
+                .collect()
+        });
+        let best = views
+            .into_iter()
+            .filter_map(|(id, v)| {
+                let v = v.upgrade()?;
+                let v = v.read(cx);
+                if v.project_model() != &model {
+                    return None;
+                }
+                let rank = (v.holds_chat(chat_id), Some(id) == recent);
+                Some((rank, id, v.window_active()))
+            })
+            .max_by_key(|(rank, ..)| *rank);
+        if let Some((_, window_id, focused)) = best {
+            post(*kind, window_id, chat_id, title, message, focused, cx);
+        }
+    })
+    .detach();
 }
 
 fn tag(window_id: u64, chat_id: &str) -> String {

@@ -50,7 +50,7 @@ impl Loss {
         for s in shells {
             let s = s.read(cx);
             loss.files.extend(s.unsaved(cx));
-            loss.chats += s.chat_view().read(cx).busy() as usize;
+            loss.chats += s.chat_view().read(cx).busy(cx) as usize;
         }
         loss
     }
@@ -376,7 +376,7 @@ impl Host {
         let id = shell.entity_id();
         let chat = shell.read(cx).chat_view().clone();
         let sub = cx.observe(&chat, move |this, chat, cx| {
-            let busy = chat.read(cx).busy();
+            let busy = chat.read(cx).busy(cx);
             let was = this.was_busy.insert(id, busy).unwrap_or(false);
             if busy {
                 this.done.remove(&id);
@@ -404,9 +404,9 @@ impl Host {
 
     pub fn state(&self, shell: &Entity<Shell>, cx: &App) -> WsState {
         let chat = shell.read(cx).chat_view().read(cx);
-        if chat.needs_approval() {
+        if chat.needs_approval(cx) {
             WsState::Approval
-        } else if chat.busy() {
+        } else if chat.busy(cx) {
             WsState::Busy
         } else if self.done.contains(&shell.entity_id()) {
             WsState::Done

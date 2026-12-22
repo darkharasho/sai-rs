@@ -24,7 +24,7 @@ impl Shell {
             .unwrap_or_else(|| "~".into());
         let others = self.others(cx);
         let chat = self.chat.read(cx);
-        let branch_chip = chat.worktree_dir().map(|_| {
+        let branch_chip = chat.worktree_dir(cx).map(|_| {
             div()
                 .px(px(space::XS))
                 .h(px(t.ty.row() - 8.))
