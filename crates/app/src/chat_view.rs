@@ -969,6 +969,7 @@ impl ChatView {
             provider: self.chat.provider.id().into(),
             project: self.chat.project.clone(),
             created: log::now_secs(),
+            origin: None,
         };
         let dir = log::chats_dir();
         match ChatLog::create(&dir, &header) {

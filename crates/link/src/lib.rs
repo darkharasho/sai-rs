@@ -5,6 +5,7 @@ mod channel;
 mod identity;
 pub mod noise;
 mod pake;
+pub mod proto;
 mod wire;
 
 pub use channel::SecureChannel;

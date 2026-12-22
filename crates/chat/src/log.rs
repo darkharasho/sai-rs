@@ -24,6 +24,9 @@ pub struct Header {
     pub project: PathBuf,
     /// Seconds since the Unix epoch.
     pub created: u64,
+    /// Device or machine name of a chat started remotely (sai link).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 pub fn chats_dir() -> PathBuf {
@@ -241,6 +244,7 @@ mod tests {
             provider: "claude".into(),
             project: "/p".into(),
             created: 1,
+            origin: None,
         };
         {
             let mut log = ChatLog::create(&dir, &header).unwrap();
@@ -283,6 +287,7 @@ mod tests {
             provider: "codex".into(),
             project: "/p".into(),
             created: 1,
+            origin: None,
         };
         drop(ChatLog::create(&dir, &header).unwrap());
         let path = dir.join("c2.jsonl");
@@ -295,12 +300,27 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn header_without_origin_still_loads() {
+        let old = r#"{"chat_id":"c1","provider":"claude","project":"/p","created":7}"#;
+        let h: Header = serde_json::from_str(old).unwrap();
+        assert_eq!(h.origin, None);
+        // And None is not written back out.
+        assert!(!serde_json::to_string(&h).unwrap().contains("origin"));
+        let h2: Header = serde_json::from_str(
+            r#"{"chat_id":"c1","provider":"claude","project":"/p","created":7,"origin":"Pixel"}"#,
+        )
+        .unwrap();
+        assert_eq!(h2.origin.as_deref(), Some("Pixel"));
+    }
+
     fn test_header(id: &str) -> Header {
         Header {
             chat_id: id.into(),
             provider: "claude".into(),
             project: "/p".into(),
             created: 1,
+            origin: None,
         }
     }
 

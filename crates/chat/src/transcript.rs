@@ -1,15 +1,19 @@
 //! The chat as the UI shows it, built by folding [`ChatEvent`]s.
 
+use serde::{Deserialize, Serialize};
+
 use crate::event::{BackgroundTask, ChatEvent, Question, Usage, WorktreeRef};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ToolStatus {
     Running,
     Done,
     Failed,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ApprovalState {
     Pending,
     Allowed,
@@ -23,7 +27,10 @@ pub const TOOL_OUTPUT_CAP: usize = 256 << 10;
 const TRUNCATED: &str = "… (earlier output truncated)\n";
 const CUT: &str = "\n… (output truncated)\n";
 
-#[derive(Clone, Debug, PartialEq)]
+/// Wire form (sai link): `{"kind": "user", "value": "text"}`; struct variants
+/// carry their fields as `value`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Item {
     User(String),
     Assistant(String),
@@ -46,7 +53,9 @@ pub enum Item {
         questions: Vec<Question>,
         /// `None` while waiting; then one answer per question (empty when
         /// skipped).
+        #[serde(default)]
         answers: Option<Vec<String>>,
+        #[serde(default)]
         reply: Option<String>,
     },
     Notice(String),
@@ -430,6 +439,58 @@ fn capped(out: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn item_serde_roundtrip() {
+        use crate::event::QuestionOption;
+        let items = vec![
+            Item::User("hi".into()),
+            Item::Assistant("hello".into()),
+            Item::Thinking("hmm".into()),
+            Item::Tool {
+                id: "t1".into(),
+                name: "Bash".into(),
+                input: json!({"command": "ls"}),
+                output: "a\nb".into(),
+                status: ToolStatus::Done,
+            },
+            Item::Approval {
+                id: "a1".into(),
+                title: "Run ls".into(),
+                detail: "ls".into(),
+                state: ApprovalState::Pending,
+            },
+            Item::Question {
+                id: "q1".into(),
+                questions: vec![Question {
+                    question: "Which?".into(),
+                    header: "Pick".into(),
+                    options: vec![QuestionOption {
+                        label: "A".into(),
+                        description: String::new(),
+                    }],
+                    multi_select: true,
+                }],
+                answers: Some(vec!["A".into()]),
+                reply: None,
+            },
+            Item::Notice("n".into()),
+            Item::Error("e".into()),
+        ];
+        for item in items {
+            let v = serde_json::to_value(&item).unwrap();
+            let back: Item = serde_json::from_value(v.clone()).unwrap();
+            assert_eq!(back, item, "{v}");
+        }
+        assert_eq!(
+            serde_json::to_value(Item::User("hi".into())).unwrap(),
+            json!({"kind": "user", "value": "hi"})
+        );
+        assert_eq!(
+            serde_json::to_value(ToolStatus::Failed).unwrap(),
+            json!("failed")
+        );
+    }
 
     #[test]
     fn deltas_then_final_text_replace() {

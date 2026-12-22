@@ -275,6 +275,7 @@ impl ChatView {
                         provider: provider.id().into(),
                         project: self.chat.project.clone(),
                         created: log::now_secs(),
+                        origin: None,
                     },
                 )
             };
