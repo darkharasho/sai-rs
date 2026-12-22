@@ -213,6 +213,25 @@ void main() {
       final ctx = tester.element(find.byType(EditableText));
       expect(CupertinoTheme.of(ctx).primaryColor, c.accent);
       expect(CupertinoTheme.of(ctx).brightness, Brightness.dark);
+      expect(CupertinoTheme.of(ctx).selectionHandleColor, c.accent);
+      // Select a word for real and check what the shown handles paint with.
+      // On the text itself ('abc' sits at the left).
+      final field =
+          tester.getTopLeft(find.byType(EditableText)) + const Offset(10, 8);
+      await tester.tapAt(field);
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.tapAt(field);
+      await tester.pumpAndSettle();
+      expect(controller.selection.isCollapsed, isFalse);
+      final handles = tester
+          .widgetList<CustomPaint>(find.byType(CustomPaint))
+          .map((p) => p.painter)
+          .where((p) => '${p.runtimeType}'.contains('SelectionHandlePainter'))
+          .toList();
+      expect(handles, hasLength(2));
+      for (final h in handles) {
+        expect((h as dynamic).color, c.accent);
+      }
     } finally {
       debugDefaultTargetPlatformOverride = null;
     }

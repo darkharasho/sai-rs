@@ -93,6 +93,26 @@ class _SaiTextFieldState extends State<SaiTextField>
 
   void _refresh() => setState(() {});
 
+  // EditableText shows no selection handles unless told to; this is the
+  // iOS text field's rule for when they show.
+  var _showHandles = false;
+
+  bool _shouldShowHandles(SelectionChangedCause? cause) {
+    if (!_gestures.shouldShowSelectionToolbar ||
+        !_gestures.shouldShowSelectionHandles) {
+      return false;
+    }
+    if (widget.controller.selection.isCollapsed) return false;
+    if (cause == SelectionChangedCause.keyboard) return false;
+    if (cause == SelectionChangedCause.stylusHandwriting) return true;
+    return widget.controller.text.isNotEmpty;
+  }
+
+  void _selectionChanged(TextSelection _, SelectionChangedCause? cause) {
+    final show = _shouldShowHandles(cause);
+    if (show != _showHandles) setState(() => _showHandles = show);
+  }
+
   bool get _touch => switch (defaultTargetPlatform) {
     TargetPlatform.iOS || TargetPlatform.android => true,
     _ => false,
@@ -117,6 +137,8 @@ class _SaiTextFieldState extends State<SaiTextField>
           ? SystemContextMenu.editableText(editableTextState: state)
           : const SizedBox.shrink(),
       rendererIgnoresPointer: true,
+      showSelectionHandles: _showHandles,
+      onSelectionChanged: _selectionChanged,
       keyboardType: widget.keyboardType,
       textInputAction: widget.textInputAction,
       textCapitalization: widget.textCapitalization,
@@ -165,11 +187,12 @@ class _SaiTextFieldState extends State<SaiTextField>
                           : const SizedBox.shrink(),
                     ),
                   // Data only (draws nothing): the iOS selection handles
-                  // take CupertinoTheme's primary colour, system blue by
-                  // default.
+                  // paint in CupertinoTheme's selectionHandleColor (system
+                  // blue by default, not derived from primaryColor).
                   CupertinoTheme(
                     data: CupertinoThemeData(
                       primaryColor: c.accent,
+                      selectionHandleColor: c.accent,
                       brightness: c.isDark ? Brightness.dark : Brightness.light,
                     ),
                     child: editable,
