@@ -16,7 +16,8 @@ use sai_theme::{FONT_MONO, Theme};
 use sai_ui::card::mix;
 
 use crate::widgets::{
-    Kind, RADIUS, badge, button, check, checkbox, clock, color, dot, header, mono, prose, small_button,
+    Kind, RADIUS, badge, button, check, checkbox, clock, color, dot, header, mono, prose,
+    small_button,
 };
 
 /// `--demo` screens.
