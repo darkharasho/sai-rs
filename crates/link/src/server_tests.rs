@@ -341,7 +341,11 @@ fn stopping_refuses_handshakes_in_flight_as_shutting_down() {
 fn one_server_per_link_dir() {
     let desk = tempfile::tempdir().unwrap();
     let (host, _approvals) = MockHost::new(true);
-    let srv = server(desk.path(), &host);
+    // Another process holding the lock (a plain lock this process never
+    // registered): refused at once.
+    let other = std::fs::File::create(desk.path().join("link.lock")).unwrap();
+    other.try_lock().unwrap();
+    let started = Instant::now();
     let e = LinkServer::start_with(
         desk.path().to_path_buf(),
         Arc::new(MockRef(host.clone())),
@@ -349,14 +353,21 @@ fn one_server_per_link_dir() {
     )
     .err()
     .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1));
     assert_eq!(e.kind(), io::ErrorKind::ResourceBusy);
     assert_eq!(e.to_string(), DIR_IN_USE);
-    // Stopping (not just dropping) gives the dir up.
-    srv.stop();
+    drop(other);
+    // Free again: it starts.
+    let srv = server(desk.path(), &host);
+    // This process's own server still stopping: the next one waits for it.
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        srv.stop();
+    });
     let again = server(desk.path(), &host);
+    stopper.join().unwrap();
     drop(again);
-    drop(srv);
-    // And dropping does too.
+    // Dropping released it too.
     let _third = server(desk.path(), &host);
 }
 

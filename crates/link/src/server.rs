@@ -196,7 +196,7 @@ pub(crate) struct Inner {
     pub(crate) lan_port: Option<u16>,
     advert: Mutex<Option<lan::Advert>>,
     /// Held while serving: one server per link dir (see [`lock_dir`]).
-    dir_lock: Mutex<Option<std::fs::File>>,
+    dir_lock: Mutex<Option<DirLock>>,
 }
 
 /// A connection's place in the pre-auth gate, then (once authenticated) in
@@ -319,22 +319,82 @@ impl std::fmt::Debug for LinkServer {
 pub const DIR_IN_USE: &str =
     "Another sai on this computer is already serving link from the same data folder";
 
-/// Take the link dir's exclusive lock (`link.lock`), so two processes on one
-/// data dir never fight over the relay socket and the LAN port. The OS
-/// drops it if the process dies.
-fn lock_dir(dir: &std::path::Path) -> io::Result<std::fs::File> {
+/// How long a server waits for this process's previous server on the same
+/// dir to finish stopping (the app stops servers off its UI thread, so a
+/// quick off-and-on overlaps).
+const OWN_STOP_WAIT: Duration = Duration::from_secs(3);
+
+/// Link dirs this process holds the lock of, and a condvar rung on release.
+fn own_locks() -> &'static (Mutex<std::collections::HashSet<PathBuf>>, Condvar) {
+    static OWN: std::sync::OnceLock<(Mutex<std::collections::HashSet<PathBuf>>, Condvar)> =
+        std::sync::OnceLock::new();
+    OWN.get_or_init(Default::default)
+}
+
+/// A link dir's exclusive lock (`link.lock`), so two processes on one data
+/// dir never fight over the relay socket and the LAN port. The OS drops it
+/// if the process dies.
+pub(crate) struct DirLock {
+    file: Option<std::fs::File>,
+    key: PathBuf,
+}
+
+impl Drop for DirLock {
+    fn drop(&mut self) {
+        let (set, cv) = own_locks();
+        let mut own = lock(set);
+        // Closed (so unlocked) before a waiter can look again.
+        drop(self.file.take());
+        own.remove(&self.key);
+        cv.notify_all();
+    }
+}
+
+/// Take `dir`'s lock. Held by another process: fails at once with
+/// [`DIR_IN_USE`]. Held by a server of this process that is stopping:
+/// waits for it a little.
+fn lock_dir(dir: &std::path::Path) -> io::Result<DirLock> {
+    let key = dunce_key(dir);
     let f = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(dir.join("link.lock"))?;
-    match f.try_lock() {
-        Ok(()) => Ok(f),
-        Err(std::fs::TryLockError::WouldBlock) => {
-            Err(io::Error::new(io::ErrorKind::ResourceBusy, DIR_IN_USE))
+    let end = Instant::now() + OWN_STOP_WAIT;
+    let (set, cv) = own_locks();
+    loop {
+        // Checked before trying, under the registry's lock, so a release
+        // between the two can't be missed.
+        let own = lock(set);
+        match f.try_lock() {
+            Ok(()) => {
+                drop(own);
+                lock(set).insert(key.clone());
+                return Ok(DirLock { file: Some(f), key });
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let left = end.saturating_duration_since(Instant::now());
+                if !own.contains(&key) {
+                    return Err(io::Error::new(io::ErrorKind::ResourceBusy, DIR_IN_USE));
+                }
+                if left.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ResourceBusy,
+                        "sai link is still stopping; try again in a moment",
+                    ));
+                }
+                let _ = cv
+                    .wait_timeout(own, left.min(Duration::from_millis(50)))
+                    .unwrap_or_else(|p| p.into_inner());
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
         }
-        Err(std::fs::TryLockError::Error(e)) => Err(e),
     }
+}
+
+/// `dir` as the registry keys it.
+fn dunce_key(dir: &std::path::Path) -> PathBuf {
+    std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
 }
 
 /// Bind the LAN listener on the port used last time (so devices' address
