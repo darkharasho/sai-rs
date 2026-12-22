@@ -78,6 +78,9 @@ struct LinkMeta {
     pairing: u64,
     /// `link.enabled` as last seen, to act only when it changes.
     enabled: Option<bool>,
+    /// Why the last start failed (say, another sai serves link from the
+    /// same data folder), until a start works or link is turned off.
+    error: Option<String>,
 }
 
 impl Global for LinkMeta {}
@@ -316,11 +319,13 @@ pub fn init(cx: &mut App) {
 /// not stop a server a pairing started while link is off.
 fn settings_changed(cx: &mut App) {
     let link = crate::app_settings::AppSettings::get(cx).link.clone();
-    {
+    // The hostname is only looked up while serving.
+    if running(cx) {
+        let display = link.display_name();
         let m = meta(cx);
         let mut name = m.name.lock().unwrap_or_else(|p| p.into_inner());
-        if *name != link.name {
-            *name = link.name.clone();
+        if *name != display {
+            *name = display;
         }
     }
     let was = meta(cx).enabled.replace(link.enabled);
@@ -341,7 +346,7 @@ pub fn start(cx: &mut App) {
     }
     let name = cx
         .try_global::<AppSettings>()
-        .map(|s| s.file.settings.link.name.clone())
+        .map(|s| s.file.settings.link.display_name())
         .unwrap_or_else(sai_settings::hostname);
     let sources = Sources {
         chats_dir: log::chats_dir(),
@@ -349,11 +354,28 @@ pub fn start(cx: &mut App) {
     };
     let dir = link_dir(cx);
     let relay = Some(sai_link::relay_url());
-    if let Err(e) = start_server(cx, name, sources, move |host| {
+    let r = start_server(cx, name, sources, move |host| {
         LinkServer::start(dir, host, relay)
-    }) {
+    });
+    set_start_error(r.err().map(|e| e.to_string()), cx);
+}
+
+/// Remember why link didn't start (or that it did), and tell the UI.
+pub(crate) fn set_start_error(error: Option<String>, cx: &mut App) {
+    if let Some(e) = &error {
         eprintln!("sai-rs: sai link didn't start: {e}");
     }
+    if meta(cx).error == error {
+        return;
+    }
+    meta(cx).error = error;
+    let ui = LinkUi::global(cx);
+    ui.update(cx, |_, cx| cx.emit(LinkHostEvent::PeersChanged));
+}
+
+/// Why link isn't running although it should be, if a start failed.
+pub fn start_error(cx: &App) -> Option<String> {
+    cx.try_global::<LinkMeta>().and_then(|m| m.error.clone())
 }
 
 /// Whether a server is running (link on, or a pairing open).
@@ -363,6 +385,9 @@ pub fn running(cx: &App) -> bool {
 
 /// Stop serving: every device is disconnected.
 pub fn stop(cx: &mut App) {
+    if cx.has_global::<LinkMeta>() {
+        set_start_error(None, cx);
+    }
     if cx.has_global::<LinkHandle>() {
         let h = cx.global_mut::<LinkHandle>();
         h.1 = None;
@@ -392,7 +417,8 @@ pub fn begin_pairing(
         m.pairing
     };
     let Some(LinkHandle(Some(server), calls)) = cx.try_global::<LinkHandle>() else {
-        return Err(io::Error::other("sai link didn't start"));
+        let why = start_error(cx).unwrap_or_else(|| "sai link didn't start".into());
+        return Err(io::Error::other(why));
     };
     let calls = calls.clone();
     server.begin_pairing_with(on_offer, move |r| {
@@ -1191,6 +1217,9 @@ fn chat_new(
     if let Some(h) = st.borrow_mut().work.get_mut(&id) {
         h.creator = Some(peer.public);
     }
+    // The device may have left while the project was checked: then nothing
+    // will ever let go of this hold.
+    release_orphans(st, cx);
     Ok(json!({ "chat_id": id }))
 }
 
@@ -2128,6 +2157,50 @@ mod tests {
         let r = call(cx, &fx, "chat.send", json!({"chat_id": id, "text": "next"}));
         assert_eq!(r, Ok(json!({"queued": false})));
         assert_eq!(session.calls(), ["send next"]);
+        fx.stop(cx);
+    }
+
+    /// A `chat.new` that finishes after its device left (the project check
+    /// is async) doesn't hold the chat forever.
+    #[gpui::test]
+    fn chat_new_for_a_device_already_gone_holds_nothing(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let st: Shared = cx.update(|cx| {
+            Rc::new(RefCell::new(State {
+                sources: Sources {
+                    chats_dir: fx.root.join("chats"),
+                    recent: Vec::new,
+                },
+                ui: LinkUi::global(cx),
+                subs: HashMap::new(),
+                next: 0,
+                work: HashMap::new(),
+                watched: HashSet::new(),
+                model_subs: Vec::new(),
+                projects_sub: None,
+                refreshing: false,
+                dirty: false,
+            }))
+        });
+        let gone = Peer {
+            public: [9; 32],
+            name: "Gone".into(),
+            kind: PeerKind::Phone,
+            conn: 99,
+        };
+        let r = cx.update(|cx| {
+            chat_new(
+                &st,
+                &gone,
+                fx.root.clone(),
+                &json!({"provider": "claude"}),
+                cx,
+            )
+        });
+        let id = r.unwrap()["chat_id"].as_str().unwrap().to_string();
+        cx.run_until_parked();
+        assert!(st.borrow().work.is_empty());
+        assert!(fx.model.read_with(cx, |m, _| m.core(&id).is_none()));
         fx.stop(cx);
     }
 

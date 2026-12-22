@@ -144,24 +144,37 @@ impl Shell {
     }
 }
 
-/// The connected-devices chip: `⇄ 2` and a tooltip naming each device and
-/// its path, or nothing with no device connected.
+/// The connected-devices chip: `⇄ 2` (devices, not connections: one
+/// device on the LAN and the relay at once is one) and a tooltip naming each
+/// device once with its paths, or nothing with no device connected.
 fn link_chip(peers: &[(sai_link::Peer, sai_link::Path)]) -> Option<(SharedString, String)> {
     if peers.is_empty() {
         return None;
     }
-    let tip = peers
+    // Device key → (name, paths), in order of first connection.
+    let mut devices: Vec<([u8; 32], &str, Vec<sai_link::Path>)> = Vec::new();
+    for (p, path) in peers {
+        match devices.iter_mut().find(|(k, _, _)| *k == p.public) {
+            Some((_, _, paths)) => {
+                if !paths.contains(path) {
+                    paths.push(*path);
+                }
+            }
+            None => devices.push((p.public, &p.name, vec![*path])),
+        }
+    }
+    let tip = devices
         .iter()
-        .map(|(p, path)| {
-            format!(
-                "{} · {}",
-                p.name,
-                crate::settings_pane::devices::path_text(*path)
-            )
+        .map(|(_, name, paths)| {
+            let paths: Vec<&str> = paths
+                .iter()
+                .map(|p| crate::settings_pane::devices::path_text(*p))
+                .collect();
+            format!("{name} · {}", paths.join(", "))
         })
         .collect::<Vec<_>>()
         .join("\n");
-    Some((format!("⇄ {}", peers.len()).into(), tip))
+    Some((format!("⇄ {}", devices.len()).into(), tip))
 }
 
 #[cfg(test)]
@@ -189,6 +202,23 @@ mod tests {
         .unwrap();
         assert_eq!(text.as_ref(), "⇄ 2");
         assert_eq!(tip, "Pixel 9 · LAN\niPad · relay");
+    }
+
+    #[test]
+    fn chip_counts_devices_not_connections() {
+        let mut again = peer("Pixel 9", 3);
+        again.public = peer("Pixel 9", 1).public;
+        let mut third = peer("Pixel 9", 4);
+        third.public = again.public;
+        let (text, tip) = link_chip(&[
+            (peer("Pixel 9", 1), Path::Lan),
+            (peer("iPad", 2), Path::Relay),
+            (again, Path::Relay),
+            (third, Path::Relay),
+        ])
+        .unwrap();
+        assert_eq!(text.as_ref(), "⇄ 2");
+        assert_eq!(tip, "Pixel 9 · LAN, relay\niPad · relay");
     }
 
     #[gpui::test]

@@ -103,6 +103,11 @@ impl Holds {
     pub(crate) fn shown(&self) -> bool {
         self.shown.get() > 0
     }
+
+    /// How many leases hold the chat.
+    pub(crate) fn leases(&self) -> usize {
+        self.leases.get()
+    }
 }
 
 /// A hold on a chat: while one exists, the chat's core stays in its

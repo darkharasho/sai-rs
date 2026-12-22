@@ -11,6 +11,7 @@ use gpui::{
     WindowHandle, div,
 };
 
+use crate::project_model::{ChatLoss, Holding, chats_lost};
 use crate::shell::Shell;
 
 /// What an open workspace is doing, for the switcher and title bar.
@@ -40,26 +41,42 @@ pub struct Host {
 struct Loss {
     /// Titles of tabs with unsaved changes.
     files: Vec<SharedString>,
-    /// Chats with a turn running.
-    chats: usize,
+    /// Live chats that would stop.
+    chats: ChatLoss,
 }
 
 impl Loss {
+    /// Closing `shells` while the app keeps running: their unsaved files,
+    /// and the live chats nothing else (another window, a paired device)
+    /// holds.
     fn of<'a>(shells: impl IntoIterator<Item = &'a Entity<Shell>>, cx: &App) -> Self {
         let mut loss = Loss::default();
-        // A chat shown in two windows is one chat.
-        let mut chats = std::collections::HashSet::new();
+        let mut held = Holding::new();
         for s in shells {
             let s = s.read(cx);
             loss.files.extend(s.unsaved(cx));
-            chats.extend(s.chat_view().read(cx).busy_chats(cx));
+            let (model, ids) = s.chat_view().read(cx).held_chats();
+            for id in ids {
+                *held.entry((model.entity_id(), id)).or_default() += 1;
+            }
         }
-        loss.chats = chats.len();
+        loss.chats = chats_lost(Some(&held), cx);
+        loss
+    }
+
+    /// Quitting: `shells`' unsaved files, and every live chat in the app,
+    /// those only a paired device holds too (link stops with the app).
+    fn quitting<'a>(shells: impl IntoIterator<Item = &'a Entity<Shell>>, cx: &App) -> Self {
+        let mut loss = Loss::default();
+        for s in shells {
+            loss.files.extend(s.read(cx).unsaved(cx));
+        }
+        loss.chats = chats_lost(None, cx);
         loss
     }
 
     fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.chats == 0
+        self.files.is_empty() && self.chats.chats == 0
     }
 
     fn detail(&self) -> String {
@@ -71,15 +88,28 @@ impl Loss {
             }
             parts.push(format!("Unsaved changes: {}.", names.join(", ")));
         }
-        match self.chats {
-            0 => {}
-            1 => parts.push("A running chat will be stopped. Its history is kept.".into()),
-            n => parts.push(format!(
-                "{n} running chats will be stopped. Their history is kept."
-            )),
+        if let Some(line) = chats_line(self.chats) {
+            parts.push(line);
         }
         parts.join("\n")
     }
+}
+
+/// "2 running chats will be stopped, including 1 a paired device
+/// started. Their history is kept."
+fn chats_line(c: ChatLoss) -> Option<String> {
+    let remote = match c.remote {
+        0 => String::new(),
+        1 if c.chats == 1 => " a paired device started".into(),
+        n if n == c.chats => " paired devices started".into(),
+        1 => ", including 1 a paired device started,".into(),
+        n => format!(", including {n} paired devices started,"),
+    };
+    Some(match c.chats {
+        0 => return None,
+        1 => format!("A running chat{remote} will be stopped. Its history is kept."),
+        n => format!("{n} running chats{remote} will be stopped. Their history is kept."),
+    })
 }
 
 #[derive(PartialEq, Eq)]
@@ -147,7 +177,7 @@ fn quit_now(cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
         .filter_map(|h| h.read(cx).ok().map(|h| h.shells.clone()))
         .flatten()
         .collect();
-    let loss = Loss::of(&shells, cx);
+    let loss = Loss::quitting(&shells, cx);
     if loss.is_empty() {
         finish_quit(&all, cx);
         then(cx);
@@ -335,7 +365,7 @@ impl Host {
         if self.closing {
             return true;
         }
-        let loss = Loss::of(&self.shells, cx);
+        let loss = self.loss_closing(&self.shells, cx);
         if loss.is_empty() {
             self.before_close(cx);
             return true;
@@ -356,6 +386,20 @@ impl Host {
         })
         .detach();
         false
+    }
+
+    /// What closing `shells` of this window loses. When that closes the
+    /// last window, the app quits, so it's a quit's loss.
+    fn loss_closing(&self, shells: &[Entity<Shell>], cx: &App) -> Loss {
+        let me = self.window;
+        let last_window = !hosts(cx)
+            .into_iter()
+            .any(|h| AnyWindowHandle::from(h) != me);
+        if last_window && shells.len() >= self.shells.len() {
+            Loss::quitting(shells, cx)
+        } else {
+            Loss::of(shells, cx)
+        }
     }
 
     /// Save sessions and the open-workspace list before the window goes.
@@ -477,7 +521,7 @@ impl Host {
         let Some(shell) = self.shells.get(ix).cloned() else {
             return;
         };
-        let loss = Loss::of([&shell], cx);
+        let loss = self.loss_closing(std::slice::from_ref(&shell), cx);
         if loss.is_empty() {
             self.remove(ix, window, cx);
             return;
@@ -609,5 +653,38 @@ impl Focusable for Host {
 impl Render for Host {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div().size_full().child(self.active_shell().clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chats_line_names_device_started_chats() {
+        let l = |chats, remote| chats_line(ChatLoss { chats, remote });
+        assert_eq!(l(0, 0), None);
+        assert_eq!(
+            l(1, 0).unwrap(),
+            "A running chat will be stopped. Its history is kept."
+        );
+        assert_eq!(
+            l(1, 1).unwrap(),
+            "A running chat a paired device started will be stopped. Its history is kept."
+        );
+        assert_eq!(
+            l(2, 2).unwrap(),
+            "2 running chats paired devices started will be stopped. Their history is kept."
+        );
+        assert_eq!(
+            l(3, 1).unwrap(),
+            "3 running chats, including 1 a paired device started, will be stopped. \
+             Their history is kept."
+        );
+        assert_eq!(
+            l(3, 2).unwrap(),
+            "3 running chats, including 2 paired devices started, will be stopped. \
+             Their history is kept."
+        );
     }
 }

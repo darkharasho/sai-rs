@@ -23,11 +23,12 @@ pub static FIELDS: [Field; 2] = [
         toggle("link", "enabled", "Allow paired devices to connect", |s| {
             s.link.enabled
         }),
-        "Off disconnects every device. Pairing a device turns it on.",
+        "Off disconnects every device and stops chats only a device is using. \
+         Pairing a device turns it on.",
     ),
     hint(
         text("link", "name", "This computer's name", "hostname", |s| {
-            s.link.name.clone()
+            s.link.display_name()
         }),
         "What paired devices call this computer.",
     ),
@@ -78,6 +79,8 @@ pub struct Devices {
     /// The device whose Revoke is waiting to be confirmed.
     revoking: Option<[u8; 32]>,
     error: Option<SharedString>,
+    /// Why link didn't start, while that stands.
+    start_error: Option<String>,
     _ui: Subscription,
 }
 
@@ -104,6 +107,7 @@ impl Devices {
             outcome: None,
             revoking: None,
             error: None,
+            start_error: None,
             _ui: sub,
         };
         this.refresh(cx);
@@ -122,6 +126,7 @@ impl Devices {
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.pairings = link_host::pairings(cx);
         self.peers = link_host::peers(cx);
+        self.start_error = link_host::start_error(cx);
         if let Some(k) = self.revoking
             && !self.pairings.iter().any(|p| p.public == k)
         {
@@ -223,13 +228,15 @@ impl Devices {
         cx.notify();
     }
 
-    /// Refuse the device and close the panel (the offer ends with it).
+    /// Refuse the device and close the panel; the offer ends with it (also
+    /// when another offer replaced the prompted one meanwhile).
     pub fn deny(&mut self, cx: &mut Context<Self>) {
         if let Some(p) = self.panel.take() {
             if let Some((_, reply)) = &p.prompt {
                 reply.answer(false);
             }
             self.pairing = None;
+            link_host::cancel_pairing(cx);
         }
         cx.notify();
     }
@@ -621,6 +628,14 @@ impl Render for Devices {
                         )
                     }),
             )
+            .children(self.start_error.clone().map(|e| {
+                div()
+                    .py(px(space::S))
+                    .border_b_1()
+                    .border_color(t.line)
+                    .text_color(t.red)
+                    .child(format!("Link isn't running: {e}"))
+            }))
             .when(rows.is_empty(), |d| {
                 d.child(
                     div()
@@ -812,6 +827,45 @@ mod tests {
         wait(cx, |cx| {
             cx.update(|cx| (!link_host::running(cx)).then_some(()))
         });
+    }
+
+    /// Deny ends the open offer itself, not just the prompt it answers:
+    /// its code stops working (here with link on, so the server stays).
+    #[gpui::test]
+    fn deny_ends_the_open_offer(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        cx.update(|cx| {
+            cx.update_global::<AppSettings, _>(|s, _| {
+                s.file
+                    .set("link", "enabled", sai_settings::SettingValue::Bool(true))
+                    .unwrap()
+            })
+        });
+        let code = open_offer(&fx, cx);
+        fx.devices.update(cx, |d, cx| d.deny(cx));
+        cx.run_until_parked();
+        let p = phone(&fx, code);
+        wait(cx, |_| p.done.is_finished().then_some(()));
+        assert!(p.done.join().unwrap().is_err(), "the code no longer works");
+        fx.devices
+            .read_with(cx, |d, _| assert!(d.prompt().is_none()));
+        cx.update(link_host::stop);
+    }
+
+    /// A link that couldn't start says why on the page, until it's turned
+    /// off (or starts).
+    #[gpui::test]
+    fn start_error_is_shown(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let why = sai_link::DIR_IN_USE.to_string();
+        cx.update(|cx| link_host::set_start_error(Some(why.clone()), cx));
+        cx.run_until_parked();
+        fx.devices
+            .read_with(cx, |d, _| assert_eq!(d.start_error.as_ref(), Some(&why)));
+        cx.update(link_host::stop);
+        cx.run_until_parked();
+        fx.devices
+            .read_with(cx, |d, _| assert_eq!(d.start_error, None, "cleared"));
     }
 
     #[gpui::test]

@@ -42,21 +42,25 @@ impl Default for Update {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Link {
     /// Serve chats to paired devices (sai link). Off until the first
     /// pairing, which turns it on.
     pub enabled: bool,
-    /// How paired devices see this computer. Empty means its hostname.
+    /// How paired devices see this computer. Empty means its hostname
+    /// (see [`Link::display_name`]).
     pub name: String,
 }
 
-impl Default for Link {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            name: hostname(),
+impl Link {
+    /// The name devices see: `name`, or this computer's hostname. Looked up
+    /// only when asked (on macOS that runs `scutil`), never at startup.
+    pub fn display_name(&self) -> String {
+        if self.name.is_empty() {
+            hostname()
+        } else {
+            self.name.clone()
         }
     }
 }
@@ -327,9 +331,6 @@ impl Settings {
             self.git.commit_model = Git::default().commit_model;
         }
         self.link.name = self.link.name.trim().to_string();
-        if self.link.name.is_empty() {
-            self.link.name = hostname();
-        }
     }
 }
 
@@ -758,13 +759,16 @@ mod tests {
     fn link_is_off_and_named_after_the_host() {
         let s = Settings::default();
         assert!(!s.link.enabled);
-        assert_eq!(s.link.name, hostname());
-        assert!(!s.link.name.is_empty());
+        // Not looked up until someone asks.
+        assert_eq!(s.link.name, "");
+        assert_eq!(s.link.display_name(), hostname());
+        assert!(!s.link.display_name().is_empty());
         let s = Settings::parse("[link]\nenabled = true\nname = \"  desk  \"\n").unwrap();
         assert!(s.link.enabled);
         assert_eq!(s.link.name, "desk");
+        assert_eq!(s.link.display_name(), "desk");
         let s = Settings::parse("[link]\nname = \"\"\n").unwrap();
-        assert_eq!(s.link.name, hostname());
+        assert_eq!(s.link.display_name(), hostname());
     }
 
     #[test]

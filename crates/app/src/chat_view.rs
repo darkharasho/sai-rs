@@ -771,14 +771,14 @@ impl ChatView {
             .any(|id| self.core_of(id, cx).transcript.working())
     }
 
-    /// The chats this pane holds that are running a turn or have
-    /// background work going (closing the pane stops them).
-    pub fn busy_chats(&self, cx: &App) -> Vec<String> {
-        std::iter::once(&self.chat.chat_id)
-            .chain(self.parked.keys())
-            .filter(|id| self.core_of(id, cx).transcript.working())
-            .cloned()
-            .collect()
+    /// The project, and the chats this pane holds a lease on (one each):
+    /// closing the pane lets go of them.
+    pub fn held_chats(&self) -> (Entity<ProjectModel>, Vec<String>) {
+        let ids = std::iter::once(self.chat.chat_id.clone())
+            .chain(self.parked.keys().cloned())
+            .chain(self.fresh.as_ref().map(|f| f.chat_id.clone()))
+            .collect();
+        (self.project.clone(), ids)
     }
 
     /// What the chat with this id is doing, if it's open or running out

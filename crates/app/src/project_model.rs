@@ -10,7 +10,7 @@ use std::{
 };
 
 use async_channel::Receiver;
-use gpui::{App, AppContext, Context, Entity, EventEmitter, Global, Task};
+use gpui::{App, AppContext, Context, Entity, EntityId, EventEmitter, Global, Task};
 use sai_chat::{
     ApprovalMode, ChatEvent, Injected, ProviderKind, StartOptions, Transcript,
     log::{self, ChatLog, Header},
@@ -809,6 +809,43 @@ impl ProjectModel {
     }
 }
 
+/// Live chats (a turn running, messages queued, or a report due) that some
+/// close would stop.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct ChatLoss {
+    pub chats: usize,
+    /// Of those, the ones a paired device started.
+    pub remote: usize,
+}
+
+/// Leases some closing views hold, by (project model, chat id).
+pub type Holding = HashMap<(EntityId, String), usize>;
+
+/// What letting go of the leases in `closing` would stop: the live chats
+/// left with no holder (another window or a paired device keeps the rest
+/// running). `None` means everything stops (quitting), so every live chat
+/// counts, those only a paired device holds too.
+pub fn chats_lost(closing: Option<&Holding>, cx: &App) -> ChatLoss {
+    let mut loss = ChatLoss::default();
+    for model in Projects::list(cx) {
+        let mid = model.entity_id();
+        let m = model.read(cx);
+        for (id, core) in &m.chats {
+            let stops = match closing {
+                None => true,
+                Some(h) => h
+                    .get(&(mid, id.clone()))
+                    .is_some_and(|n| *n >= core.holds.leases()),
+            };
+            if stops && core.live() {
+                loss.chats += 1;
+                loss.remote += usize::from(core.origin.is_some());
+            }
+        }
+    }
+    loss
+}
+
 /// Every open project's model, by canonical root.
 #[derive(Default)]
 pub struct Projects(HashMap<PathBuf, Entity<ProjectModel>>);
@@ -1020,6 +1057,67 @@ mod tests {
                 .any(|e| matches!(e, ProjectEvent::Status { chat_id } if *chat_id == id)),
             "it isn't running any more"
         );
+    }
+
+    /// Close prompts count what would really stop: chats only the closing
+    /// views hold (not ones another holder keeps), live in any way (turn,
+    /// queue, report due); quitting counts every live chat, including
+    /// those only a paired device holds.
+    #[gpui::test]
+    fn chats_lost_counts_what_would_stop(cx: &mut TestAppContext) {
+        let model = model(cx);
+        cx.update(|cx| Projects::insert(model.clone(), cx));
+        let mid = model.entity_id();
+        // Working, held by the closing view and another window.
+        let (shared, _, _t1) = working_chat(&model, cx);
+        // Idle but with a queued message, held by the closing view alone.
+        let (queued, _, _t2) = working_chat(&model, cx);
+        // A report due, held by the closing view alone.
+        let (report, _, _t3) = working_chat(&model, cx);
+        // Started by a paired device, which alone holds it.
+        let (remote, _, _t4) = working_chat(&model, cx);
+        // Idle with nothing to do, held by the closing view: not live.
+        let (idle, _, t5) = working_chat(&model, cx);
+        let leases: Vec<_> = model.read_with(cx, |m, _| {
+            [&shared, &shared, &queued, &report, &remote, &idle]
+                .iter()
+                .map(|id| m.lease(id).unwrap())
+                .collect()
+        });
+        t5.try_send(done()).unwrap();
+        cx.run_until_parked();
+        model.update(cx, |m, _| {
+            // (A turn's end sends the queue; this is the moment between.)
+            let q = m.core_mut(&queued).unwrap();
+            q.transcript.busy = false;
+            q.queued.push("later".into());
+            let r = m.core_mut(&report).unwrap();
+            r.transcript.busy = false;
+            r.report_due = true;
+            m.core_mut(&remote).unwrap().origin = Some("Pixel".into());
+        });
+        assert!(model.read_with(cx, |m, _| !m.core(&idle).unwrap().live()));
+        let mut closing = Holding::new();
+        for id in [&shared, &queued, &report, &idle] {
+            closing.insert((mid, id.clone()), 1);
+        }
+        let (by_close, by_quit) =
+            cx.update(|cx| (chats_lost(Some(&closing), cx), chats_lost(None, cx)));
+        assert_eq!(
+            by_close,
+            ChatLoss {
+                chats: 2,
+                remote: 0
+            }
+        );
+        assert_eq!(
+            by_quit,
+            ChatLoss {
+                chats: 4,
+                remote: 1
+            }
+        );
+        drop(leases);
     }
 
     #[gpui::test]
