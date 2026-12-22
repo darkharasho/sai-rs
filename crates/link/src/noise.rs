@@ -16,6 +16,15 @@ const SAS_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 /// The result of a pairing handshake. Show `sas` on both sides and let the
 /// users confirm it matches before trusting `remote_public`.
+///
+/// A handshake `Ok` is not proof the peer is live or agrees:
+/// - A pairing initiator can't tell a wrong psk (psk3 is mixed into its own
+///   last message) until it gets an application frame from the responder.
+/// - An IK responder's `Ok` doesn't prove liveness either: IK message 1 can
+///   be replayed.
+///
+/// Callers must wait for the first authenticated application frame before
+/// treating the connection as established.
 #[derive(Debug)]
 pub struct Paired {
     pub channel: SecureChannel,

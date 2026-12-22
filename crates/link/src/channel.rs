@@ -95,7 +95,13 @@ impl SecureChannel {
                 return Err(io::Error::other(format!("link: encrypt: {e}")));
             }
         };
-        self.wire.send(&self.buf[..n])
+        // The nonce is spent and the peer may hold part of a message: a
+        // failed send is fatal, or the next message could be spliced on.
+        if let Err(e) = self.wire.send(&self.buf[..n]) {
+            self.fail();
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Receive the next whole message. `Ok(None)` means `timeout` passed;
@@ -261,7 +267,47 @@ mod tests {
         a.wire.send(b"not a noise message at all").unwrap();
         let e = b.recv(Some(Duration::from_secs(5))).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
-        let _ = &mut a;
+    }
+
+    /// A wire whose `send` fails once `sends_left` runs out.
+    struct FlakyWire {
+        inner: Box<dyn Wire>,
+        sends_left: usize,
+    }
+
+    impl Wire for FlakyWire {
+        fn send(&mut self, frame: &[u8]) -> io::Result<()> {
+            if self.sends_left == 0 {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            self.sends_left -= 1;
+            self.inner.send(frame)
+        }
+        fn recv(&mut self, timeout: Option<Duration>) -> io::Result<Option<Vec<u8>>> {
+            self.inner.recv(timeout)
+        }
+        fn close(&mut self) {
+            self.inner.close();
+        }
+    }
+
+    #[test]
+    fn failed_send_kills_the_channel() {
+        let (mut a, mut b) = channel_pair();
+        let inner = std::mem::replace(&mut a.wire, Box::new(mem_pair().0));
+        a.wire = Box::new(FlakyWire {
+            inner,
+            sends_left: 1,
+        });
+        // Message A: the first piece ("more") goes out, the second fails.
+        assert!(a.send(&vec![1u8; MAX_PIECE + 10]).is_err());
+        // Message B must not be accepted, let alone spliced onto A's prefix.
+        assert_eq!(
+            a.send(b"B").unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        let e = b.recv(Some(Duration::from_secs(5))).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted);
     }
 
     #[test]
