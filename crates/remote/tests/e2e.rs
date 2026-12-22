@@ -361,7 +361,7 @@ fn allow_then_work_then_disconnect() {
     let Event::Ended { reason } = recv(&events) else {
         panic!()
     };
-    assert!(reason.contains("ended the session"), "{reason}");
+    assert_eq!(reason, "The person helping you ended the session.");
     let t = Instant::now();
     while !matches!(tech.status(), Status::Ended(_)) {
         assert!(t.elapsed() < Duration::from_secs(10));
@@ -386,7 +386,7 @@ fn helper_ends_the_session() {
     let Event::Ended { reason } = recv(&events) else {
         panic!()
     };
-    assert_eq!(reason, "you ended the session");
+    assert_eq!(reason, "You ended the session.");
     let t = Instant::now();
     while tech.status().is_active() {
         assert!(t.elapsed() < Duration::from_secs(10));
@@ -404,7 +404,7 @@ fn deny() {
     let Event::Ended { reason } = recv(&events) else {
         panic!()
     };
-    assert_eq!(reason, "you denied the request");
+    assert_eq!(reason, "You said no, so nobody was connected.");
 }
 
 #[test]
@@ -475,7 +475,10 @@ fn unreachable_relay_is_an_ended_event() {
     let Event::Ended { reason } = recv(&events) else {
         panic!()
     };
-    assert!(reason.contains("couldn't reach the relay"), "{reason}");
+    assert!(
+        reason.contains("Couldn't connect to the internet"),
+        "{reason}"
+    );
 }
 
 /// The process-global API (the only test that touches it).

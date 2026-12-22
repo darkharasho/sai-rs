@@ -336,13 +336,18 @@ pub fn hello() -> Hello {
 }
 
 fn hostname() -> String {
-    if let Ok(h) = std::env::var("COMPUTERNAME") {
-        return h;
+    // $HOSTNAME is a shell variable, usually not exported, so read the
+    // system's own sources.
+    let mut names = vec![std::env::var("COMPUTERNAME").unwrap_or_default()];
+    for file in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
+        names.push(fs::read_to_string(file).unwrap_or_default());
     }
-    if let Ok(h) = fs::read_to_string("/etc/hostname") {
-        return h.trim().to_string();
-    }
-    cmd_out("hostname", &[])
+    names.push(cmd_out("hostname", &[]));
+    names
+        .into_iter()
+        .map(|n| n.trim().to_string())
+        .find(|n| !n.is_empty())
+        .unwrap_or_default()
 }
 
 fn os_version() -> String {
@@ -542,5 +547,6 @@ mod tests {
         let v = execute(&Op::SystemInfo {}).unwrap();
         assert_eq!(v["os"], std::env::consts::OS);
         assert!(v["arch"].as_str().is_some_and(|a| !a.is_empty()));
+        assert!(hello().hostname.len() > 0, "hostname empty");
     }
 }

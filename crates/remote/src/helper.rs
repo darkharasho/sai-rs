@@ -190,9 +190,15 @@ fn run(
     let mut ws = match net::connect(url, Duration::from_secs(15)) {
         Ok(ws) => ws,
         Err(ConnectError::Status(c)) => {
-            return end(format!("the relay refused the connection (HTTP {c})"));
+            return end(format!(
+                "The sai-assist service turned the connection away (code {c}). Please try again in a few minutes."
+            ));
         }
-        Err(ConnectError::Other(e)) => return end(format!("couldn't reach the relay: {e}")),
+        Err(ConnectError::Other(e)) => {
+            return end(format!(
+                "Couldn't connect to the internet. Check your connection and try again. ({e})"
+            ));
+        }
     };
 
     // Requests run one at a time, off this thread.
@@ -230,7 +236,7 @@ fn run(
                 }
                 Cmd::Deny => {
                     let _ = net::send(&mut ws, Frame::Denied.to_json());
-                    break 'session "you denied the request".into();
+                    break 'session "You said no, so nobody was connected.".into();
                 }
                 Cmd::Approve(id) => {
                     if let Some(op) = pending.remove(&id) {
@@ -259,7 +265,7 @@ fn run(
                         reason: "the other person ended the session".into(),
                     };
                     let _ = net::send(&mut ws, bye.to_json());
-                    break 'session "you ended the session".into();
+                    break 'session "You ended the session.".into();
                 }
             }
         }
@@ -276,7 +282,7 @@ fn run(
                 frame = Frame::fail(id, "the result is too large to send (binary file?)");
             }
             if let Err(e) = net::send(&mut ws, frame.to_json()) {
-                break 'session format!("connection lost: {e}");
+                break 'session format!("The connection was lost. ({e})");
             }
             let _ = events.send_blocking(Event::Done {
                 id,
@@ -289,13 +295,13 @@ fn run(
         if last_ping.elapsed() > Duration::from_secs(25) {
             last_ping = Instant::now();
             if let Err(e) = net::ping(&mut ws) {
-                break format!("connection lost: {e}");
+                break format!("The connection was lost. ({e})");
             }
         }
 
         match net::read(&mut ws) {
             Read::Idle => {}
-            Read::Closed(why) => break why,
+            Read::Closed(_) => break "The connection was closed.".into(),
             Read::Text(text) => match Frame::parse(&text) {
                 Some(Frame::RelayCode { code, expires_in }) => {
                     let _ = events.send_blocking(Event::Code { code, expires_in });
@@ -303,13 +309,9 @@ fn run(
                 Some(Frame::PeerJoined) => {
                     let _ = events.send_blocking(Event::PeerJoined);
                 }
-                Some(Frame::PeerLeft) => break "the other person disconnected".into(),
-                Some(Frame::Bye { reason }) => {
-                    break if reason.is_empty() {
-                        "the other person ended the session".into()
-                    } else {
-                        format!("the other person ended the session: {reason}")
-                    };
+                Some(Frame::PeerLeft) => break "The person helping you disconnected.".into(),
+                Some(Frame::Bye { .. }) => {
+                    break "The person helping you ended the session.".into();
                 }
                 Some(Frame::Req { id, op }) => {
                     if !allowed {
