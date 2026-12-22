@@ -308,14 +308,25 @@ class Inbox extends Notifier<InboxState> {
     _listen(id, s, 'notify');
   }
 
-  /// Listen to [topic] on [s]'s link. A topic that is lost while the link
-  /// is still this computer's current one (the desktop ended it, or
-  /// something else subscribed to it on the same link) is subscribed to
-  /// again after [resubscribeAfter]; a closed link is left to [_sync],
-  /// which subscribes on the next link.
+  /// Listen to [topic] on [s]'s link.
+  ///
+  /// `lost` also ends a `sub` the desktop rejected (an older desktop
+  /// without the topic) and every subscription of a closed or refused
+  /// link. So the topic is subscribed again (after [resubscribeAfter])
+  /// only when it had delivered something and the link is still up: the
+  /// desktop ended a working subscription, or something else took the
+  /// topic over on this link. A closed or refused link is left to
+  /// [_sync], which subscribes on the next link [connectionsProvider]
+  /// hands out.
   void _listen(String id, _Subs s, String topic) {
     bool mine() => identical(_subs[id], s) && ref.mounted;
-    void again() {
+    var delivered = false;
+    void lost() {
+      final l = s.link;
+      if (!delivered || !l.isConnected || l.isRefused) {
+        debugPrint('sai inbox: $topic ended on ${l.path} link');
+        return;
+      }
       s.retry[topic]?.cancel();
       s.retry[topic] = Timer(resubscribeAfter, () {
         if (mine()) _listen(id, s, topic);
@@ -333,9 +344,10 @@ class Inbox extends Notifier<InboxState> {
     final sub = stream.listen(
       (e) {
         if (!mine()) return;
+        if (e is! LinkEvent_Lost) delivered = true;
         switch (e) {
           case LinkEvent_Lost():
-            again();
+            lost();
           case LinkEvent_Snapshot(:final field0) when topic == 'workspaces':
             _workspaces(id, Workspace.listFrom(_decode(field0)));
           case LinkEvent_Event(:final field0) when topic == 'notify':
@@ -360,10 +372,12 @@ class Inbox extends Notifier<InboxState> {
         for (final c in w.chats) c.id,
     };
     _update(id, (f) {
-      // Notices of chats the computer no longer lists go.
+      // Notices of chats the computer no longer lists go, unless they
+      // came after the previous snapshot (this one may predate the chat).
       final notices = {
         for (final e in f.notices.entries)
-          if (chats.contains(e.key)) e.key: e.value,
+          if (chats.contains(e.key) || e.value.seq > f.workspacesSeq)
+            e.key: e.value,
       };
       return f.copyWith(
         workspaces: list,

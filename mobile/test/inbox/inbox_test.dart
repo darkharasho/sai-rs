@@ -274,21 +274,78 @@ void main() {
     ]);
     await pumpPhone(tester, api);
     final link = api.link('d1');
-    link.topic('notify').event({
+    void approval(String chat) => link.topic('notify').event({
       'kind': 'approval',
       'project': '/a/app',
-      'chat_id': 'c1',
-      'title': 'first chat',
+      'chat_id': chat,
+      'title': chat,
       'message': 'rm x',
     });
-    await tester.pumpAndSettle();
     final c = containerOf(tester);
-    expect(c.read(inboxProvider).of('d1').notices.keys, ['c1']);
+    Iterable<String> notices() => c.read(inboxProvider).of('d1').notices.keys;
+
+    approval('c1');
+    await tester.pumpAndSettle();
+    expect(notices(), ['c1']);
+    // A snapshot that doesn't list c1 any more drops its notice, which
+    // came before the previous snapshot... once one has passed.
+    link.topic('workspaces').snapshot([
+      wsJson('/a/app', [chatJson('c1', 'first chat')]),
+    ]);
+    await tester.pumpAndSettle();
+    // A brand-new chat's notice arrives before a snapshot lists it.
+    approval('c2');
+    await tester.pumpAndSettle();
     link.topic('workspaces').snapshot([
       wsJson('/a/app', [chatJson('c9', 'another')]),
     ]);
     await tester.pumpAndSettle();
-    expect(c.read(inboxProvider).of('d1').notices, isEmpty);
+    // c1 is gone; c2's notice is newer than the snapshot before, so it
+    // stays until a later snapshot leaves it out too.
+    expect(notices(), ['c2']);
+    link.topic('workspaces').snapshot([
+      wsJson('/a/app', [chatJson('c9', 'another')]),
+    ]);
+    await tester.pumpAndSettle();
+    expect(notices(), isEmpty);
+  });
+
+  testWidgets('rejected_topic_is_not_retried', (tester) async {
+    final api = FakeLinkApi();
+    FakeDesktops(api)
+      ..add('d1', 'studio', [])
+      // An older desktop without `notify`: the sub is refused, which ends
+      // in `lost` before anything arrives.
+      ..setup = (id, l) => l.topic('notify').hasInitial = false;
+    await pumpPhone(tester, api);
+    final notify = api.link('d1').topic('notify');
+    expect(notify.subscribes, hasLength(1));
+    notify.lose();
+    await tester.pump(Inbox.resubscribeAfter * 5);
+    await tester.pumpAndSettle();
+    expect(notify.subscribes, hasLength(1));
+  });
+
+  testWidgets('closed_or_refused_link_is_not_retried', (tester) async {
+    final api = FakeLinkApi();
+    FakeDesktops(api).add('d1', 'studio', []);
+    await pumpPhone(tester, api);
+    final first = api.link('d1');
+    final ws = first.topic('workspaces');
+
+    // Refused: subscriptions end with `lost`; nothing resubscribes on it.
+    first.isRefused = true;
+    ws.lose();
+    await tester.pump(Inbox.resubscribeAfter * 2);
+    expect(ws.subscribes, hasLength(1));
+
+    // Closed: the same.
+    first.isRefused = false;
+    await first.close();
+    await tester.pump(Inbox.resubscribeAfter * 2);
+    await tester.pumpAndSettle();
+    expect(ws.subscribes, hasLength(1));
+    expect(first.topic('notify').subscribes, hasLength(1));
   });
 
   testWidgets('project_selection_matches_the_machine', (tester) async {
