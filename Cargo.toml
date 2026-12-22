@@ -25,6 +25,7 @@ sai-search = { path = "crates/search" }
 sai-github = { path = "crates/github" }
 sai-host = { path = "crates/host" }
 sai-remote = { path = "crates/remote" }
+sai-link = { path = "crates/link" }
 
 [profile.release]
 # Fat LTO: 8% smaller than thin (43.5 vs 47.3 MB on Linux) for about 80 s
