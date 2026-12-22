@@ -6,6 +6,7 @@
 //! (see the `contrast` tests).
 
 use gpui::{Hsla, Rgba, rgb, rgba};
+pub use sai_syntax::Highlight;
 
 /// Monospace face for code and UI structure (bundled, OFL).
 pub const FONT_MONO: &str = "Lilex";
@@ -366,6 +367,27 @@ impl Theme {
         self
     }
 
+    /// The colour code in `h` is drawn in, in the editor, diffs and the
+    /// phone app (which gets this mapping through `export-dart`).
+    pub fn highlight(&self, h: Highlight) -> Rgba {
+        match h {
+            Highlight::Keyword => self.violet,
+            Highlight::String => self.green,
+            Highlight::Comment => self.faint,
+            Highlight::Function => self.blue,
+            Highlight::Type => self.yellow,
+            Highlight::Constant | Highlight::Number => self.accent,
+            Highlight::Property => self.fg,
+            Highlight::Variable => self.fg,
+            Highlight::Operator | Highlight::Punctuation => self.muted,
+            Highlight::Attribute => self.yellow,
+            Highlight::Tag => self.blue,
+            Highlight::Heading => self.accent,
+            Highlight::Emphasis => self.yellow,
+            Highlight::Link => self.blue,
+        }
+    }
+
     /// Whether swapping `self` for `other` changes what's drawn: the mode or
     /// the type scale. (Colours only change with the mode.)
     pub fn differs(&self, other: &Theme) -> bool {
@@ -555,6 +577,20 @@ mod tests {
     fn measure_holds_76_mono_cells() {
         let t = TypeScale { anchor: 13. };
         assert_eq!(t.measure(), (76. * MONO_CELL_EM * t.sm()).round());
+    }
+
+    #[test]
+    fn syntax_colours_are_theme_hues() {
+        for t in [Theme::dark(), Theme::light()] {
+            assert_eq!(t.highlight(Highlight::Keyword), t.violet);
+            assert_eq!(t.highlight(Highlight::String), t.green);
+            assert_eq!(t.highlight(Highlight::Comment), t.faint);
+            assert_eq!(t.highlight(Highlight::Function), t.blue);
+            assert_eq!(t.highlight(Highlight::Type), t.yellow);
+            assert_eq!(t.highlight(Highlight::Number), t.accent);
+            assert_eq!(t.highlight(Highlight::Variable), t.fg);
+            assert_eq!(t.highlight(Highlight::Punctuation), t.muted);
+        }
     }
 
     #[test]

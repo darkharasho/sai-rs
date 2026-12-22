@@ -1698,23 +1698,7 @@ impl Editor {
     // ---- rendering ---------------------------------------------------
 
     pub(crate) fn color(t: &Theme, h: Highlight) -> Hsla {
-        match h {
-            Highlight::Keyword => t.violet,
-            Highlight::String => t.green,
-            Highlight::Comment => t.faint,
-            Highlight::Function => t.blue,
-            Highlight::Type => t.yellow,
-            Highlight::Constant | Highlight::Number => t.accent,
-            Highlight::Property => t.fg,
-            Highlight::Variable => t.fg,
-            Highlight::Operator | Highlight::Punctuation => t.muted,
-            Highlight::Attribute => t.yellow,
-            Highlight::Tag => t.blue,
-            Highlight::Heading => t.accent,
-            Highlight::Emphasis => t.yellow,
-            Highlight::Link => t.blue,
-        }
-        .into()
+        t.highlight(h).into()
     }
 
     #[allow(clippy::too_many_arguments)]

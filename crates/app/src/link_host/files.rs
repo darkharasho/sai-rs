@@ -26,7 +26,7 @@ use std::{
 use gpui::{App, Entity, Subscription, Task, WeakEntity};
 use ropey::Rope;
 use sai_link::{EventSink, proto::ops};
-use sai_syntax::{Highlight, Syntax};
+use sai_syntax::Syntax;
 use serde_json::{Value, json};
 
 use super::{LinkHostEvent, Reply, Shared, Topic, register, secs, str_arg};
@@ -866,33 +866,11 @@ fn spans(
         .iter()
         .map(|l| {
             l.iter()
-                .map(|s| json!([s.cols.start, s.cols.end, highlight_name(s.highlight)]))
+                .map(|s| json!([s.cols.start, s.cols.end, s.highlight.name()]))
                 .collect()
         })
         .collect();
     json!({ "version": version, "lines": lines })
-}
-
-/// A highlight's name on the wire: its variant in snake_case.
-fn highlight_name(h: Highlight) -> &'static str {
-    match h {
-        Highlight::Keyword => "keyword",
-        Highlight::String => "string",
-        Highlight::Comment => "comment",
-        Highlight::Function => "function",
-        Highlight::Type => "type",
-        Highlight::Constant => "constant",
-        Highlight::Number => "number",
-        Highlight::Property => "property",
-        Highlight::Variable => "variable",
-        Highlight::Operator => "operator",
-        Highlight::Punctuation => "punctuation",
-        Highlight::Attribute => "attribute",
-        Highlight::Tag => "tag",
-        Highlight::Heading => "heading",
-        Highlight::Emphasis => "emphasis",
-        Highlight::Link => "link",
-    }
 }
 
 // ---- Canvases ----

@@ -6239,6 +6239,7 @@ name = "sai-theme"
 version = "0.6.0"
 dependencies = [
  "gpui",
+ "sai-syntax",
 ]
 
 [[package]]

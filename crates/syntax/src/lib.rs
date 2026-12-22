@@ -52,6 +52,51 @@ pub enum Highlight {
     Link,
 }
 
+impl Highlight {
+    /// Every category, in declaration order.
+    pub const ALL: [Highlight; 16] = [
+        Highlight::Keyword,
+        Highlight::String,
+        Highlight::Comment,
+        Highlight::Function,
+        Highlight::Type,
+        Highlight::Constant,
+        Highlight::Number,
+        Highlight::Property,
+        Highlight::Variable,
+        Highlight::Operator,
+        Highlight::Punctuation,
+        Highlight::Attribute,
+        Highlight::Tag,
+        Highlight::Heading,
+        Highlight::Emphasis,
+        Highlight::Link,
+    ];
+
+    /// The name on the wire (link) and in the phone app: the variant in
+    /// snake_case.
+    pub fn name(self) -> &'static str {
+        match self {
+            Highlight::Keyword => "keyword",
+            Highlight::String => "string",
+            Highlight::Comment => "comment",
+            Highlight::Function => "function",
+            Highlight::Type => "type",
+            Highlight::Constant => "constant",
+            Highlight::Number => "number",
+            Highlight::Property => "property",
+            Highlight::Variable => "variable",
+            Highlight::Operator => "operator",
+            Highlight::Punctuation => "punctuation",
+            Highlight::Attribute => "attribute",
+            Highlight::Tag => "tag",
+            Highlight::Heading => "heading",
+            Highlight::Emphasis => "emphasis",
+            Highlight::Link => "link",
+        }
+    }
+}
+
 fn category(capture: &str) -> Option<Highlight> {
     let head = capture.split('.').next().unwrap_or(capture);
     Some(match head {
@@ -543,6 +588,21 @@ fn insert_span(spans: &mut Vec<Span>, new: Span) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn highlight_names_are_snake_case_and_unique() {
+        let names: Vec<_> = Highlight::ALL.iter().map(|h| h.name()).collect();
+        assert_eq!(names.len(), 16);
+        assert_eq!(Highlight::Keyword.name(), "keyword");
+        assert_eq!(Highlight::Punctuation.name(), "punctuation");
+        let mut sorted = names.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), names.len());
+        for n in names {
+            assert!(n.chars().all(|c| c.is_ascii_lowercase() || c == '_'), "{n}");
+        }
+    }
     use sai_buffer::Buffer;
 
     #[test]
