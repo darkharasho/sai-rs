@@ -1,8 +1,15 @@
-//! sai link: machine identity and paired-device storage. UI-free.
+//! sai link: machine identity, paired-device storage, Noise handshakes and
+//! the encrypted channel. UI-free.
 
+mod channel;
 mod identity;
+pub mod noise;
+mod wire;
 
+pub use channel::SecureChannel;
 pub use identity::{DesktopId, Identity, Pairing, PairingStore, PeerKind};
+pub use noise::{Paired, sas};
+pub use wire::{MemWire, Wire, mem_pair};
 
 pub const DEFAULT_RELAY: &str = "wss://sai-assist-relay.project96.workers.dev";
 
