@@ -121,7 +121,7 @@ The Flutter app implements the same protocol in Dart, against
 - **Typed-code pairing (my call):** the 9-digit code is too weak to be a
   plain secret, so both sides first run **SPAKE2** (the `spake2` crate; a
   Dart port) through the relay pairing room using the code as the password.
-  The resulting key is the PSK for `Noise XXpsk2`, so an eavesdropping or
+  The resulting key is the PSK for `Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s`, so an eavesdropping or
   meddling relay gets one online guess per code and no offline brute force.
   Both screens show the short authentication string. The phone user taps
   **Matches** and the desktop owner clicks **Allow**; either can cancel. The
