@@ -527,3 +527,79 @@ fn global_session() {
     assert!(seen[0].starts_with("connected to"), "{seen:?}");
     assert!(seen[1].starts_with("session ended"), "{seen:?}");
 }
+
+/// Start a long command on the helper and return the pid it wrote.
+#[cfg(unix)]
+fn start_sleeper(
+    tech: Arc<TechSession>,
+    events: &async_channel::Receiver<Event>,
+    name: &str,
+) -> i32 {
+    let pidfile = tmp(name).join("pid");
+    let command = format!("echo $$ > {}; sleep 60 & sleep 60", pidfile.display());
+    thread::spawn(move || {
+        let _ = tech.request(Op::Run {
+            command,
+            cwd: None,
+            timeout_s: Some(120),
+        });
+    });
+    assert!(matches!(recv(events), Event::Request { .. }));
+    let t = Instant::now();
+    loop {
+        if let Ok(s) = std::fs::read_to_string(&pidfile)
+            && let Ok(pid) = s.trim().parse()
+        {
+            return pid;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "command never started"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(unix)]
+fn alive(pid: i32) -> bool {
+    // Signal 0 only checks existence (a zombie still counts, but the shell is
+    // reaped by the executor's wait()).
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+#[cfg(unix)]
+#[test]
+fn ending_the_session_kills_a_running_command() {
+    let relay = mock_relay();
+    let (helper, events, tech) = pair(&relay);
+    helper.allow();
+    let (tech, _) = tech.join().unwrap().unwrap();
+    let pid = start_sleeper(Arc::new(tech), &events, "end-kills");
+    assert!(alive(pid));
+    helper.end();
+    loop {
+        if matches!(recv(&events), Event::Ended { .. }) {
+            break;
+        }
+    }
+    // Ended is sent only after the process tree is gone.
+    assert!(!alive(pid), "command outlived the session");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_tech_disconnecting_kills_a_running_command() {
+    let relay = mock_relay();
+    let (_helper, events, tech) = pair(&relay);
+    _helper.allow();
+    let (tech, _) = tech.join().unwrap().unwrap();
+    let tech = Arc::new(tech);
+    let pid = start_sleeper(tech.clone(), &events, "tech-kills");
+    tech.disconnect();
+    loop {
+        if matches!(recv(&events), Event::Ended { .. }) {
+            break;
+        }
+    }
+    assert!(!alive(pid), "command outlived the session");
+}

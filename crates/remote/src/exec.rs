@@ -6,7 +6,11 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::Path,
     process::{Command, Stdio},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -28,6 +32,15 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Run one request.
 pub fn execute(op: &Op) -> Result<Value, String> {
+    execute_cancellable(op, &AtomicBool::new(false))
+}
+
+/// Like [`execute`], but a running command is killed (with its children) as
+/// soon as `cancel` becomes true.
+pub fn execute_cancellable(op: &Op, cancel: &AtomicBool) -> Result<Value, String> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err("the session ended".into());
+    }
     match op {
         Op::Run {
             command,
@@ -37,11 +50,12 @@ pub fn execute(op: &Op) -> Result<Value, String> {
             let secs = timeout_s
                 .unwrap_or(DEFAULT_TIMEOUT_S)
                 .clamp(1, MAX_TIMEOUT_S);
-            let r = run_command(
+            let r = run_command_cancellable(
                 command,
                 cwd.as_deref(),
                 Duration::from_secs(secs),
                 OUTPUT_CAP,
+                cancel,
             )?;
             Ok(json!({
                 "exit_code": r.exit_code,
@@ -153,6 +167,17 @@ pub fn run_command(
     timeout: Duration,
     cap: usize,
 ) -> Result<RunOutput, String> {
+    run_command_cancellable(command, cwd, timeout, cap, &AtomicBool::new(false))
+}
+
+/// [`run_command`] that also kills the process tree when `cancel` is set.
+pub fn run_command_cancellable(
+    command: &str,
+    cwd: Option<&str>,
+    timeout: Duration,
+    cap: usize,
+    cancel: &AtomicBool,
+) -> Result<RunOutput, String> {
     #[cfg(windows)]
     let mut cmd = {
         use std::os::windows::process::CommandExt;
@@ -193,6 +218,10 @@ pub fn run_command(
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
+            Ok(None) if cancel.load(Ordering::SeqCst) => {
+                kill_tree(&mut child);
+                break child.wait().ok();
+            }
             Ok(None) if start.elapsed() >= timeout => {
                 timed_out = true;
                 kill_tree(&mut child);
@@ -407,6 +436,28 @@ mod tests {
         )
         .unwrap();
         assert!(r.timed_out);
+        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_kills_the_whole_tree() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c = cancel.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            c.store(true, Ordering::SeqCst);
+        });
+        let t = Instant::now();
+        let r = run_command_cancellable(
+            "sleep 30 & sleep 30",
+            None,
+            Duration::from_secs(60),
+            OUTPUT_CAP,
+            &cancel,
+        )
+        .unwrap();
+        assert!(!r.timed_out);
         assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
     }
 

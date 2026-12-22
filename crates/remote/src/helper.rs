@@ -198,9 +198,12 @@ fn run(
     // Requests run one at a time, off this thread.
     let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
     let (done_tx, done_rx) = mpsc::channel::<Finished>();
+    // Set when the session ends: kills a command that is still running.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = cancel.clone();
     thread::spawn(move || {
         while let Ok(Job { id, op }) = jobs_rx.recv() {
-            let result = exec::execute(&op);
+            let result = exec::execute_cancellable(&op, &worker_cancel);
             if done_tx.send(Finished { id, op, result }).is_err() {
                 break;
             }
@@ -330,6 +333,18 @@ fn run(
             },
         }
     };
+    // Whatever is still running dies with the session. Wait (briefly) for the
+    // executor to finish killing it so nothing outlives the final event.
+    cancel.store(true, Ordering::SeqCst);
+    drop(jobs_tx);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while let Err(mpsc::RecvTimeoutError::Timeout) =
+        done_rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        if Instant::now() >= deadline {
+            break;
+        }
+    }
     net::close(&mut ws);
     end(reason);
 }
