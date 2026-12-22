@@ -47,6 +47,21 @@ pub fn key_bindings() -> Vec<(&'static str, Box<dyn gpui::Action>)> {
     ]
 }
 
+/// Menu hint for copy/paste: Ctrl+Shift here, since plain Ctrl+C is the
+/// shell's interrupt; ⌘ on macOS.
+fn menu_keys(key: &str) -> Option<String> {
+    Some(if cfg!(target_os = "macos") {
+        format!("⌘{key}")
+    } else {
+        format!("Ctrl+Shift+{key}")
+    })
+}
+
+/// Clear is only bound on macOS (⌘K).
+fn clear_keys() -> Option<String> {
+    cfg!(target_os = "macos").then(|| "⌘K".to_string())
+}
+
 /// Bindings inside the find bar.
 pub fn find_key_bindings() -> Vec<(&'static str, Box<dyn gpui::Action>)> {
     // Up/down stay with the text field; the ↑ ↓ buttons step instead.
@@ -65,6 +80,8 @@ pub struct TerminalView {
     scroll_accum: f32,
     /// Button held while the app gets mouse reports, and the last cell sent.
     report_held: Option<u8>,
+    /// Where the right-click menu is open, in window coordinates.
+    menu: Option<gpui::Point<Pixels>>,
     report_cell: Option<(usize, usize)>,
     /// Scrollback find bar, and what it last reported.
     find: Option<(gpui::Entity<sai_ui::TextInput>, gpui::Subscription)>,
@@ -113,6 +130,7 @@ impl TerminalView {
             selecting: false,
             scroll_accum: 0.,
             report_held: None,
+            menu: None,
             report_cell: None,
             find: None,
             find_status: None,
@@ -324,7 +342,65 @@ impl TerminalView {
         window.focus(&self.focus, cx);
         if self.report(MouseEvent::Press(button), ev.position, ev.modifiers) {
             self.report_held = Some(button);
+        } else if button == 2 {
+            // The program isn't taking the mouse: offer Copy / Paste.
+            self.menu = Some(ev.position);
+            cx.notify();
         }
+    }
+
+    fn context_menu(&self, t: &Theme, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        use sai_ui::context_menu::{self as cm, Entry, Item};
+        let pos = self.menu?;
+        let this = cx.entity().downgrade();
+        let has_sel = self
+            .term
+            .as_ref()
+            .and_then(Terminal::selection_text)
+            .is_some_and(|s| !s.is_empty());
+        let can_paste = self.term.is_some()
+            && cx
+                .read_from_clipboard()
+                .is_some_and(|c| c.text().is_some_and(|t| !t.is_empty()));
+        let with_keys = |item: Item, keys: Option<String>| match keys {
+            Some(k) => item.keys(k),
+            None => item,
+        };
+        let entries = vec![
+            Entry::Item(with_keys(
+                Item::new(
+                    "Copy",
+                    has_sel.then(|| {
+                        sai_ui::context_menu::on(&this, |me, w, cx| me.copy(&Copy, w, cx))
+                    }),
+                ),
+                menu_keys("C"),
+            )),
+            Entry::Item(with_keys(
+                Item::new(
+                    "Paste",
+                    can_paste.then(|| {
+                        sai_ui::context_menu::on(&this, |me, w, cx| me.paste(&Paste, w, cx))
+                    }),
+                ),
+                menu_keys("V"),
+            )),
+            Entry::Separator,
+            Entry::Item(with_keys(
+                Item::new(
+                    "Clear",
+                    self.term.is_some().then(|| {
+                        sai_ui::context_menu::on(&this, |me, w, cx| me.clear(&Clear, w, cx))
+                    }),
+                ),
+                clear_keys(),
+            )),
+        ];
+        let dismiss = sai_ui::context_menu::on(&this, |me, _, cx| {
+            me.menu = None;
+            cx.notify();
+        });
+        Some(cm::render(t, pos, entries, dismiss))
     }
 
     fn mouse_up(&mut self, ev: &gpui::MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
@@ -848,6 +924,7 @@ impl Render for TerminalView {
             .font_family(FONT_MONO) // type: editor.*
             .cursor_text()
             .children(find_bar)
+            .children(self.context_menu(&t, cx))
             .child(
                 div()
                     .relative()
@@ -876,5 +953,26 @@ impl Render for TerminalView {
                         .size_full(),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+
+    #[test]
+    fn menu_hints_match_the_terminal_bindings() {
+        // Plain Ctrl+C is the shell's interrupt, so copy is Ctrl+Shift+C.
+        let (copy, clear) = if cfg!(target_os = "macos") {
+            ("⌘C", Some("⌘K"))
+        } else {
+            ("Ctrl+Shift+C", None)
+        };
+        assert_eq!(menu_keys("C").as_deref(), Some(copy));
+        assert_eq!(clear_keys().as_deref(), clear);
+        // Every hint is a real binding.
+        let bound: Vec<_> = key_bindings().into_iter().map(|(k, _)| k).collect();
+        assert!(bound.contains(&"ctrl-shift-c") && bound.contains(&"cmd-c"));
+        assert!(bound.contains(&"cmd-k"));
     }
 }

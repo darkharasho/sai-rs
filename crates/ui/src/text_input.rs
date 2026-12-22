@@ -6,7 +6,7 @@
 use std::ops::Range;
 
 use gpui::{
-    App, AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle, ElementId,
+    AnyElement, App, AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
     GlobalElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     PaintQuad, Pixels, Point, ShapedLine, SharedString, Size, Style, TextRun, UTF16Selection,
@@ -125,6 +125,8 @@ pub struct TextInput {
     /// The kind and cursor of the edit about to be made, when the caller
     /// knows better than the text does (deleting at the cursor).
     next_edit: Option<(EditKind, usize)>,
+    /// Where the right-click menu is open, in window coordinates.
+    menu: Option<Point<Pixels>>,
 }
 
 /// What the field looked like before an edit.
@@ -184,6 +186,7 @@ impl TextInput {
             content_height: px(0.),
             history: History::default(),
             next_edit: None,
+            menu: None,
         }
     }
 
@@ -546,6 +549,52 @@ impl TextInput {
             _ if event.modifiers.shift => self.select_to(ix, cx),
             _ => self.move_to(ix, cx),
         }
+    }
+
+    fn on_right_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        let ix = self.index_for_mouse_position(event.position);
+        if !crate::context_menu::keeps_selection(&self.selected_range, ix) {
+            self.move_to(ix, cx);
+        }
+        self.menu = Some(event.position);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// Cut / Copy / Paste / Select all at the open menu's position.
+    fn context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pos = self.menu?;
+        let t = *cx.try_global::<Theme>()?;
+        let this = cx.entity().downgrade();
+        let state = crate::context_menu::EditState {
+            has_selection: !self.selected_range.is_empty(),
+            can_paste: cx
+                .read_from_clipboard()
+                .is_some_and(|c| c.text().is_some_and(|t| !t.is_empty())),
+            editable: true,
+        };
+        let entries = crate::context_menu::edit_entries(
+            state,
+            crate::context_menu::EditHandlers {
+                cut: crate::context_menu::on(&this, |me, w, cx| me.cut(&Cut, w, cx)),
+                copy: crate::context_menu::on(&this, |me, w, cx| me.copy(&Copy, w, cx)),
+                paste: crate::context_menu::on(&this, |me, w, cx| me.paste(&Paste, w, cx)),
+                select_all: crate::context_menu::on(&this, |me, w, cx| {
+                    me.select_all(&SelectAll, w, cx)
+                }),
+            },
+        );
+        let dismiss = crate::context_menu::on(&this, |me, _, cx| {
+            me.menu = None;
+            cx.notify();
+        });
+        Some(crate::context_menu::render(&t, pos, entries, dismiss))
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
@@ -1098,6 +1147,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::up))
             .on_action(cx.listener(Self::down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
@@ -1111,6 +1161,7 @@ impl Render for TextInput {
                     d.child(TextElement { input: cx.entity() })
                 }
             })
+            .children(self.context_menu(cx))
     }
 }
 

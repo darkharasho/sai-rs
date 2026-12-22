@@ -15,11 +15,11 @@ use std::{
 };
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, DispatchPhase, ElementInputHandler, EntityInputHandler,
-    FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, ScrollEvent, ScrollStrategy, SharedString, StyledText, Task, TextRun, UTF16Selection,
-    UniformListScrollHandle, Window, actions, canvas, div, font, point, prelude::*, px, size,
-    uniform_list,
+    AnyElement, App, Bounds, ClipboardItem, Context, DispatchPhase, ElementInputHandler,
+    EntityInputHandler, FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, ScrollEvent, ScrollStrategy, SharedString, StyledText, Task,
+    TextRun, UTF16Selection, UniformListScrollHandle, Window, actions, canvas, div, font, point,
+    prelude::*, px, size, uniform_list,
 };
 use sai_buffer::{Buffer, EditInfo, is_word_char};
 use sai_syntax::{Highlight, Span, Syntax};
@@ -231,6 +231,8 @@ pub struct Editor {
     scroll_x: f32,
     autoscroll: bool,
     selecting: bool,
+    /// Where the right-click menu is open, in window coordinates.
+    menu: Option<Point<Pixels>>,
     /// Where a drag-select pointer is, and the timer that keeps scrolling
     /// while it's held past the edge.
     drag_pos: Option<gpui::Point<Pixels>>,
@@ -554,6 +556,7 @@ impl Editor {
             scroll_x: 0.,
             autoscroll: false,
             selecting: false,
+            menu: None,
             drag_pos: None,
             drag_scrolling: false,
             widest_visible: Rc::new(Cell::new(0)),
@@ -1449,6 +1452,59 @@ impl Editor {
         self.char_at_display_col(row.line, dcol)
     }
 
+    /// Right-click: keep a selection the click is inside, else move the
+    /// cursor to the click, then open Cut / Copy / Paste / Select all.
+    fn right_down(
+        &mut self,
+        line: usize,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus, cx);
+        let pos = self.hit(line, ev.position.x);
+        if !sai_ui::context_menu::keeps_selection(&self.selection(), pos) {
+            self.extra.clear();
+            self.anchor = pos;
+            self.cursor = pos;
+        }
+        self.menu = Some(ev.position);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn context_menu(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use sai_ui::context_menu::{self as cm, EditHandlers, EditState};
+        let pos = self.menu?;
+        let this = cx.entity().downgrade();
+        let editable = !self.buffer.is_read_only();
+        let state = EditState {
+            // With nothing selected, Copy and Cut take the whole line.
+            has_selection: true,
+            can_paste: editable
+                && cx
+                    .read_from_clipboard()
+                    .is_some_and(|c| c.text().is_some_and(|t| !t.is_empty())),
+            editable,
+        };
+        let entries = cm::edit_entries(
+            state,
+            EditHandlers {
+                cut: sai_ui::context_menu::on(&this, |me, w, cx| me.cut(&Cut, w, cx)),
+                copy: sai_ui::context_menu::on(&this, |me, w, cx| me.copy(&Copy, w, cx)),
+                paste: sai_ui::context_menu::on(&this, |me, w, cx| me.paste(&Paste, w, cx)),
+                select_all: sai_ui::context_menu::on(&this, |me, w, cx| {
+                    me.select_all(&SelectAll, w, cx)
+                }),
+            },
+        );
+        let dismiss = sai_ui::context_menu::on(&this, |me, _, cx| {
+            me.menu = None;
+            cx.notify();
+        });
+        Some(cm::render(t, pos, entries, dismiss))
+    }
+
     fn mouse_down(
         &mut self,
         line: usize,
@@ -1876,6 +1932,12 @@ impl Editor {
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                             this.mouse_down(r, ev, window, cx)
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            this.right_down(r, ev, window, cx)
                         }),
                     )
                     .children(ruler.filter(|x| *x >= 0.).map(|x| {
@@ -2378,6 +2440,7 @@ impl Render for Editor {
             .line_height(px(row_h))
             .children(conflict_bar)
             .children(find_bar)
+            .children(self.context_menu(&t, cx))
             .children(placeholder)
             .child(
                 uniform_list(

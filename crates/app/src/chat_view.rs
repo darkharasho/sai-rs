@@ -9,7 +9,7 @@ use std::{
 use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, Focusable, FollowMode, ListAlignment, ListState,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString,
-    Subscription, Task, Window, anchored, canvas, deferred, div, list, prelude::*, px,
+    Subscription, Task, Window, canvas, div, list, prelude::*, px,
 };
 use sai_chat::{
     ApprovalMode, ApprovalState, ChatEvent, Injected, Item, ProviderKind, StartOptions, ToolStatus,
@@ -1312,94 +1312,50 @@ impl ChatView {
 
     /// The right-click menu over the transcript.
     fn context_menu(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use sai_ui::context_menu::{self as cm, Entry, Item, on, primary};
         let (pos, item) = self.menu?;
         let selected = self.sel.borrow().selected_text();
         let message = item.and_then(|ix| self.message_text(ix).map(|m| (ix, m)));
-        let primary = if cfg!(target_os = "macos") {
-            "⌘"
-        } else {
-            "Ctrl+"
-        };
-        let row = |id: &'static str, text: &'static str, keys: Option<String>, on: bool| {
-            div()
-                .id(id)
-                .h(px(t.ty.row()))
-                .px(px(space::M))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(space::XL))
-                .text_color(if on { t.fg } else { t.faint })
-                .when(on, |d| d.cursor_pointer().hover(|d| d.bg(t.highlight)))
-                .child(text)
-                .children(keys.map(|k| div().caption(t).text_color(t.faint).child(k)))
-        };
-        let sep = || div().my(px(3.)).h(px(1.)).bg(t.line);
-        let has_sel = selected.is_some();
-        let menu = div()
-            .occlude()
-            .min_w(px(200.))
-            .py(px(space::XS))
-            .bg(t.surface)
-            .border_1()
-            .border_color(t.line_strong)
-            .body(t)
-            .flex()
-            .flex_col()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.menu = None;
-                cx.notify();
-            }))
-            .child(
-                row("cm-copy", "Copy", Some(format!("{primary}C")), has_sel).when(has_sel, |d| {
-                    d.on_click(
-                        cx.listener(|this, _, window, cx| this.copy_selection(&Copy, window, cx)),
-                    )
-                }),
-            )
-            .child(row("cm-run", "Run in terminal", None, has_sel).when_some(
-                selected,
-                |d, text| {
-                    d.on_click(cx.listener(move |this, _, _, cx| {
-                        this.menu = None;
-                        cx.emit(ChatViewEvent::RunInTerminal {
-                            command: text.trim_end().to_string(),
-                        });
-                        cx.notify();
-                    }))
-                },
-            ))
-            .child(sep())
-            .when_some(message, |d, (ix, text)| {
-                d.child(
-                    row("cm-copy-msg", "Copy message", None, true).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
-                            this.menu = None;
-                            cx.notify();
-                        },
-                    )),
-                )
-                .child(
-                    row("cm-sel-msg", "Select message", None, true).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.sel.borrow_mut().select_all(Some(ix));
-                            this.menu = None;
-                            cx.notify();
-                        },
-                    )),
-                )
+        let this = cx.entity().downgrade();
+        let copy = selected.is_some().then(|| {
+            on(&this, |me: &mut Self, w, cx| {
+                me.copy_selection(&Copy, w, cx)
             })
-            .child(
-                row("cm-all", "Select all", Some(format!("{primary}A")), true).on_click(
-                    cx.listener(|this, _, window, cx| this.select_all_text(&SelectAll, window, cx)),
-                ),
-            );
-        Some(
-            deferred(anchored().position(pos).snap_to_window().child(menu))
-                .with_priority(1)
-                .into_any_element(),
-        )
+        });
+        let run = selected.map(|text| {
+            on(&this, move |_: &mut Self, _, cx| {
+                cx.emit(ChatViewEvent::RunInTerminal {
+                    command: text.trim_end().to_string(),
+                });
+            })
+        });
+        let mut entries = vec![
+            Entry::Item(Item::new("Copy", copy).keys(primary("C"))),
+            Entry::Item(Item::new("Run in terminal", run)),
+            Entry::Separator,
+        ];
+        if let Some((ix, text)) = message {
+            let copy_msg = on(&this, move |_: &mut Self, _, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+            });
+            let select_msg = on(&this, move |me: &mut Self, _, cx| {
+                me.sel.borrow_mut().select_all(Some(ix));
+                cx.notify();
+            });
+            entries.push(Entry::Item(Item::new("Copy message", Some(copy_msg))));
+            entries.push(Entry::Item(Item::new("Select message", Some(select_msg))));
+        }
+        let select_all = on(&this, |me: &mut Self, w, cx| {
+            me.select_all_text(&SelectAll, w, cx)
+        });
+        entries.push(Entry::Item(
+            Item::new("Select all", Some(select_all)).keys(primary("A")),
+        ));
+        let dismiss = on(&this, |me: &mut Self, _, cx| {
+            me.menu = None;
+            cx.notify();
+        });
+        Some(cm::render(t, pos, entries, dismiss))
     }
 
     fn stop_turn(&mut self, _: &StopTurn, window: &mut Window, cx: &mut Context<Self>) {
