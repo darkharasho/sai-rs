@@ -318,8 +318,12 @@ MUST be ignored (not an error). Fields marked optional may be absent or
   `ios`, `android`. `app_version`: the app's own version.
 - `kind` (optional): `phone`, `tablet` or `desktop`. Sent by a device that is
   pairing; unknown values are shown as is. Desktops omit it.
-- `features` (absent means none): strings; this version defines `chat`, `workspaces`, `notify`.
-  A side hides what the other doesn't list and ignores unknown names.
+- `features` (absent means none): strings; this version defines `chat`,
+  `workspaces`, `notify`, `files`, `buffer` and `canvas`. A side hides what
+  the other doesn't list and ignores unknown names. `files`, `buffer` and
+  `canvas` were added later (phase 2a) without a version bump: a desktop
+  without them answers their ops and topics with `unknown op` and
+  `unknown topic`.
 
 Each side sends exactly one `hello`: the device first, then the desktop
 (sections 4.4 and 5).
@@ -428,6 +432,10 @@ absolute desktop paths. `args` is a JSON object.
 | `chat.answer` | `{chat_id, question_id, answers, reply?}` | `{}` |
 | `chat.set_mode` | `{chat_id, mode}` | `{}` |
 | `chat.page` | `{chat_id, before, limit}` | `{items, first_index}` |
+| `fs.list` | `{root, path}` | `{entries: [Entry]}` |
+| `buffer.spans` | `{root, path, from, to}` | `{version, lines}` |
+| `canvas.list` | `{root}` | `{canvases: [{name, modified}]}` |
+| `canvas.toggle` | `{root, name, line, checked}` | `{}` |
 
 - `workspaces.list`: the projects the desktop has open or recent. See
   `Workspace` below. Needs feature `workspaces`.
@@ -464,6 +472,60 @@ absolute desktop paths. `args` is a JSON object.
   `limit` a count; it returns the up to `limit` items ending just before
   index `before` (indices `max(0, before - limit) .. before`), oldest first,
   and `first_index`, the index of the first item returned.
+
+**Files, buffers and canvases.** In these ops `root` is a project root
+path (absolute) and `path` a path inside it, relative to `root` (`""` or
+absent for the root itself), with `/` between parts.
+
+*Path rule:* the desktop joins `root` and `path`, resolves the result to its
+canonical form (following `..` and symlinks) and serves it only if that lies
+inside the root of a project the desktop has open (see `workspaces`;
+`project.open` opens one). Anything else, including a symlink inside a
+project that points outside every project, fails with the error text
+`outside project`. A path that doesn't exist fails with
+`no such file or folder: <path>`. The same rule applies to the `buffer/` and
+`canvas/` topics.
+
+- `fs.list {root, path}`: the entries of a folder, as the desktop's file
+  tree shows them: what `.gitignore` files (and the global and repo
+  excludes) ignore is left out, and so are `.git`, `.hg`, `.svn` and
+  `.DS_Store`. Sorted folders first, then by name, ignoring case. See
+  `Entry` below. Symlinks are not followed: a link to a folder has kind
+  `symlink` and sorts with the files. A path that is not a folder fails
+  with `not a folder: <path>`. Needs feature `files`.
+- `buffer.spans {root, path, from, to}`: highlight spans for lines
+  `from .. to` (0-based, `to` exclusive) of the file's current text, which
+  is the text `buffer/<root>/<path>` carries. `to - from` MUST be at most
+  400 (more fails with an error), and `to` before `from` is an error. Lines
+  past the end are left out, so `lines` may be shorter than `to - from`.
+  Returns `{version, lines}`: `version` is the text version the spans are
+  for (compare it with the buffer topic's; if it is not the one shown, ask
+  again), and `lines[i]` is line `from + i`: an array of
+  `[col_start, col_end, highlight]` spans, sorted and not overlapping.
+  Columns are **char** (Unicode scalar) columns in the line, end exclusive;
+  a line with nothing highlighted, or a file in a language the desktop
+  doesn't know, has `[]`. `highlight` is one of `keyword`, `string`,
+  `comment`, `function`, `type`, `constant`, `number`, `property`,
+  `variable`, `operator`, `punctuation`, `attribute`, `tag`, `heading`,
+  `emphasis`, `link`; unknown names MUST be shown as plain text. A
+  `too_large` file fails with `too large: ...`. The desktop works spans out
+  off its UI thread and keeps the parse of a file while it is subscribed to
+  or was asked for spans in the last minute. Needs feature `buffer`.
+- `canvas.list {root}`: the canvases of the project at `root` (which MUST be
+  a project root): the Markdown files in `<root>/.sai/canvas/`. `name` is
+  the file name without `.md`, `modified` seconds since the Unix epoch.
+  Newest first, then by name. No canvases: an empty array. Needs feature
+  `canvas`.
+- `canvas.toggle {root, name, line, checked}`: sets the task box on line
+  `line` (0-based) of canvas `name` to ticked (`checked` true) or not, and
+  writes the file. A task line is a list item (`-`, `*`, `+`, `1.` or
+  `1)`, then whitespace) whose text starts with `[ ]`, `[x]`, `[X]` or `[!]`
+  followed by whitespace or the end of the line; only the box's mark
+  changes (`x` or a space). A line that isn't a task, or doesn't exist,
+  fails with `line <line> is not a task` and nothing is written. A box
+  already in that state answers `{}` and changes nothing. A change shows on
+  the desktop as a tick there does: the agent in that project's chat hears
+  of it with the next message, and subscribers of the canvas get an event.
 
 Unknown chat or project, and bad args, return `ok:false` with an error text.
 
@@ -521,7 +583,91 @@ Event `data` (`snapshot:false`; the first event is an empty snapshot,
 root path, `chat_id` the chat, `title` the chat title and `message` a short
 text. Unknown `kind`s MUST be ignored. Needs feature `notify`.
 
+### `buffer/<root>/<path>`
+
+A file, read-only. Everything after `buffer/` is the file's absolute path:
+the project root, `/`, and the file's path inside the project (for example
+`buffer//home/u/code/app/src/main.rs`). The path rule of section 10
+applies; a folder or a missing file is refused. Needs feature `buffer`.
+
+Snapshot `data`:
+
+```json
+{"path":"/home/u/code/app/src/main.rs","version":12,"lines":4,"language":"Rust","text":"fn main() {\n    run(\"hi\");\n}\n"}
+```
+
+- `path`: the file's canonical path on the desktop.
+- `version`: the text's version, an integer. It changes with every change
+  of the text and only goes up (across files too), so a device can match
+  `buffer.spans` answers to the text it shows.
+- `lines`: the number of lines: line feeds + 1 (a file ending in a line
+  feed has an empty last line; an empty file has 1).
+- `language`: the desktop's name for the file's language (`Rust`, `Python`,
+  `Markdown`, ...), or an upper-cased extension or `Plain text` when it has
+  no highlighting for it. For display only.
+- `text`: the whole text, UTF-8 (bytes that aren't UTF-8 become U+FFFD).
+  Only for files up to 2 MiB (2097152 bytes). Bigger files have no `text`
+  and `"too_large":true` instead (see
+  `fixtures/v1/ev_buffer_too_large.json`); show "too large" and don't ask
+  for spans.
+
+Where the text comes from: if a desktop editor has the file open, its text
+as shown there, unsaved edits included; otherwise the file on disk.
+
+Event `data` (`snapshot:false`):
+
+```json
+{"version":13,"edits":[{"range":[21,23],"text":"there"}]}
+```
+
+`edits` are applied in order to the text of the previous version;
+`range` is `[start_byte, end_byte]`, UTF-8 **byte** offsets into the text
+as it is when that edit applies (end exclusive), replaced by `text`. Then
+the text has `version`. Events are sent when the text changes:
+
+- edited in an open desktop editor (typing, undo, a reload, an agent's write
+  the editor picked up): one edit covering what changed, sent as the edit
+  happens;
+- changed on disk with no editor open (an agent's write, a checkout): one
+  edit replacing the whole text, `{"range":[0, <old length in bytes>], "text": <new text>}`.
+  The desktop looks at the file about once a second.
+- an editor closed with unsaved edits: the text goes back to the disk's, as
+  a whole replacement.
+
+When the file is over 2 MiB before or after a change, the desktop sends a
+fresh snapshot instead of an event. A device MAY ignore a change it can't
+apply (a range out of bounds) and re-subscribe without `since` to get a
+fresh snapshot. A file deleted while subscribed sends nothing further.
+
+### `canvas/<root>/<name>`
+
+A canvas: everything after `canvas/` up to the last `/` is the project
+root, and the rest the canvas `name` as `canvas.list` gives it (for example
+`canvas//home/u/code/app/plan`). The canvas must exist. Needs feature
+`canvas`.
+
+Snapshot `data` is `{"text": "<the Markdown>"}`; event `data`
+(`snapshot:false`) has the same shape, the whole new text, sent when the
+file changes (from `canvas.toggle`, a tick on the desktop, or an agent's
+write; the desktop looks about once a second).
+
+```json
+{"text":"# Plan\n- [x] one\n- [ ] two\n"}
+```
+
 ## 12. Data shapes
+
+### `Entry`
+
+An entry of `fs.list`:
+
+```json
+{"name":"Cargo.toml","kind":"file","size":412,"modified":1766400100}
+```
+
+`name` is the file name. `kind` is `file`, `dir` or `symlink`. `size` is
+the size in bytes for a `file`, else 0. `modified` is seconds since the
+Unix epoch (0 if unknown).
 
 ### `Workspace`
 
@@ -669,7 +815,11 @@ unsubscribing and subscribing again without `since`.
 `ev_notify`, `ev_notify_snapshot`, `ev_workspaces`) plus `chat_events` (an
 `ev` carrying a `ChatEvent` batch), `chat_snapshot` (a chat snapshot with one
 of each `Item` kind) and `chat_snapshot_expired` (expired approval, skipped
-question). Each file is one
+question). For files, buffers and canvases: `res_fs_list`,
+`ev_buffer_snapshot`, `ev_buffer_edits` (an edit of that snapshot's text),
+`ev_buffer_too_large`, `res_buffer_spans` (the spans of lines 0-3 of
+`ev_buffer_snapshot`'s text, exactly as the desktop computes them) and
+`ev_canvas`. Each file is one
 application message. Decode it, re-encode it, and compare as JSON values.
 
 `frames/plaintext.json` is not a message: it holds the plaintext frames of

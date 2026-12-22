@@ -33,6 +33,8 @@ use sai_link::{
 };
 use serde_json::{Value, json};
 
+mod files;
+
 use crate::{
     app_settings::AppSettings,
     chat_core::{ChatCore, ChatLease},
@@ -113,6 +115,18 @@ pub enum LinkHostEvent {
     PeersChanged,
     /// A device wants to pair: show its name, kind and code, then answer.
     PairingPrompt(PairingRequest, PairingReply),
+    /// A device ticked or unticked a canvas task (`canvas.toggle`): the
+    /// project's chat tells the agent with the next message, as for a tick
+    /// on the desktop. `roots` are the project's root as the desktop knows
+    /// it (canonical first); `name` is the canvas file's name, `canvas` its
+    /// title.
+    CanvasTask {
+        roots: Vec<PathBuf>,
+        name: String,
+        canvas: String,
+        task: String,
+        done: bool,
+    },
 }
 
 /// The owner's answer to a [`LinkHostEvent::PairingPrompt`]. Not
@@ -279,6 +293,10 @@ enum Topic {
         held: Held,
     },
     Notify,
+    /// A file, by canonical path (`buffer/<root>/<path>`).
+    Buffer(PathBuf),
+    /// A canvas file, by canonical path (`canvas/<root>/<name>`).
+    Canvas(PathBuf),
 }
 
 struct Sub {
@@ -299,6 +317,8 @@ struct State {
     /// A workspaces refresh is running; `dirty`: run another after it.
     refreshing: bool,
     dirty: bool,
+    /// Files and canvases devices follow or asked about.
+    files: files::Files,
 }
 
 type Shared = Rc<RefCell<State>>;
@@ -513,9 +533,16 @@ fn start_server(
             name,
             os: std::env::consts::OS.to_string(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
-            features: [features::CHAT, features::WORKSPACES, features::NOTIFY]
-                .map(String::from)
-                .to_vec(),
+            features: [
+                features::CHAT,
+                features::WORKSPACES,
+                features::NOTIFY,
+                features::FILES,
+                features::BUFFER,
+                features::CANVAS,
+            ]
+            .map(String::from)
+            .to_vec(),
         },
         calls: tx.clone(),
     };
@@ -531,6 +558,7 @@ fn start_server(
         projects_sub: None,
         refreshing: false,
         dirty: false,
+        files: files::Files::default(),
     }));
     watch_projects(&st, cx);
     cx.spawn(async move |cx| {
@@ -550,6 +578,7 @@ fn release_all(st: &Shared, cx: &mut App) {
         let mut s = st.borrow_mut();
         s.model_subs.clear();
         s.projects_sub = None;
+        s.files = files::Files::default();
         (std::mem::take(&mut s.subs), std::mem::take(&mut s.work))
     };
     let mut held: Vec<(String, Held)> = work.into_iter().collect();
@@ -1182,6 +1211,9 @@ fn request(st: &Shared, peer: &Peer, op: &str, args: Value, reply: Reply, cx: &m
                 chat_op(&st2, &op, &id, &args, model, cx)
             });
         }
+        ops::FS_LIST | ops::BUFFER_SPANS | ops::CANVAS_LIST | ops::CANVAS_TOGGLE => {
+            files::request(st, op, &args, reply, cx);
+        }
         _ => {
             let _ = reply.send(Err(format!("unknown op: {op}")));
         }
@@ -1497,6 +1529,10 @@ fn subscribe(
             cx.update(|cx| attach(found, cx));
         })
         .detach();
+    } else if let Some(file) = topic.strip_prefix(topics::BUFFER_PREFIX) {
+        files::subscribe_buffer(st, file, sink, reply, cx);
+    } else if let Some(rest) = topic.strip_prefix(topics::CANVAS_PREFIX) {
+        files::subscribe_canvas(st, rest, sink, reply, cx);
     } else {
         let _ = reply.send(Err(format!("unknown topic: {topic}")));
     }
@@ -1525,19 +1561,20 @@ fn register(
 
 fn unsubscribe(st: &Shared, key: u64, cx: &mut App) {
     let sub = st.borrow_mut().subs.remove(&key);
-    if let Some(Sub {
-        topic: Topic::Chat { id, held },
-        ..
-    }) = sub
-    {
-        let model = held.model.clone();
-        drop(held);
-        model.update(cx, |m, cx| m.release(&id, cx));
+    match sub.map(|s| s.topic) {
+        Some(Topic::Chat { id, held }) => {
+            let model = held.model.clone();
+            drop(held);
+            model.update(cx, |m, cx| m.release(&id, cx));
+        }
+        Some(Topic::Buffer(path)) => files::buffer_unsubscribed(st, &path),
+        Some(Topic::Canvas(path)) => files::canvas_unsubscribed(st, &path),
+        _ => {}
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::time::Instant;
 
     use gpui::TestAppContext;
@@ -1547,18 +1584,18 @@ mod tests {
     use crate::project_model::test_support::ScriptedSession;
 
     /// Generous bound for anything a test waits on.
-    const T: Duration = Duration::from_secs(15);
+    pub(super) const T: Duration = Duration::from_secs(15);
 
     /// A desktop serving one project over LAN loopback (no relay, no
     /// mDNS), and a paired device connected to it.
-    struct Fx {
-        _dir: tempfile::TempDir,
-        root: PathBuf,
-        model: Entity<ProjectModel>,
-        client: Arc<LinkClient>,
+    pub(super) struct Fx {
+        pub(super) _dir: tempfile::TempDir,
+        pub(super) root: PathBuf,
+        pub(super) model: Entity<ProjectModel>,
+        pub(super) client: Arc<LinkClient>,
     }
 
-    fn setup(cx: &mut TestAppContext) -> Fx {
+    pub(super) fn setup(cx: &mut TestAppContext) -> Fx {
         // Link's own threads wake the UI loop: real threads, not the
         // test scheduler's.
         cx.executor().allow_parking();
@@ -1637,14 +1674,14 @@ mod tests {
     }
 
     impl Fx {
-        fn stop(self, cx: &mut TestAppContext) {
+        pub(super) fn stop(self, cx: &mut TestAppContext) {
             self.client.close();
             cx.update(stop);
         }
     }
 
     /// Run the app until `f` has something, or fail after `T`.
-    fn wait<R>(cx: &mut TestAppContext, mut f: impl FnMut() -> Option<R>) -> R {
+    pub(super) fn wait<R>(cx: &mut TestAppContext, mut f: impl FnMut() -> Option<R>) -> R {
         let end = Instant::now() + T;
         loop {
             cx.run_until_parked();
@@ -1657,7 +1694,7 @@ mod tests {
     }
 
     /// Run the app until `f` holds, or fail after `T`.
-    fn until(cx: &mut TestAppContext, mut f: impl FnMut(&mut TestAppContext) -> bool) {
+    pub(super) fn until(cx: &mut TestAppContext, mut f: impl FnMut(&mut TestAppContext) -> bool) {
         let end = Instant::now() + T;
         loop {
             cx.run_until_parked();
@@ -1670,7 +1707,12 @@ mod tests {
     }
 
     /// A request from the device (it blocks, so off the test thread).
-    fn call(cx: &mut TestAppContext, fx: &Fx, op: &str, args: Value) -> Result<Value, String> {
+    pub(super) fn call(
+        cx: &mut TestAppContext,
+        fx: &Fx,
+        op: &str,
+        args: Value,
+    ) -> Result<Value, String> {
         let (tx, rx) = mpsc::channel();
         let (c, op) = (fx.client.clone(), op.to_string());
         std::thread::spawn(move || {
@@ -1679,18 +1721,27 @@ mod tests {
         wait(cx, || rx.try_recv().ok())
     }
 
-    fn next(cx: &mut TestAppContext, rx: &async_channel::Receiver<ClientEvent>) -> ClientEvent {
+    pub(super) fn next(
+        cx: &mut TestAppContext,
+        rx: &async_channel::Receiver<ClientEvent>,
+    ) -> ClientEvent {
         wait(cx, || rx.try_recv().ok())
     }
 
-    fn snapshot(cx: &mut TestAppContext, rx: &async_channel::Receiver<ClientEvent>) -> Value {
+    pub(super) fn snapshot(
+        cx: &mut TestAppContext,
+        rx: &async_channel::Receiver<ClientEvent>,
+    ) -> Value {
         match next(cx, rx) {
             ClientEvent::Snapshot(v) => v,
             other => panic!("wanted a snapshot, got {other:?}"),
         }
     }
 
-    fn event(cx: &mut TestAppContext, rx: &async_channel::Receiver<ClientEvent>) -> Value {
+    pub(super) fn event(
+        cx: &mut TestAppContext,
+        rx: &async_channel::Receiver<ClientEvent>,
+    ) -> Value {
         match next(cx, rx) {
             ClientEvent::Event(v) => v,
             other => panic!("wanted an event, got {other:?}"),
@@ -2180,6 +2231,7 @@ mod tests {
                 projects_sub: None,
                 refreshing: false,
                 dirty: false,
+                files: files::Files::default(),
             }))
         });
         let gone = Peer {

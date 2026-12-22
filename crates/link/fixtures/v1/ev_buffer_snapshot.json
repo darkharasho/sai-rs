@@ -1,0 +1,1 @@
+{"t":"ev","sub":3,"seq":1,"snapshot":true,"data":{"path":"/home/u/code/app/src/main.rs","version":12,"lines":4,"language":"Rust","text":"fn main() {\n    run(\"hi\");\n}\n"}}

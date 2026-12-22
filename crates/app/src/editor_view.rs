@@ -898,6 +898,17 @@ impl Editor {
         cx.notify();
     }
 
+    /// An edit as if typed (tests outside this module).
+    #[cfg(test)]
+    pub(crate) fn edit_for_test(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.replace(range, text, cx);
+    }
+
     /// Every buffer edit (and undo/redo/reload step) comes through here, so
     /// the parser, wrap map and find matches can update just what changed.
     fn note_edit(&mut self, info: &EditInfo) {
@@ -2618,6 +2629,34 @@ impl Editor {
         }
         cx.notify();
         Ok(chars.len())
+    }
+}
+
+/// The open (loaded) editor whose path is one of `paths`, as given (no
+/// filesystem calls: safe on the UI thread).
+pub(crate) fn open_editor_at(paths: &[PathBuf], cx: &App) -> Option<gpui::Entity<Editor>> {
+    OPEN_EDITORS.with(|o| {
+        o.borrow().iter().filter_map(|e| e.upgrade()).find(|e| {
+            let ed = e.read(cx);
+            !ed.loading
+                && ed
+                    .buffer
+                    .path()
+                    .is_some_and(|p| paths.iter().any(|q| q == p))
+        })
+    })
+}
+
+impl Editor {
+    /// The buffer's version, which changes with every edit.
+    pub(crate) fn buffer_version(&self) -> u64 {
+        self.buffer.version()
+    }
+
+    /// The text as shown (unsaved edits included) and its version; `None`
+    /// while it loads. Cheap: ropes share their chunks.
+    pub(crate) fn text_snapshot(&self) -> Option<(u64, ropey::Rope)> {
+        (!self.loading).then(|| (self.buffer.version(), self.buffer.rope().clone()))
     }
 }
 

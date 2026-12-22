@@ -5888,6 +5888,7 @@ dependencies = [
  "junction",
  "libc",
  "qrcode",
+ "ropey",
  "sai-bridge",
  "sai-buffer",
  "sai-chat",

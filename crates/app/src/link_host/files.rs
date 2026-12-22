@@ -1,0 +1,1559 @@
+//! Files, buffers and canvases over link (docs/link-protocol.md sections
+//! 10-12): browse a project's folders, follow a file read-only with
+//! highlight spans, and read and tick canvases.
+//!
+//! Every path a device names is canonicalised off the UI thread and must
+//! lie inside an open project's root (`Projects`); anything else is
+//! refused with `outside project`, symlinks pointing out included.
+//!
+//! A followed file is a [`Doc`], shared by every subscription to it. Its
+//! text comes from the desktop editor that has the file open, if one does
+//! (unsaved edits included; each change goes out as the one edit that
+//! covers it), else from the disk, looked at every [`POLL`] the way the
+//! editor and canvas tabs watch theirs (a change goes out as a whole
+//! replacement). Highlight spans are worked out off the UI thread, with
+//! the parsed tree kept per version while the file is followed or was
+//! asked for spans in the last [`KEEP`].
+
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::{Arc, Mutex, mpsc},
+    time::{Duration, Instant, SystemTime},
+};
+
+use gpui::{App, Entity, Subscription, Task, WeakEntity};
+use ropey::Rope;
+use sai_link::{EventSink, proto::ops};
+use sai_syntax::{Highlight, Syntax};
+use serde_json::{Value, json};
+
+use super::{LinkHostEvent, Reply, Shared, Topic, register, secs, str_arg};
+use crate::{
+    canvas_view,
+    editor_view::{self, Editor},
+    project_model::Projects,
+};
+
+/// How often followed files and canvases are looked at on disk.
+const POLL: Duration = Duration::from_secs(1);
+/// Bigger files are followed without their text (`too_large`).
+const TEXT_MAX: u64 = 2 << 20;
+/// Most lines one `buffer.spans` covers.
+const SPANS_MAX: usize = 400;
+/// How long a file nobody follows stays parsed after a spans request.
+const KEEP: Duration = Duration::from_secs(60);
+
+const OUTSIDE: &str = "outside project";
+
+/// A file's modified time and length, to notice changes.
+type Stamp = (SystemTime, u64);
+
+type SubReply = mpsc::Sender<Result<u64, String>>;
+
+/// The files and canvases devices follow or asked about.
+#[derive(Default)]
+pub(super) struct Files {
+    docs: HashMap<PathBuf, Doc>,
+    canvases: HashMap<PathBuf, Canvas>,
+    /// The last version handed out: versions only go up, across files.
+    version: u64,
+}
+
+impl Files {
+    fn next_version(&mut self) -> u64 {
+        self.version += 1;
+        self.version
+    }
+}
+
+#[derive(Clone)]
+enum Text {
+    Full(Rope),
+    /// Over [`TEXT_MAX`]: only the line count is kept.
+    TooLarge {
+        lines: usize,
+    },
+}
+
+impl Text {
+    fn lines(&self) -> usize {
+        match self {
+            Text::Full(r) => r.len_lines(),
+            Text::TooLarge { lines } => *lines,
+        }
+    }
+
+    fn from_rope(rope: Rope) -> Self {
+        if rope.len_bytes() as u64 > TEXT_MAX {
+            Text::TooLarge {
+                lines: rope.len_lines(),
+            }
+        } else {
+            Text::Full(rope)
+        }
+    }
+}
+
+/// A file devices follow (`buffer/...`) or asked spans of.
+struct Doc {
+    /// The file as desktop editors may name it: its canonical path, then
+    /// the same file under each project's root as that was opened.
+    aliases: Vec<PathBuf>,
+    language: String,
+    text: Text,
+    version: u64,
+    /// The file on disk as last read (`None` while an editor is the source).
+    stamp: Option<Stamp>,
+    /// The editor the text comes from.
+    editor: Option<Attached>,
+    /// A sync is running; `dirty`: run another after it.
+    syncing: bool,
+    dirty: bool,
+    /// The last `buffer.spans` for it.
+    spans_at: Option<Instant>,
+    /// The tree for one version, parsed off the UI thread.
+    syntax: Arc<Mutex<Option<(u64, Syntax)>>>,
+    _poll: Task<()>,
+}
+
+struct Attached {
+    editor: WeakEntity<Editor>,
+    /// The editor's buffer version the text was taken at.
+    version: u64,
+    _sub: Subscription,
+}
+
+/// A canvas devices follow.
+struct Canvas {
+    text: String,
+    stamp: Option<Stamp>,
+    syncing: bool,
+    _poll: Task<()>,
+}
+
+/// What changed between two texts of a file.
+enum Delta {
+    Same,
+    /// Replace bytes `start..end` of the old text with this.
+    Edit(usize, usize, String),
+    /// Too large either side: send a fresh snapshot.
+    Snapshot,
+}
+
+// ---- Paths ----
+
+/// The open projects' roots (canonical).
+fn roots(cx: &App) -> Vec<PathBuf> {
+    Projects::list(cx)
+        .iter()
+        .map(|m| Projects::root_of(m, cx).unwrap_or_else(|| m.read(cx).root().to_path_buf()))
+        .collect()
+}
+
+/// Every name the desktop may use for canonical `path`: itself, and the
+/// same file under each project's root as given when it was opened.
+fn aliases(path: &Path, cx: &App) -> Vec<PathBuf> {
+    let mut out = vec![path.to_path_buf()];
+    for m in Projects::list(cx) {
+        let Some(key) = Projects::root_of(&m, cx) else {
+            continue;
+        };
+        let raw = m.read(cx).root();
+        if let Ok(rel) = path.strip_prefix(&key)
+            && raw != key
+        {
+            out.push(raw.join(rel));
+        }
+    }
+    out
+}
+
+/// `target`, canonical, and the (deepest) project root it lies in. Reads
+/// the disk: off the UI thread.
+fn inside(roots: &[PathBuf], target: &Path) -> Result<(PathBuf, PathBuf), String> {
+    if !target.is_absolute() {
+        return Err(OUTSIDE.into());
+    }
+    let c = dunce::canonicalize(target)
+        .map_err(|_| format!("no such file or folder: {}", target.display()))?;
+    roots
+        .iter()
+        .filter_map(|r| dunce::canonicalize(r).ok())
+        .filter(|r| c.starts_with(r))
+        .max_by_key(|r| r.components().count())
+        .map(|r| (c, r))
+        .ok_or_else(|| OUTSIDE.into())
+}
+
+/// `root`, canonical, if it is an open project's root.
+fn project_of(roots: &[PathBuf], root: &Path) -> Result<PathBuf, String> {
+    let (c, r) = inside(roots, root)?;
+    if c != r {
+        return Err(format!("no such project: {}", root.display()));
+    }
+    Ok(c)
+}
+
+/// `args.root` joined with `args.path` (relative; empty or missing for
+/// the root itself).
+fn target_arg(args: &Value) -> Result<PathBuf, String> {
+    let root = PathBuf::from(str_arg(args, "root")?);
+    let path = args.get("path").and_then(Value::as_str).unwrap_or("");
+    Ok(if path.is_empty() {
+        root
+    } else {
+        root.join(path)
+    })
+}
+
+fn usize_arg(args: &Value, key: &str) -> Result<usize, String> {
+    args.get(key)
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .ok_or_else(|| format!("missing or bad argument: {key}"))
+}
+
+fn stamp_of(path: &Path) -> Option<Stamp> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+// ---- Requests ----
+
+pub(super) fn request(st: &Shared, op: &str, args: &Value, reply: Reply, cx: &mut App) {
+    let r = match op {
+        ops::FS_LIST => fs_list(args, reply.clone(), cx),
+        ops::BUFFER_SPANS => buffer_spans(st, args, reply.clone(), cx),
+        ops::CANVAS_LIST => canvas_list(args, reply.clone(), cx),
+        ops::CANVAS_TOGGLE => canvas_toggle(st, args, reply.clone(), cx),
+        _ => Err(format!("unknown op: {op}")),
+    };
+    if let Err(e) = r {
+        let _ = reply.send(Err(e));
+    }
+}
+
+fn fs_list(args: &Value, reply: Reply, cx: &mut App) -> Result<(), String> {
+    let target = target_arg(args)?;
+    let roots = roots(cx);
+    cx.background_executor()
+        .spawn(async move {
+            let r = inside(&roots, &target).and_then(|(dir, _)| list_dir(&dir));
+            let _ = reply.send(r);
+        })
+        .detach();
+    Ok(())
+}
+
+/// A folder's entries as the desktop's file tree shows them.
+fn list_dir(dir: &Path) -> Result<Value, String> {
+    if !dir.is_dir() {
+        return Err(format!("not a folder: {}", dir.display()));
+    }
+    let entries: Vec<Value> = crate::file_tree::visible_entries(dir)
+        .iter()
+        .map(|e| {
+            let kind = match e.file_type() {
+                Some(t) if t.is_symlink() => "symlink",
+                Some(t) if t.is_dir() => "dir",
+                _ => "file",
+            };
+            let meta = e.metadata().ok();
+            let size = meta
+                .as_ref()
+                .filter(|_| kind == "file")
+                .map_or(0, |m| m.len());
+            let modified = meta.and_then(|m| m.modified().ok()).map_or(0, secs);
+            json!({
+                "name": e.file_name().to_string_lossy(),
+                "kind": kind,
+                "size": size,
+                "modified": modified,
+            })
+        })
+        .collect();
+    Ok(json!({ "entries": entries }))
+}
+
+// ---- Buffers ----
+
+pub(super) fn subscribe_buffer(
+    st: &Shared,
+    file: &str,
+    sink: EventSink,
+    reply: SubReply,
+    cx: &mut App,
+) {
+    let open = open_doc(st, PathBuf::from(file), cx);
+    let st = st.clone();
+    cx.spawn(async move |cx| {
+        let opened = open.await;
+        cx.update(|cx| {
+            let path = match opened {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                    return;
+                }
+            };
+            let snap = st
+                .borrow()
+                .files
+                .docs
+                .get(&path)
+                .map(|d| doc_snapshot(&path, d));
+            match snap {
+                Some(snap) => {
+                    sink.snapshot(snap);
+                    register(&st, Topic::Buffer(path), sink, reply, cx);
+                }
+                None => {
+                    let _ = reply.send(Err("couldn't open that file".into()));
+                }
+            }
+        })
+    })
+    .detach();
+}
+
+pub(super) fn buffer_unsubscribed(st: &Shared, path: &Path) {
+    if followed(st, path) {
+        return;
+    }
+    let idle = st
+        .borrow()
+        .files
+        .docs
+        .get(path)
+        .is_some_and(|d| d.spans_at.is_none_or(|t| t.elapsed() > KEEP));
+    if idle {
+        let doc = st.borrow_mut().files.docs.remove(path);
+        drop(doc);
+    }
+}
+
+fn followed(st: &Shared, path: &Path) -> bool {
+    st.borrow()
+        .subs
+        .values()
+        .any(|s| matches!(&s.topic, Topic::Buffer(p) if p == path))
+}
+
+fn buffer_sinks(st: &Shared, path: &Path) -> Vec<EventSink> {
+    st.borrow()
+        .subs
+        .values()
+        .filter(|s| matches!(&s.topic, Topic::Buffer(p) if p == path))
+        .map(|s| s.sink.clone())
+        .collect()
+}
+
+fn doc_snapshot(path: &Path, d: &Doc) -> Value {
+    let mut v = json!({
+        "path": path,
+        "version": d.version,
+        "lines": d.text.lines(),
+        "language": d.language,
+    });
+    match &d.text {
+        Text::Full(r) => v["text"] = json!(r.to_string()),
+        Text::TooLarge { .. } => v["too_large"] = json!(true),
+    }
+    v
+}
+
+/// Check the file a device named and make sure it has a [`Doc`]. Returns
+/// its canonical path.
+fn open_doc(st: &Shared, target: PathBuf, cx: &mut App) -> Task<Result<PathBuf, String>> {
+    let roots = roots(cx);
+    let st = st.clone();
+    cx.spawn(async move |cx| {
+        let path = cx
+            .background_executor()
+            .spawn(async move {
+                let (path, _) = inside(&roots, &target)?;
+                if !path.is_file() {
+                    return Err(format!("not a file: {}", path.display()));
+                }
+                Ok(path)
+            })
+            .await?;
+        if cx.update(|_| st.borrow().files.docs.contains_key(&path)) {
+            return Ok(path);
+        }
+        // An open editor's text (unsaved edits too), else the file's.
+        let (aliases, editor) = cx.update(|cx| {
+            let aliases = aliases(&path, cx);
+            let editor = editor_view::open_editor_at(&aliases, cx).and_then(|e| {
+                let (v, rope) = e.read(cx).text_snapshot()?;
+                Some((e, v, rope))
+            });
+            (aliases, editor)
+        });
+        let (text, stamp, editor) = match editor {
+            Some((e, v, rope)) => (Text::from_rope(rope), None, Some((e, v))),
+            None => {
+                let p = path.clone();
+                let (text, stamp) = cx
+                    .background_executor()
+                    .spawn(async move { read_text(&p) })
+                    .await?;
+                (text, stamp, None)
+            }
+        };
+        cx.update(|cx| insert_doc(&st, &path, aliases, text, stamp, editor, cx));
+        Ok(path)
+    })
+}
+
+fn insert_doc(
+    st: &Shared,
+    path: &Path,
+    aliases: Vec<PathBuf>,
+    text: Text,
+    stamp: Option<Stamp>,
+    editor: Option<(Entity<Editor>, u64)>,
+    cx: &mut App,
+) {
+    // Opened meanwhile by another request.
+    if st.borrow().files.docs.contains_key(path) {
+        return;
+    }
+    let poll = poll_doc(st, path.to_path_buf(), cx);
+    let editor = editor.map(|(e, v)| attach(st, path, &e, v, cx));
+    let mut s = st.borrow_mut();
+    let version = s.files.next_version();
+    s.files.docs.insert(
+        path.to_path_buf(),
+        Doc {
+            aliases,
+            language: sai_syntax::language_name(path),
+            text,
+            version,
+            stamp,
+            editor,
+            syncing: false,
+            dirty: false,
+            spans_at: None,
+            syntax: Arc::default(),
+            _poll: poll,
+        },
+    );
+}
+
+/// Read a file for a [`Doc`]: its text, or only its line count when it is
+/// over [`TEXT_MAX`]. Off the UI thread.
+fn read_text(path: &Path) -> Result<(Text, Option<Stamp>), String> {
+    let fail = |e: std::io::Error| format!("couldn't read {}: {e}", path.display());
+    let stamp = stamp_of(path);
+    if stamp.is_some_and(|(_, len)| len > TEXT_MAX) {
+        return Ok((
+            Text::TooLarge {
+                lines: count_lines(path).map_err(fail)?,
+            },
+            stamp,
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(fail)?;
+    if bytes.len() as u64 > TEXT_MAX {
+        let lines = bytes.iter().filter(|b| **b == b'\n').count() + 1;
+        return Ok((Text::TooLarge { lines }, stamp));
+    }
+    let rope = Rope::from_str(&String::from_utf8_lossy(&bytes));
+    Ok((Text::Full(rope), stamp))
+}
+
+/// Lines as a rope counts them (line feeds + 1), without keeping the text.
+fn count_lines(path: &Path) -> std::io::Result<usize> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut buf = vec![0u8; 64 << 10];
+    let mut n = 1;
+    loop {
+        let got = f.read(&mut buf)?;
+        if got == 0 {
+            return Ok(n);
+        }
+        n += buf[..got].iter().filter(|b| **b == b'\n').count();
+    }
+}
+
+/// Hear about every edit of `editor` while it is the doc's source.
+fn attach(
+    st: &Shared,
+    path: &Path,
+    editor: &Entity<Editor>,
+    version: u64,
+    cx: &mut App,
+) -> Attached {
+    let weak = Rc::downgrade(st);
+    let path = path.to_path_buf();
+    let sub = cx.observe(editor, move |e, cx| {
+        let Some(st) = weak.upgrade() else {
+            return;
+        };
+        // Editors notify for cursor moves too: only edits matter.
+        let v = e.read(cx).buffer_version();
+        let edited = st
+            .borrow()
+            .files
+            .docs
+            .get(&path)
+            .and_then(|d| d.editor.as_ref())
+            .is_some_and(|a| a.version != v);
+        if edited {
+            sync(&st, &path, cx);
+        }
+    });
+    Attached {
+        editor: editor.downgrade(),
+        version,
+        _sub: sub,
+    }
+}
+
+/// Look at the file every [`POLL`] while it is followed or recently asked
+/// about; then let it go.
+fn poll_doc(st: &Shared, path: PathBuf, cx: &mut App) -> Task<()> {
+    let weak = Rc::downgrade(st);
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(POLL).await;
+            let more = cx.update(|cx| {
+                let Some(st) = weak.upgrade() else {
+                    return false;
+                };
+                let idle = match st.borrow().files.docs.get(&path) {
+                    None => return false,
+                    Some(d) => d.spans_at.is_none_or(|t| t.elapsed() > KEEP),
+                };
+                if idle && !followed(&st, &path) {
+                    let doc = st.borrow_mut().files.docs.remove(&path);
+                    drop(doc);
+                    return false;
+                }
+                sync(&st, &path, cx);
+                true
+            });
+            if !more {
+                break;
+            }
+        }
+    })
+}
+
+/// Bring a doc's text up to date with its source and tell its
+/// subscribers what changed. Syncs asked for while one runs fold into one
+/// more after it.
+fn sync(st: &Shared, path: &Path, cx: &mut App) {
+    let (aliases, attached, old, stamp) = {
+        let mut s = st.borrow_mut();
+        let Some(d) = s.files.docs.get_mut(path) else {
+            return;
+        };
+        if d.syncing {
+            d.dirty = true;
+            return;
+        }
+        d.syncing = true;
+        let attached = d.editor.as_ref().map(|a| (a.editor.clone(), a.version));
+        (d.aliases.clone(), attached, d.text.clone(), d.stamp)
+    };
+    // The source now: the editor it came from, one opened since, or disk.
+    let editor = attached
+        .as_ref()
+        .and_then(|(w, _)| w.upgrade())
+        .or_else(|| editor_view::open_editor_at(&aliases, cx))
+        .and_then(|e| {
+            let (v, rope) = e.read(cx).text_snapshot()?;
+            Some((e, v, rope))
+        });
+    let from_editor = attached.is_some();
+    let job: Task<Option<(Delta, Text, Option<Stamp>)>> = match &editor {
+        Some((e, v, rope)) => {
+            let same = attached
+                .as_ref()
+                .is_some_and(|(w, av)| w.entity_id() == e.entity_id() && av == v);
+            if same {
+                Task::ready(None)
+            } else {
+                let rope = rope.clone();
+                cx.background_executor().spawn(async move {
+                    let new = Text::from_rope(rope);
+                    Some((delta(&old, &new, false), new, None))
+                })
+            }
+        }
+        None => {
+            let p = path.to_path_buf();
+            cx.background_executor().spawn(async move {
+                // Back from an editor, the text may hold unsaved edits
+                // that were thrown away: compare with the disk whatever
+                // its stamp says.
+                if !from_editor && stamp_of(&p) == stamp {
+                    return None;
+                }
+                let (new, stamp) = read_text(&p).ok()?;
+                Some((delta(&old, &new, true), new, stamp))
+            })
+        }
+    };
+    let st = st.clone();
+    let path = path.to_path_buf();
+    let editor = editor.map(|(e, v, _)| (e, v));
+    cx.spawn(async move |cx| {
+        let found = job.await;
+        cx.update(|cx| finish_sync(&st, &path, found, editor, cx));
+    })
+    .detach();
+}
+
+fn finish_sync(
+    st: &Shared,
+    path: &Path,
+    found: Option<(Delta, Text, Option<Stamp>)>,
+    editor: Option<(Entity<Editor>, u64)>,
+    cx: &mut App,
+) {
+    // A new source editor is watched from now on.
+    let attached_id = st
+        .borrow()
+        .files
+        .docs
+        .get(path)
+        .and_then(|d| d.editor.as_ref().map(|a| a.editor.entity_id()));
+    let fresh = match &editor {
+        Some((e, v)) if attached_id != Some(e.entity_id()) => Some(attach(st, path, e, *v, cx)),
+        _ => None,
+    };
+    let (send, again) = {
+        let mut s = st.borrow_mut();
+        let files = &mut s.files;
+        let Some(d) = files.docs.get_mut(path) else {
+            return;
+        };
+        d.syncing = false;
+        match (editor, fresh) {
+            (None, _) => d.editor = None,
+            (Some(_), Some(a)) => d.editor = Some(a),
+            (Some((_, v)), None) => {
+                if let Some(a) = d.editor.as_mut() {
+                    a.version = v;
+                }
+            }
+        }
+        let mut send = None;
+        if let Some((delta, text, stamp)) = found {
+            d.stamp = stamp;
+            if !matches!(delta, Delta::Same) {
+                d.text = text;
+                let version = files.next_version();
+                let d = files.docs.get_mut(path).expect("still there");
+                d.version = version;
+                send = Some(match delta {
+                    Delta::Edit(start, end, text) => (
+                        false,
+                        json!({
+                            "version": version,
+                            "edits": [{ "range": [start, end], "text": text }],
+                        }),
+                    ),
+                    _ => (true, doc_snapshot(path, d)),
+                });
+            }
+        }
+        let d = files.docs.get_mut(path).expect("still there");
+        (send, std::mem::take(&mut d.dirty))
+    };
+    if let Some((snapshot, data)) = send {
+        for sink in buffer_sinks(st, path) {
+            if snapshot {
+                sink.snapshot(data.clone());
+            } else {
+                sink.send(data.clone());
+            }
+        }
+    }
+    if again {
+        sync(st, path, cx);
+    }
+}
+
+/// The change from `old` to `new`: the whole text (`whole`), else the one
+/// edit covering what differs. Off the UI thread.
+fn delta(old: &Text, new: &Text, whole: bool) -> Delta {
+    let (Text::Full(a), Text::Full(b)) = (old, new) else {
+        return Delta::Snapshot;
+    };
+    if a == b {
+        return Delta::Same;
+    }
+    if whole {
+        return Delta::Edit(0, a.len_bytes(), b.to_string());
+    }
+    let (a, b) = (a.to_string(), b.to_string());
+    let mut pre = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+    while !a.is_char_boundary(pre) || !b.is_char_boundary(pre) {
+        pre -= 1;
+    }
+    let room = a.len().min(b.len()) - pre;
+    let mut suf = a
+        .bytes()
+        .rev()
+        .zip(b.bytes().rev())
+        .take(room)
+        .take_while(|(x, y)| x == y)
+        .count();
+    while !a.is_char_boundary(a.len() - suf) || !b.is_char_boundary(b.len() - suf) {
+        suf -= 1;
+    }
+    Delta::Edit(pre, a.len() - suf, b[pre..b.len() - suf].to_string())
+}
+
+fn buffer_spans(st: &Shared, args: &Value, reply: Reply, cx: &mut App) -> Result<(), String> {
+    let from = usize_arg(args, "from")?;
+    let to = usize_arg(args, "to")?;
+    if to < from {
+        return Err("bad range: to is before from".into());
+    }
+    if to - from > SPANS_MAX {
+        return Err(format!("at most {SPANS_MAX} lines per request"));
+    }
+    let open = open_doc(st, target_arg(args)?, cx);
+    let st = st.clone();
+    cx.spawn(async move |cx| {
+        let path = match open.await {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = reply.send(Err(e));
+                return;
+            }
+        };
+        let got = cx.update(|_| {
+            let mut s = st.borrow_mut();
+            let d = s
+                .files
+                .docs
+                .get_mut(&path)
+                .ok_or("couldn't open that file")?;
+            d.spans_at = Some(Instant::now());
+            match &d.text {
+                Text::Full(r) => Ok((r.clone(), d.version, d.syntax.clone())),
+                Text::TooLarge { .. } => Err("too large: the file is over 2 MiB"),
+            }
+        });
+        let (rope, version, cache) = match got {
+            Ok(g) => g,
+            Err(e) => {
+                let _ = reply.send(Err(e.into()));
+                return;
+            }
+        };
+        cx.background_executor()
+            .spawn(async move {
+                let _ = reply.send(Ok(spans(&path, &rope, version, &cache, from, to)));
+            })
+            .await;
+    })
+    .detach();
+    Ok(())
+}
+
+/// Highlight spans for lines `from..to` of version `version`, parsing it
+/// first unless `cache` holds that version's tree. Off the UI thread.
+fn spans(
+    path: &Path,
+    rope: &Rope,
+    version: u64,
+    cache: &Mutex<Option<(u64, Syntax)>>,
+    from: usize,
+    to: usize,
+) -> Value {
+    let end = to.min(rope.len_lines());
+    let from = from.min(end);
+    let mut lines = vec![Vec::new(); end - from];
+    if let Some(config) = sai_syntax::language_for(path) {
+        let mut c = cache.lock().unwrap_or_else(|p| p.into_inner());
+        if c.as_ref().is_none_or(|(v, _)| *v != version) {
+            *c = Syntax::new(config, rope).map(|s| (version, s));
+        }
+        if let Some((_, s)) = c.as_mut() {
+            lines = s.highlight_lines(rope, from..end);
+        }
+    }
+    let lines: Vec<Value> = lines
+        .iter()
+        .map(|l| {
+            l.iter()
+                .map(|s| json!([s.cols.start, s.cols.end, highlight_name(s.highlight)]))
+                .collect()
+        })
+        .collect();
+    json!({ "version": version, "lines": lines })
+}
+
+/// A highlight's name on the wire: its variant in snake_case.
+fn highlight_name(h: Highlight) -> &'static str {
+    match h {
+        Highlight::Keyword => "keyword",
+        Highlight::String => "string",
+        Highlight::Comment => "comment",
+        Highlight::Function => "function",
+        Highlight::Type => "type",
+        Highlight::Constant => "constant",
+        Highlight::Number => "number",
+        Highlight::Property => "property",
+        Highlight::Variable => "variable",
+        Highlight::Operator => "operator",
+        Highlight::Punctuation => "punctuation",
+        Highlight::Attribute => "attribute",
+        Highlight::Tag => "tag",
+        Highlight::Heading => "heading",
+        Highlight::Emphasis => "emphasis",
+        Highlight::Link => "link",
+    }
+}
+
+// ---- Canvases ----
+
+/// Canvas `name` of the project at `root`: the canonical root and file.
+/// The file need not exist. Off the UI thread.
+fn canvas_file(roots: &[PathBuf], root: &Path, name: &str) -> Result<(PathBuf, PathBuf), String> {
+    if name.is_empty() || canvas_view::sanitize(name) != name {
+        return Err(format!("no such canvas: {name}"));
+    }
+    let root = project_of(roots, root)?;
+    let file = canvas_view::canvas_dir(&root).join(format!("{name}.md"));
+    if !file.exists() {
+        return Err(format!("no such canvas: {name}"));
+    }
+    let (file, _) = inside(std::slice::from_ref(&root), &file)?;
+    if !file.is_file() {
+        return Err(format!("no such canvas: {name}"));
+    }
+    Ok((root, file))
+}
+
+fn read_lossy(path: &Path) -> Result<String, String> {
+    std::fs::read(path)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .map_err(|e| format!("couldn't read {}: {e}", path.display()))
+}
+
+fn canvas_list(args: &Value, reply: Reply, cx: &mut App) -> Result<(), String> {
+    let root = PathBuf::from(str_arg(args, "root")?);
+    let roots = roots(cx);
+    cx.background_executor()
+        .spawn(async move {
+            let _ = reply.send(list_canvases(&roots, &root));
+        })
+        .detach();
+    Ok(())
+}
+
+fn list_canvases(roots: &[PathBuf], root: &Path) -> Result<Value, String> {
+    let root = project_of(roots, root)?;
+    let dir = canvas_view::canvas_dir(&root);
+    if !dir.exists() {
+        return Ok(json!({ "canvases": [] }));
+    }
+    let (dir, _) = inside(std::slice::from_ref(&root), &dir)?;
+    let mut found: Vec<(String, u64)> = std::fs::read_dir(&dir)
+        .map_err(|e| format!("couldn't read {}: {e}", dir.display()))?
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().is_none_or(|x| x != "md") {
+                return None;
+            }
+            let name = p.file_stem()?.to_string_lossy().into_owned();
+            let modified = e.metadata().ok()?.modified().map_or(0, secs);
+            Some((name, modified))
+        })
+        .collect();
+    // Newest first.
+    found.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let canvases: Vec<Value> = found
+        .into_iter()
+        .map(|(name, modified)| json!({ "name": name, "modified": modified }))
+        .collect();
+    Ok(json!({ "canvases": canvases }))
+}
+
+pub(super) fn subscribe_canvas(
+    st: &Shared,
+    rest: &str,
+    sink: EventSink,
+    reply: SubReply,
+    cx: &mut App,
+) {
+    let Some((root, name)) = rest.rsplit_once('/') else {
+        let _ = reply.send(Err(format!("no such canvas: {rest}")));
+        return;
+    };
+    let (root, name) = (PathBuf::from(root), name.to_string());
+    let roots = roots(cx);
+    let st = st.clone();
+    cx.spawn(async move |cx| {
+        let read = cx
+            .background_executor()
+            .spawn(async move {
+                let (_, file) = canvas_file(&roots, &root, &name)?;
+                let stamp = stamp_of(&file);
+                let text = read_lossy(&file)?;
+                Ok::<_, String>((file, text, stamp))
+            })
+            .await;
+        cx.update(|cx| {
+            let (file, text, stamp) = match read {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                    return;
+                }
+            };
+            if !st.borrow().files.canvases.contains_key(&file) {
+                let poll = poll_canvas(&st, file.clone(), cx);
+                st.borrow_mut().files.canvases.insert(
+                    file.clone(),
+                    Canvas {
+                        text,
+                        stamp,
+                        syncing: false,
+                        _poll: poll,
+                    },
+                );
+            }
+            let text = st.borrow().files.canvases[&file].text.clone();
+            sink.snapshot(json!({ "text": text }));
+            register(&st, Topic::Canvas(file), sink, reply, cx);
+        });
+    })
+    .detach();
+}
+
+pub(super) fn canvas_unsubscribed(st: &Shared, path: &Path) {
+    if !canvas_sinks(st, path).is_empty() {
+        return;
+    }
+    let canvas = st.borrow_mut().files.canvases.remove(path);
+    drop(canvas);
+}
+
+fn canvas_sinks(st: &Shared, path: &Path) -> Vec<EventSink> {
+    st.borrow()
+        .subs
+        .values()
+        .filter(|s| matches!(&s.topic, Topic::Canvas(p) if p == path))
+        .map(|s| s.sink.clone())
+        .collect()
+}
+
+fn poll_canvas(st: &Shared, path: PathBuf, cx: &mut App) -> Task<()> {
+    let weak = Rc::downgrade(st);
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(POLL).await;
+            let job = cx.update(|cx| {
+                let st = weak.upgrade()?;
+                let stamp = {
+                    let mut s = st.borrow_mut();
+                    let c = s.files.canvases.get_mut(&path)?;
+                    if c.syncing {
+                        return Some(None);
+                    }
+                    c.syncing = true;
+                    c.stamp
+                };
+                let p = path.clone();
+                let read = cx.background_executor().spawn(async move {
+                    let now = stamp_of(&p);
+                    if now == stamp {
+                        return None;
+                    }
+                    Some((read_lossy(&p).ok(), now))
+                });
+                Some(Some((st, read)))
+            });
+            let (st, read) = match job {
+                None => break,
+                Some(None) => continue,
+                Some(Some(j)) => j,
+            };
+            let found = read.await;
+            cx.update(|_| {
+                if let Some(c) = st.borrow_mut().files.canvases.get_mut(&path) {
+                    c.syncing = false;
+                }
+                if let Some((text, stamp)) = found {
+                    canvas_changed(&st, &path, text, stamp);
+                }
+            });
+        }
+    })
+}
+
+/// A canvas's file changed: keep its text and tell its subscribers.
+fn canvas_changed(st: &Shared, path: &Path, text: Option<String>, stamp: Option<Stamp>) {
+    let changed = {
+        let mut s = st.borrow_mut();
+        let Some(c) = s.files.canvases.get_mut(path) else {
+            return;
+        };
+        c.stamp = stamp;
+        match text {
+            Some(t) if t != c.text => {
+                c.text = t.clone();
+                Some(t)
+            }
+            _ => None,
+        }
+    };
+    if let Some(text) = changed {
+        let data = json!({ "text": text });
+        for sink in canvas_sinks(st, path) {
+            sink.send(data.clone());
+        }
+    }
+}
+
+fn canvas_toggle(st: &Shared, args: &Value, reply: Reply, cx: &mut App) -> Result<(), String> {
+    let root = PathBuf::from(str_arg(args, "root")?);
+    let name = str_arg(args, "name")?;
+    let line = usize_arg(args, "line")?;
+    let checked = args
+        .get("checked")
+        .and_then(Value::as_bool)
+        .ok_or("missing or bad argument: checked")?;
+    let roots = roots(cx);
+    let st = st.clone();
+    let n = name.clone();
+    let work = cx.background_executor().spawn(async move {
+        let (root, file) = canvas_file(&roots, &root, &n)?;
+        let text = read_lossy(&file)?;
+        let (new, task, changed) = toggle_task(&text, line, checked)?;
+        if changed {
+            sai_settings::write_atomic(&file, new.as_bytes())
+                .map_err(|e| format!("couldn't write {}: {e}", file.display()))?;
+        }
+        let stamp = stamp_of(&file);
+        let title = canvas_view::title_of(&new, &file);
+        Ok::<_, String>((root, file, new, stamp, task, title, changed))
+    });
+    cx.spawn(async move |cx| {
+        let (root, file, text, stamp, task, title, changed) = match work.await {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = reply.send(Err(e));
+                return;
+            }
+        };
+        cx.update(|cx| {
+            canvas_changed(&st, &file, Some(text), stamp);
+            if changed {
+                let mut roots = vec![root.clone()];
+                for m in Projects::list(cx) {
+                    let raw = m.read(cx).root().to_path_buf();
+                    if Projects::root_of(&m, cx).as_ref() == Some(&root) && raw != root {
+                        roots.push(raw);
+                    }
+                }
+                let ui = st.borrow().ui.clone();
+                ui.update(cx, |_, cx| {
+                    cx.emit(LinkHostEvent::CanvasTask {
+                        roots,
+                        name,
+                        canvas: title,
+                        task,
+                        done: checked,
+                    })
+                });
+            }
+        });
+        let _ = reply.send(Ok(json!({})));
+    })
+    .detach();
+    Ok(())
+}
+
+/// Set the task box on line `line` (0-based) of `text` to `checked`.
+/// Returns the new text, the task's text, and whether anything changed.
+fn toggle_task(text: &str, line: usize, checked: bool) -> Result<(String, String, bool), String> {
+    let not_task = || format!("line {line} is not a task");
+    let start = match line {
+        0 => 0,
+        n => text
+            .match_indices('\n')
+            .nth(n - 1)
+            .map(|(i, _)| i + 1)
+            .ok_or_else(not_task)?,
+    };
+    let end = text[start..].find('\n').map_or(text.len(), |i| start + i);
+    let l = &text[start..end];
+    let at = task_box(l).ok_or_else(not_task)?;
+    let task = l[at + 2..].trim().to_string();
+    let was = l.as_bytes()[at] != b' ';
+    if was == checked {
+        return Ok((text.to_string(), task, false));
+    }
+    let mut new = text.to_string();
+    new.replace_range(start + at..start + at + 1, if checked { "x" } else { " " });
+    Ok((new, task, true))
+}
+
+/// Where the mark inside a task's box is on `line`: a list item (`-`,
+/// `*`, `+`, `1.` or `1)`) whose text starts with `[ ]`, `[x]`, `[X]` or
+/// `[!]`.
+fn task_box(line: &str) -> Option<usize> {
+    let lead = line.len() - line.trim_start().len();
+    let rest = &line[lead..];
+    let after = match rest.strip_prefix(['-', '*', '+']) {
+        Some(r) => r,
+        None => {
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if digits == 0 {
+                return None;
+            }
+            rest[digits..].strip_prefix(['.', ')'])?
+        }
+    };
+    let marker = rest.len() - after.len();
+    let gap = after.len() - after.trim_start_matches([' ', '\t']).len();
+    let b = &after.as_bytes()[gap..];
+    let boxed = gap > 0
+        && b.len() >= 3
+        && b[0] == b'['
+        && matches!(b[1], b' ' | b'x' | b'X' | b'!')
+        && b[2] == b']'
+        && b.get(3).is_none_or(|c| c.is_ascii_whitespace());
+    boxed.then_some(lead + marker + gap + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{path::Path, time::Instant};
+
+    use gpui::{AppContext, TestAppContext};
+    use sai_link::ClientEvent;
+    use serde_json::{Value, json};
+
+    use super::super::{
+        LinkHostEvent, LinkUi,
+        tests::{Fx, T, call, setup, snapshot},
+    };
+
+    /// How often the desktop looks at files, as the tests' clock sees it.
+    const TICK: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// Run the app, moving its clock on, until `f` has something.
+    fn wait_ticking<R>(cx: &mut TestAppContext, mut f: impl FnMut() -> Option<R>) -> R {
+        let end = Instant::now() + T;
+        loop {
+            cx.run_until_parked();
+            if let Some(r) = f() {
+                return r;
+            }
+            assert!(Instant::now() < end, "timed out");
+            cx.executor().advance_clock(TICK);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn next_ticking(
+        cx: &mut TestAppContext,
+        rx: &async_channel::Receiver<ClientEvent>,
+    ) -> ClientEvent {
+        wait_ticking(cx, || rx.try_recv().ok())
+    }
+
+    fn buffer_topic(fx: &Fx, rel: &str) -> String {
+        format!("buffer/{}/{rel}", fx.root.display())
+    }
+
+    fn names(list: &Value) -> Vec<String> {
+        list["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// The protocol's example spans are what the desktop sends for them.
+    #[test]
+    fn spans_fixture_is_desktop_output() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../link/fixtures/v1");
+        let read = |n: &str| -> Value {
+            let m: Value =
+                serde_json::from_str(&std::fs::read_to_string(dir.join(n)).unwrap()).unwrap();
+            m["data"].clone()
+        };
+        let snap = read("ev_buffer_snapshot.json");
+        let rope = ropey::Rope::from_str(snap["text"].as_str().unwrap());
+        assert_eq!(snap["lines"], rope.len_lines());
+        let path = snap["path"].as_str().unwrap();
+        let got = super::spans(Path::new(path), &rope, 12, &Default::default(), 0, 3);
+        assert_eq!(got, read("res_buffer_spans.json"));
+        // The example edit applies to the example text.
+        let ev = read("ev_buffer_edits.json");
+        let e = &ev["edits"][0];
+        let text = snap["text"].as_str().unwrap();
+        let (a, b) = (
+            e["range"][0].as_u64().unwrap() as usize,
+            e["range"][1].as_u64().unwrap() as usize,
+        );
+        assert_eq!(&text[a..b], "hi");
+    }
+
+    #[test]
+    fn task_boxes() {
+        use super::{task_box, toggle_task};
+        assert_eq!(task_box("- [ ] a"), Some(3));
+        assert_eq!(task_box("  * [x] a"), Some(5));
+        assert_eq!(task_box("12. [X]"), Some(5));
+        assert_eq!(task_box("- [ ]a"), None);
+        assert_eq!(task_box("-[ ] a"), None);
+        assert_eq!(task_box("[ ] a"), None);
+        assert_eq!(task_box("- [?] a"), None);
+        let (t, task, changed) = toggle_task("a\n- [x] b\r\n", 1, false).unwrap();
+        assert_eq!(
+            (t.as_str(), task.as_str(), changed),
+            ("a\n- [ ] b\r\n", "b", true)
+        );
+        let (_, _, changed) = toggle_task("- [ ] b", 0, false).unwrap();
+        assert!(!changed);
+        assert!(toggle_task("- [ ] b\n", 1, true).is_err());
+        assert!(toggle_task("- [ ] b", 5, true).is_err());
+    }
+
+    #[test]
+    fn deltas_cover_what_changed() {
+        use super::{Delta, Text, delta};
+        let t = |s: &str| Text::Full(ropey::Rope::from_str(s));
+        let d = |a: &str, b: &str| match delta(&t(a), &t(b), false) {
+            Delta::Edit(s, e, x) => Some((s, e, x)),
+            Delta::Same => None,
+            Delta::Snapshot => panic!("snapshot"),
+        };
+        assert_eq!(d("abc", "abc"), None);
+        assert_eq!(
+            d("hello world", "hello there"),
+            Some((6, 11, "there".into()))
+        );
+        assert_eq!(d("aaa", "aaaa"), Some((3, 3, "a".into())));
+        assert_eq!(d("aé", "aè"), Some((1, 3, "è".into())));
+        assert_eq!(d("ab", ""), Some((0, 2, String::new())));
+        assert!(matches!(
+            delta(&t("a"), &t("b"), true),
+            Delta::Edit(0, 1, ref x) if x == "b"
+        ));
+        assert!(matches!(
+            delta(&t("a"), &Text::TooLarge { lines: 9 }, false),
+            Delta::Snapshot
+        ));
+    }
+
+    #[gpui::test]
+    fn fs_lists_dirs_first_and_hides_ignored(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let r = &fx.root;
+        write(&r.join(".gitignore"), "target/\n*.log\n");
+        write(&r.join("z.rs"), "fn z() {}\n");
+        write(&r.join("a.txt"), "hello");
+        write(&r.join("x.log"), "noise");
+        write(&r.join("src/main.rs"), "fn main() {}\n");
+        write(&r.join("target/debug/out"), "");
+        write(&r.join(".git/HEAD"), "ref: refs/heads/main\n");
+        std::fs::create_dir_all(r.join("B_dir")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(r.join("a.txt"), r.join("link")).unwrap();
+
+        let list = call(cx, &fx, "fs.list", json!({"root": r, "path": ""})).unwrap();
+        let mut want = vec!["B_dir", "src", ".gitignore", "a.txt"];
+        if cfg!(unix) {
+            want.push("link");
+        }
+        want.push("z.rs");
+        assert_eq!(names(&list), want);
+        let entries = list["entries"].as_array().unwrap();
+        let a = entries.iter().find(|e| e["name"] == "a.txt").unwrap();
+        assert_eq!(a["kind"], "file");
+        assert_eq!(a["size"], 5);
+        assert!(a["modified"].as_u64().unwrap() > 1_600_000_000);
+        let d = entries.iter().find(|e| e["name"] == "src").unwrap();
+        assert_eq!(d["kind"], "dir");
+        if cfg!(unix) {
+            let l = entries.iter().find(|e| e["name"] == "link").unwrap();
+            assert_eq!(l["kind"], "symlink");
+        }
+        // A folder inside, by its path in the project.
+        let list = call(cx, &fx, "fs.list", json!({"root": r, "path": "src"})).unwrap();
+        assert_eq!(names(&list), ["main.rs"]);
+        // A file isn't a folder.
+        assert!(call(cx, &fx, "fs.list", json!({"root": r, "path": "a.txt"})).is_err());
+        fx.stop(cx);
+    }
+
+    #[gpui::test]
+    fn fs_rejects_paths_outside_projects(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let r = fx.root.clone();
+        let outside = r.with_file_name("outside");
+        write(&outside.join("secret.txt"), "secret");
+        write(&r.join("ok.txt"), "fine");
+        let refused = |res: Result<Value, String>| {
+            let e = res.expect_err("refused");
+            assert!(e.contains("outside project"), "{e}");
+        };
+        refused(call(
+            cx,
+            &fx,
+            "fs.list",
+            json!({"root": r, "path": "../outside"}),
+        ));
+        refused(call(
+            cx,
+            &fx,
+            "fs.list",
+            json!({"root": outside, "path": ""}),
+        ));
+        refused(call(
+            cx,
+            &fx,
+            "buffer.spans",
+            json!({"root": r, "path": "../outside/secret.txt", "from": 0, "to": 1}),
+        ));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, r.join("escape")).unwrap();
+            refused(call(
+                cx,
+                &fx,
+                "fs.list",
+                json!({"root": r, "path": "escape"}),
+            ));
+            refused(call(
+                cx,
+                &fx,
+                "buffer.spans",
+                json!({"root": r, "path": "escape/secret.txt", "from": 0, "to": 1}),
+            ));
+            let rx = fx
+                .client
+                .subscribe(&buffer_topic(&fx, "escape/secret.txt"), Value::Null);
+            assert!(matches!(next_ticking(cx, &rx), ClientEvent::Lost));
+        }
+        let rx = fx.client.subscribe(
+            &format!("buffer/{}", outside.join("secret.txt").display()),
+            Value::Null,
+        );
+        assert!(matches!(next_ticking(cx, &rx), ClientEvent::Lost));
+        // Inside is fine.
+        let rx = fx
+            .client
+            .subscribe(&buffer_topic(&fx, "ok.txt"), Value::Null);
+        assert_eq!(snapshot(cx, &rx)["text"], "fine");
+        fx.stop(cx);
+    }
+
+    #[gpui::test]
+    fn buffer_snapshot_and_disk_change_event(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let file = fx.root.join("src/main.rs");
+        write(&file, "fn main() {}\n");
+        let rx = fx
+            .client
+            .subscribe(&buffer_topic(&fx, "src/main.rs"), Value::Null);
+        let snap = snapshot(cx, &rx);
+        assert_eq!(snap["path"], json!(file));
+        assert_eq!(snap["text"], "fn main() {}\n");
+        assert_eq!(snap["lines"], 2);
+        assert_eq!(snap["language"], "Rust");
+        assert!(snap.get("too_large").is_none());
+        let v0 = snap["version"].as_u64().unwrap();
+
+        // Written by an agent: a whole replacement.
+        std::fs::write(&file, "fn main() {\n    run();\n}\n").unwrap();
+        let ev = match next_ticking(cx, &rx) {
+            ClientEvent::Event(v) => v,
+            other => panic!("wanted an event, got {other:?}"),
+        };
+        let v1 = ev["version"].as_u64().unwrap();
+        assert!(v1 > v0);
+        assert_eq!(
+            ev["edits"],
+            json!([{"range": [0, 13], "text": "fn main() {\n    run();\n}\n"}])
+        );
+        // Spans follow the new version.
+        let spans = call(
+            cx,
+            &fx,
+            "buffer.spans",
+            json!({"root": fx.root, "path": "src/main.rs", "from": 0, "to": 3}),
+        )
+        .unwrap();
+        assert_eq!(spans["version"], v1);
+        assert_eq!(spans["lines"].as_array().unwrap().len(), 3);
+        fx.stop(cx);
+    }
+
+    #[gpui::test]
+    fn buffer_forwards_open_editor_edits(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let file = fx.root.join("notes.txt");
+        write(&file, "hello world\n");
+        let settings = fx._dir.path().join("settings.toml");
+        cx.update(|cx| {
+            cx.set_global(crate::app_settings::AppSettings {
+                file: sai_settings::SettingsFile::load(settings),
+                keymap_errors: Vec::new(),
+            })
+        });
+        let buffer = sai_buffer::Buffer::open(&file).unwrap();
+        let editor = cx.new(|cx| crate::editor_view::Editor::new(buffer, false, cx));
+        let rx = fx
+            .client
+            .subscribe(&buffer_topic(&fx, "notes.txt"), Value::Null);
+        let v0 = snapshot(cx, &rx)["version"].as_u64().unwrap();
+        // Typed on the desktop, not saved: only what changed.
+        editor.update(cx, |e, cx| e.edit_for_test(6..11, "there", cx));
+        let ev = match next_ticking(cx, &rx) {
+            ClientEvent::Event(v) => v,
+            other => panic!("wanted an event, got {other:?}"),
+        };
+        assert!(ev["version"].as_u64().unwrap() > v0);
+        assert_eq!(ev["edits"], json!([{"range": [6, 11], "text": "there"}]));
+        // Closed without saving: back to what's on disk.
+        drop(editor);
+        let ev = match next_ticking(cx, &rx) {
+            ClientEvent::Event(v) => v,
+            other => panic!("wanted an event, got {other:?}"),
+        };
+        assert_eq!(
+            ev["edits"],
+            json!([{"range": [0, 12], "text": "hello world\n"}])
+        );
+        fx.stop(cx);
+    }
+
+    #[gpui::test]
+    fn buffer_spans_are_range_limited(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let text: String = (0..500).map(|i| format!("fn f{i}() {{}}\n")).collect();
+        write(&fx.root.join("big.rs"), &text);
+        let args = |from: usize, to: usize| json!({"root": fx.root, "path": "big.rs", "from": from, "to": to});
+        let e = call(cx, &fx, "buffer.spans", args(0, 401)).unwrap_err();
+        assert!(e.contains("400"), "{e}");
+        assert!(call(cx, &fx, "buffer.spans", args(5, 2)).is_err());
+        let r = call(cx, &fx, "buffer.spans", args(0, 400)).unwrap();
+        assert!(r["version"].as_u64().is_some());
+        let lines = r["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), 400);
+        // `fn` is a keyword in char columns 0..2.
+        assert!(
+            lines[0]
+                .as_array()
+                .unwrap()
+                .contains(&json!([0, 2, "keyword"])),
+            "{}",
+            lines[0]
+        );
+        // Past the end: only the lines there are.
+        let r = call(cx, &fx, "buffer.spans", args(300, 700)).unwrap();
+        assert_eq!(r["lines"].as_array().unwrap().len(), 201);
+        fx.stop(cx);
+    }
+
+    #[gpui::test]
+    fn buffer_too_large_has_no_text(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let line = "x".repeat(1023) + "\n";
+        let text = line.repeat(2048) + "y";
+        assert!(text.len() > 2 << 20);
+        write(&fx.root.join("huge.txt"), &text);
+        let rx = fx
+            .client
+            .subscribe(&buffer_topic(&fx, "huge.txt"), Value::Null);
+        let snap = snapshot(cx, &rx);
+        assert_eq!(snap["too_large"], true);
+        assert!(snap.get("text").is_none());
+        assert_eq!(snap["lines"], 2049);
+        let e = call(
+            cx,
+            &fx,
+            "buffer.spans",
+            json!({"root": fx.root, "path": "huge.txt", "from": 0, "to": 10}),
+        )
+        .unwrap_err();
+        assert!(e.contains("too large"), "{e}");
+        fx.stop(cx);
+    }
+
+    #[gpui::test]
+    fn canvas_toggle_flips_one_task_and_notifies_desktop(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let file = fx.root.join(".sai/canvas/plan.md");
+        write(&file, "# Plan\n- [ ] one\n- [ ] two\ntext\n");
+        let heard: std::rc::Rc<std::cell::RefCell<Vec<(String, String, bool)>>> =
+            Default::default();
+        let h = heard.clone();
+        let _sub = cx.update(|cx| {
+            let ui = LinkUi::global(cx);
+            cx.subscribe(&ui, move |_, ev: &LinkHostEvent, _| {
+                if let LinkHostEvent::CanvasTask {
+                    canvas, task, done, ..
+                } = ev
+                {
+                    h.borrow_mut().push((canvas.clone(), task.clone(), *done));
+                }
+            })
+        });
+
+        let list = call(cx, &fx, "canvas.list", json!({"root": fx.root})).unwrap();
+        let c = &list["canvases"].as_array().unwrap()[0];
+        assert_eq!(c["name"], "plan");
+        assert!(c["modified"].as_u64().unwrap() > 1_600_000_000);
+
+        let topic = format!("canvas/{}/plan", fx.root.display());
+        let rx = fx.client.subscribe(&topic, Value::Null);
+        assert_eq!(
+            snapshot(cx, &rx)["text"],
+            "# Plan\n- [ ] one\n- [ ] two\ntext\n"
+        );
+        let toggle = |line: usize, checked: bool| json!({"root": fx.root, "name": "plan", "line": line, "checked": checked});
+        call(cx, &fx, "canvas.toggle", toggle(2, true)).unwrap();
+        let want = "# Plan\n- [ ] one\n- [x] two\ntext\n";
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), want);
+        let ev = match next_ticking(cx, &rx) {
+            ClientEvent::Event(v) => v,
+            other => panic!("wanted an event, got {other:?}"),
+        };
+        assert_eq!(ev, json!({"text": want}));
+        assert_eq!(
+            *heard.borrow(),
+            [("Plan".to_string(), "two".to_string(), true)]
+        );
+        // Not a task, or no such line: refused, nothing written.
+        let e = call(cx, &fx, "canvas.toggle", toggle(3, true)).unwrap_err();
+        assert!(e.contains("not a task"), "{e}");
+        assert!(call(cx, &fx, "canvas.toggle", toggle(40, true)).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), want);
+        assert_eq!(heard.borrow().len(), 1);
+        // A canvas changed on disk reaches the device.
+        std::fs::write(&file, "# Plan\n- [x] one\n").unwrap();
+        let ev = match next_ticking(cx, &rx) {
+            ClientEvent::Event(v) => v,
+            other => panic!("wanted an event, got {other:?}"),
+        };
+        assert_eq!(ev, json!({"text": "# Plan\n- [x] one\n"}));
+        fx.stop(cx);
+    }
+}

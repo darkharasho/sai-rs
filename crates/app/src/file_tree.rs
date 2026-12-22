@@ -36,8 +36,11 @@ pub struct FileTree {
     cache: HashMap<PathBuf, (Instant, Vec<(PathBuf, bool)>)>,
 }
 
-fn list_dir(dir: &Path) -> Vec<(PathBuf, bool)> {
-    let mut out: Vec<(PathBuf, bool)> = WalkBuilder::new(dir)
+/// A folder's entries as the tree shows them: gitignored and always-hidden
+/// ones left out, folders first, then by name (ignoring case). Symlinks are
+/// not followed (a link to a folder sorts with the files).
+pub(crate) fn visible_entries(dir: &Path) -> Vec<ignore::DirEntry> {
+    let mut out: Vec<ignore::DirEntry> = WalkBuilder::new(dir)
         .max_depth(Some(1))
         .hidden(false)
         .git_ignore(true)
@@ -49,19 +52,26 @@ fn list_dir(dir: &Path) -> Vec<(PathBuf, bool)> {
         .filter_map(Result::ok)
         .filter(|e| e.depth() == 1)
         .filter(|e| !ALWAYS_HIDDEN.iter().any(|h| e.file_name() == *h))
-        .map(|e| {
-            let is_dir = e.file_type().is_some_and(|t| t.is_dir());
-            (e.into_path(), is_dir)
-        })
         .collect();
+    let is_dir = |e: &ignore::DirEntry| e.file_type().is_some_and(|t| t.is_dir());
     out.sort_by(|a, b| {
-        b.1.cmp(&a.1).then_with(|| {
-            let an = a.0.file_name().map(|n| n.to_string_lossy().to_lowercase());
-            let bn = b.0.file_name().map(|n| n.to_string_lossy().to_lowercase());
+        is_dir(b).cmp(&is_dir(a)).then_with(|| {
+            let an = a.file_name().to_string_lossy().to_lowercase();
+            let bn = b.file_name().to_string_lossy().to_lowercase();
             an.cmp(&bn)
         })
     });
     out
+}
+
+fn list_dir(dir: &Path) -> Vec<(PathBuf, bool)> {
+    visible_entries(dir)
+        .into_iter()
+        .map(|e| {
+            let is_dir = e.file_type().is_some_and(|t| t.is_dir());
+            (e.into_path(), is_dir)
+        })
+        .collect()
 }
 
 impl FileTree {

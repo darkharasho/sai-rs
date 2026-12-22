@@ -98,6 +98,7 @@ impl Devices {
                     cx.notify();
                 }
             }
+            LinkHostEvent::CanvasTask { .. } => {}
         });
         let mut this = Self {
             pairings: Vec::new(),

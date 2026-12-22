@@ -52,6 +52,19 @@ pub fn sanitize(name: &str) -> String {
     if s.is_empty() { "canvas".into() } else { s }
 }
 
+/// A canvas's title: its first `# ` heading, else its file name.
+pub fn title_of(content: &str, path: &Path) -> String {
+    content
+        .lines()
+        .find_map(|l| l.strip_prefix("# "))
+        .map(|t| t.trim().to_string())
+        .unwrap_or_else(|| {
+            path.file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        })
+}
+
 fn mtime(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
@@ -90,16 +103,7 @@ impl CanvasView {
     }
 
     pub fn title(&self) -> String {
-        self.content
-            .lines()
-            .find_map(|l| l.strip_prefix("# "))
-            .map(|t| t.trim().to_string())
-            .unwrap_or_else(|| {
-                self.path
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            })
+        title_of(&self.content, &self.path)
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {

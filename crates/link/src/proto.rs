@@ -116,14 +116,21 @@ pub mod ops {
     pub const CHAT_ANSWER: &str = "chat.answer";
     pub const CHAT_SET_MODE: &str = "chat.set_mode";
     pub const CHAT_PAGE: &str = "chat.page";
+    pub const FS_LIST: &str = "fs.list";
+    pub const BUFFER_SPANS: &str = "buffer.spans";
+    pub const CANVAS_LIST: &str = "canvas.list";
+    pub const CANVAS_TOGGLE: &str = "canvas.toggle";
 }
 
-/// Subscription topics. `project/<root>` and `chat/<id>` are prefixes.
+/// Subscription topics. `project/<root>`, `chat/<id>`,
+/// `buffer/<root>/<path>` and `canvas/<root>/<name>` are prefixes.
 pub mod topics {
     pub const WORKSPACES: &str = "workspaces";
     pub const NOTIFY: &str = "notify";
     pub const PROJECT_PREFIX: &str = "project/";
     pub const CHAT_PREFIX: &str = "chat/";
+    pub const BUFFER_PREFIX: &str = "buffer/";
+    pub const CANVAS_PREFIX: &str = "canvas/";
 
     pub fn project(root: &str) -> String {
         format!("{PROJECT_PREFIX}{root}")
@@ -132,6 +139,16 @@ pub mod topics {
     pub fn chat(id: &str) -> String {
         format!("{CHAT_PREFIX}{id}")
     }
+
+    /// `file` is the file's absolute path: the project root, `/`, and
+    /// its path inside the project.
+    pub fn buffer(file: &str) -> String {
+        format!("{BUFFER_PREFIX}{file}")
+    }
+
+    pub fn canvas(root: &str, name: &str) -> String {
+        format!("{CANVAS_PREFIX}{root}/{name}")
+    }
 }
 
 /// Names for `Hello.features`.
@@ -139,6 +156,9 @@ pub mod features {
     pub const CHAT: &str = "chat";
     pub const WORKSPACES: &str = "workspaces";
     pub const NOTIFY: &str = "notify";
+    pub const FILES: &str = "files";
+    pub const BUFFER: &str = "buffer";
+    pub const CANVAS: &str = "canvas";
 }
 
 #[cfg(test)]
