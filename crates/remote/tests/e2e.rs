@@ -492,7 +492,12 @@ fn global_session() {
     );
     let seen = Arc::new(Mutex::new(Vec::<String>::new()));
     let s = seen.clone();
-    tech::set_observer(move |st| s.lock().unwrap().push(st.to_string()));
+    // The observer is process-global: other tests' sessions report here too.
+    tech::set_observer(move |st| {
+        s.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(st.to_string())
+    });
 
     let (helper, events) = HelperSession::start_at(&relay).unwrap();
     let Event::Code { code, .. } = recv(&events) else {
@@ -522,13 +527,25 @@ fn global_session() {
     assert!(matches!(recv(&events), Event::Request { .. }));
     assert!(matches!(recv(&events), Event::Done { .. }));
     assert!(matches!(recv(&events), Event::Ended { .. }));
+    let has = |prefix: &str| {
+        seen.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|s| s.starts_with(prefix))
+    };
     let t = Instant::now();
-    while seen.lock().unwrap().len() < 2 && t.elapsed() < Duration::from_secs(10) {
+    while !(has("connected to") && has("session ended")) && t.elapsed() < Duration::from_secs(10) {
         thread::sleep(Duration::from_millis(10));
     }
-    let seen = seen.lock().unwrap();
-    assert!(seen[0].starts_with("connected to"), "{seen:?}");
-    assert!(seen[1].starts_with("session ended"), "{seen:?}");
+    let seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(
+        seen.iter().any(|s| s.starts_with("connected to")),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter().any(|s| s.starts_with("session ended")),
+        "{seen:?}"
+    );
 }
 
 /// Start a long command on the helper and return the pid it wrote.
