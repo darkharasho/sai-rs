@@ -37,8 +37,13 @@ class MachineStore {
 
   Future<Device> _load() async {
     final saved = await kv.read(identityKey);
-    final key = saved != null ? base64Decode(saved) : null;
-    if (key != null && key.length == 32) {
+    if (saved != null) {
+      // A damaged key must never be replaced quietly: that would orphan
+      // every pairing. Fail loudly instead.
+      final key = base64Decode(saved);
+      if (key.length != 32) {
+        throw StateError('stored identity key is ${key.length} bytes, not 32');
+      }
       return Device(private: key, dir: await dir());
     }
     final fresh = api.newIdentity();

@@ -4,6 +4,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sai_rs/link/connections.dart';
+import 'package:sai_rs/link/lan_browser.dart';
 import 'package:sai_rs/link/link_api.dart';
 import 'package:sai_rs/pairing/pair_screen.dart';
 
@@ -200,6 +201,56 @@ void main() {
     expect(find.text('home'), findsOneWidget);
   });
 
+  testWidgets('timeout_says_so', (tester) async {
+    final api = FakeLinkApi()
+      ..nextAttempt = FakePairAttempt(
+        error: const LinkError(LinkErrorKind.timeout),
+      );
+    await tester.pumpWidget(linkApp(const PairScreen(), api: api));
+    await tester.pumpAndSettle();
+    await submitCode(tester, '482913557');
+    await tester.tap(find.text('MATCHES'));
+    await tester.pumpAndSettle();
+    expect(
+      find.text(
+        "The computer didn't answer in time. Start again on the computer "
+        'to get a new one.',
+      ),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('unknown_errors_stay_generic', (tester) async {
+    final api = FakeLinkApi()
+      ..pairError = const LinkError(LinkErrorKind.other, 'boom: secret detail');
+    await tester.pumpWidget(linkApp(const PairScreen(), api: api));
+    await tester.pumpAndSettle();
+    await submitCode(tester, '482913557');
+    expect(find.text("Pairing didn't work. Try again."), findsOneWidget);
+    expect(find.textContaining('secret detail'), findsNothing);
+  });
+
+  testWidgets('qr_pairing_uses_the_bonjour_hint', (tester) async {
+    final api = FakeLinkApi();
+    await tester.pumpWidget(
+      linkApp(
+        const PairScreen(),
+        api: api,
+        lan: const _OneHint('x', '192.168.1.20:7777'),
+        overrides: [
+          qrScannerProvider.overrideWithValue(
+            (context, onCode) => _ScanAtOnce(onCode),
+          ),
+        ],
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('SCAN THE QR CODE'));
+    await tester.pumpAndSettle();
+    expect(api.pairCalls.single.uri, 'sai-link:1?id=x');
+    expect(api.pairCalls.single.lanHint, '192.168.1.20:7777');
+  });
+
   testWidgets('scanned_qr_pairs_with_the_uri', (tester) async {
     final api = FakeLinkApi()
       ..nextAttempt = FakePairAttempt(
@@ -224,6 +275,23 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Paired with laptop.'), findsOneWidget);
   });
+}
+
+class _OneHint implements LanBrowser {
+  const _OneHint(this.id, this.hint);
+
+  final String id;
+  final String hint;
+
+  @override
+  Future<String?> hintFor(String desktopId) async =>
+      desktopId == id ? hint : null;
+
+  @override
+  void start() {}
+
+  @override
+  void stop() {}
 }
 
 class _ScanAtOnce extends StatefulWidget {

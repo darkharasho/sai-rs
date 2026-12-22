@@ -43,7 +43,14 @@ class BonsoirLanBrowser implements LanBrowser {
   BonsoirDiscovery? _discovery;
   StreamSubscription<BonsoirDiscoveryEvent>? _events;
   DateTime? _started;
+
+  /// The current discovery finished starting (so [stop] must stop it).
+  bool _live = false;
+
+  /// Desktop id → `host:port`, and service name → desktop id (a lost
+  /// service may come without its TXT record).
   final _found = <String, String>{};
+  final _names = <String, String>{};
   final _changed = StreamController<void>.broadcast();
 
   @override
@@ -58,7 +65,11 @@ class BonsoirLanBrowser implements LanBrowser {
   Future<void> _run(BonsoirDiscovery d) async {
     try {
       await d.initialize();
-      if (!identical(_discovery, d)) return;
+      // Stopped while initializing: undo, quietly.
+      if (!identical(_discovery, d)) {
+        await _quietStop(d);
+        return;
+      }
       _events = d.eventStream?.listen((e) {
         switch (e) {
           case BonsoirDiscoveryServiceFoundEvent(:final service):
@@ -70,16 +81,24 @@ class BonsoirLanBrowser implements LanBrowser {
               BonsoirDiscoveryServiceUpdatedEvent(:final service):
             _add(service);
           case BonsoirDiscoveryServiceLostEvent(:final service):
-            final id = service.attributes['id'];
+            final id = _names.remove(service.name) ?? service.attributes['id'];
             if (id != null) _found.remove(id);
           default:
         }
       });
       await d.start();
+      if (!identical(_discovery, d)) {
+        await _quietStop(d);
+        return;
+      }
+      _live = true;
     } catch (_) {
       // No mDNS here (no avahi, no permission): nothing gets found.
     }
   }
+
+  static Future<void> _quietStop(BonsoirDiscovery d) =>
+      d.stop().catchError((_) {});
 
   void _add(BonsoirService s) {
     final id = s.attributes['id'];
@@ -87,8 +106,9 @@ class BonsoirLanBrowser implements LanBrowser {
         .where((a) => !a.startsWith('fe80'))
         .firstOrNull;
     if (id == null || host == null || s.port <= 0) return;
+    _names[s.name] = id;
     _found[id] = host.contains(':') ? '[$host]:${s.port}' : '$host:${s.port}';
-    _changed.add(null);
+    if (!_changed.isClosed) _changed.add(null);
   }
 
   @override
@@ -96,16 +116,26 @@ class BonsoirLanBrowser implements LanBrowser {
     final d = _discovery;
     _discovery = null;
     _started = null;
+    _found.clear();
+    _names.clear();
     unawaited(_events?.cancel());
     _events = null;
-    if (d != null) unawaited(d.stop().catchError((_) {}));
+    // One still starting stops itself in [_run].
+    if (d != null && _live) unawaited(_quietStop(d));
+    _live = false;
+  }
+
+  /// [stop], and let go of the change stream for good.
+  void dispose() {
+    stop();
+    unawaited(_changed.close());
   }
 
   @override
   Future<String?> hintFor(String desktopId) async {
     if (_found[desktopId] case final h?) return h;
     final started = _started;
-    if (started == null) return null;
+    if (started == null || _changed.isClosed) return null;
     final left = settle - DateTime.now().difference(started);
     if (left <= Duration.zero) return null;
     try {
@@ -114,6 +144,8 @@ class BonsoirLanBrowser implements LanBrowser {
           .timeout(left);
     } on TimeoutException {
       // Not on this network (or not yet).
+    } on StateError {
+      // Disposed while waiting.
     }
     return _found[desktopId];
   }

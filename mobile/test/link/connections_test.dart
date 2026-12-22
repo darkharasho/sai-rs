@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -9,6 +10,7 @@ import 'package:sai_rs/link/link_api.dart';
 import 'package:sai_rs/link/machine_store.dart';
 import 'package:sai_rs/link/providers.dart';
 import 'package:sai_rs/link/secure_kv.dart';
+import 'package:sai_rs/start_screen.dart';
 
 import '../support/fake_link_api.dart';
 import '../support/link_harness.dart';
@@ -82,12 +84,15 @@ void main() {
     expect(first.closed, isTrue);
     expect(c.read(connectionsProvider).of('d1')!.state, ConnState.offline);
 
-    // Back in front: it connects again.
+    // Back in front: it connects again, with a fresh link.
     foreground(tester);
     await tester.pumpAndSettle();
     expect(api.connectCalls, hasLength(2));
     expect(c.read(connectionsProvider).of('d1')!.state, ConnState.lan);
-    expect(c.read(connectionsProvider).of('d1')!.link, same(first));
+    final second = c.read(connectionsProvider).of('d1')!.link;
+    expect(second, isNot(same(first)));
+    expect(second, same(api.link('d1')));
+    expect(first.closed, isTrue);
   });
 
   testWidgets('resume_replaces_a_link_that_dropped', (tester) async {
@@ -179,6 +184,96 @@ void main() {
     expect(api.link('d1').closed, isTrue);
     expect(api.forgotten, ['d1']);
     expect(c.read(connectionsProvider).machines.map((m) => m.id), ['d2']);
+  });
+
+  testWidgets('repair_after_not_paired_reconnects', (tester) async {
+    final api = FakeLinkApi()
+      ..paired.addAll([FakeLinkApi.machine('d1'), FakeLinkApi.machine('d2')])
+      ..connectErrors['d1'] = const LinkError(LinkErrorKind.notPaired);
+    await tester.pumpWidget(managed(api));
+    await tester.pumpAndSettle();
+    final c = containerIn(tester);
+    ConnState of(String id) => c.read(connectionsProvider).of(id)!.state;
+    expect(of('d1'), ConnState.notPaired);
+    // d2's link is refused later (removed on that computer).
+    final refused = api.link('d2')..isRefused = true;
+    await tester.pump(Connections.poll);
+    expect(of('d2'), ConnState.notPaired);
+    // Never retried on its own.
+    await tester.pump(Connections.retryOffline * 2);
+    expect(api.connectCalls, hasLength(2));
+
+    // Paired again on both computers: both connect at once.
+    api.connectErrors.clear();
+    final n = c.read(connectionsProvider.notifier);
+    await n.paired(FakeLinkApi.machine('d1'));
+    await n.paired(FakeLinkApi.machine('d2'));
+    await tester.pumpAndSettle();
+    expect(of('d1'), ConnState.lan);
+    expect(of('d2'), ConnState.lan);
+    expect(refused.closeCalls, 1);
+    expect(c.read(connectionsProvider).of('d2')!.link, isNot(same(refused)));
+    expect(api.connectCalls, hasLength(4));
+  });
+
+  testWidgets('changed_pairing_starts_over', (tester) async {
+    final api = FakeLinkApi()..paired.add(FakeLinkApi.machine('d1', 'old'));
+    await tester.pumpWidget(managed(api));
+    await tester.pumpAndSettle();
+    final c = containerIn(tester);
+    final first = api.link('d1');
+    // Paired again elsewhere in the app (say a restored backup re-paired):
+    // the stored pairing changed.
+    api.paired
+      ..clear()
+      ..add(FakeLinkApi.machine('d1', 'new'));
+    await c.read(connectionsProvider.notifier).refresh();
+    await tester.pumpAndSettle();
+    expect(first.closeCalls, 1);
+    final now = c.read(connectionsProvider).of('d1')!;
+    expect(now.machine.name, 'new');
+    expect(now.state, ConnState.lan);
+    expect(now.link, isNot(same(first)));
+  });
+
+  testWidgets('resume_tries_a_refused_computer_again', (tester) async {
+    final api = FakeLinkApi()
+      ..paired.add(FakeLinkApi.machine('d1'))
+      ..connectErrors['d1'] = const LinkError(LinkErrorKind.notPaired);
+    await tester.pumpWidget(managed(api));
+    await tester.pumpAndSettle();
+    final c = containerIn(tester);
+    expect(c.read(connectionsProvider).of('d1')!.state, ConnState.notPaired);
+    api.connectErrors.clear();
+    background(tester);
+    await tester.pump(const Duration(seconds: 5));
+    foreground(tester);
+    await tester.pumpAndSettle();
+    expect(c.read(connectionsProvider).of('d1')!.state, ConnState.lan);
+  });
+
+  testWidgets('unreadable_pairings_say_so', (tester) async {
+    final api = FakeLinkApi()..pairingsError = StateError('bad json');
+    await tester.pumpWidget(
+      linkApp(const LinkLifecycle(child: StartScreen()), api: api),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text("Couldn't read paired computers."), findsOneWidget);
+    expect(find.text('No paired computers yet.'), findsNothing);
+  });
+
+  test('a_damaged_stored_key_is_an_error_not_a_new_identity', () async {
+    final api = FakeLinkApi();
+    final kv = MemorySecureKv()
+      ..values[MachineStore.identityKey] = base64Encode(List.filled(16, 1));
+    final c = linkContainer(api, kv: kv);
+    addTearDown(c.dispose);
+    await expectLater(c.read(machineStoreProvider).device(), throwsStateError);
+    expect(api.identitiesMade, 0);
+    expect(
+      kv.values[MachineStore.identityKey],
+      base64Encode(List.filled(16, 1)),
+    );
   });
 
   test('identity_is_made_once_and_kept_in_the_keychain', () async {

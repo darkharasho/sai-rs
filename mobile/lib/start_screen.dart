@@ -51,7 +51,11 @@ class StartScreen extends ConsumerWidget {
             child: !conns.loaded || conns.machines.isEmpty
                 ? Center(
                     child: Text(
-                      conns.loaded ? 'No paired computers yet.' : '',
+                      !conns.loaded
+                          ? ''
+                          : conns.loadFailed
+                          ? "Couldn't read paired computers."
+                          : 'No paired computers yet.',
                       style: t.body.copyWith(color: t.colors.muted),
                     ),
                   )

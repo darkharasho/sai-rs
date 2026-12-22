@@ -24,10 +24,8 @@ String pairFailureText(PairFailed f) => switch (f.kind) {
         'get a new one.',
   LinkErrorKind.network || LinkErrorKind.offline =>
     "Couldn't reach the computer. Check that both are online and try again.",
-  _ =>
-    f.detail.isEmpty
-        ? "Pairing didn't work."
-        : "Pairing didn't work: ${f.detail}",
+  // The detail is for the log, not the user.
+  _ => "Pairing didn't work. Try again.",
 };
 
 /// Pair with a computer: scan its QR or type its code, compare the SAS,
@@ -44,9 +42,9 @@ class _PairScreenState extends ConsumerState<PairScreen> {
     api: ref.read(linkApiProvider),
     store: ref.read(machineStoreProvider),
     lan: ref.read(lanBrowserProvider),
-    onPaired: (_) {
+    onPaired: (machine) {
       if (!mounted) return null;
-      return ref.read(connectionsProvider.notifier).start();
+      return ref.read(connectionsProvider.notifier).paired(machine);
     },
   );
   final _code = TextEditingController();

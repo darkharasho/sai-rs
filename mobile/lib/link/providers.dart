@@ -46,7 +46,7 @@ final deviceNameProvider = Provider<Future<String> Function()>(
 /// Bonjour browsing for LAN hints.
 final lanBrowserProvider = Provider<LanBrowser>((ref) {
   final b = BonsoirLanBrowser();
-  ref.onDispose(b.stop);
+  ref.onDispose(b.dispose);
   return b;
 });
 

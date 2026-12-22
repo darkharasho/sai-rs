@@ -49,10 +49,12 @@ class _RecLink implements rust.Link {
   String path() => 'lan';
   @override
   void retry() {}
+  bool disposed = false;
+
   @override
-  void dispose() {}
+  void dispose() => disposed = true;
   @override
-  bool get isDisposed => false;
+  bool get isDisposed => disposed;
 }
 
 void main() {
@@ -122,6 +124,37 @@ void main() {
       'op': 'echo',
       'args': {'x': 1},
     });
+  });
+
+  test('a_closed_handle_fails_with_link_errors', () async {
+    final raw = _RecLink();
+    final link = FfiLinkHandle(raw);
+    final sub = link.subscribe('t').listen((_) {}, onError: (_) {});
+    await pumpEventQueue();
+    await link.close();
+    expect(raw.disposed, isTrue);
+    const closed = LinkError(LinkErrorKind.offline, 'link closed');
+    await expectLater(link.request('echo'), throwsA(closed));
+    expect(() => link.subscribe('t'), throwsA(closed));
+    expect(link.retry, throwsA(closed));
+    expect(link.isConnected, isFalse);
+    expect(link.isRefused, isFalse);
+    expect(link.path, 'lan');
+    // Cancelling a stream from before the close is quiet and sends nothing
+    // to the dropped Rust link.
+    await sub.cancel();
+    expect(raw.unsubscribed, isEmpty);
+    // Closing twice is fine.
+    await link.close();
+  });
+
+  test('a_stream_listened_after_close_errors', () async {
+    final raw = _RecLink();
+    final link = FfiLinkHandle(raw);
+    final stream = link.subscribe('t');
+    await link.close();
+    await expectLater(stream, emitsError(isA<LinkError>()));
+    expect(raw.streams, isEmpty);
   });
 
   group('real lib', () {

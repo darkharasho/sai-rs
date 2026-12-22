@@ -56,10 +56,18 @@ class MachineConnection {
 
 @immutable
 class ConnectionsState {
-  const ConnectionsState({this.loaded = false, this.machines = const []});
+  const ConnectionsState({
+    this.loaded = false,
+    this.machines = const [],
+    this.loadFailed = false,
+  });
 
   /// The pairings have been read at least once.
   final bool loaded;
+
+  /// The last read of the pairings failed ([machines] is what was known
+  /// before).
+  final bool loadFailed;
 
   /// Every paired computer, in pairing order.
   final List<MachineConnection> machines;
@@ -79,7 +87,10 @@ class ConnectionsState {
 ///
 /// While running, each link's state is polled every [poll] (cheap sync
 /// calls into Rust); a link reconnects on its own, while a computer that
-/// couldn't be reached at all is tried again every [retryOffline].
+/// couldn't be reached at all is tried again every [retryOffline]. A
+/// computer that no longer knows this device ([ConnState.notPaired]) is
+/// tried again on resume, and at once after pairing with it again
+/// ([paired]).
 class Connections extends Notifier<ConnectionsState> {
   static const poll = Duration(seconds: 2);
   static const retryOffline = Duration(seconds: 15);
@@ -95,6 +106,10 @@ class Connections extends Notifier<ConnectionsState> {
   int _ticks = 0;
   final _connecting = <String>{};
   final _lastTry = <String, int>{};
+
+  /// Per computer, bumped by [_drop]: a connect started before then closes
+  /// what it gets.
+  final _gen = <String, int>{};
 
   /// Every link handed out and not yet closed.
   final _open = <LinkHandle>{};
@@ -128,19 +143,35 @@ class Connections extends Notifier<ConnectionsState> {
   }
 
   /// The app came back: links that died while it was away are replaced at
-  /// once instead of waiting out their backoff.
+  /// once instead of waiting out their backoff, and computers that refused
+  /// this device get one more try (it may have been paired again there).
   Future<void> resumed() async {
     for (final m in state.machines) {
       final l = m.link;
-      if (l != null && !l.isConnected && !l.isRefused) {
-        _update(
-          m.id,
-          (c) => c.copyWith(state: ConnState.connecting, link: () => null),
-        );
-        unawaited(_close(l));
+      final dead = l != null && (!l.isConnected || l.isRefused);
+      if (dead || (l == null && m.state == ConnState.notPaired)) {
+        _drop(m.id, ConnState.connecting);
       }
     }
     await start();
+  }
+
+  /// [machine] was just paired (perhaps again): drop any old link to it,
+  /// refused or not, and connect fresh.
+  Future<void> paired(PairingInfo machine) async {
+    if (state.of(machine.desktopId) != null) {
+      _drop(machine.desktopId, ConnState.connecting);
+    }
+    await start();
+  }
+
+  /// Forget [id]'s link (closing it) and any connect under way for it.
+  void _drop(String id, ConnState to) {
+    _gen[id] = (_gen[id] ?? 0) + 1;
+    _connecting.remove(id);
+    final l = state.of(id)?.link;
+    _update(id, (c) => c.copyWith(state: to, link: () => null));
+    if (l != null) unawaited(_close(l));
   }
 
   /// The app went to the background: close the links after
@@ -158,6 +189,7 @@ class Connections extends Notifier<ConnectionsState> {
     final links = [for (final m in state.machines) ?m.link];
     state = ConnectionsState(
       loaded: state.loaded,
+      loadFailed: state.loadFailed,
       machines: [
         for (final m in state.machines)
           m.copyWith(
@@ -188,17 +220,32 @@ class Connections extends Notifier<ConnectionsState> {
     final List<PairingInfo> list;
     try {
       list = await ref.read(machineStoreProvider).list();
-    } catch (_) {
+    } catch (e) {
+      debugPrint('sai link: reading pairings failed: $e');
       if (ref.mounted) {
-        state = ConnectionsState(loaded: true, machines: state.machines);
+        state = ConnectionsState(
+          loaded: true,
+          loadFailed: true,
+          machines: state.machines,
+        );
       }
       return;
     }
     if (!ref.mounted) return;
+    // A pairing that changed (paired again, new relay or address) starts
+    // over with a fresh link.
+    for (final p in list) {
+      final m = state.of(p.desktopId);
+      if (m != null && m.machine != p) _drop(m.id, ConnState.connecting);
+    }
     final old = {for (final m in state.machines) m.id: m};
     final ids = {for (final p in list) p.desktopId};
     for (final m in old.values) {
-      if (!ids.contains(m.id) && m.link != null) unawaited(_close(m.link!));
+      if (!ids.contains(m.id)) {
+        _gen[m.id] = (_gen[m.id] ?? 0) + 1;
+        _connecting.remove(m.id);
+        if (m.link case final l?) unawaited(_close(l));
+      }
     }
     state = ConnectionsState(
       loaded: true,
@@ -219,12 +266,15 @@ class Connections extends Notifier<ConnectionsState> {
 
   /// Forget [desktopId] on this device and close its link.
   Future<void> forget(String desktopId) async {
-    final m = state.of(desktopId);
     await ref.read(machineStoreProvider).forget(desktopId);
-    if (m?.link case final l?) unawaited(_close(l));
     if (!ref.mounted) return;
+    // Read the link now: it may have been replaced while forgetting.
+    _gen[desktopId] = (_gen[desktopId] ?? 0) + 1;
+    _connecting.remove(desktopId);
+    if (state.of(desktopId)?.link case final l?) unawaited(_close(l));
     state = ConnectionsState(
       loaded: state.loaded,
+      loadFailed: state.loadFailed,
       machines: [
         for (final x in state.machines)
           if (x.id != desktopId) x,
@@ -237,6 +287,7 @@ class Connections extends Notifier<ConnectionsState> {
     _connecting.add(id);
     _lastTry[id] = _ticks;
     final epoch = _epoch;
+    final gen = _gen[id] ?? 0;
     if (state.of(id)?.state != ConnState.connecting) {
       _update(id, (c) => c.copyWith(state: ConnState.connecting));
     }
@@ -255,10 +306,11 @@ class Connections extends Notifier<ConnectionsState> {
       } catch (_) {
         // Unexpected: treat as unreachable and try again later.
       }
-      final current = epoch == _epoch && ref.mounted && _running;
+      final mine = epoch == _epoch && gen == (_gen[id] ?? 0);
+      final current = mine && ref.mounted && _running;
       if (!current || state.of(id) == null) {
         if (link != null) unawaited(_close(link));
-        if (epoch == _epoch) _connecting.remove(id);
+        if (mine) _connecting.remove(id);
         return;
       }
       _connecting.remove(id);
@@ -299,6 +351,7 @@ class Connections extends Notifier<ConnectionsState> {
     if (!ref.mounted) return;
     state = ConnectionsState(
       loaded: state.loaded,
+      loadFailed: state.loadFailed,
       machines: [
         for (final m in state.machines)
           if (m.id == id) f(m) else m,

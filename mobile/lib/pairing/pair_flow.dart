@@ -127,9 +127,9 @@ class PairFlow extends ValueNotifier<PairStep> {
       _attempt = a;
       value = PairConfirm(a.sas);
     } on LinkError catch (e) {
-      if (run == _run) value = PairFailed(e.kind, e.message);
+      if (run == _run) value = _failed(e.kind, e.message);
     } catch (e) {
-      if (run == _run) value = PairFailed(LinkErrorKind.other, '$e');
+      if (run == _run) value = _failed(LinkErrorKind.other, '$e');
     }
   }
 
@@ -151,12 +151,17 @@ class PairFlow extends ValueNotifier<PairStep> {
       _attempt = null;
       value = e.kind == LinkErrorKind.cancelled
           ? const PairStart()
-          : PairFailed(e.kind, e.message);
+          : _failed(e.kind, e.message);
     } catch (e) {
       if (run != _run) return;
       _attempt = null;
-      value = PairFailed(LinkErrorKind.other, '$e');
+      value = _failed(LinkErrorKind.other, '$e');
     }
+  }
+
+  static PairFailed _failed(LinkErrorKind kind, String detail) {
+    debugPrint('sai link: pairing failed (${kind.name}): $detail');
+    return PairFailed(kind, detail);
   }
 
   @override

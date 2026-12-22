@@ -294,35 +294,61 @@ class _FfiPairAttempt implements PairAttemptHandle {
 }
 
 /// [LinkHandle] over a Rust `Link`.
+///
+/// After [close] the handle is dead: [request], [subscribe] and [retry]
+/// throw `LinkError(offline, 'link closed')`, the state getters report a
+/// closed link ([isConnected] and [isRefused] false, [path] the last one
+/// seen), and cancelling a live stream is quiet.
 class FfiLinkHandle implements LinkHandle {
   FfiLinkHandle(this._link);
 
   final rust.Link _link;
+  bool _closing = false;
+  String _lastPath = 'relay';
 
   /// The stream that owns each topic's subscription right now. A replaced
   /// stream's cancel must not end its successor.
   final _owners = <String, Object>{};
+
+  static const _closedError = LinkError(LinkErrorKind.offline, 'link closed');
+
+  bool get _dead => _closing || _link.isDisposed;
+
+  void _checkOpen() {
+    if (_dead) throw _closedError;
+  }
 
   @override
   Future<String> request(
     String op, {
     String argsJson = '',
     Duration timeout = const Duration(seconds: 15),
-  }) => _guard(
-    () => _link.request(
-      op: op,
-      argsJson: argsJson,
-      timeoutMs: timeout.inMilliseconds,
-    ),
-  );
+  }) async {
+    _checkOpen();
+    return _guard(
+      () => _link.request(
+        op: op,
+        argsJson: argsJson,
+        timeoutMs: timeout.inMilliseconds,
+      ),
+    );
+  }
 
   @override
   Stream<rust.LinkEvent> subscribe(String topic, {String argsJson = ''}) {
+    _checkOpen();
     final owner = Object();
     StreamSubscription<rust.LinkEvent>? inner;
     late final StreamController<rust.LinkEvent> out;
     out = StreamController<rust.LinkEvent>(
       onListen: () {
+        if (_dead) {
+          // Closed between subscribe and listen.
+          out
+            ..addError(_closedError)
+            ..close();
+          return;
+        }
         _owners[topic] = owner;
         inner = _link
             .subscribe(topic: topic, argsJson: argsJson)
@@ -340,10 +366,10 @@ class FfiLinkHandle implements LinkHandle {
       onResume: () => inner?.resume(),
       onCancel: () {
         // Nobody listens: end it on the computer too (Rust then ends the
-        // inner stream with `lost`).
+        // inner stream with `lost`). A closed link has nothing to end.
         if (identical(_owners[topic], owner)) {
           _owners.remove(topic);
-          _link.unsubscribe(topic: topic);
+          if (!_dead) _link.unsubscribe(topic: topic);
         }
         return inner?.cancel();
       },
@@ -352,21 +378,30 @@ class FfiLinkHandle implements LinkHandle {
   }
 
   @override
-  bool get isConnected => _link.isConnected();
+  bool get isConnected => !_dead && _link.isConnected();
 
   @override
-  String get path => _link.path();
+  String get path => _dead ? _lastPath : (_lastPath = _link.path());
 
   @override
-  bool get isRefused => _link.isRefused();
+  bool get isRefused => !_dead && _link.isRefused();
 
   @override
-  void retry() => _link.retry();
+  void retry() {
+    _checkOpen();
+    _link.retry();
+  }
 
   @override
   Future<void> close() async {
-    if (_link.isDisposed) return;
-    await _link.close();
-    _link.dispose();
+    if (_dead) return;
+    _lastPath = _link.path();
+    _closing = true;
+    try {
+      await _link.close();
+    } finally {
+      _owners.clear();
+      _link.dispose();
+    }
   }
 }

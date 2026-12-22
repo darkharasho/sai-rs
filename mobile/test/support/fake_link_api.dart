@@ -9,9 +9,13 @@ import 'package:sai_rs/link/link_api.dart';
 /// - Pairing: set [nextAttempt] (or [pairError]); [pairCalls] records each
 ///   call. A [FakePairAttempt] answers `matches` when the test says so.
 /// - Pairings: [paired] is the store; a successful `matches` adds to it.
-/// - Connecting: [links] (by desktop id) are handed out; [connectErrors]
-///   make a connect fail; [connectCalls] records each call. A missing link
-///   is made on demand as a connected `lan` [FakeLink].
+/// - Connecting: every successful connect hands out a fresh [FakeLink], as
+///   the real API does; a closed link is never reopened. [link] is the
+///   latest one for a desktop (made ahead of time if none was handed out
+///   yet, so a test can set it up before the connect). [setupLink] runs on
+///   each fresh link (reply handlers, topics). [connectErrors] make a
+///   connect fail; [connectCalls] records each call; [handedOut] lists
+///   every link a desktop got, oldest first.
 class FakeLinkApi implements LinkApi {
   final paired = <PairingInfo>[];
 
@@ -26,7 +30,13 @@ class FakeLinkApi implements LinkApi {
   Completer<void>? pairGate;
   final pairCalls = <FakePairCall>[];
 
+  /// The latest link per desktop: handed out, or waiting for the next
+  /// connect.
   final links = <String, FakeLink>{};
+  final handedOut = <String, List<FakeLink>>{};
+
+  /// Runs on every link before it's handed out.
+  void Function(String desktopId, FakeLink link)? setupLink;
   final connectErrors = <String, LinkError>{};
 
   /// Completes connects; null answers at once.
@@ -43,7 +53,8 @@ class FakeLinkApi implements LinkApi {
     publicB64: base64Encode(List.filled(32, id.hashCode & 0xff)),
   );
 
-  /// The link that [connect] hands out for [desktopId] (made if missing).
+  /// The latest link for [desktopId]: the one handed out last, or (made
+  /// if missing) the one the next connect will hand out.
   FakeLink link(String desktopId) => links.putIfAbsent(desktopId, FakeLink.new);
 
   @override
@@ -79,8 +90,14 @@ class FakeLinkApi implements LinkApi {
     String? lanHint,
   }) => _pair(FakePairCall(uri: uri, name: name, kind: kind, lanHint: lanHint));
 
+  /// When set, `pairings` throws it (an unreadable pairings.json).
+  Object? pairingsError;
+
   @override
-  List<PairingInfo> pairings(Device device) => List.of(paired);
+  List<PairingInfo> pairings(Device device) {
+    if (pairingsError case final e?) throw e;
+    return List.of(paired);
+  }
 
   @override
   void forget(Device device, String desktopId) {
@@ -100,9 +117,15 @@ class FakeLinkApi implements LinkApi {
     if (!paired.any((p) => p.desktopId == desktopId)) {
       throw LinkError(LinkErrorKind.notPaired, 'not paired with $desktopId');
     }
-    final l = link(desktopId);
-    l.closed = false;
-    l.connected = true;
+    // Reuse a link the test set up ahead of time, never one handed out.
+    var l = links[desktopId];
+    final given = handedOut.putIfAbsent(desktopId, () => []);
+    if (l == null || given.contains(l)) {
+      l = FakeLink();
+      links[desktopId] = l;
+    }
+    setupLink?.call(desktopId, l);
+    given.add(l);
     return l;
   }
 }
@@ -152,7 +175,9 @@ class FakePairAttempt implements PairAttemptHandle {
   /// The computer's owner allows: `matches` gives [info] and it's stored.
   void allow(PairingInfo info) {
     if (_answer.isCompleted) return;
-    _api?.paired.add(info);
+    _api?.paired
+      ?..removeWhere((p) => p.desktopId == info.desktopId)
+      ..add(info);
     _answer.complete(info);
   }
 
@@ -237,6 +262,7 @@ class FakeLink implements LinkHandle {
     String argsJson = '',
     Duration timeout = const Duration(seconds: 15),
   }) async {
+    if (closed) throw closedError;
     final args = argsJson.isEmpty ? null : jsonDecode(argsJson);
     requests.add(FakeRequest(op, args));
     if (!isConnected) {
@@ -248,12 +274,21 @@ class FakeLink implements LinkHandle {
   }
 
   @override
-  Stream<LinkEvent> subscribe(String topic, {String argsJson = ''}) => this
-      .topic(topic)
-      ._subscribe(argsJson.isEmpty ? null : jsonDecode(argsJson));
+  Stream<LinkEvent> subscribe(String topic, {String argsJson = ''}) {
+    if (closed) throw closedError;
+    return this
+        .topic(topic)
+        ._subscribe(argsJson.isEmpty ? null : jsonDecode(argsJson));
+  }
+
+  /// What a closed link throws, as `FfiLinkHandle` does.
+  static const closedError = LinkError(LinkErrorKind.offline, 'link closed');
 
   @override
-  void retry() => retries++;
+  void retry() {
+    if (closed) throw closedError;
+    retries++;
+  }
 
   @override
   Future<void> close() async {
