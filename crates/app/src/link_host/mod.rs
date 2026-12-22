@@ -115,18 +115,12 @@ pub enum LinkHostEvent {
     PeersChanged,
     /// A device wants to pair: show its name, kind and code, then answer.
     PairingPrompt(PairingRequest, PairingReply),
-    /// A device ticked or unticked a canvas task (`canvas.toggle`): the
-    /// project's chat tells the agent with the next message, as for a tick
-    /// on the desktop. `roots` are the project's root as the desktop knows
-    /// it (canonical first); `name` is the canvas file's name, `canvas` its
-    /// title.
-    CanvasTask {
-        roots: Vec<PathBuf>,
-        name: String,
-        canvas: String,
-        task: String,
-        done: bool,
-    },
+    /// A device ticked or unticked a canvas task (`canvas.toggle`). The
+    /// tick is already in the project's model (it goes with the next
+    /// message to any of its chats); windows reload the canvas and show
+    /// the pending tick. `roots` are the project's root as the desktop
+    /// knows it (canonical first); `name` is the canvas file's name.
+    CanvasTask { roots: Vec<PathBuf>, name: String },
 }
 
 /// The owner's answer to a [`LinkHostEvent::PairingPrompt`]. Not
@@ -1292,7 +1286,9 @@ fn run_chat_op(
     let working = model.read(cx).core(id).is_some_and(|c| c.transcript.busy);
     match op {
         ops::CHAT_SEND => {
+            // Canvas ticks waiting in this project go with it.
             let text = str_arg(args, "text")?;
+            let text = model.update(cx, |m, _| m.with_canvas_ticks(text));
             if working {
                 model.update(cx, |m, cx| m.queue(id, text, cx));
                 Ok(json!({ "queued": true }))
@@ -1304,6 +1300,7 @@ fn run_chat_op(
         }
         ops::CHAT_QUEUE => {
             let text = str_arg(args, "text")?;
+            let text = model.update(cx, |m, _| m.with_canvas_ticks(text));
             // Nothing running to wait for: it goes now.
             if working {
                 model.update(cx, |m, cx| m.queue(id, text, cx));
@@ -1316,6 +1313,11 @@ fn run_chat_op(
         }
         ops::CHAT_INJECT => {
             let text = str_arg(args, "text")?;
+            let text = if working {
+                model.update(cx, |m, _| m.with_canvas_ticks(text))
+            } else {
+                text
+            };
             match model.update(cx, |m, cx| m.inject(id, &text, cx)) {
                 None => Err("no turn is running".into()),
                 Some(Ok(sai_chat::Injected::Sent)) => Ok(json!({})),

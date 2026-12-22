@@ -1029,7 +1029,7 @@ impl ChatView {
             return; // The text stays in the composer until it's done.
         }
         let text = self.composer.read(cx).text().trim().to_string();
-        if text.is_empty() && self.chat.attachments.is_empty() && !self.has_pending_comments() {
+        if text.is_empty() && self.chat.attachments.is_empty() && !self.has_pending_comments(cx) {
             return;
         }
         self.composer.update(cx, |c, cx| c.set_text("", cx));
@@ -1164,7 +1164,7 @@ impl ChatView {
         let Some(mut ready) = self.held.take_ready(&self.chat.chat_id) else {
             return;
         };
-        if !self.has_pending_comments() {
+        if !self.has_pending_comments(cx) {
             ready.texts.retain(|t| !t.is_empty());
         }
         if ready.texts.is_empty() {

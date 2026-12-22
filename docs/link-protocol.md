@@ -440,7 +440,9 @@ absolute desktop paths. `args` is a JSON object.
 - `workspaces.list`: the projects the desktop has open or recent. See
   `Workspace` below. Needs feature `workspaces`.
 - `project.open {path}`: makes the desktop load the project at `path` so it
-  can serve chats there. It opens no window. The path must exist.
+  can serve chats there. It opens no window. The path must exist. Any folder
+  may be opened: a paired device is fully trusted, so this is by design
+  (and it is what puts a folder inside the path rule below).
 - `chat.new {project, provider, approval_mode?}`: starts a chat. `project` is a
   project root path; `provider` is `claude`, `codex` or `antigravity`.
   `approval_mode` is `ask` (default), `auto-edits` or `bypass`; the
@@ -452,7 +454,11 @@ absolute desktop paths. `args` is a JSON object.
   device never sends to is dropped once the device disconnects.
 - `chat.send`: sends a user message and starts a turn. If a turn is
   running the desktop MAY queue it; `queued` tells which. Background work
-  alone (no turn running) does not make it queue.
+  alone (no turn running) does not make it queue. Canvas ticks waiting in
+  the chat's project (see `canvas.toggle`) are added after the text, so
+  the message the agent gets (and the `user` item) can be longer than the
+  text sent; this also applies to `chat.queue`, and to `chat.inject` while
+  a turn runs.
 - `chat.queue`: adds the message to the chat's queue, sent when the turn
   ends. With no turn running it is sent at once, like `chat.send` (and it
   fails the same way if the agent can't start).
@@ -482,9 +488,10 @@ canonical form (following `..` and symlinks) and serves it only if that lies
 inside the root of a project the desktop has open (see `workspaces`;
 `project.open` opens one). Anything else, including a symlink inside a
 project that points outside every project, fails with the error text
-`outside project`. A path that doesn't exist fails with
-`no such file or folder: <path>`. The same rule applies to the `buffer/` and
-`canvas/` topics.
+`outside project`, whether or not it exists. A path inside a project that
+doesn't exist fails with `no such file or folder: <path>`. The same rule
+applies to the `buffer/` and `canvas/` topics, and is checked again each
+time the desktop looks at a followed file (see `buffer/<root>/<path>`).
 
 - `fs.list {root, path}`: the entries of a folder, as the desktop's file
   tree shows them: what `.gitignore` files (and the global and repo
@@ -494,7 +501,8 @@ project that points outside every project, fails with the error text
   `symlink` and sorts with the files. A path that is not a folder fails
   with `not a folder: <path>`. Needs feature `files`.
 - `buffer.spans {root, path, from, to}`: highlight spans for lines
-  `from .. to` (0-based, `to` exclusive) of the file's current text, which
+  `from .. to` (0-based, `to` exclusive: `from` 0, `to` 3 is the first
+  three lines) of the file's current text, which
   is the text `buffer/<root>/<path>` carries. `to - from` MUST be at most
   400 (more fails with an error), and `to` before `from` is an error. Lines
   past the end are left out, so `lines` may be shorter than `to - from`.
@@ -512,7 +520,9 @@ project that points outside every project, fails with the error text
   off its UI thread and keeps the parse of a file while it is subscribed to
   or was asked for spans in the last minute. Needs feature `buffer`.
 - `canvas.list {root}`: the canvases of the project at `root` (which MUST be
-  a project root): the Markdown files in `<root>/.sai/canvas/`. `name` is
+  a project root): the Markdown files in `<root>/.sai/canvas/`, regular
+  files only (no symlinks), whose names are made of letters, digits, `-`
+  and `_` (the names `canvas/...` and `canvas.toggle` accept). `name` is
   the file name without `.md`, `modified` seconds since the Unix epoch.
   Newest first, then by name. No canvases: an empty array. Needs feature
   `canvas`.
@@ -521,11 +531,19 @@ project that points outside every project, fails with the error text
   writes the file. A task line is a list item (`-`, `*`, `+`, `1.` or
   `1)`, then whitespace) whose text starts with `[ ]`, `[x]`, `[X]` or `[!]`
   followed by whitespace or the end of the line; only the box's mark
-  changes (`x` or a space). A line that isn't a task, or doesn't exist,
-  fails with `line <line> is not a task` and nothing is written. A box
-  already in that state answers `{}` and changes nothing. A change shows on
-  the desktop as a tick there does: the agent in that project's chat hears
-  of it with the next message, and subscribers of the canvas get an event.
+  changes (`x` or a space). `[x]`, `[X]` and `[!]` count as ticked. A line
+  that isn't a task, or doesn't exist, fails with
+  `line <line> is not a task` and nothing is written. A box already in
+  that state answers `{}` and changes nothing. The line is looked up in the
+  file as it is when the request arrives: there is no guard against a
+  canvas that changed since the device last saw it, so a device SHOULD
+  toggle from the latest `canvas/...` text. A change is handled like a
+  tick on the desktop: the project keeps it, and the next message sent to
+  any chat of that project (typed on the desktop, or `chat.send`,
+  `chat.queue` or `chat.inject` from a device) carries it as a line
+  `[Canvas update] <canvas title>: checked "<task>"` (or `unchecked`) after
+  the text; ticking it back before then cancels it. No desktop window needs
+  to be open. Subscribers of the canvas get an event.
 
 Unknown chat or project, and bad args, return `ok:false` with an error text.
 
@@ -598,7 +616,8 @@ Snapshot `data`:
 
 - `path`: the file's canonical path on the desktop.
 - `version`: the text's version, an integer. It changes with every change
-  of the text and only goes up (across files too), so a device can match
+  of the text and only goes up (across files too) while link is serving
+  (a restart of the desktop app or of link starts again), so a device can match
   `buffer.spans` answers to the text it shows.
 - `lines`: the number of lines: line feeds + 1 (a file ending in a line
   feed has an empty last line; an empty file has 1).
@@ -637,7 +656,16 @@ the text has `version`. Events are sent when the text changes:
 When the file is over 2 MiB before or after a change, the desktop sends a
 fresh snapshot instead of an event. A device MAY ignore a change it can't
 apply (a range out of bounds) and re-subscribe without `since` to get a
-fresh snapshot. A file deleted while subscribed sends nothing further.
+fresh snapshot. While the file is too large, a change that keeps the line
+count sends nothing. A file deleted while subscribed sends nothing until it
+is back.
+
+If the file's path no longer resolves to itself (a folder on the way was
+replaced by a symlink, possibly leading outside the project), the desktop
+stops following it and sends one last event `{"error":"outside project"}`
+(no `version` or `edits`); nothing more comes. The device SHOULD
+unsubscribe and show the error. A new subscription goes through the path
+rule again.
 
 ### `canvas/<root>/<name>`
 
@@ -649,7 +677,10 @@ root, and the rest the canvas `name` as `canvas.list` gives it (for example
 Snapshot `data` is `{"text": "<the Markdown>"}`; event `data`
 (`snapshot:false`) has the same shape, the whole new text, sent when the
 file changes (from `canvas.toggle`, a tick on the desktop, or an agent's
-write; the desktop looks about once a second).
+write; the desktop looks about once a second). Like `buffer/...`, a
+canvas whose path no longer resolves to itself ends with one event
+`{"error":"outside project"}`. The canvas file must be a regular file, not
+a symlink.
 
 ```json
 {"text":"# Plan\n- [x] one\n- [ ] two\n"}
@@ -817,7 +848,7 @@ unsubscribing and subscribing again without `since`.
 of each `Item` kind) and `chat_snapshot_expired` (expired approval, skipped
 question). For files, buffers and canvases: `res_fs_list`,
 `ev_buffer_snapshot`, `ev_buffer_edits` (an edit of that snapshot's text),
-`ev_buffer_too_large`, `res_buffer_spans` (the spans of lines 0-3 of
+`ev_buffer_too_large`, `res_buffer_spans` (the spans for `from` 0, `to` 3, the first three lines, of
 `ev_buffer_snapshot`'s text, exactly as the desktop computes them) and
 `ev_canvas`. Each file is one
 application message. Decode it, re-encode it, and compare as JSON values.

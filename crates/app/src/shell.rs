@@ -399,19 +399,15 @@ impl Shell {
         // open project's layout, and the session save would make that stick.
         subs.push(cx.observe_global_in::<AppSettings>(window, |_, _, cx| cx.notify()));
         // The status bar's connected-devices chip, and canvas ticks from a
-        // device, which reach the agent like ticks here.
+        // device (kept by the project model like ticks here).
         let link_ui = crate::link_host::LinkUi::global(cx);
         subs.push(cx.subscribe(
             &link_ui,
             |this, _, ev: &crate::link_host::LinkHostEvent, cx| match ev {
                 crate::link_host::LinkHostEvent::PeersChanged => cx.notify(),
-                crate::link_host::LinkHostEvent::CanvasTask {
-                    roots,
-                    name,
-                    canvas,
-                    task,
-                    done,
-                } if roots.contains(&this.root) => {
+                crate::link_host::LinkHostEvent::CanvasTask { roots, name, .. }
+                    if roots.contains(&this.root) =>
+                {
                     let file = canvas_view::canvas_dir(&this.root).join(format!("{name}.md"));
                     for tab in &this.tabs {
                         if let Tab::Canvas(c) = tab
@@ -420,9 +416,8 @@ impl Shell {
                             c.update(cx, |c, cx| c.reload(cx));
                         }
                     }
-                    let (canvas, task, done) = (canvas.clone(), task.clone(), *done);
-                    this.chat
-                        .update(cx, |c, cx| c.note_canvas_task(canvas, task, done, cx));
+                    // The tick is in the project model: show it pending.
+                    this.chat.update(cx, |_, cx| cx.notify());
                 }
                 _ => {}
             },

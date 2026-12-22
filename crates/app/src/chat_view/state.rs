@@ -10,10 +10,6 @@ use crate::chat_core::{ChatLease, Handoff};
 
 use super::comments::{Comment, Draft};
 
-/// A canvas task the user ticked since the last message:
-/// (canvas, task, state before, state now).
-type CanvasUpdate = (String, String, bool, bool);
-
 /// `Comment::sent_in` for comments that went with an injected message the
 /// agent hasn't taken in yet (it isn't an item until then).
 pub(super) const WITH_INJECTED: usize = usize::MAX;
@@ -57,7 +53,7 @@ impl BusySend {
 /// shown chat's lives in `ChatView::chat`. A chat switched away from keeps
 /// it in `ChatView::parked` while its agent is still working (the agent
 /// keeps running and logging in the project model) or while it holds
-/// unsent work (composer text, comments, canvas ticks). Otherwise it's
+/// unsent work (composer text, comments). Otherwise it's
 /// dropped: the log on disk has everything, and reopening resumes the
 /// provider session.
 pub(super) struct ChatState {
@@ -68,8 +64,6 @@ pub(super) struct ChatState {
     pub(super) comments: Vec<Comment>,
     /// Files and images to send with the next message.
     pub(super) attachments: Vec<sai_chat::attachments::Attachment>,
-    /// Canvas tasks the user ticked since the last message.
-    pub(super) canvas_updates: Vec<CanvasUpdate>,
     /// The comment being written, if any.
     pub(super) draft: Option<Draft>,
     /// The composer's text while the chat is out of view.
@@ -89,7 +83,6 @@ impl ChatState {
             lease,
             comments: Vec::new(),
             attachments: Vec::new(),
-            canvas_updates: Vec::new(),
             draft: None,
             composer: String::new(),
             expanded: HashSet::new(),
@@ -102,7 +95,6 @@ impl ChatState {
     pub(super) fn has_unsent(&self) -> bool {
         !self.composer.trim().is_empty()
             || self.comments.iter().any(|c| c.sent_in.is_none())
-            || !self.canvas_updates.is_empty()
             || self.draft.is_some()
     }
 
@@ -312,9 +304,6 @@ mod tests {
         assert!(!c.has_unsent());
         c.composer = "  ".into();
         assert!(!c.has_unsent(), "whitespace isn't work");
-        c.canvas_updates.push(("c".into(), "t".into(), false, true));
-        assert!(c.has_unsent());
-        c.canvas_updates.clear();
         c.restore_unsent(vec![String::new(), "msg".into()]);
         assert_eq!(c.composer, "msg");
         assert!(c.has_unsent());

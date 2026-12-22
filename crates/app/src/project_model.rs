@@ -79,6 +79,10 @@ pub struct ProjectModel {
     windows: Vec<WindowId>,
     /// Where new chat logs go.
     pub(crate) chats_dir: PathBuf,
+    /// Canvas tasks ticked (here or from a device) since the last message
+    /// to any chat of this project: (canvas, task, state before, state
+    /// now). They go out with that next message.
+    canvas_ticks: Vec<(String, String, bool, bool)>,
     /// Starts sessions in place of the provider CLIs.
     #[cfg(test)]
     pub(crate) start_override: Option<StartFn>,
@@ -138,8 +142,50 @@ impl ProjectModel {
             extra_dirs: Vec::new(),
             windows: Vec::new(),
             chats_dir: log::chats_dir(),
+            canvas_ticks: Vec::new(),
             #[cfg(test)]
             start_override: None,
+        }
+    }
+
+    /// Remember a canvas task the user ticked (on the desktop or a
+    /// device); it goes out with the next message to any chat here.
+    /// Ticking it back cancels it.
+    pub fn note_canvas_task(&mut self, canvas: String, task: String, done: bool) {
+        let ticks = &mut self.canvas_ticks;
+        if let Some(i) = ticks.iter().position(|u| u.0 == canvas && u.1 == task) {
+            ticks[i].3 = done;
+            if ticks[i].2 == done {
+                ticks.remove(i);
+            }
+        } else {
+            ticks.push((canvas, task, !done, done));
+        }
+    }
+
+    /// Canvas ticks waiting for the next message.
+    pub fn canvas_ticks(&self) -> usize {
+        self.canvas_ticks.len()
+    }
+
+    /// `body` with the waiting canvas ticks after it, which are then sent.
+    pub fn with_canvas_ticks(&mut self, body: String) -> String {
+        let updates: Vec<String> = std::mem::take(&mut self.canvas_ticks)
+            .into_iter()
+            .map(|(canvas, task, _, done)| {
+                format!(
+                    "[Canvas update] {canvas}: {} \"{task}\"",
+                    if done { "checked" } else { "unchecked" }
+                )
+            })
+            .collect();
+        if updates.is_empty() {
+            body
+        } else if body.trim().is_empty() {
+            updates.join("\n")
+        } else {
+            // After any comments, which must lead for `comments::split`.
+            format!("{body}\n\n{}", updates.join("\n"))
         }
     }
 

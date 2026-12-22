@@ -133,6 +133,9 @@ struct Canvas {
     _poll: Task<()>,
 }
 
+/// What a sync found: the change, the new text and its disk stamp.
+type Found = (Delta, Text, Option<Stamp>);
+
 /// What changed between two texts of a file.
 enum Delta {
     Same,
@@ -176,15 +179,64 @@ fn inside(roots: &[PathBuf], target: &Path) -> Result<(PathBuf, PathBuf), String
     if !target.is_absolute() {
         return Err(OUTSIDE.into());
     }
-    let c = dunce::canonicalize(target)
-        .map_err(|_| format!("no such file or folder: {}", target.display()))?;
-    roots
+    let roots: Vec<PathBuf> = roots
         .iter()
         .filter_map(|r| dunce::canonicalize(r).ok())
-        .filter(|r| c.starts_with(r))
-        .max_by_key(|r| r.components().count())
-        .map(|r| (c, r))
-        .ok_or_else(|| OUTSIDE.into())
+        .collect();
+    let root_of = |c: &Path| {
+        roots
+            .iter()
+            .filter(|r| c.starts_with(r))
+            .max_by_key(|r| r.components().count())
+            .cloned()
+    };
+    match dunce::canonicalize(target) {
+        Ok(c) => root_of(&c).map(|r| (c, r)).ok_or_else(|| OUTSIDE.into()),
+        // Missing: "no such file" only inside a project, so a device can't
+        // learn what exists outside one.
+        Err(_) if root_of(&resolve_missing(target)).is_some() => {
+            Err(format!("no such file or folder: {}", target.display()))
+        }
+        Err(_) => Err(OUTSIDE.into()),
+    }
+}
+
+/// Where a path that doesn't resolve would be: its deepest existing
+/// ancestor, canonical (symlinks followed), then the rest. `.` and `..`
+/// are taken lexically first.
+fn resolve_missing(target: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut norm = PathBuf::new();
+    for c in target.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                norm.pop();
+            }
+            c => norm.push(c),
+        }
+    }
+    let mut rest = Vec::new();
+    let mut base = norm.as_path();
+    loop {
+        if let Ok(mut c) = dunce::canonicalize(base) {
+            c.extend(rest.iter().rev());
+            return c;
+        }
+        match (base.parent(), base.file_name()) {
+            (Some(p), Some(n)) => {
+                rest.push(n.to_os_string());
+                base = p;
+            }
+            _ => return norm,
+        }
+    }
+}
+
+/// A followed path still resolves to itself (nothing on its way became a
+/// symlink); `None` if it is missing for now. Off the UI thread.
+fn still_there(path: &Path) -> Option<bool> {
+    dunce::canonicalize(path).ok().map(|c| c == path)
 }
 
 /// `root`, canonical, if it is an open project's root.
@@ -571,18 +623,19 @@ fn sync(st: &Shared, path: &Path, cx: &mut App) {
             Some((e, v, rope))
         });
     let from_editor = attached.is_some();
-    let job: Task<Option<(Delta, Text, Option<Stamp>)>> = match &editor {
+    // `Err`: the path no longer resolves to itself; stop following it.
+    let job: Task<Result<Option<Found>, ()>> = match &editor {
         Some((e, v, rope)) => {
             let same = attached
                 .as_ref()
                 .is_some_and(|(w, av)| w.entity_id() == e.entity_id() && av == v);
             if same {
-                Task::ready(None)
+                Task::ready(Ok(None))
             } else {
                 let rope = rope.clone();
                 cx.background_executor().spawn(async move {
                     let new = Text::from_rope(rope);
-                    Some((delta(&old, &new, false), new, None))
+                    Ok(Some((delta(&old, &new, false), new, None)))
                 })
             }
         }
@@ -592,11 +645,18 @@ fn sync(st: &Shared, path: &Path, cx: &mut App) {
                 // Back from an editor, the text may hold unsaved edits
                 // that were thrown away: compare with the disk whatever
                 // its stamp says.
-                if !from_editor && stamp_of(&p) == stamp {
-                    return None;
+                match still_there(&p) {
+                    Some(false) => return Err(()),
+                    None => return Ok(None),
+                    Some(true) => {}
                 }
-                let (new, stamp) = read_text(&p).ok()?;
-                Some((delta(&old, &new, true), new, stamp))
+                if !from_editor && stamp_of(&p) == stamp {
+                    return Ok(None);
+                }
+                let Ok((new, stamp)) = read_text(&p) else {
+                    return Ok(None);
+                };
+                Ok(Some((delta(&old, &new, true), new, stamp)))
             })
         }
     };
@@ -605,15 +665,29 @@ fn sync(st: &Shared, path: &Path, cx: &mut App) {
     let editor = editor.map(|(e, v, _)| (e, v));
     cx.spawn(async move |cx| {
         let found = job.await;
-        cx.update(|cx| finish_sync(&st, &path, found, editor, cx));
+        cx.update(|cx| match found {
+            Ok(found) => finish_sync(&st, &path, found, editor, cx),
+            Err(()) => stop_doc(&st, &path),
+        });
     })
     .detach();
+}
+
+/// The path of a followed file now leads elsewhere: stop following it and
+/// tell its subscribers (`{"error": ...}`; they should unsubscribe).
+fn stop_doc(st: &Shared, path: &Path) {
+    let doc = st.borrow_mut().files.docs.remove(path);
+    drop(doc);
+    let data = json!({ "error": OUTSIDE });
+    for sink in buffer_sinks(st, path) {
+        sink.send(data.clone());
+    }
 }
 
 fn finish_sync(
     st: &Shared,
     path: &Path,
-    found: Option<(Delta, Text, Option<Stamp>)>,
+    found: Option<Found>,
     editor: Option<(Entity<Editor>, u64)>,
     cx: &mut App,
 ) {
@@ -684,8 +758,13 @@ fn finish_sync(
 /// The change from `old` to `new`: the whole text (`whole`), else the one
 /// edit covering what differs. Off the UI thread.
 fn delta(old: &Text, new: &Text, whole: bool) -> Delta {
-    let (Text::Full(a), Text::Full(b)) = (old, new) else {
-        return Delta::Snapshot;
+    let (a, b) = match (old, new) {
+        (Text::Full(a), Text::Full(b)) => (a, b),
+        // Still too large: only a new line count is worth a snapshot.
+        (Text::TooLarge { lines: x }, Text::TooLarge { lines: y }) if x == y => {
+            return Delta::Same;
+        }
+        _ => return Delta::Snapshot,
     };
     if a == b {
         return Delta::Same;
@@ -826,7 +905,8 @@ fn canvas_file(roots: &[PathBuf], root: &Path, name: &str) -> Result<(PathBuf, P
     }
     let root = project_of(roots, root)?;
     let file = canvas_view::canvas_dir(&root).join(format!("{name}.md"));
-    if !file.exists() {
+    // A regular file only, as `canvas.list` lists (no symlinks).
+    if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_file()) {
         return Err(format!("no such canvas: {name}"));
     }
     let (file, _) = inside(std::slice::from_ref(&root), &file)?;
@@ -870,6 +950,10 @@ fn list_canvases(roots: &[PathBuf], root: &Path) -> Result<Value, String> {
                 return None;
             }
             let name = p.file_stem()?.to_string_lossy().into_owned();
+            // Only names the topic and `canvas.toggle` accept.
+            if canvas_view::sanitize(&name) != name {
+                return None;
+            }
             let modified = e.metadata().ok()?.modified().map_or(0, secs);
             Some((name, modified))
         })
@@ -969,12 +1053,18 @@ fn poll_canvas(st: &Shared, path: PathBuf, cx: &mut App) -> Task<()> {
                     c.stamp
                 };
                 let p = path.clone();
+                // `Err`: the path leads elsewhere now.
                 let read = cx.background_executor().spawn(async move {
+                    match still_there(&p) {
+                        Some(false) => return Err(()),
+                        None => return Ok(None),
+                        Some(true) => {}
+                    }
                     let now = stamp_of(&p);
                     if now == stamp {
-                        return None;
+                        return Ok(None);
                     }
-                    Some((read_lossy(&p).ok(), now))
+                    Ok(Some((read_lossy(&p).ok(), now)))
                 });
                 Some(Some((st, read)))
             });
@@ -984,14 +1074,28 @@ fn poll_canvas(st: &Shared, path: PathBuf, cx: &mut App) -> Task<()> {
                 Some(Some(j)) => j,
             };
             let found = read.await;
-            cx.update(|_| {
+            let stop = cx.update(|_| {
                 if let Some(c) = st.borrow_mut().files.canvases.get_mut(&path) {
                     c.syncing = false;
                 }
-                if let Some((text, stamp)) = found {
-                    canvas_changed(&st, &path, text, stamp);
+                match found {
+                    Ok(Some((text, stamp))) => canvas_changed(&st, &path, text, stamp),
+                    Ok(None) => {}
+                    Err(()) => {
+                        let canvas = st.borrow_mut().files.canvases.remove(&path);
+                        drop(canvas);
+                        let data = json!({ "error": OUTSIDE });
+                        for sink in canvas_sinks(&st, &path) {
+                            sink.send(data.clone());
+                        }
+                        return true;
+                    }
                 }
+                false
             });
+            if stop {
+                break;
+            }
         }
     })
 }
@@ -1056,20 +1160,21 @@ fn canvas_toggle(st: &Shared, args: &Value, reply: Reply, cx: &mut App) -> Resul
             if changed {
                 let mut roots = vec![root.clone()];
                 for m in Projects::list(cx) {
+                    if Projects::root_of(&m, cx).as_ref() != Some(&root) {
+                        continue;
+                    }
+                    // The agent hears of it with the next message to any
+                    // chat here, from the desktop or a device.
+                    let (c, t) = (title.clone(), task.clone());
+                    m.update(cx, |m, _| m.note_canvas_task(c, t, checked));
                     let raw = m.read(cx).root().to_path_buf();
-                    if Projects::root_of(&m, cx).as_ref() == Some(&root) && raw != root {
+                    if raw != root {
                         roots.push(raw);
                     }
                 }
                 let ui = st.borrow().ui.clone();
                 ui.update(cx, |_, cx| {
-                    cx.emit(LinkHostEvent::CanvasTask {
-                        roots,
-                        name,
-                        canvas: title,
-                        task,
-                        done: checked,
-                    })
+                    cx.emit(LinkHostEvent::CanvasTask { roots, name })
                 });
             }
         });
@@ -1259,6 +1364,9 @@ mod tests {
             delta(&t("a"), &Text::TooLarge { lines: 9 }, false),
             Delta::Snapshot
         ));
+        let big = |lines| Text::TooLarge { lines };
+        assert!(matches!(delta(&big(9), &big(9), false), Delta::Same));
+        assert!(matches!(delta(&big(9), &big(10), false), Delta::Snapshot));
     }
 
     #[gpui::test]
@@ -1325,6 +1433,21 @@ mod tests {
             "fs.list",
             json!({"root": outside, "path": ""}),
         ));
+        // Outside, missing or not, it's the same answer.
+        refused(call(
+            cx,
+            &fx,
+            "fs.list",
+            json!({"root": r, "path": "../outside/nothing-here"}),
+        ));
+        let e = call(
+            cx,
+            &fx,
+            "fs.list",
+            json!({"root": r, "path": "nothing-here"}),
+        )
+        .unwrap_err();
+        assert!(e.contains("no such file"), "{e}");
         refused(call(
             cx,
             &fx,
@@ -1345,6 +1468,12 @@ mod tests {
                 &fx,
                 "buffer.spans",
                 json!({"root": r, "path": "escape/secret.txt", "from": 0, "to": 1}),
+            ));
+            refused(call(
+                cx,
+                &fx,
+                "fs.list",
+                json!({"root": r, "path": "escape/nothing-here"}),
             ));
             let rx = fx
                 .client
@@ -1444,6 +1573,89 @@ mod tests {
         fx.stop(cx);
     }
 
+    /// A followed file whose folder becomes a symlink out of the project
+    /// stops being followed: one error event, nothing of the new target.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn buffer_stops_when_its_path_leads_outside(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        write(&fx.root.join("sub/f.txt"), "mine");
+        let outside = fx.root.with_file_name("outside");
+        write(&outside.join("f.txt"), "secret");
+        let rx = fx
+            .client
+            .subscribe(&buffer_topic(&fx, "sub/f.txt"), Value::Null);
+        assert_eq!(snapshot(cx, &rx)["text"], "mine");
+        std::fs::rename(fx.root.join("sub"), fx.root.join("old")).unwrap();
+        std::os::unix::fs::symlink(&outside, fx.root.join("sub")).unwrap();
+        let ev = match next_ticking(cx, &rx) {
+            ClientEvent::Event(v) => v,
+            other => panic!("wanted an event, got {other:?}"),
+        };
+        assert_eq!(ev, json!({"error": "outside project"}));
+        // And nothing after it.
+        for _ in 0..3 {
+            cx.executor().advance_clock(TICK);
+            cx.run_until_parked();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        cx.run_until_parked();
+        assert!(rx.try_recv().is_err());
+        fx.stop(cx);
+    }
+
+    /// A tick from a device reaches the agent with the next message a
+    /// device sends, with no desktop window open.
+    #[gpui::test]
+    fn phone_tick_reaches_next_phone_message_without_window(cx: &mut TestAppContext) {
+        use crate::project_model::test_support::ScriptedSession;
+        let fx = setup(cx);
+        write(
+            &fx.root.join(".sai/canvas/plan.md"),
+            "# Plan\n- [ ] one\n- [ ] two\n",
+        );
+        let session = ScriptedSession::default();
+        let s = session.clone();
+        fx.model.update(cx, |m, _| {
+            m.start_override = Some(Box::new(move || {
+                let (_tx, rx) = async_channel::unbounded();
+                (Box::new(s.clone()) as Box<dyn sai_chat::Session>, rx)
+            }));
+        });
+        let id = call(
+            cx,
+            &fx,
+            "chat.new",
+            json!({"project": fx.root, "provider": "claude"}),
+        )
+        .unwrap()["chat_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        call(
+            cx,
+            &fx,
+            "canvas.toggle",
+            json!({"root": fx.root, "name": "plan", "line": 2, "checked": true}),
+        )
+        .unwrap();
+        assert!(cx.windows().is_empty());
+        call(
+            cx,
+            &fx,
+            "chat.send",
+            json!({"chat_id": id, "text": "go on"}),
+        )
+        .unwrap();
+        assert_eq!(
+            session.calls(),
+            ["send go on\n\n[Canvas update] Plan: checked \"two\""]
+        );
+        // Sent once.
+        assert_eq!(fx.model.read_with(cx, |m, _| m.canvas_ticks()), 0);
+        fx.stop(cx);
+    }
+
     #[gpui::test]
     fn buffer_spans_are_range_limited(cx: &mut TestAppContext) {
         let fx = setup(cx);
@@ -1502,22 +1714,22 @@ mod tests {
         let fx = setup(cx);
         let file = fx.root.join(".sai/canvas/plan.md");
         write(&file, "# Plan\n- [ ] one\n- [ ] two\ntext\n");
-        let heard: std::rc::Rc<std::cell::RefCell<Vec<(String, String, bool)>>> =
-            Default::default();
+        // Names the topic wouldn't take aren't listed.
+        write(&fx.root.join(".sai/canvas/odd name.md"), "x");
+        type Heard = Vec<(Vec<std::path::PathBuf>, String)>;
+        let heard: std::rc::Rc<std::cell::RefCell<Heard>> = Default::default();
         let h = heard.clone();
         let _sub = cx.update(|cx| {
             let ui = LinkUi::global(cx);
             cx.subscribe(&ui, move |_, ev: &LinkHostEvent, _| {
-                if let LinkHostEvent::CanvasTask {
-                    canvas, task, done, ..
-                } = ev
-                {
-                    h.borrow_mut().push((canvas.clone(), task.clone(), *done));
+                if let LinkHostEvent::CanvasTask { roots, name } = ev {
+                    h.borrow_mut().push((roots.clone(), name.clone()));
                 }
             })
         });
 
         let list = call(cx, &fx, "canvas.list", json!({"root": fx.root})).unwrap();
+        assert_eq!(list["canvases"].as_array().unwrap().len(), 1, "{list}");
         let c = &list["canvases"].as_array().unwrap()[0];
         assert_eq!(c["name"], "plan");
         assert!(c["modified"].as_u64().unwrap() > 1_600_000_000);
@@ -1539,8 +1751,10 @@ mod tests {
         assert_eq!(ev, json!({"text": want}));
         assert_eq!(
             *heard.borrow(),
-            [("Plan".to_string(), "two".to_string(), true)]
+            [(vec![fx.root.clone()], "plan".to_string())]
         );
+        // Waiting in the project for the next message to any chat.
+        assert_eq!(fx.model.read_with(cx, |m, _| m.canvas_ticks()), 1);
         // Not a task, or no such line: refused, nothing written.
         let e = call(cx, &fx, "canvas.toggle", toggle(3, true)).unwrap_err();
         assert!(e.contains("not a task"), "{e}");

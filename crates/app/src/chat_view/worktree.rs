@@ -328,7 +328,7 @@ impl ChatView {
             ),
         }
         let mut held = held;
-        if !self.has_pending_comments() {
+        if !self.has_pending_comments(cx) {
             // A held "send comments" whose comments are gone (reopening the
             // chat clears them) would send nothing and stall the queue.
             held.retain(|t| !t.is_empty());

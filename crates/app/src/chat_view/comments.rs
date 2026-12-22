@@ -1,7 +1,9 @@
 //! Comments on assistant replies and canvas task ticks, sent along with
 //! the next message.
 
-use gpui::{AnyElement, Context, Entity, Focusable, Subscription, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, App, Context, Entity, Focusable, Subscription, Window, div, prelude::*, px,
+};
 use sai_theme::{Theme, space};
 use sai_ui::TypeExt;
 use sai_ui::{InputEvent, TextInput, label};
@@ -40,13 +42,14 @@ pub(super) struct Draft {
 }
 
 impl ChatView {
-    pub(super) fn has_pending_comments(&self) -> bool {
+    /// Comments, or canvas ticks (the project's), wait for a message.
+    pub(super) fn has_pending_comments(&self, cx: &App) -> bool {
         self.chat.comments.iter().any(|c| c.sent_in.is_none())
-            || !self.chat.canvas_updates.is_empty()
+            || self.project.read(cx).canvas_ticks() > 0
     }
 
     /// Remember a canvas task the user ticked; it goes out with the next
-    /// message. Ticking it back cancels it.
+    /// message to any chat of this project. Ticking it back cancels it.
     pub fn note_canvas_task(
         &mut self,
         canvas: String,
@@ -54,19 +57,8 @@ impl ChatView {
         done: bool,
         cx: &mut Context<Self>,
     ) {
-        if let Some(i) = self
-            .chat
-            .canvas_updates
-            .iter()
-            .position(|u| u.0 == canvas && u.1 == task)
-        {
-            self.chat.canvas_updates[i].3 = done;
-            if self.chat.canvas_updates[i].2 == done {
-                self.chat.canvas_updates.remove(i);
-            }
-        } else {
-            self.chat.canvas_updates.push((canvas, task, !done, done));
-        }
+        self.project
+            .update(cx, |m, _| m.note_canvas_task(canvas, task, done));
         cx.notify();
     }
 
@@ -102,25 +94,9 @@ impl ChatView {
         for ix in touched {
             self.list.splice(ix..ix + 1, 1);
         }
-        let updates: Vec<String> = std::mem::take(&mut self.chat.canvas_updates)
-            .into_iter()
-            .map(|(canvas, task, _, done)| {
-                format!(
-                    "[Canvas update] {canvas}: {} \"{task}\"",
-                    if done { "checked" } else { "unchecked" }
-                )
-            })
-            .collect();
         cx.notify();
         let body = sai_chat::comments::compose(&sent, &text);
-        if updates.is_empty() {
-            body
-        } else if body.trim().is_empty() {
-            updates.join("\n")
-        } else {
-            // After the comments, which must lead for `comments::split`.
-            format!("{body}\n\n{}", updates.join("\n"))
-        }
+        self.project.update(cx, |m, _| m.with_canvas_ticks(body))
     }
 
     pub(super) fn start_comment(
@@ -196,7 +172,7 @@ impl ChatView {
 
     /// Send pending comments now, without a message.
     fn send_comments(&mut self, cx: &mut Context<Self>) {
-        if !self.has_pending_comments() || self.closing.contains(&self.chat.chat_id) {
+        if !self.has_pending_comments(cx) || self.closing.contains(&self.chat.chat_id) {
             return;
         }
         if self.core(cx).transcript.busy {
@@ -291,7 +267,7 @@ impl ChatView {
             .iter()
             .filter(|c| c.sent_in.is_none())
             .count();
-        let u = self.chat.canvas_updates.len();
+        let u = self.project.read(cx).canvas_ticks();
         let mut parts = Vec::new();
         match n {
             0 => {}
@@ -337,5 +313,56 @@ impl ChatView {
                 )
                 .into_any_element()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{AppContext, TestAppContext};
+
+    use crate::{
+        app_settings::AppSettings,
+        chat_view::ChatView,
+        project_model::{ProjectModel, test_support::ScriptedSession},
+    };
+
+    /// A tick on the desktop canvas still goes with the next message typed
+    /// here (it waits in the project model now).
+    #[gpui::test]
+    fn desktop_composer_still_sends_ticks(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let session = ScriptedSession::default();
+        let s = session.clone();
+        let model = cx.new(|_| {
+            let mut m = ProjectModel::new(root.clone());
+            m.chats_dir = root.join("chats");
+            m.start_override = Some(Box::new(move || {
+                let (_tx, rx) = async_channel::unbounded();
+                (Box::new(s.clone()) as Box<dyn sai_chat::Session>, rx)
+            }));
+            m
+        });
+        cx.update(|cx| {
+            cx.set_global(sai_theme::Theme::dark());
+            cx.set_global(AppSettings {
+                file: sai_settings::SettingsFile::load(root.join("settings.toml")),
+                keymap_errors: Vec::new(),
+            });
+        });
+        let window =
+            cx.add_window(|window, cx| ChatView::new(model.clone(), root.clone(), window, cx));
+        window
+            .update(cx, |v, _, cx| {
+                v.note_canvas_task("Plan".into(), "two".into(), true, cx);
+                assert!(v.has_pending_comments(cx));
+                v.send_now("hi".into(), cx);
+            })
+            .unwrap();
+        assert_eq!(
+            session.calls(),
+            ["send hi\n\n[Canvas update] Plan: checked \"two\""]
+        );
+        assert_eq!(model.read_with(cx, |m, _| m.canvas_ticks()), 0);
     }
 }
