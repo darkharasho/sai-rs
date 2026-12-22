@@ -225,6 +225,15 @@ mod tests {
         }
     }
 
+    /// Pinned to the relay's TypeScript `desktopId` (relay/test/link.test.ts).
+    #[test]
+    fn desktop_id_vector() {
+        assert_eq!(
+            DesktopId::of(&[7u8; 32]).0,
+            "egqkm322atir3qvb43ysijvge4"
+        );
+    }
+
     #[test]
     fn persists_across_loads() {
         let tmp = tempfile::tempdir().unwrap();

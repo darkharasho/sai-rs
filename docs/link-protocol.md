@@ -53,6 +53,23 @@ Relay limits: a host takes at most 8 clients, and connects are limited to
 from an endpoint's point of view each connection is a plain ordered frame
 stream, identical to the LAN.
 
+**Relay host proof.** The relay would otherwise let anyone who knows a
+desktop id (it is public) bump the real host, so a host must prove it owns the
+key. On upgrade of `/v1/link/host/<id>` the relay sends the text frame
+`{"t":"relay.challenge","eph":"<base64url unpadded X25519 ephemeral public key>"}`.
+The desktop replies `{"t":"relay.prove","pk":"<base64url unpadded 32-byte
+static public key>","mac":"<base64url unpadded HMAC-SHA256>"}` where the HMAC
+key is `X25519(static private, eph public)` and the message is the UTF-8 bytes
+`sai-link relay host v1` followed by the eph public bytes. The relay checks
+that `DesktopId(pk)` equals the path id and verifies the MAC. Until then the
+socket is not the host (the live host is untouched, clients get 404). Only a
+proven host replaces the previous one.
+
+Relay close codes: 4000 `replaced` (host superseded), 4001 `kicked`, 4003
+`unproven` (no valid proof within 10 s), 1001 host gone or replaced (sent to
+clients), 1003 text frame from a client. Host connects and client connects
+share the 30/min/IP limit.
+
 A device SHOULD try the LAN and the relay at the same time and keep whichever
 connects first. If the LAN path drops it falls back to the relay and resumes
 its subscriptions (section 9).

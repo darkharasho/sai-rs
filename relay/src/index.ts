@@ -103,10 +103,10 @@ export default {
     const l = /^\/v1\/link\/(host|client)\/([a-z2-7]{26})$/.exec(url.pathname);
     if (l) {
       if (!isUpgrade(request)) return new Response("not found", { status: 404 });
-      if (l[1] === "client" && !(await limited(request, env.LINK_LIMITER))) {
+      if (!(await limited(request, env.LINK_LIMITER))) {
         return new Response("rate limited", { status: 429 });
       }
-      return env.LINK.get(env.LINK.idFromName(l[2])).fetch(new Request(`https://link/${l[1]}`, request));
+      return env.LINK.get(env.LINK.idFromName(l[2])).fetch(new Request(`https://link/${l[1]}/${l[2]}`, request));
     }
     return new Response("not found", { status: 404 });
   },

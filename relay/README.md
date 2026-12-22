@@ -28,16 +28,26 @@ Used by the sai desktop app and its devices. All are WebSocket upgrades.
   behaves like `/v1/tech/<code>`. Both are limited by `LINK_LIMITER` (30/min
   per IP). Pair rooms are a separate namespace from assist rooms and are
   single use: a second join, successful or not, gets 404.
-- `GET /v1/link/host/<desktop id>` (id matches `^[a-z2-7]{26}$`) holds the
-  desktop's socket. A new host replaces and closes the old one with code 4000
-  `"replaced"`; the old host's clients are closed too.
+- `GET /v1/link/host/<desktop id>` (id matches `^[a-z2-7]{26}$`, 30/min per
+  IP) must prove it owns the desktop key. On upgrade the relay sends
+  `{"t":"relay.challenge","eph":"<b64url X25519 ephemeral public key>"}`; the
+  host replies `{"t":"relay.prove","pk":"<b64url static public key>","mac":"<b64url
+  HMAC-SHA256(key = X25519(static priv, eph pub), msg = "sai-link relay host
+  v1" || eph pub)>"}`. The relay checks the id is the first 26 chars of
+  lowercase base32 of BLAKE2s-256(pk) and verifies the MAC. Only then is the
+  socket the host: it replaces the previous host (closed 4000 `"replaced"`,
+  its clients closed 1001). A missing or bad proof within 10 s closes the
+  socket 4003 `"unproven"` and leaves the live host alone. Unproven sockets'
+  binary frames are dropped, and clients get 404 while there is no proven host.
 - `GET /v1/link/client/<desktop id>` joins that desktop (30/min per IP). 404
   if no host, 429 once 8 clients are connected.
 - Host socket frames are binary `[u32 BE channel][payload]`; clients send and
   receive raw binary payloads (text from a client closes it with 1003). The
   host gets text `{"t":"relay.client_joined","ch":N}` and
   `{"t":"relay.client_left","ch":N}`, and may send `{"t":"relay.kick","ch":N}`
-  to close a client (code 4001). Frames for unknown channels are dropped.
+  to close a client (code 4001).
+  Close codes: 4000 replaced, 4001 kicked, 4003 unproven, 1001 host gone,
+  1003 text from a client. Frames for unknown channels are dropped.
   Max client frame 1 MiB, host frame 1 MiB + 4. When the host goes away its
   clients are closed (1001).
 
