@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
-use tungstenite::stream::MaybeTlsStream;
 
 use crate::ws::{self, WsWire};
 use crate::{DesktopId, Wire};
@@ -20,8 +19,8 @@ use crate::{DesktopId, Wire};
 /// The mDNS service type.
 pub const SERVICE: &str = "_sai-link._tcp.local.";
 
-/// How long an accepted connection gets to finish its WebSocket handshake.
-const HANDSHAKE: Duration = Duration::from_secs(10);
+/// Default overall deadline for [`Pending::upgrade`].
+pub const UPGRADE_DEADLINE: Duration = Duration::from_secs(10);
 
 /// A TCP listener serving link WebSockets.
 #[derive(Debug)]
@@ -40,16 +39,32 @@ impl Listener {
         self.inner.local_addr().map(|a| a.port()).unwrap_or(0)
     }
 
-    /// Block until a peer connects and finishes the WebSocket handshake.
-    /// Peers whose handshake fails are dropped and the wait goes on; only a
-    /// listener error ends it.
-    pub fn accept(&self) -> io::Result<Box<dyn Wire>> {
-        loop {
-            let (stream, _) = self.inner.accept()?;
-            if let Ok(ws) = ws::accept(stream, HANDSHAKE) {
-                return Ok(Box::new(WsWire::new(ws, false)));
-            }
-        }
+    /// Block until a peer opens a TCP connection, and return it without
+    /// reading from it, so no peer can stall the listener. Finish it with
+    /// [`Pending::upgrade`] on the connection's own thread.
+    pub fn accept(&self) -> io::Result<Pending> {
+        let (stream, peer) = self.inner.accept()?;
+        Ok(Pending { stream, peer })
+    }
+}
+
+/// An accepted TCP connection whose WebSocket handshake hasn't run yet.
+#[derive(Debug)]
+pub struct Pending {
+    stream: TcpStream,
+    peer: SocketAddr,
+}
+
+impl Pending {
+    pub fn peer_addr(&self) -> SocketAddr {
+        self.peer
+    }
+
+    /// Run the WebSocket handshake, all of it within `deadline` (see
+    /// [`UPGRADE_DEADLINE`]) however the peer paces its bytes.
+    pub fn upgrade(self, deadline: Duration) -> io::Result<Box<dyn Wire>> {
+        let ws = ws::accept(self.stream, deadline)?;
+        Ok(Box::new(WsWire::new(ws, false)))
     }
 }
 
@@ -180,25 +195,11 @@ pub(crate) fn browse_until(
     .flatten()
 }
 
-/// Connect to a desktop's LAN listener.
+/// Connect to a desktop's LAN listener; TCP connect and handshake take at
+/// most `timeout` together.
 pub fn dial(addr: SocketAddr, timeout: Duration) -> io::Result<Box<dyn Wire>> {
-    let stream = TcpStream::connect_timeout(&addr, timeout)?;
-    let _ = stream.set_nodelay(true);
-    let handle = stream.try_clone()?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    let (socket, _) = tungstenite::client::client_with_config(
-        format!("ws://{addr}/"),
-        MaybeTlsStream::Plain(stream),
-        Some(ws::config()),
-    )
-    .map_err(|e| match e {
-        tungstenite::HandshakeError::Failure(tungstenite::Error::Io(e)) => e,
-        e => io::Error::other(format!("link: LAN handshake: {e}")),
-    })?;
-    let _ = handle.set_read_timeout(Some(ws::POLL));
-    let _ = handle.set_write_timeout(Some(Duration::from_secs(30)));
-    Ok(Box::new(WsWire::new(socket, false)))
+    let ws = ws::connect_addr(addr, timeout)?;
+    Ok(Box::new(WsWire::new(ws, false)))
 }
 
 #[cfg(test)]
@@ -214,7 +215,7 @@ mod tests {
         let port = l.local_port();
         assert_ne!(port, 0);
         let server = std::thread::spawn(move || {
-            let mut w = l.accept().unwrap();
+            let mut w = l.accept().unwrap().upgrade(UPGRADE_DEADLINE).unwrap();
             for i in 0..3u8 {
                 assert_eq!(w.recv(T).unwrap(), Some(vec![b'c', i]));
             }
@@ -259,7 +260,7 @@ mod tests {
         let l = Listener::bind(0).unwrap();
         let port = l.local_port();
         let server = std::thread::spawn(move || {
-            let mut w = l.accept().unwrap();
+            let mut w = l.accept().unwrap().upgrade(UPGRADE_DEADLINE).unwrap();
             let e = w.recv(T).unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::InvalidData);
         });
@@ -269,5 +270,56 @@ mod tests {
         ws.send(tungstenite::Message::text("{\"t\":\"relay.x\"}"))
             .unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn silent_peer_does_not_block_accept() {
+        let l = Listener::bind(0).unwrap();
+        let port = l.local_port();
+        // Connected first, never sends a byte.
+        let silent = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let server = std::thread::spawn(move || {
+            let first = l.accept().unwrap();
+            let stalled = std::thread::spawn(move || first.upgrade(Duration::from_secs(10)));
+            let mut w = l.accept().unwrap().upgrade(UPGRADE_DEADLINE).unwrap();
+            let f = w.recv(T).unwrap().unwrap();
+            w.send(&f).unwrap();
+            stalled
+        });
+        let start = Instant::now();
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let mut c = dial(addr, Duration::from_secs(5)).unwrap();
+        c.send(b"echo").unwrap();
+        assert_eq!(c.recv(T).unwrap().as_deref(), Some(&b"echo"[..]));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let stalled = server.join().unwrap();
+        // Closing the silent peer ends its pending upgrade.
+        drop(silent);
+        assert!(stalled.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn upgrade_deadline_is_overall() {
+        use std::io::Write;
+        let l = Listener::bind(0).unwrap();
+        let port = l.local_port();
+        // Each byte comes well within any per-read timeout, but the request
+        // as a whole never completes.
+        let trickle = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            for b in b"GET / HTTP/1.1\r\nHost: x\r\n".iter() {
+                if s.write_all(&[*b]).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let p = l.accept().unwrap();
+        let start = Instant::now();
+        assert!(p.upgrade(Duration::from_secs(1)).is_err());
+        let took = start.elapsed();
+        assert!(took >= Duration::from_millis(900), "{took:?}");
+        assert!(took < Duration::from_millis(1500), "{took:?}");
+        trickle.join().unwrap();
     }
 }

@@ -115,7 +115,7 @@ mod tests {
         let l = lan::Listener::bind(0).unwrap();
         let port = l.local_port();
         let server = std::thread::spawn(move || {
-            let mut w = l.accept().unwrap();
+            let mut w = l.accept().unwrap().upgrade(lan::UPGRADE_DEADLINE).unwrap();
             w.send(b"hi").unwrap();
         });
         let p = Pairing {

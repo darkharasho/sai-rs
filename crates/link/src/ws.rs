@@ -2,7 +2,7 @@
 //! `WsWire`, the `Wire` over one WebSocket.
 
 use std::io;
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ use tungstenite::{
 
 use crate::wire::{Wire, aborted};
 
-pub(crate) type Ws = WebSocket<MaybeTlsStream<TcpStream>>;
+pub(crate) type Ws = WebSocket<MaybeTlsStream<Sock>>;
 
 /// The relay's frame limit (1 MiB); the host's mux header rides on top.
 pub(crate) const FRAME_MAX: usize = 1 << 20;
@@ -51,9 +51,57 @@ fn other(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
-fn handshake_err<S>(e: tungstenite::HandshakeError<S>) -> io::Error
+fn timed_out() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "link: handshake timed out")
+}
+
+/// The TCP stream under every link WebSocket. While `deadline` is set (the
+/// handshake) each read and write gets only the time left until it, so a
+/// peer trickling bytes can't stretch the handshake; afterwards it is a
+/// plain stream with the socket's own timeouts.
+#[derive(Debug)]
+pub(crate) struct Sock {
+    tcp: TcpStream,
+    deadline: Option<Instant>,
+}
+
+impl Sock {
+    fn left(&self) -> io::Result<Option<Duration>> {
+        match self.deadline {
+            None => Ok(None),
+            Some(d) => match d.checked_duration_since(Instant::now()) {
+                Some(left) if !left.is_zero() => Ok(Some(left)),
+                _ => Err(timed_out()),
+            },
+        }
+    }
+}
+
+impl io::Read for Sock {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(left) = self.left()? {
+            self.tcp.set_read_timeout(Some(left))?;
+        }
+        self.tcp.read(buf)
+    }
+}
+
+impl io::Write for Sock {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(left) = self.left()? {
+            self.tcp.set_write_timeout(Some(left))?;
+        }
+        self.tcp.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
+fn handshake_err<R>(e: tungstenite::HandshakeError<R>) -> io::Error
 where
-    S: tungstenite::handshake::HandshakeRole,
+    R: tungstenite::handshake::HandshakeRole,
 {
     match e {
         tungstenite::HandshakeError::Failure(Error::Http(r)) => {
@@ -67,21 +115,72 @@ where
         }
         tungstenite::HandshakeError::Failure(Error::Io(e)) => e,
         tungstenite::HandshakeError::Failure(e) => other(e),
-        tungstenite::HandshakeError::Interrupted(_) => {
-            io::Error::new(io::ErrorKind::TimedOut, "link: handshake timed out")
+        tungstenite::HandshakeError::Interrupted(_) => timed_out(),
+    }
+}
+
+/// Run a handshake to the end. A socket timeout interrupts it; it resumes
+/// until [`Sock`]'s deadline turns the next read into `TimedOut`.
+fn drive<R>(
+    mut r: Result<R::FinalResult, tungstenite::HandshakeError<R>>,
+) -> io::Result<R::FinalResult>
+where
+    R: tungstenite::handshake::HandshakeRole,
+{
+    loop {
+        match r {
+            Ok(v) => return Ok(v),
+            Err(tungstenite::HandshakeError::Interrupted(mid)) => r = mid.handshake(),
+            Err(e) => return Err(handshake_err(e)),
         }
     }
 }
 
-/// After a handshake: reads wake every [`POLL`], writes give up after 30 s.
-fn arm(stream: &TcpStream) {
-    let _ = stream.set_read_timeout(Some(POLL));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+/// After the handshake: no deadline, reads wake every [`POLL`], writes give
+/// up after 30 s.
+fn arm(ws: &mut Ws) {
+    let sock = match ws.get_mut() {
+        MaybeTlsStream::Plain(s) => s,
+        MaybeTlsStream::Rustls(s) => &mut s.sock,
+        _ => return,
+    };
+    sock.deadline = None;
+    let _ = sock.tcp.set_read_timeout(Some(POLL));
+    let _ = sock.tcp.set_write_timeout(Some(Duration::from_secs(30)));
 }
 
-/// Connect to a `ws://` or `wss://` URL (TLS only for `wss`) and finish the
-/// WebSocket handshake within `timeout`.
+/// Client handshake on a connected stream, finished by `deadline`.
+fn client(
+    request: tungstenite::handshake::client::Request,
+    tcp: TcpStream,
+    tls: bool,
+    deadline: Instant,
+) -> io::Result<Ws> {
+    let _ = tcp.set_nodelay(true);
+    let sock = Sock {
+        tcp,
+        deadline: Some(deadline),
+    };
+    let connector = if tls {
+        Connector::Rustls(tls_config())
+    } else {
+        Connector::Plain
+    };
+    let (mut ws, _) = drive(client_tls_with_config(
+        request,
+        sock,
+        Some(config()),
+        Some(connector),
+    ))?;
+    arm(&mut ws);
+    Ok(ws)
+}
+
+/// Connect to a `ws://` or `wss://` URL (TLS only for `wss`). TCP connect,
+/// TLS and the WebSocket handshake together take at most `timeout`; the DNS
+/// lookup before them is the system resolver's and is not bounded by it.
 pub(crate) fn connect(url: &str, timeout: Duration) -> io::Result<Ws> {
+    let deadline = Instant::now() + timeout;
     let request = url.into_client_request().map_err(other)?;
     let uri = request.uri();
     let tls = match uri.scheme_str() {
@@ -100,43 +199,43 @@ pub(crate) fn connect(url: &str, timeout: Duration) -> io::Result<Ws> {
     let host = host.trim_start_matches('[').trim_end_matches(']');
     let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
     let mut last = io::Error::new(io::ErrorKind::NotFound, "link: no addresses");
-    let mut stream = None;
     for addr in (host, port).to_socket_addrs()? {
-        match TcpStream::connect_timeout(&addr, timeout) {
-            Ok(s) => {
-                stream = Some(s);
-                break;
-            }
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(timed_out)?;
+        match TcpStream::connect_timeout(&addr, left) {
+            Ok(tcp) => return client(request, tcp, tls, deadline),
             Err(e) => last = e,
         }
     }
-    let stream = stream.ok_or(last)?;
-    let _ = stream.set_nodelay(true);
-    // The socket options are shared with the clone, so it can re-arm them
-    // once the stream has moved into the WebSocket.
-    let handle = stream.try_clone()?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    let connector = if tls {
-        Connector::Rustls(tls_config())
-    } else {
-        Connector::Plain
-    };
-    let (ws, _) = client_tls_with_config(request, stream, Some(config()), Some(connector))
-        .map_err(handshake_err)?;
-    arm(&handle);
-    Ok(ws)
+    Err(last)
 }
 
-/// Server side of the LAN handshake on an accepted stream.
-pub(crate) fn accept(stream: TcpStream, timeout: Duration) -> io::Result<Ws> {
-    let _ = stream.set_nodelay(true);
-    let handle = stream.try_clone()?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    let ws = tungstenite::accept_with_config(MaybeTlsStream::Plain(stream), Some(config()))
-        .map_err(handshake_err)?;
-    arm(&handle);
+/// Connect to a LAN listener at `addr`: TCP connect and handshake within
+/// `timeout` overall.
+pub(crate) fn connect_addr(addr: SocketAddr, timeout: Duration) -> io::Result<Ws> {
+    let deadline = Instant::now() + timeout;
+    let tcp = TcpStream::connect_timeout(&addr, timeout)?;
+    let request = format!("ws://{addr}/")
+        .into_client_request()
+        .map_err(other)?;
+    client(request, tcp, false, deadline)
+}
+
+/// Server side of the LAN handshake on an accepted stream, finished within
+/// `timeout` overall.
+pub(crate) fn accept(tcp: TcpStream, timeout: Duration) -> io::Result<Ws> {
+    let _ = tcp.set_nodelay(true);
+    let sock = Sock {
+        tcp,
+        deadline: Some(Instant::now() + timeout),
+    };
+    let mut ws = drive(tungstenite::accept_with_config(
+        MaybeTlsStream::Plain(sock),
+        Some(config()),
+    ))?;
+    arm(&mut ws);
     Ok(ws)
 }
 
@@ -154,7 +253,11 @@ pub(crate) fn read(ws: &mut Ws) -> Got {
     match ws.read() {
         Ok(Message::Binary(b)) => Got::Binary(b.to_vec()),
         Ok(Message::Text(t)) => Got::Text(t.to_string()),
-        Ok(Message::Close(f)) => Got::Closed(f.map(|f| u16::from(f.code))),
+        Ok(Message::Close(f)) => {
+            // Send tungstenite's queued close reply.
+            let _ = ws.flush();
+            Got::Closed(f.map(|f| u16::from(f.code)))
+        }
         Ok(_) => Got::Idle,
         Err(Error::Io(e))
             if matches!(

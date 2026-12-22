@@ -39,6 +39,9 @@ const CHALLENGE: Duration = Duration::from_secs(10);
 /// MAC context of the host proof.
 const PROOF_CTX: &[u8] = b"sai-link relay host v1";
 
+/// Most frames the host loop writes between two reads.
+const WRITE_BATCH: usize = 64;
+
 /// Close code of a host whose proof the relay refused.
 const UNPROVEN: u16 = 4003;
 
@@ -65,8 +68,10 @@ pub(crate) fn host_proof(private: &[u8; 32], eph: &[u8; 32]) -> io::Result<[u8; 
 }
 
 /// Read until a `relay.*` text frame arrives (or `deadline` passes, or the
-/// socket closes). Binary frames before it are a protocol error.
+/// socket closes), pinging while idle. Binary frames before it are a
+/// protocol error.
 fn control(ws: &mut Ws, deadline: Option<Instant>) -> io::Result<serde_json::Value> {
+    let mut last_ping = Instant::now();
     loop {
         match ws::read(ws) {
             Got::Text(t) => {
@@ -77,6 +82,10 @@ fn control(ws: &mut Ws, deadline: Option<Instant>) -> io::Result<serde_json::Val
             }
             Got::Binary(_) => return Err(bad_data("binary frame before the relay was ready")),
             Got::Idle => {
+                if last_ping.elapsed() >= ws::KEEPALIVE {
+                    last_ping = Instant::now();
+                    let _ = ws.send(Message::Ping(Vec::new().into()));
+                }
                 if deadline.is_some_and(|d| Instant::now() >= d) {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
@@ -251,9 +260,10 @@ fn host_loop(mut socket: Ws, events: Sender<Ev>, stop: Arc<AtomicBool>) {
             ws::close(&mut socket);
             break None;
         }
-        // Writes first, so a reply goes out within one poll.
+        // Writes first, so a reply goes out within one poll; at most
+        // WRITE_BATCH per turn, so a busy queue can't starve reads or stop.
         let mut wrote = false;
-        loop {
+        for _ in 0..WRITE_BATCH {
             let msg = match out.try_recv() {
                 Ok(Out::Frame(ch, payload)) => {
                     let mut b = Vec::with_capacity(4 + payload.len());
