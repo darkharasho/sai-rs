@@ -1,0 +1,1 @@
+{"t":"ev","sub":1,"seq":1,"snapshot":true,"data":[{"root":"/home/u/code/app","name":"app","chats":[{"id":"c1","title":"fix the build","status":"working","modified":1766400000,"origin":"Pixel 9"},{"id":"c2","title":"old chat","status":"idle","modified":1766300000}]}]}

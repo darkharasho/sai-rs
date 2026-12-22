@@ -1,0 +1,1 @@
+{"t":"req","id":10,"op":"chat.new","args":{"project":"/home/u/code/app","provider":"claude","approval_mode":"auto-edits"}}

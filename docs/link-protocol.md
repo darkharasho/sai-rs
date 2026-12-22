@@ -24,7 +24,12 @@ data shapes, errors.
 ## 2. Transports
 
 Both carry the same frames. A *frame* is one WebSocket **binary** message.
-Text messages are not used; a receiver MUST close on one.
+Text frames are not used between the endpoints; a receiver MUST close on
+one. The only exception is relay control: on a relay socket the relay may
+send, and an endpoint may answer, a text frame holding a JSON object whose
+`t` starts with `relay.` (for example a client-arrival notice to the host).
+Endpoints MUST ignore relay control frames they don't know, and these frames
+never pass through the secure channel or reach the application.
 
 **LAN.** The desktop listens on a TCP port and serves a WebSocket there. It
 advertises over mDNS as service `_sai-link._tcp.local.` with TXT record
@@ -59,13 +64,14 @@ The **first frame** of every connection starts with a 1-byte mode:
 | Mode | Meaning | Rest of the first frame |
 |---|---|---|
 | `0x01` | IK connect (paired device) | the first IK handshake message |
-| `0x02` | QR pairing | the pairing secret from the QR (raw bytes of its base64url `s` field) |
+| `0x02` | QR pairing | the 32 raw secret bytes (the decoded `s` field of the QR, section 4.1) |
 | `0x03` | code pairing | the device's SPAKE2 message |
 
 The device sends it. An unknown mode byte closes the connection.
 
 After the mode frame, every handshake message is its own frame. Handshake
-messages are at most 65535 bytes. A step that gets no frame within 60 seconds
+messages are at most 65535 bytes, not counting the mode byte (so the IK
+message 1 frame is at most 65536 bytes). A step that gets no frame within 60 seconds
 fails and closes the connection.
 
 ## 4. Pairing
@@ -76,10 +82,24 @@ QR code and a 9-digit code, shown grouped (`482 913 557`) and valid for
 
 ### 4.1 Pre-shared key (psk)
 
-- **QR pairing.** The QR carries the desktop id, its public key, a random
-  one-time secret and the relay URL. `psk = BLAKE2s-256(secret)`. The
-  device opens with mode `0x02` and the secret; the desktop compares it in
-  constant time.
+- **QR pairing.** The QR text is a URI:
+
+  ```
+  sai-link:1?id=<desktop id>&pk=<public key>&s=<secret>&r=<relay url>[&l=<host:port>]
+  ```
+
+  - `id`: the desktop id (section 1).
+  - `pk`: the desktop's raw 32-byte X25519 public key, base64url without
+    padding.
+  - `s`: a 32-byte random one-time secret, base64url without padding.
+  - `r`: the relay URL, percent-encoded.
+  - `l` (optional): a LAN address hint, `host:port`.
+
+  The device checks that `id` is the hash of `pk`, then `psk =
+  BLAKE2s-256(secret)` over the 32 raw secret bytes. It opens with mode
+  `0x02` and the 32 raw secret bytes as the rest of the first frame (not
+  base64). The desktop compares them in constant time, and a QR is
+  single-use.
 - **Code pairing.** The typed code is too weak to be a key, so both sides
   first run SPAKE2:
   - Group Ed25519; the `spake2` crate's `Ed25519Group` (Dart port must match).
@@ -113,14 +133,30 @@ shift right by 2 (keeping 30 bits), and write them as 6 groups of 5 bits,
 most significant first, each mapped through the Crockford base32 alphabet
 `0123456789ABCDEFGHJKMNPQRSTVWXYZ`.
 
-Both screens show the SAS. The device user taps **Matches** and the desktop
-owner clicks **Allow**; either can cancel. Only after both confirm does the
-desktop store the pairing (device name, public key, kind, dates), and the
-device store the desktop's key and desktop id.
+### 4.4 Confirmation sequence
 
-A pairing initiator cannot tell a wrong psk until it receives an application
-frame from the responder, so the device MUST NOT treat the pairing as done
-before the desktop's `hello` (section 7) arrives over the new channel.
+After the XXpsk3 handshake finishes, over the new secure channel:
+
+1. The **device sends `hello`** first, with the optional field `kind`
+   (`phone`, `tablet` or `desktop`) set. The desktop shows the device's
+   `name`, `kind` and the SAS to its owner; the device shows the SAS too.
+2. The device user taps **Matches**: the device sends `{"t":"pair_confirm"}`.
+   The desktop owner clicks **Allow** on the desktop.
+3. Only when the desktop has **both** `pair_confirm` and the owner's Allow
+   does it store the pairing (device name, kind, public key, dates). Then it
+   sends its own `hello`.
+4. The device treats **receiving the desktop's `hello`** as success: it
+   stores the desktop's public key and id. That `hello` also proves the psk
+   was right, since an initiator can't tell before then.
+
+Failure: if the owner clicks Deny, the device user cancels (the device just
+closes), the code or QR was wrong, or 120 seconds pass without both
+confirmations, the desktop closes the connection and sends no `hello`. The
+device then reports failure. Messages other than `hello` and `pair_confirm`
+during pairing are a protocol error and close the connection. A device MUST
+NOT send `pair_confirm` before the user taps Matches. After success the
+connection carries ordinary requests (section 7) as for any connection, with
+the `hello` exchange already done.
 
 ## 5. Reconnecting (IK)
 
@@ -136,6 +172,14 @@ a device on the desktop closes its live connections at once and later
 connects are refused. A responder's handshake success does not prove the peer
 is live (message 1 can be replayed); treat the connection as established only
 after the first application frame.
+
+Then, over the new channel:
+
+1. The **device sends `hello`** first (`kind` omitted).
+2. The desktop replies with its `hello`, then both sides compute the
+   version (section 8). Requests and subscriptions may follow.
+
+Nothing but `hello` is sent before both `hello`s are through.
 
 ## 6. Secure channel and chunking
 
@@ -174,11 +218,22 @@ MUST be ignored (not an error). Fields marked optional may be absent or
 - `min_version`: the oldest it still serves.
 - `name`: display name of this install. `os`: `linux`, `macos`, `windows`,
   `ios`, `android`. `app_version`: the app's own version.
-- `features`: strings; this version defines `chat`, `workspaces`, `notify`.
+- `kind` (optional): `phone`, `tablet` or `desktop`. Sent by a device that is
+  pairing; unknown values are shown as is. Desktops omit it.
+- `features` (absent means none): strings; this version defines `chat`, `workspaces`, `notify`.
   A side hides what the other doesn't list and ignores unknown names.
 
-Each side sends one `hello` first. Nothing else is sent before the peer's
-`hello` has been received, except a `hello` itself.
+Each side sends exactly one `hello`: the device first, then the desktop
+(sections 4.4 and 5).
+
+### `pair_confirm`
+
+```json
+{"t":"pair_confirm"}
+```
+
+Sent once by the device during pairing, after the user taps **Matches**
+(section 4.4). Ignored at any other time.
 
 ### `req` and `res`
 
@@ -231,9 +286,11 @@ negotiate(desktop=(v_d, min_d), device=(v_a, min_a)):
     else: min(v_d, v_a)
 ```
 
-On failure the desktop answers further requests with `ok:false` and an error
+On failure the desktop still sends its `hello` (so the device can tell which
+side is too old), answers every later request with `ok:false` and an error
 that tells the user to update the named app (the text contains `update`),
-then closes. Additive changes (new fields, ops, topics, event kinds, features)
+then closes. A device that finds the mismatch itself SHOULD show the same
+advice and close. Additive changes (new fields, ops, topics, event kinds, features)
 do not change the version; receivers ignore what they don't know.
 
 ## 9. Resume
@@ -374,7 +431,8 @@ variant and `value` holds its payload.
 
 For `question`: `questions` is `[{question, header, options, multiSelect}]`
 with `options` = `[{label, description}]` (note the camelCase `multiSelect`);
-`answers` is `null` while waiting, else one string per question; `reply` is
+`answers` is `null` while waiting, else one string per question (an empty
+array `[]` when the question expired unanswered; an empty string skips one); `reply` is
 `null` or the typed reply. Unknown `kind`s MUST be skipped.
 
 ### `ChatEvent`
@@ -390,7 +448,7 @@ An object tagged by `kind` with the variant's fields beside it:
 | `tool_start` | `id`, `name`, `input` |
 | `tool_output_delta` | `id`, `text` |
 | `tool_end` | `id`, `output`, `is_error` |
-| `approval` | `id`, `title`, `detail`, `tool?` |
+| `approval` | `id`, `title`, `detail`, `tool` (always a string, may be empty) |
 | `approval_answered` | `id`, `allow` |
 | `question` | `id`, `questions` |
 | `question_answered` | `id`, `answers`, `reply?` |
@@ -401,29 +459,86 @@ An object tagged by `kind` with the variant's fields beside it:
 | `error` | `message` |
 | `worktree` | `path`, `branch` |
 | `exited` | `code?`, `stderr_tail` |
+| `subagent` | `agent`, `activity` (follow mode only: the desktop does not send it over link; ignore it if received) |
 
-Folding into `Item`s, in the order of the batch:
+Folding: a device keeps `items` plus these flags, and applies each event of
+a batch in order. This is exactly what the desktop's `Transcript::apply`
+does; implement it the same way.
 
-- `user` appends a `user` item.
-- `text_delta` appends to the open `assistant` item (or starts one); `text`
-  replaces it. Same for `thinking_delta` and `thinking` on `thinking` items.
-  A turn's end closes the open block so the next text starts a new item.
-- `tool_start` appends a `tool` item with status `running` (an `id` seen
-  again updates `name` and `input` in place); `tool_output_delta` appends to
-  its `output`; `tool_end` sets `output` and status `done` or, with
-  `is_error`, `failed`.
-- `approval` appends an `approval` item in `pending`;
-  `approval_answered` sets `allowed` or `denied`.
-- `question` appends a `question` item with `answers:null`;
-  `question_answered` sets `answers` and `reply`.
-- `injected` goes in a side list (shown as pending) until `inject_delivered`
-  turns it into a `user` item or `inject_failed` drops it.
-- `notice` and `error` append items of those kinds.
-- `turn_started` sets `working`; `turn_done` and `exited` clear it, and
-  `exited` also expires pending approvals and questions.
-- Other kinds only matter for metadata (`session`, `worktree`, `usage`,
-  `background_tasks`); a device MAY ignore them. Unknown `kind`s MUST be
-  ignored.
+State: `items`, `busy` (a turn is running), `background` (list of tasks),
+`exited`, `injected` (list of strings), `inject_grace` (bool), `block_closed`
+(bool), `pending` (count of unanswered approvals and questions). `working` =
+`busy` or `background` is non-empty; this is what the snapshot's `working`
+reports.
+
+*Open block*: `open_block()` first checks `block_closed`. If it is set, it
+clears it and returns nothing. Otherwise it returns the **last item** of
+`items`, whatever its kind (or nothing if empty).
+
+- `session`, `worktree`: metadata only; a device MAY ignore them.
+- `user`: append `user(text)`; set `busy`; clear `exited`.
+- `injected`: push `text` on `injected` (not yet an item).
+- `inject_delivered`: if `text` is in `injected`, remove its first match,
+  append `user(text)`, clear `inject_grace`, and set `busy` unless `exited`.
+  Otherwise nothing.
+- `inject_failed`: remove the first match from `injected` if present. Then if
+  `injected` is now empty and `inject_grace` was set, clear it and set
+  `busy` to false. (`inject_grace` is cleared by the take either way.)
+- `text_delta`: if the open block is an `assistant` item, append `text` to
+  it; otherwise append a new `assistant(text)`. (It never extends a
+  non-adjacent earlier item.)
+- `text`: if the open block is an `assistant` item, replace its text;
+  otherwise append `assistant(text)`.
+- `thinking_delta` and `thinking`: same as the two above, with `thinking`
+  items.
+- `tool_start`: if a `tool` item with this `id` exists (searching from the
+  end), set its `input` and `name` to the new ones; otherwise append `tool`
+  with empty `output` and status `running`.
+- `tool_output_delta`: if a `tool` with this `id` exists, append `text` to
+  its `output`; unknown id is ignored. Output is capped at 256 KiB: past the
+  cap the start is dropped (down to about half the cap, on a line boundary)
+  and the text `… (earlier output truncated)\n` is put in front.
+- `tool_end`: status becomes `failed` if `is_error`, else `done`. If a
+  `tool` with this `id` exists, replace its `output` with `output` unless
+  `output` is empty (then keep it), and set the status. If no such tool
+  exists, append a `tool` item named `tool` with `input` null, the given
+  `output` and that status. `output` is kept whole up to 256 KiB; longer
+  keeps its start and its end with `\n… (output truncated)\n` between.
+- `approval`: append `approval` with state `pending`; `pending` += 1.
+- `approval_answered`: find the latest `approval` item with this `id`
+  (searching from the end); if it was `pending`, `pending` -= 1; set the
+  state to `allowed` or `denied`. Unknown id: nothing.
+- `question`: append `question` with `answers` null and `reply` null;
+  `pending` += 1.
+- `question_answered`: find the latest `question` item with this `id`; if its
+  `answers` was null, `pending` -= 1; set `answers` and `reply` from the
+  event.
+- `turn_started`: set `busy` unless `exited`.
+- `background_tasks`: replace `background` with `tasks`. A non-empty list
+  makes `working` true even when `busy` is false.
+- `subagent`: ignored by folding (see the table).
+- `turn_done`:
+  1. `busy` = false; `block_closed` = true.
+  2. Every `tool` item still `running` becomes `done`.
+  3. Expire pending: if `pending` > 0, every `approval` still `pending`
+     becomes `expired` and every `question` whose `answers` is null gets
+     `answers` = `[]` (empty array: skipped); `pending` = 0.
+  4. If `injected` is not empty: if `inject_grace` was set, clear it and
+     settle (append a `user(text)` for each injected message in order, empty
+     `injected`); otherwise set `inject_grace` and set `busy` to true again.
+- `notice`: append `notice(text)`. `error`: append `error(message)`.
+- `exited`: `busy` = false, `inject_grace` = false, `exited` = true,
+  `background` emptied, then expire pending as in `turn_done` step 3.
+  The exit is *clean* if `code` is `0` and `stderr_tail` is blank after
+  trimming, or if `code` is null and the user had asked to stop the turn
+  (a device has no stop flag, so treat null as unclean). If not clean,
+  append `error(message)`, where message is:
+  - code present: `The agent stopped unexpectedly (exit code <code>)`
+  - code null: `The agent was killed by a signal (it crashed or ran out of memory)`
+  - and if `stderr_tail`, trimmed, is not empty: `:\n` and the trimmed tail.
+  `injected` is left as it is.
+
+Unknown `kind`s MUST be ignored.
 
 A device that wants exact results can re-request the snapshot by
 unsubscribing and subscribing again without `since`.
@@ -431,7 +546,10 @@ unsubscribing and subscribing again without `since`.
 ## 13. Fixtures
 
 `crates/link/fixtures/v1/` holds one file per message type
-(`hello`, `req`, `res`, `res_error`, `sub`, `unsub`, `ev_notify`) plus
-`chat_events` (an `ev` carrying a `ChatEvent` batch) and `chat_snapshot` (an
-`ev` carrying a chat snapshot with one of each `Item` kind). Each file is one
+(`hello`, `hello_kind`, `pair_confirm`, `req`, `req_chat_answer`,
+`req_chat_new`, `res`, `res_error`, `sub`, `sub_no_since`, `unsub`,
+`ev_notify`, `ev_notify_snapshot`, `ev_workspaces`) plus `chat_events` (an
+`ev` carrying a `ChatEvent` batch), `chat_snapshot` (a chat snapshot with one
+of each `Item` kind) and `chat_snapshot_expired` (expired approval, skipped
+question). Each file is one
 application message. Decode it, re-encode it, and compare as JSON values.

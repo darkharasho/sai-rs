@@ -24,8 +24,14 @@ pub enum Msg {
         name: String,
         os: String,
         app_version: String,
+        #[serde(default)]
         features: Vec<String>,
+        /// `phone`, `tablet` or `desktop`; sent by a device when pairing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
     },
+    /// The device user tapped **Matches** on the short authentication string.
+    PairConfirm,
     /// Request from either side; answered by one `Res` with the same `id`.
     Req {
         id: u64,
