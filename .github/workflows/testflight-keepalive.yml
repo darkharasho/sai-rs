@@ -1,0 +1,132 @@
+# TestFlight builds expire 90 days after upload. Daily, this checks the app's newest build; once it's
+# more than 30 days old, it rebuilds the newest v* tag's source as a new iOS build (same version,
+# higher build number) through the iOS workflow's keepalive_tag input, waits for it, then sends the
+# over-the-air update to that build so testers keep what shipped since the tag.
+#
+# Same version name means no new App Store review: asc-submit.py reconcile matches versions by name.
+# The build runs on main, so the iOS workflow's tag-only jobs (App Store review, release publishing)
+# don't run. If the update refuses (native changes on main since the tag), the TestFlight build
+# still counts; ship a release when you can.
+#
+# Manual: gh workflow run testflight-keepalive.yml [-f dry_run=true] [-f force=true]
+# Shared template: ~/.claude/templates/testflight-keepalive/ (only the env block differs per repo).
+name: TestFlight keep-alive
+
+on:
+  schedule:
+    - cron: "47 9 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build even if the newest build is 30 days old or less
+        type: boolean
+        default: false
+      dry_run:
+        description: Only report the build's age and what would be built
+        type: boolean
+        default: false
+
+concurrency:
+  group: testflight-keepalive
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      BUNDLE_ID: com.project96.sairs
+      IOS_WORKFLOW: release.yml
+      IOS_ARGS: "-f platforms=ios -f store_upload=true"
+      NATIVE_PREFIX: shorebird/ios
+      OTA_WORKFLOW: patch.yml
+      OTA_ARGS: ""
+      MAX_DAYS: "30"
+      ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+      GH_TOKEN: ${{ github.token }}
+      FORCE: ${{ inputs.force || false }}
+      DRY_RUN: ${{ inputs.dry_run || false }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with: { fetch-depth: 0 }
+
+      - name: Write the App Store Connect key
+        env:
+          ASC_KEY: ${{ secrets.APP_STORE_CONNECT_KEY }}
+        run: |
+          [ -n "$ASC_KEY" ] && [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_ISSUER_ID" ] \
+            || { echo "::error::App Store Connect secrets aren't set."; exit 1; }
+          echo "ASC_KEY_PATH=$RUNNER_TEMP/AuthKey_$ASC_KEY_ID.p8" >> "$GITHUB_ENV"
+          (umask 077; printf '%s' "$ASC_KEY" > "$RUNNER_TEMP/AuthKey_$ASC_KEY_ID.p8")
+
+      - name: Check the newest build's age
+        id: age
+        run: |
+          out="$(python3 scripts/asc-submit.py newest-build "$BUNDLE_ID")"
+          read -r release days <<< "$out"
+          if [ "$release" = none ]; then
+            echo "::warning::$BUNDLE_ID has no builds in App Store Connect; nothing to keep alive."
+            exit 0
+          fi
+          echo "Newest TestFlight build: $release, uploaded $days days ago" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$days" -le "$MAX_DAYS" ] && [ "$FORCE" != true ]; then
+            echo "Under $MAX_DAYS days: nothing to do." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          active="$(gh run list --workflow "$IOS_WORKFLOW" --json status \
+            --jq '[.[] | select(.status != "completed")] | length')"
+          if [ "$active" != 0 ]; then
+            echo "::notice::An $IOS_WORKFLOW run is already going; it brings a new build. Skipping."
+            exit 0
+          fi
+          tag="$(git tag -l 'v*' --sort=-v:refname | head -1)"
+          [ -n "$tag" ] || { echo "::error::No v* tag to rebuild."; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "build=true" >> "$GITHUB_OUTPUT"
+
+      - name: Rebuild the newest release for TestFlight
+        if: steps.age.outputs.build == 'true'
+        env:
+          TAG: ${{ steps.age.outputs.tag }}
+        run: |
+          name="${TAG#v}"
+          newest() { git tag -l "$NATIVE_PREFIX/$name+*" | sed "s#^$NATIVE_PREFIX/##" | sort -t+ -k2,2n | tail -1; }
+          if [ "$DRY_RUN" = true ]; then
+            echo "Dry run: would rebuild $TAG with $IOS_WORKFLOW ($IOS_ARGS), then $OTA_WORKFLOW." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          before="$(newest)"
+          since="$(date -u -d '-10 seconds' +%FT%TZ)"
+          # shellcheck disable=SC2086 # IOS_ARGS is a list of -f flags
+          gh workflow run "$IOS_WORKFLOW" --ref main -f keepalive_tag="$TAG" $IOS_ARGS
+          id=""
+          for _ in $(seq 1 10); do
+            sleep 6
+            id="$(gh run list --workflow "$IOS_WORKFLOW" --event workflow_dispatch --branch main -L 10 \
+              --json databaseId,createdAt --jq "[.[] | select(.createdAt >= \"$since\")] | last | .databaseId // empty")"
+            [ -z "$id" ] || break
+          done
+          [ -n "$id" ] || { echo "::error::Couldn't find the $IOS_WORKFLOW run that was just started."; exit 1; }
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id"
+          echo "Rebuilding $TAG: $url" | tee -a "$GITHUB_STEP_SUMMARY"
+          gh run watch "$id" --exit-status --interval 60 > /dev/null \
+            || { echo "::error::The keep-alive build failed: $url"; exit 1; }
+          git fetch --tags --force --quiet
+          release="$(newest)"
+          if [ -z "$release" ] || [ "$release" = "$before" ]; then
+            echo "::error::The build finished but no new $NATIVE_PREFIX/$name+* tag appeared (did the upload happen?): $url"
+            exit 1
+          fi
+          echo "New TestFlight build: $release" | tee -a "$GITHUB_STEP_SUMMARY"
+          # shellcheck disable=SC2086 # OTA_ARGS is a list of -f flags
+          gh workflow run "$OTA_WORKFLOW" --ref main -f release_version="$release" $OTA_ARGS
+          echo "Started $OTA_WORKFLOW for $release" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove the App Store Connect key
+        if: always()
+        run: rm -f "$ASC_KEY_PATH"

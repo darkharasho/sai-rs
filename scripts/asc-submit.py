@@ -5,6 +5,7 @@
   asc-submit.py submit <bundle-id> <NAME+NUMBER> [--whats-new TEXT] [--replace-waiting [--keep-required]]
                 [--wait MINUTES]
   asc-submit.py reconcile <bundle-id> <NAME+NUMBER> [--whats-new TEXT] [--wait MINUTES]
+  asc-submit.py newest-build <bundle-id>      prints NAME+NUMBER DAYS-SINCE-UPLOAD, or none
 
   env: ASC_KEY_PATH, ASC_KEY_ID, ASC_ISSUER_ID
 
@@ -28,6 +29,7 @@ something failed.
 Never prints keys.
 """
 import argparse
+from datetime import datetime, timezone
 import subprocess
 import importlib.util
 import json
@@ -260,9 +262,22 @@ def reconcile(asc: Asc, app: str, release: str, whats_new: str, wait_minutes: in
         print(f"Waiting: {e}")
 
 
+def newest_build(asc, app: str, now: datetime) -> tuple[str, int] | None:
+    """The newest uploaded build as ("NAME+NUMBER", whole days since upload), or None."""
+    builds = asc.get("/v1/builds", **{"filter[app]": app, "sort": "-uploadedDate", "limit": "1",
+                                      "include": "preReleaseVersion"})
+    if not builds["data"]:
+        return None
+    b = builds["data"][0]
+    names = {i["id"]: i["attributes"]["version"] for i in builds.get("included", [])}
+    pre = (b["relationships"].get("preReleaseVersion") or {}).get("data") or {}
+    uploaded = datetime.fromisoformat(b["attributes"]["uploadedDate"].replace("Z", "+00:00"))
+    return f"{names.get(pre.get('id'), '?')}+{b['attributes']['version']}", (now - uploaded).days
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("command", choices=["status", "submit", "reconcile"])
+    p.add_argument("command", choices=["status", "submit", "reconcile", "newest-build"])
     p.add_argument("bundle_id")
     p.add_argument("release", nargs="?")
     p.add_argument("--whats-new")
@@ -273,7 +288,10 @@ def main() -> int:
     try:
         asc = Asc()
         app = app_id(asc, args.bundle_id)
-        if args.command == "status":
+        if args.command == "newest-build":
+            found = newest_build(asc, app, datetime.now(timezone.utc))
+            print(f"{found[0]} {found[1]}" if found else "none")
+        elif args.command == "status":
             status(asc, app)
         elif not args.release:
             p.error(f"{args.command} needs NAME+NUMBER")

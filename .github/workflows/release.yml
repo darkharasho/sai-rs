@@ -22,6 +22,9 @@ on:
         description: "iOS: upload to TestFlight, then it's tagged and goes on to App Store review (main only; off: only build the IPA)"
         type: boolean
         default: false
+      keepalive_tag:
+        description: "TestFlight keep-alive: rebuild this v* tag's source as a new iOS build (run on main; set by testflight-keepalive.yml)"
+        default: ""
 
 # Read-only by default; only the publish job can write releases.
 # Actions are pinned to commits (tag in the comment); bump them deliberately.
@@ -46,13 +49,19 @@ jobs:
       number: ${{ steps.v.outputs.number }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with: { ref: "${{ inputs.keepalive_tag }}" }
       - id: v
         shell: bash
+        env:
+          KEEPALIVE_TAG: ${{ inputs.keepalive_tag }}
         run: |
           version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
           [ -n "$version" ] || { echo "::error::no workspace version in Cargo.toml"; exit 1; }
           if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
             echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $version"; exit 1
+          fi
+          if [ -n "$KEEPALIVE_TAG" ] && [ "$KEEPALIVE_TAG" != "v$version" ]; then
+            echo "::error::keepalive_tag $KEEPALIVE_TAG does not match its Cargo.toml version $version"; exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "number=$(( $(date +%s) / 60 ))" >> "$GITHUB_OUTPUT"
@@ -382,6 +391,7 @@ jobs:
       ASC_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with: { ref: "${{ inputs.keepalive_tag }}" }
 
       - name: Xcode
         run: xcodebuild -version
@@ -600,12 +610,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.ios.outputs.shipped }}
+          KEEPALIVE_TAG: ${{ inputs.keepalive_tag }}
         run: |
+          # A keep-alive build is the v* tag's source, so its tag points there (the native checks
+          # compare against it), not at main.
+          sha="$GITHUB_SHA"
+          [ -z "$KEEPALIVE_TAG" ] || sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$KEEPALIVE_TAG" -q .sha)"
           ref="refs/tags/shorebird/ios/$VERSION"
           if gh api "repos/$GITHUB_REPOSITORY/git/$ref" --silent 2>/dev/null; then
             echo "$ref already exists"
           else
-            gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="$ref" -f sha="$GITHUB_SHA" --silent
+            gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="$ref" -f sha="$sha" --silent
             echo "Tagged $ref" | tee -a "$GITHUB_STEP_SUMMARY"
           fi
 
