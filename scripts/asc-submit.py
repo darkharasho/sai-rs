@@ -5,6 +5,7 @@
   asc-submit.py submit <bundle-id> <NAME+NUMBER> [--whats-new TEXT] [--replace-waiting [--keep-required]]
                 [--wait MINUTES]
   asc-submit.py reconcile <bundle-id> <NAME+NUMBER> [--whats-new TEXT] [--wait MINUTES]
+  asc-submit.py keepalive-version <bundle-id> <NAME>  version a keep-alive rebuild of NAME uploads as
   asc-submit.py newest-build <bundle-id>      prints NAME+NUMBER DAYS-SINCE-UPLOAD, or none
 
   env: ASC_KEY_PATH, ASC_KEY_ID, ASC_ISSUER_ID
@@ -256,10 +257,56 @@ def reconcile(asc: Asc, app: str, release: str, whats_new: str, wait_minutes: in
             print(f"::warning::App Store version {name} was {st}; fix it in App Store Connect "
                   "(or release a newer build), then this submits again.")
             return
+    live = same_code_as_live(asc, app, release)
+    if live:
+        print(f"{release} is the same code as App Store version {live} (a TestFlight keep-alive "
+              "rebuild); nothing to submit.")
+        return
     try:
         submit(asc, app, release, whats_new, True, wait_minutes, keep_required=True)
     except HeldBack as e:
         print(f"Waiting: {e}")
+
+
+def version_key(name: str) -> tuple:
+    return tuple(int(p) if p.isdigit() else 0 for p in name.split("."))
+
+
+def keepalive_version(asc, app: str, name: str) -> str:
+    """NAME if App Store Connect still takes builds of it, else the next patch above the newest
+    approved or live version (Apple refuses builds of a version at or below one it approved)."""
+    closed = [v["attributes"]["versionString"] for v in versions(asc, app) if state(v) in DONE]
+    top = max(closed, key=version_key, default=None)
+    if top is None or version_key(name) > version_key(top):
+        return name
+    major, minor, patch = (top.split(".") + ["0", "0"])[:3]
+    return f"{major}.{minor}.{int(patch) + 1}"
+
+
+def tag_commit(tag: str) -> str | None:
+    r = subprocess.run(["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}^{{commit}}"],
+                       capture_output=True, text=True)
+    return r.stdout.strip() or None
+
+
+def native_tags(prefix: str, name: str) -> list[str]:
+    r = subprocess.run(["git", "tag", "-l", f"{prefix}{name}+*"], capture_output=True, text=True)
+    return r.stdout.split()
+
+
+def same_code_as_live(asc, app: str, release: str) -> str | None:
+    """The approved/live version whose native tag is on the same commit as build RELEASE's (a
+    TestFlight keep-alive rebuild of code the App Store already runs), or None."""
+    prefix = os.environ.get("NATIVE_TAG_PREFIX", "native") + "/ios/"
+    mine = tag_commit(prefix + release)
+    if not mine:
+        return None
+    for v in versions(asc, app):
+        if state(v) in DONE:
+            name = v["attributes"]["versionString"]
+            if any(tag_commit(t) == mine for t in native_tags(prefix, name)):
+                return name
+    return None
 
 
 def newest_build(asc, app: str, now: datetime) -> tuple[str, int] | None:
@@ -277,7 +324,7 @@ def newest_build(asc, app: str, now: datetime) -> tuple[str, int] | None:
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("command", choices=["status", "submit", "reconcile", "newest-build"])
+    p.add_argument("command", choices=["status", "submit", "reconcile", "newest-build", "keepalive-version"])
     p.add_argument("bundle_id")
     p.add_argument("release", nargs="?")
     p.add_argument("--whats-new")
@@ -288,7 +335,11 @@ def main() -> int:
     try:
         asc = Asc()
         app = app_id(asc, args.bundle_id)
-        if args.command == "newest-build":
+        if args.command == "keepalive-version":
+            if not args.release:
+                p.error("keepalive-version needs NAME")
+            print(keepalive_version(asc, app, args.release))
+        elif args.command == "newest-build":
             found = newest_build(asc, app, datetime.now(timezone.utc))
             print(f"{found[0]} {found[1]}" if found else "none")
         elif args.command == "status":

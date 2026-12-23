@@ -25,6 +25,9 @@ on:
       keepalive_tag:
         description: "TestFlight keep-alive: rebuild this v* tag's source as a new iOS build (run on main; set by testflight-keepalive.yml)"
         default: ""
+      keepalive_version:
+        description: "With keepalive_tag: the version to upload as (default: the tag's; the keep-alive bumps it when that one is approved or live)"
+        default: ""
 
 # Read-only by default; only the publish job can write releases.
 # Actions are pinned to commits (tag in the comment); bump them deliberately.
@@ -54,6 +57,7 @@ jobs:
         shell: bash
         env:
           KEEPALIVE_TAG: ${{ inputs.keepalive_tag }}
+          KEEPALIVE_VERSION: ${{ inputs.keepalive_version }}
         run: |
           version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
           [ -n "$version" ] || { echo "::error::no workspace version in Cargo.toml"; exit 1; }
@@ -63,6 +67,7 @@ jobs:
           if [ -n "$KEEPALIVE_TAG" ] && [ "$KEEPALIVE_TAG" != "v$version" ]; then
             echo "::error::keepalive_tag $KEEPALIVE_TAG does not match its Cargo.toml version $version"; exit 1
           fi
+          [ -z "$KEEPALIVE_VERSION" ] || version="$KEEPALIVE_VERSION"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "number=$(( $(date +%s) / 60 ))" >> "$GITHUB_OUTPUT"
 
