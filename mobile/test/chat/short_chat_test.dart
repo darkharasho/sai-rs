@@ -471,4 +471,79 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('hello', findRichText: true), findsOneWidget);
   });
+
+  testWidgets('short_medium_pane_uses_short_chat', (tester) async {
+    // The Duo's cover screen turned: 678 wide is the medium layout, but
+    // short, so the chat pane gets the short chat chrome.
+    final desk = busyDesk();
+    await openChatOn(
+      tester,
+      desk,
+      const Size(678, 466),
+      insets: const EdgeInsets.only(left: duoTop, bottom: duoBottom),
+    );
+    expect(find.byKey(ShellKeys.contentPane), findsOneWidget);
+    expect(find.byKey(ChatKeys.statusRow), findsNothing);
+    // The agent and the turn's clock are in the pane header.
+    final pane = find.byKey(ShellKeys.contentPane);
+    final header = find.byKey(ShellKeys.chatStatus);
+    expect(find.descendant(of: pane, matching: header), findsOneWidget);
+    expect(
+      find.descendant(of: header, matching: find.text('CLAUDE')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: header, matching: find.text('34s')),
+      findsOneWidget,
+    );
+    // Queued inline, approvals on one row, icon buttons, tight tools.
+    expect(
+      find.descendant(
+        of: find.byKey(ChatKeys.transcript),
+        matching: find.text('YOU · QUEUED'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      tester.getRect(find.text('ALLOW')).left,
+      greaterThan(tester.getRect(find.text('EDIT MAIN.RS')).right),
+    );
+    expect(find.text('STOP'), findsNothing);
+    expect(find.text('QUEUE'), findsNothing);
+    expect(
+      tester.getSize(find.byKey(ChatKeys.tool('t2'))).height,
+      lessThan(40),
+    );
+    // Still the medium layout: no compact header switch.
+    expect(find.byKey(ShellKeys.headerViews), findsNothing);
+  });
+
+  testWidgets('composer_has_equal_side_margins', (tester) async {
+    for (final (size, insets, short) in [
+      (const Size(390, 844), const EdgeInsets.only(top: 47, bottom: 34), false),
+      (duo, const EdgeInsets.only(top: duoTop, bottom: duoBottom), true),
+      (const Size(626, 890), const EdgeInsets.only(top: 24, bottom: 20), false),
+      (
+        const Size(678, 466),
+        const EdgeInsets.only(left: duoTop, bottom: duoBottom),
+        true,
+      ),
+      (const Size(1366, 1024), const EdgeInsets.only(top: 24), false),
+    ]) {
+      await tester.pumpWidget(const SizedBox());
+      await openChatOn(tester, busyDesk(), size, insets: insets);
+      final pane = tester.getRect(find.byKey(ChatKeys.transcript));
+      final field = tester.getRect(find.byKey(ChatKeys.composer));
+      final send = tester.getRect(find.byKey(ChatKeys.send));
+      final why = '$size';
+      expect(field.left - pane.left, SaiSpace.m, reason: why);
+      expect(pane.right - send.right, SaiSpace.m, reason: why);
+      // The tall windows keep the normal chrome (the inner screen too).
+      expect(
+        find.byKey(ChatKeys.statusRow),
+        short ? findsNothing : findsOneWidget,
+        reason: why,
+      );
+    }
+  });
 }

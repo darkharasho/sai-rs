@@ -186,7 +186,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             false);
     final items = chat.items;
     final provider = providerLabel(chat.header?.provider ?? '');
-    final short = isShortLayout(MediaQuery.sizeOf(context));
+    final short = isShortWindow(MediaQuery.sizeOf(context));
     // After the last item, top to bottom: queued messages (the short
     // layout; the others keep them over the composer), what was just sent,
     // "Reconnecting…" (short), then the working line.
@@ -585,27 +585,21 @@ class _ComposerState extends ConsumerState<_Composer> {
     );
     // Below the composer: the home indicator (short layout; elsewhere the
     // strip or a safe area has taken it). The surface runs under it, the
-    // controls don't.
-    final bottom = MediaQuery.paddingOf(context).bottom;
+    // controls don't. Side margins match the transcript's, plus any inset
+    // still left on that side.
+    final pad = MediaQuery.paddingOf(context);
     return DecoratedBox(
       decoration: BoxDecoration(
         color: c.surface,
         border: Border(top: BorderSide(color: c.line)),
       ),
       child: Padding(
-        padding: short
-            ? EdgeInsets.fromLTRB(
-                SaiSpace.m,
-                SaiSpace.s,
-                SaiSpace.m,
-                SaiSpace.s + bottom,
-              )
-            : EdgeInsets.fromLTRB(
-                SaiSpace.s,
-                SaiSpace.s,
-                SaiSpace.s,
-                SaiSpace.s + bottom,
-              ),
+        padding: EdgeInsets.fromLTRB(
+          SaiSpace.m + pad.left,
+          SaiSpace.s,
+          SaiSpace.m + pad.right,
+          SaiSpace.s + pad.bottom,
+        ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -941,7 +935,7 @@ class NewChatScreen extends ConsumerWidget {
         ],
       ),
     );
-    final short = isShortLayout(MediaQuery.sizeOf(context));
+    final short = isShortWindow(MediaQuery.sizeOf(context));
     // The short layout's one-row composer: the agent and approval mode as
     // chips before the field; a tap moves each to its next value.
     String next(List<String> values, String on) =>

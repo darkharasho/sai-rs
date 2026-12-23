@@ -163,6 +163,7 @@ abstract final class ShellKeys {
   static const menu = ValueKey('shell-menu');
   static const bottomStrip = ValueKey('shell-bottom-strip');
   static const headerViews = ValueKey('shell-header-views');
+  static const chatStatus = ValueKey('shell-chat-status');
   static const drawer = ValueKey('shell-drawer');
   static const listPane = ValueKey('shell-list-pane');
   static const contentPane = ValueKey('shell-content-pane');

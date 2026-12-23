@@ -30,6 +30,12 @@ SaiLayout layoutFor(double width) => width < SaiBreakpoints.medium
 /// (an iPhone Duo's cover screen, a phone in a split or zoomed).
 const shortHeight = 720.0;
 
-/// The compact layout on a short window ([shortHeight]).
+/// A window shorter than [shortHeight], in any layout: the chat uses its
+/// short chrome (no status row, queued messages inline, one-row approvals
+/// and composer, tight tool rows).
+bool isShortWindow(Size window) => window.height < shortHeight;
+
+/// The compact layout on a short window ([shortHeight]): also no bottom
+/// strip, the views in the header.
 bool isShortLayout(Size window) =>
     layoutFor(window.width) == SaiLayout.compact && window.height < shortHeight;

@@ -655,6 +655,45 @@ class _TurnClock extends ConsumerWidget {
   }
 }
 
+/// A chat pane header's agent and running turn, on a short window (the
+/// chat has no status row there). Compact has its own top bar.
+class _ChatStatus extends ConsumerWidget {
+  const _ChatStatus({required this.place});
+
+  final ShellPlace place;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final m = place.machineId;
+    final id = place.chatId;
+    if (m == null || id == null) return const SizedBox.shrink();
+    if (!isShortWindow(MediaQuery.sizeOf(context))) {
+      return const SizedBox.shrink();
+    }
+    final c = SaiTheme.of(context).colors;
+    final key = ChatKey(m, id);
+    final provider = ref.watch(
+      chatProvider(key).select((s) => s.header?.provider ?? ''),
+    );
+    final started = ref.watch(
+      chatProvider(key).select((s) => s.busy ? s.turnStart : null),
+    );
+    return Row(
+      key: ShellKeys.chatStatus,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const SizedBox(width: SaiSpace.s),
+        SaiLabel(providerLabel(provider), color: c.accent),
+        if (started != null) ...[
+          const SizedBox(width: SaiSpace.s),
+          HeaderClock(started: started),
+        ],
+        const SizedBox(width: SaiSpace.xs),
+      ],
+    );
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Medium
 
@@ -723,6 +762,7 @@ class _Medium extends ConsumerWidget {
                 Expanded(
                   child: _ContentTitle(place: place, view: view),
                 ),
+                if (view == SaiView.chat) _ChatStatus(place: place),
                 if (view == SaiView.chat && place.project != null)
                   _Link('new', onTap: shell.newChat, semantics: 'New chat'),
               ],
@@ -844,6 +884,7 @@ class _Expanded extends ConsumerWidget {
             Expanded(
               child: _ContentTitle(place: place, view: SaiView.chat),
             ),
+            _ChatStatus(place: place),
             if (place.project != null)
               _Link('new', onTap: shell.newChat, semantics: 'New chat'),
           ],
