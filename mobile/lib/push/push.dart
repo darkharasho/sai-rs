@@ -119,6 +119,10 @@ class Push extends Notifier<PushState> {
   Future<void>? _loading;
   bool _registering = false;
 
+  /// A registration is running: a resume doesn't start a second one (on a
+  /// first registration both would make a relay registration).
+  bool _attempting = false;
+
   /// Links that heard everything they need, while connected. A link that
   /// drops out (it reconnects under the same handle, as a new connection
   /// the desktop knows nothing about) or closes leaves the set, so it
@@ -168,10 +172,19 @@ class Push extends Notifier<PushState> {
       }
       if (c.machines.isNotEmpty && !_registering) {
         _registering = true;
-        unawaited(_register());
+        unawaited(_attempt());
       }
     }
     _sync();
+  }
+
+  Future<void> _attempt() async {
+    _attempting = true;
+    try {
+      await _register();
+    } finally {
+      _attempting = false;
+    }
   }
 
   Future<void> _register() async {
@@ -322,8 +335,10 @@ class Push extends Notifier<PushState> {
   void setForeground(bool fg) {
     if (fg && state.status == PushStatus.failed) {
       // Only here: a failure isn't retried on every connection change.
-      _registering = false;
-      _onConnections(ref.read(connectionsProvider));
+      if (!_attempting) {
+        _registering = false;
+        _onConnections(ref.read(connectionsProvider));
+      }
     }
     if (_foreground == fg) return;
     _foreground = fg;
