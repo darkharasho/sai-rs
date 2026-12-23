@@ -987,6 +987,71 @@ void main() {
     ]);
   });
 
+  testWidgets('stale_store_with_two_batches_in_restores_once', (tester) async {
+    // The app went before the store caught up: it says the first batch
+    // was sent and the second not, but both got in.
+    final store = MemoryUnsentStore();
+    const base = 'abc\n';
+    final desk = deskWith('a.rs', 'abc12\n', server: EditServer('a.rs'));
+    await store.write('d1', 'd1\n$root\na.rs', root, 'a.rs', {
+      'base': base,
+      'first_sent': true,
+      'batches': [
+        [
+          {
+            'range': [3, 3],
+            'text': '1',
+          },
+        ],
+        [
+          {
+            'range': [4, 4],
+            'text': '2',
+          },
+        ],
+      ],
+    });
+    usePhone(tester);
+    await tester.pumpWidget(shellApp(desk.api, unsent: store));
+    await tester.pumpAndSettle();
+    final shell = container(tester).read(shellProvider.notifier);
+    shell.openProject('d1', root);
+    await tester.pumpAndSettle();
+    shell.openFile('a.rs');
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pumpAndSettle();
+    expect(bufferOf(tester, 'a.rs').text!.text, 'abc12\n');
+    expect(desk.link.sent('buffer.edit'), isEmpty);
+    await tester.pump(BufferController.keepAfter);
+    expect(store.values, isEmpty);
+  });
+
+  testWidgets('in_the_background_the_store_follows_each_echo', (tester) async {
+    final server = EditServer('a.rs')..gate = Completer<void>();
+    final desk = deskWith('a.rs', 'abc\n', server: server);
+    final ime = await openEditing(tester, desk, 'a.rs', col: 3);
+    final store =
+        container(tester).read(unsentStoreProvider) as MemoryUnsentStore;
+    await ime.type('1');
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(desk.link.sent('buffer.edit'), hasLength(1));
+    await ime.type('2');
+    // To the background: the first batch out, the second waiting; kept.
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await tester.pump();
+    expect(store.values, hasLength(1));
+    // Both get in before a debounce could fire: kept (as nothing) at once.
+    server.gate!.complete();
+    await tester.pump();
+    await tester.pump();
+    await tester.pump();
+    expect(desk.link.sent('buffer.edit'), hasLength(2));
+    expect(bufferOf(tester, 'a.rs').unsent, isFalse);
+    expect(store.values, isEmpty);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+  });
+
   testWidgets('going_to_background_sends_at_once', (tester) async {
     final desk = deskWith('a.rs', 'abc\n', server: EditServer('a.rs'));
     final ime = await openEditing(tester, desk, 'a.rs', col: 3);

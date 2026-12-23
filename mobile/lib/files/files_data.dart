@@ -4,7 +4,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart'
-    show AppLifecycleListener, AppLifecycleState;
+    show AppLifecycleListener, AppLifecycleState, WidgetsBinding;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show KeepAliveLink;
 
@@ -429,6 +429,10 @@ class _Batch {
 
   /// Typing paused: send it as soon as the batch before it is in.
   bool due = false;
+
+  /// Kept from before the app closed: it may be in already, whatever
+  /// the store said (it may not have caught up before the app went).
+  bool maybeIn = false;
 
   bool get sent => id != null;
 }
@@ -963,9 +967,9 @@ class BufferController extends Notifier<BufferState> {
     final readings = _readings();
     if (readings == null || t == null) return false;
     if (diffs != null && diffs.length != readings.length) diffs = null;
-    // Once sent and unanswered, the first batch may or may not be in:
-    // the reading that explains the fresh text with less change wins
-    // (counted in characters), and "in" on a tie.
+    // A batch sent and unanswered (or kept from before the app closed)
+    // may or may not be in: the reading that explains the fresh text with
+    // less change wins (counted in characters), more in on a tie.
     List<BufferEdit>? remote;
     var skip = 0;
     var cost = -1;
@@ -994,6 +998,7 @@ class BufferController extends Notifier<BufferState> {
       b
         ..edits = tr.local.sublist(i, i + b.edits.length)
         ..id = null
+        ..maybeIn = false
         ..due = true;
       i += b.edits.length;
     }
@@ -1003,8 +1008,8 @@ class BufferController extends Notifier<BufferState> {
   }
 
   /// What the computer's text may be while the phone has edits out: as
-  /// it last said, and (when the first batch was sent and not answered)
-  /// with that batch in. Null when nothing is out.
+  /// it last said, and with each run of batches that may be in (with
+  /// the count). Null when nothing is out.
   List<(BufferText, int)>? _readings() {
     final server = _server;
     if (_lostText != null ||
@@ -1013,11 +1018,17 @@ class BufferController extends Notifier<BufferState> {
         _pending.isEmpty) {
       return null;
     }
+    // Each run of batches from the first that may be in: one sent and
+    // unanswered, or any kept from before the app closed.
     final readings = <(BufferText, int)>[(server, 0)];
-    final first = _pending.first;
-    if (first.sent) {
-      final after = server.copy();
-      if (after.apply(first.edits)) readings.add((after, 1));
+    var cur = server;
+    for (var i = 0; i < _pending.length; i++) {
+      final b = _pending[i];
+      if (!b.sent && !b.maybeIn) break;
+      final next = cur.copy();
+      if (!next.apply(b.edits)) break;
+      readings.add((next, i + 1));
+      cur = next;
     }
     return readings;
   }
@@ -1040,7 +1051,10 @@ class BufferController extends Notifier<BufferState> {
     for (final b in batches) {
       if (!t.apply(b.edits)) return false;
     }
-    // A batch sent before the app closed may be in already.
+    // Any of them may be in already (the store may lag the computer).
+    for (final b in batches) {
+      b.maybeIn = true;
+    }
     if (saved['first_sent'] == true) batches.first.id = 'restored';
     _server = BufferText(base);
     _pending
@@ -1082,6 +1096,13 @@ class BufferController extends Notifier<BufferState> {
   void _keepSoon() {
     if (_pending.isEmpty && !_stored) return;
     _keepTimer?.cancel();
+    // In the background the app may be suspended before a timer fires:
+    // what the computer confirmed is kept at once.
+    final life = WidgetsBinding.instance.lifecycleState;
+    if (life != null && life != AppLifecycleState.resumed) {
+      _keepNow();
+      return;
+    }
     _keepTimer = Timer(keepAfter, () {
       if (ref.mounted) _keepNow();
     });
@@ -1603,7 +1624,9 @@ class BufferController extends Notifier<BufferState> {
   /// goes out once typing rests for [sendAfter].
   void _queue(List<BufferEdit> edits) {
     _keep ??= ref.keepAlive();
-    var b = _pending.isEmpty || _pending.last.sent ? null : _pending.last;
+    var b = _pending.isEmpty || _pending.last.sent || _pending.last.maybeIn
+        ? null
+        : _pending.last;
     bool over(_Batch b) =>
         b.edits.length > _maxEdits || _textBytes(b.edits) > maxEditBytes;
     for (final e in edits) {
