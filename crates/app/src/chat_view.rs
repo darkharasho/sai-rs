@@ -1710,8 +1710,19 @@ impl ChatView {
                 cx,
             );
         }
-        if send_next && let Some(next) = self.project.update(cx, |m, _| m.pop_queued(&id)) {
-            self.send_text(next, cx);
+        if send_next {
+            // An empty queued text is a "Send now" for comments or canvas
+            // ticks. If something else took the ticks meanwhile (they're
+            // the project's), sending it would start no turn and leave the
+            // rest of the queue waiting for one: skip it.
+            let pending = self.has_pending_comments(cx);
+            while let Some(next) = self.project.update(cx, |m, _| m.pop_queued(&id)) {
+                if next.trim().is_empty() && !pending {
+                    continue;
+                }
+                self.send_text(next, cx);
+                break;
+            }
         }
     }
 }

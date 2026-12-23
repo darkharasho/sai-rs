@@ -365,4 +365,59 @@ mod tests {
         );
         assert_eq!(model.read_with(cx, |m, _| m.canvas_ticks()), 0);
     }
+
+    /// An empty queued "Send now" whose ticks another chat already took
+    /// is skipped at the turn's end, so the rest of the queue still goes.
+    #[gpui::test]
+    fn empty_queued_send_now_does_not_stall_the_queue(cx: &mut TestAppContext) {
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let session = ScriptedSession::default();
+        let s = session.clone();
+        type Events = Arc<Mutex<Option<async_channel::Sender<sai_chat::ChatEvent>>>>;
+        let events: Events = Arc::default();
+        let e = events.clone();
+        let model = cx.new(|_| {
+            let mut m = ProjectModel::new(root.clone());
+            m.chats_dir = root.join("chats");
+            m.start_override = Some(Box::new(move || {
+                let (tx, rx) = async_channel::unbounded();
+                *e.lock().unwrap() = Some(tx);
+                (Box::new(s.clone()) as Box<dyn sai_chat::Session>, rx)
+            }));
+            m
+        });
+        let settings = root.join("settings.toml");
+        std::fs::write(&settings, "[chat]\nworktrees = false\nauto_title = false\n").unwrap();
+        cx.update(|cx| {
+            cx.set_global(sai_theme::Theme::dark());
+            cx.set_global(AppSettings {
+                file: sai_settings::SettingsFile::load(settings),
+                keymap_errors: Vec::new(),
+            });
+        });
+        let window =
+            cx.add_window(|window, cx| ChatView::new(model.clone(), root.clone(), window, cx));
+        let id = window
+            .update(cx, |v, _, cx| {
+                v.send_now("go".into(), cx);
+                v.chat.chat_id.clone()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        model.update(cx, |m, cx| {
+            m.queue(&id, String::new(), cx);
+            m.queue(&id, "next".into(), cx);
+        });
+        let tx = events.lock().unwrap().clone().unwrap();
+        tx.try_send(sai_chat::ChatEvent::TurnDone {
+            usage: None,
+            stop_reason: None,
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(session.calls(), ["send go", "send next"]);
+        assert!(model.read_with(cx, |m, _| m.core(&id).unwrap().queued.is_empty()));
+    }
 }
