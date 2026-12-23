@@ -139,6 +139,9 @@ pub mod ops {
     pub const GIT_PULL: &str = "git.pull";
     pub const GIT_PUSH: &str = "git.push";
     pub const BUFFER_REVERT: &str = "buffer.revert";
+    pub const PUSH_ENABLE: &str = "push.enable";
+    pub const PUSH_DISABLE: &str = "push.disable";
+    pub const PUSH_STATE: &str = "push.state";
 }
 
 /// Subscription topics. `project/<root>`, `chat/<id>`,
@@ -208,6 +211,9 @@ pub mod features {
     pub const SEARCH: &str = "search";
     /// The desktop serves `buffer.revert`.
     pub const BUFFER_REVERT: &str = "buffer_revert";
+    /// The desktop serves `push.enable`, `push.disable` and `push.state`,
+    /// and sends notifications through the relay while the device is away.
+    pub const PUSH: &str = "push";
 }
 
 #[cfg(test)]

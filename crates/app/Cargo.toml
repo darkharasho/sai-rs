@@ -39,6 +39,11 @@ similar = "2"
 qrcode = { version = "0.14", default-features = false }
 anyhow = "1"
 unicode-width = "0.2"
+# Push notifications: AES-256-GCM sealing and posts to the relay (the same
+# ring, rustls and ureq the workspace already builds).
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -320,11 +320,11 @@ MUST be ignored (not an error). Fields marked optional may be absent or
   pairing; unknown values are shown as is. Desktops omit it.
 - `features` (absent means none): strings; this version defines `chat`,
   `workspaces`, `notify`, `files`, `buffer`, `canvas`, `chat_unqueue`,
-  `attachments`, `term`, `buffer_edit`, `git`, `search` and
-  `buffer_revert`. A side hides what the other doesn't list and ignores
+  `attachments`, `term`, `buffer_edit`, `git`, `search`,
+  `buffer_revert` and `push`. A side hides what the other doesn't list and ignores
   unknown names. `files`, `buffer`, `canvas`, `chat_unqueue`,
-  `attachments`, `term`, `buffer_edit`, `git`, `search` and
-  `buffer_revert` were added later
+  `attachments`, `term`, `buffer_edit`, `git`, `search`,
+  `buffer_revert` and `push` were added later
   (phase 2a and after) without a version bump: a desktop without them
   answers their ops and topics with `unknown op` and `unknown topic`.
   `chat_unqueue` means the desktop serves `chat.unqueue` (it comes with
@@ -334,7 +334,8 @@ MUST be ignored (not an error). Fields marked optional may be absent or
   `buffer.save` (it comes with `buffer`); `git` that it serves the
   `git.*` ops and `git/<root>` topics; `search` that it serves
   `search/<root>` topics; `buffer_revert` that it serves `buffer.revert`
-  (it comes with `buffer_edit`). Devices send no features.
+  (it comes with `buffer_edit`); `push` that it serves the `push.*` ops
+  and sends notifications through the relay. Devices send no features.
 
 Each side sends exactly one `hello`: the device first, then the desktop
 (sections 4.4 and 5).
@@ -819,6 +820,45 @@ example `No configured push destination.`). All need feature `git`.
   a branch with no upstream is pushed to `origin` and set to track it.
   `output` is the first line git printed on its standard output (push
   says `Pushed` when git printed nothing there); it may be empty.
+
+**Push.** A phone gets notifications while it is away through the relay's
+push routes (relay/README.md, "Push routes"). The phone registers with the
+relay, asks it for one send secret per paired desktop, makes a fresh
+AES-256 key for that desktop and hands both over with `push.enable`. The
+desktop keeps them with the pairing (owner-only, beside its identity key)
+and forgets them when the pairing is revoked. All need feature `push`.
+
+- `push.enable {push_id, send_secret, key}`: from now on, notify this
+  device through the relay. `push_id` is its relay registration (22
+  unpadded base64url characters), `send_secret` the secret the relay gave
+  it for this desktop (43), `key` 32 random bytes in standard base64 (with
+  padding). Sending it again replaces the earlier values. Returns `{}`.
+- `push.disable {}`: stop, and forget the values. Returns `{}`.
+- `push.state {foreground}`: `foreground` (bool) says whether the app is
+  in front. It holds for this connection; a connection that never sent it
+  counts as in front. Returns `{}`.
+
+On each `notify` event (`done`, `approval`, `question`, `error`) the
+desktop pushes to every device with push values that is still paired and
+has no live connection in front (none at all, or each one's last
+`push.state` was `false`). It posts `{pushId, sendSecret, sealed, kind}`
+to the relay's `POST /v1/push`, where `kind` is the event's kind and
+`sealed` is standard base64 of `nonce(12) ‖ ciphertext ‖ tag(16)`:
+AES-256-GCM with `key`, a random nonce and no associated data (CryptoKit's
+`AES.GCM.SealedBox(combined:)`). The plaintext is one UTF-8 JSON object:
+
+```json
+{"v":1,"kind":"approval","machine":"egqkm322atir3qvb43ysijvge4","project":"/home/u/code/app","chat_id":"c1","title":"Run cargo test","message":"cargo test -p app"}
+```
+
+`machine` is the desktop's id (section 1), `project`, `chat_id`, `title`
+and `message` as in the `notify` event; `title` and `message` are cut
+short when the sealed blob would pass the relay's 3500 characters. The
+relay and APNs see only the kind; the alert is generic, and the app opens
+`sealed` (the notification's `s`) to show the chat a tap leads to.
+Delivery is best effort: at most 10 pushes per device a minute, no
+retries; a relay answer of `401` or `404` (its JSON `{error}`) drops that
+device's values, and `503` or no answer pauses pushing for a while.
 
 Unknown chat or project, and bad args, return `ok:false` with an error text.
 
@@ -1341,10 +1381,11 @@ snapshot) and `res_git_diff` (written as the desktop's code writes them,
 `sub_search` (a `sub` with `args`), `ev_search_matches` (with an astral
 character before a match: column counting), `ev_search_done` and
 `ev_search_error` (the matches and error checked against the desktop's
-output in `crates/app`'s search tests).
+output in `crates/app`'s search tests). For push: `req_push_enable`,
+`req_push_state` and `req_push_disable`.
 `hello_desktop_2b` is a current desktop's hello, with every feature
 (`hello_desktop_2a` the one before `term`, `buffer_edit`, `git`,
-`search` and `buffer_revert`). Each file is one
+`search`, `buffer_revert` and `push`). Each file is one
 application message. Decode it, re-encode it, and compare as JSON values.
 
 `fold/*.json` are not messages either: each is
@@ -1354,6 +1395,11 @@ from an empty chat, and `working` after each event in turn. They are written by 
 (`crates/link/tests/fold_fixtures.rs`, which fails while they are stale;
 `SAI_UPDATE_FIXTURES=1` rewrites them). A device folds each `events` list
 and compares its items with `items` as JSON values.
+
+`push/sealed.json` is not a message either: a push `key`, `nonce`, the
+plaintext (`plain`, and `plain_text` as the exact bytes sealed) and the
+`sealed` blob the desktop makes of them (`push_fixture_is_desktop_output`
+in `crates/app`). A device opens `sealed` with `key` and compares.
 
 `frames/plaintext.json` is not a message: it holds the plaintext frames of
 section 3 as hex (the QR mode frame and the three refusal frames).

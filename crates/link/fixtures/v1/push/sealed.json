@@ -1,0 +1,15 @@
+{
+  "key": "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8=",
+  "nonce": "AAECAwQFBgcICQoL",
+  "plain": {
+    "v": 1,
+    "kind": "approval",
+    "machine": "egqkm322atir3qvb43ysijvge4",
+    "project": "/home/u/code/app",
+    "chat_id": "c1",
+    "title": "Run cargo test",
+    "message": "cargo test -p app"
+  },
+  "plain_text": "{\"v\":1,\"kind\":\"approval\",\"machine\":\"egqkm322atir3qvb43ysijvge4\",\"project\":\"/home/u/code/app\",\"chat_id\":\"c1\",\"title\":\"Run cargo test\",\"message\":\"cargo test -p app\"}",
+  "sealed": "AAECAwQFBgcICQoLQScaWk29aIKpe+6mmtfu2vO0X2YaLcFxwgKF9yLZADAlUv4j3iV6FN0rSq0g376CGm58X+J3Ylda6fHSNFFsyuQDiMOcyFS78An6nXd55wPWpMWRKslgGIlWjTUiXlk+7va6hmfaQ0x8nZjhJUskMNHveD6DuPniSn5Q8BYOwDsQbSAxFKeRk5NGsgm/ISgxWu27bORCCwEuAXM0o0jdjJ6H4L7kav63k1Ter3Q6U24r6bA="
+}

@@ -36,6 +36,7 @@ use serde_json::{Value, json};
 mod attachments;
 mod files;
 mod git;
+mod push;
 mod search;
 mod term;
 
@@ -189,6 +190,8 @@ struct AppHost {
     info: HostInfo,
     name: Arc<Mutex<String>>,
     calls: async_channel::Sender<LinkCall>,
+    /// `push.*` ops are answered here, on the link thread.
+    push: push::Push,
 }
 
 impl AppHost {
@@ -224,6 +227,9 @@ impl Host for AppHost {
     }
 
     fn request(&self, peer: &Peer, op: &str, args: Value) -> Result<Value, String> {
+        if let Some(r) = self.push.request(peer, op, &args) {
+            return r;
+        }
         let (reply, rx) = mpsc::channel();
         let call = LinkCall::Request {
             peer: peer.clone(),
@@ -330,6 +336,8 @@ struct State {
     terms: term::Terms,
     /// Repositories devices follow or work in.
     gits: git::Gits,
+    /// Notifications to phones that are away.
+    push: push::Push,
 }
 
 type Shared = Rc<RefCell<State>>;
@@ -384,9 +392,11 @@ pub fn start(cx: &mut App) {
         recent: crate::workspace::recent,
     };
     let dir = link_dir(cx);
-    let relay = Some(sai_link::relay_url());
-    let r = start_server(cx, name, sources, move |host| {
-        LinkServer::start(dir, host, relay)
+    let relay = sai_link::relay_url();
+    let push_base = push::relay_base(&relay);
+    let d = dir.clone();
+    let r = start_server(cx, name, sources, dir, push_base, move |host| {
+        LinkServer::start(d, host, Some(relay))
     });
     set_start_error(r.err().map(|e| e.to_string()), cx);
 }
@@ -473,10 +483,16 @@ pub fn cancel_pairing(cx: &App) {
 /// Forget a paired device and drop its connections. Works with link off
 /// too (on the stored pairings).
 pub fn revoke(cx: &mut App, public: &[u8; 32]) -> io::Result<bool> {
-    match cx.try_global::<LinkHandle>().and_then(|h| h.0.as_ref()) {
+    let r = match cx.try_global::<LinkHandle>().and_then(|h| h.0.as_ref()) {
         Some(s) => s.revoke(public),
         None => PairingStore::load(&link_dir(cx))?.revoke(public),
+    }?;
+    // Its push secret goes with it.
+    match cx.try_global::<push::PushGlobal>() {
+        Some(p) if running(cx) => p.0.forget(public),
+        _ => push::forget_in(&link_dir(cx), public),
     }
+    Ok(r)
 }
 
 /// Paired devices: the running server's, else as stored.
@@ -516,9 +532,14 @@ pub(crate) fn start_for_test(cx: &mut App, dir: PathBuf) -> u16 {
         ..sai_link::ServerOptions::default()
     };
     let d = dir.clone();
-    start_server(cx, "workstation".into(), sources, move |host| {
-        LinkServer::start_with(d, host, opts)
-    })
+    start_server(
+        cx,
+        "workstation".into(),
+        sources,
+        dir,
+        NO_RELAY.into(),
+        move |host| LinkServer::start_with(d, host, opts),
+    )
     .unwrap();
     cx.global::<LinkHandle>()
         .0
@@ -528,14 +549,22 @@ pub(crate) fn start_for_test(cx: &mut App, dir: PathBuf) -> u16 {
         .unwrap()
 }
 
-/// Start a server made by `launch` around this app's host.
+/// A push relay that is never there, for tests that don't set one.
+#[cfg(test)]
+const NO_RELAY: &str = "http://127.0.0.1:9";
+
+/// Start a server made by `launch` around this app's host. `dir` is the
+/// folder it keeps pairings in; `push_base` the relay's https base.
 fn start_server(
     cx: &mut App,
     name: String,
     sources: Sources,
+    dir: PathBuf,
+    push_base: String,
     launch: impl FnOnce(Arc<dyn Host>) -> io::Result<LinkServer>,
 ) -> io::Result<()> {
     let (tx, rx) = async_channel::unbounded::<LinkCall>();
+    let push = push::Push::new(dir, push_base);
     let shared_name = meta(cx).name.clone();
     *shared_name.lock().unwrap_or_else(|p| p.into_inner()) = name.clone();
     let host = AppHost {
@@ -558,13 +587,17 @@ fn start_server(
                 features::GIT,
                 features::SEARCH,
                 features::BUFFER_REVERT,
+                features::PUSH,
             ]
             .map(String::from)
             .to_vec(),
         },
         calls: tx.clone(),
+        push: push.clone(),
     };
     let server = launch(Arc::new(host))?;
+    push.set_machine(sai_link::DesktopId::of(&server.public_key()).0);
+    cx.set_global(push::PushGlobal(push.clone()));
     let st: Shared = Rc::new(RefCell::new(State {
         sources,
         ui: LinkUi::global(cx),
@@ -579,6 +612,7 @@ fn start_server(
         files: files::Files::default(),
         terms: term::Terms::default(),
         gits: git::Gits::default(),
+        push,
     }));
     watch_projects(&st, cx);
     cx.spawn(async move |cx| {
@@ -825,6 +859,18 @@ fn on_project_event(st: &Shared, model: Entity<ProjectModel>, ev: &ProjectEvent,
             for sink in sinks {
                 sink.send(data.clone());
             }
+            // Phones that are away get it through the relay.
+            let note = push::Note {
+                kind,
+                project: root.to_string_lossy().into_owned(),
+                chat_id: chat_id.clone(),
+                title: title.clone(),
+                message: message.clone(),
+            };
+            let paired: Vec<[u8; 32]> = pairings(cx).iter().map(|p| p.public).collect();
+            let live: Vec<Peer> = peers(cx).into_iter().map(|(p, _)| p).collect();
+            let push = st.borrow().push.clone();
+            push.notify(&note, &live, &paired);
         }
     }
 }
@@ -1720,10 +1766,10 @@ pub(super) mod tests {
         pub(super) client: Arc<LinkClient>,
         /// The device's identity folder and its pairing with the desktop,
         /// to connect again ([`Fx::reconnect`]).
-        dev: PathBuf,
+        pub(super) dev: PathBuf,
         desktop: Pairing,
         /// The desktop's folder (its pairings).
-        desk: PathBuf,
+        pub(super) desk: PathBuf,
     }
 
     pub(super) fn setup(cx: &mut TestAppContext) -> Fx {
@@ -1749,6 +1795,8 @@ pub(super) mod tests {
         });
         let attachments = base.join("attachments");
         let (public, port) = cx.update(|cx| {
+            // Link-off paths (revoke) use the test's folder too.
+            meta(cx).dir = Some(desk.clone());
             cx.set_global(attachments::AttachmentsDir(attachments.clone()));
             cx.set_global(Projects::default());
             Projects::insert(model.clone(), cx);
@@ -1757,15 +1805,23 @@ pub(super) mod tests {
                 recent: Vec::new,
             };
             let desk = desk.clone();
-            start_server(cx, "workstation".into(), sources, move |host| {
-                let opts = ServerOptions {
-                    relay_url: None,
-                    lan: true,
-                    mdns: false,
-                    ..ServerOptions::default()
-                };
-                LinkServer::start_with(desk, host, opts)
-            })
+            let d = desk.clone();
+            start_server(
+                cx,
+                "workstation".into(),
+                sources,
+                d,
+                NO_RELAY.into(),
+                move |host| {
+                    let opts = ServerOptions {
+                        relay_url: None,
+                        lan: true,
+                        mdns: false,
+                        ..ServerOptions::default()
+                    };
+                    LinkServer::start_with(desk, host, opts)
+                },
+            )
             .unwrap();
             let s = cx.global::<LinkHandle>().0.as_ref().unwrap();
             (s.public_key(), s.lan_port().unwrap())
@@ -2599,6 +2655,7 @@ pub(super) mod tests {
                 files: files::Files::default(),
                 terms: term::Terms::default(),
                 gits: git::Gits::default(),
+                push: push::Push::new(fx.desk.clone(), NO_RELAY.into()),
             }))
         });
         let gone = Peer {
