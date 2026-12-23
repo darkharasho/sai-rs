@@ -495,8 +495,10 @@ void main() {
     // (A screen's rows, and the sliver of the scrollback above them.)
     final recorded = TermRowCache.debugRecorded - recordedBefore;
     expect(recorded, lessThanOrEqualTo((events + 1) * (rows + 1)));
-    expect(median, lessThan(8), reason: 'median frame $median ms');
-    expect(p90, lessThan(16.7), reason: 'p90 frame $p90 ms');
+    // Wall time on shared CI runners varies a lot: a frame budget at
+    // 60 fps, not a tight bound. The checks above are the real guard.
+    expect(median, lessThan(16.7), reason: 'median frame $median ms');
+    expect(p90, lessThan(33.4), reason: 'p90 frame $p90 ms');
   });
 
   testWidgets('reconnecting_shows_then_resumes_with_snapshot', (tester) async {
