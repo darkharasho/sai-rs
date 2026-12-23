@@ -573,7 +573,7 @@ list or any chat's status changes. No incremental events. `args` unused.
 Snapshot `data`:
 
 ```json
-{"header":{...},"items":[Item],"first_index":0,"working":true,"queued":["..."]}
+{"header":{...},"items":[Item],"first_index":0,"working":true,"busy":true,"queued":["..."]}
 ```
 
 - `header`: `{chat_id, provider, project, created, origin?}`; `created` is
@@ -582,7 +582,10 @@ Snapshot `data`:
 - `items`: the most recent items (the desktop sends the last 200).
 - `first_index`: the index of `items[0]` in the whole chat. Earlier items
   come from `chat.page`.
-- `working`: a turn is running.
+- `working`: a turn is running, or background work is (`busy` or
+  `background` non-empty in the folding state below).
+- `busy`: a turn is running (the folding state's `busy`). Added later:
+  a device that gets no `busy` uses `working` for it.
 - `queued`: messages waiting to be sent, oldest first.
 
 Event `data` (`snapshot:false`):
@@ -783,9 +786,10 @@ clears it and returns nothing. Otherwise it returns the **last item** of
 - `inject_delivered`: if `text` is in `injected`, remove its first match,
   append `user(text)`, clear `inject_grace`, and set `busy` unless `exited`.
   Otherwise nothing.
-- `inject_failed`: remove the first match from `injected` if present. Then if
-  `injected` is now empty and `inject_grace` was set, clear it and set
-  `busy` to false. (`inject_grace` is cleared by the take either way.)
+- `inject_failed`: remove the first match from `injected` if present. Then,
+  only if `injected` is now empty: clear `inject_grace`, and if it was set,
+  set `busy` to false. (With messages still in `injected`, `inject_grace`
+  stays as it is.)
 - `text_delta`: if the open block is an `assistant` item, append `text` to
   it; otherwise append a new `assistant(text)`. (It never extends a
   non-adjacent earlier item.)

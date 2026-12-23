@@ -868,6 +868,7 @@ fn chat_snapshot(core: &ChatCore) -> Value {
         "items": &items[first..],
         "first_index": first,
         "working": core.transcript.working(),
+        "busy": core.transcript.busy,
         "queued": core.queued,
     })
 }
@@ -1995,6 +1996,44 @@ pub(super) mod tests {
         );
         assert_eq!(r, Ok(json!({})));
         assert_eq!(session.calls()[1], "answer q1 [\"Yes\", \"\"] None");
+        fx.stop(cx);
+    }
+
+    /// The snapshot tells a running turn from background work alone, so a
+    /// device can see the chat stop working when that work ends.
+    #[gpui::test]
+    fn chat_snapshot_says_whether_a_turn_runs(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let (id, _session, tx) = working_chat(&fx, cx);
+        let _view = hold(&fx, &id, cx);
+        let rx = fx.client.subscribe(&format!("chat/{id}"), Value::Null);
+        let snap = snapshot(cx, &rx);
+        assert_eq!(
+            (snap["working"].clone(), snap["busy"].clone()),
+            (json!(true), json!(true))
+        );
+        drop(rx);
+        tx.try_send(ChatEvent::BackgroundTasks {
+            tasks: vec![sai_chat::BackgroundTask {
+                id: "b1".into(),
+                kind: "local_bash".into(),
+                description: "sleep".into(),
+                tool_id: None,
+            }],
+        })
+        .unwrap();
+        tx.try_send(ChatEvent::TurnDone {
+            usage: None,
+            stop_reason: None,
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let rx = fx.client.subscribe(&format!("chat/{id}"), Value::Null);
+        let snap = snapshot(cx, &rx);
+        assert_eq!(
+            (snap["working"].clone(), snap["busy"].clone()),
+            (json!(true), json!(false))
+        );
         fx.stop(cx);
     }
 
