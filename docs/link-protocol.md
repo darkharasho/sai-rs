@@ -320,10 +320,11 @@ MUST be ignored (not an error). Fields marked optional may be absent or
   pairing; unknown values are shown as is. Desktops omit it.
 - `features` (absent means none): strings; this version defines `chat`,
   `workspaces`, `notify`, `files`, `buffer`, `canvas`, `chat_unqueue`,
-  `attachments`, `term`, `buffer_edit`, `git` and `search`. A side hides
-  what the other doesn't list and ignores unknown names. `files`,
-  `buffer`, `canvas`, `chat_unqueue`, `attachments`, `term`,
-  `buffer_edit`, `git` and `search` were added later
+  `attachments`, `term`, `buffer_edit`, `git`, `search` and
+  `buffer_revert`. A side hides what the other doesn't list and ignores
+  unknown names. `files`, `buffer`, `canvas`, `chat_unqueue`,
+  `attachments`, `term`, `buffer_edit`, `git`, `search` and
+  `buffer_revert` were added later
   (phase 2a and after) without a version bump: a desktop without them
   answers their ops and topics with `unknown op` and `unknown topic`.
   `chat_unqueue` means the desktop serves `chat.unqueue` (it comes with
@@ -332,7 +333,8 @@ MUST be ignored (not an error). Fields marked optional may be absent or
   `term/<id>` topics; `buffer_edit` that it serves `buffer.edit` and
   `buffer.save` (it comes with `buffer`); `git` that it serves the
   `git.*` ops and `git/<root>` topics; `search` that it serves
-  `search/<root>` topics. Devices send no features.
+  `search/<root>` topics; `buffer_revert` that it serves `buffer.revert`
+  (it comes with `buffer_edit`). Devices send no features.
 
 Each side sends exactly one `hello`: the device first, then the desktop
 (sections 4.4 and 5).
@@ -446,6 +448,7 @@ absolute desktop paths. `args` is a JSON object.
 | `buffer.spans` | `{root, path, from, to}` | `{version, lines}` |
 | `buffer.edit` | `{root, path, base_version, edits, edit_id?}` | `{version}` |
 | `buffer.save` | `{root, path, version, force?}` | `{saved: true, version}` or `{saved: false, conflict: "disk"}` |
+| `buffer.revert` | `{root, path, version}` | `{version}` |
 | `canvas.list` | `{root}` | `{canvases: [{name, modified}]}` |
 | `canvas.toggle` | `{root, name, line, checked, text?}` | `{}` |
 | `chat.upload` | `{name, kind, data}` | `{path, kind, name}` |
@@ -631,6 +634,22 @@ time the desktop looks at a followed file (see `buffer/<root>/<path>`).
   the file and no kept buffer (nothing unsaved anywhere) it returns
   `{saved: true, version}` without writing. Other failures (no
   permission) are errors with the reason. Needs feature `buffer_edit`.
+- `buffer.revert {root, path, version}`: throws away the file's unsaved
+  edits and takes the text on disk (a device's Reload). `version` is the
+  version the device shows; if the text has changed since (an edit
+  arrived meanwhile), nothing changes and it fails with exactly
+  `conflict`: the device looks again and decides. Otherwise, if a desktop
+  editor has the file open, the disk's text replaces the editor's as one
+  undo step there (its unsaved edits, the desktop's own included, come
+  back with undo; the editor is clean afterwards); else the buffer the
+  desktop keeps for devices' edits (see `buffer.edit`) reloads and is let
+  go, since nothing is unsaved any more, and the text is the disk's. With
+  nothing unsaved anywhere the disk is read again. Subscribers get the
+  new text as one edit replacing the whole text (it can't be rebased
+  past). Returns `{version}`: the version of the new text (`version`
+  itself if the text was the disk's already, and no event is sent). A
+  `too_large` file fails with `too large: ...`; one that can't be read
+  fails with the reason. Needs feature `buffer_revert`.
 - `canvas.list {root}`: the canvases of the project at `root` (which MUST be
   a project root): the Markdown files in `<root>/.sai/canvas/`, regular
   files only (no symlinks), whose names are made of letters, digits, `-`
@@ -867,7 +886,8 @@ the project root, `/`, and the file's path inside the project (for example
 `buffer//home/u/code/app/src/main.rs`). The path rule of section 10
 applies; a folder or a missing file is refused. Needs feature `buffer`;
 with `buffer_edit` the device can edit and save it (`buffer.edit`,
-`buffer.save`).
+`buffer.save`), and with `buffer_revert` throw its unsaved edits away
+(`buffer.revert`).
 
 Snapshot `data`:
 
@@ -919,6 +939,8 @@ the text has `version`. Events are sent when the text changes:
   The desktop looks at the file about once a second.
 - an editor closed with unsaved edits: the text goes back to the disk's, as
   a whole replacement.
+- a device's `buffer.revert`: the disk's text as a whole replacement
+  (`fixtures/v1/ev_buffer_revert.json`).
 
 When the file is over 2 MiB before or after a change, the desktop sends a
 fresh snapshot instead of an event. A device MAY ignore a change it can't
@@ -1296,7 +1318,10 @@ question). For files, buffers and canvases: `res_fs_list`,
 `req_buffer_edit` (an edit of `ev_buffer_edits`' text, version 13),
 `res_buffer_edit`, `ev_buffer_device_edit` (the event it makes),
 `res_error_conflict`, `req_buffer_save`, `res_buffer_save` and
-`res_buffer_save_conflict`. For git: `ev_git_snapshot` (a `git/<root>`
+`res_buffer_save_conflict`; `req_buffer_revert` (reverting the text of
+`ev_buffer_device_edit`, version 14), `res_buffer_revert` and
+`ev_buffer_revert` (the event it makes: back to `ev_buffer_snapshot`'s
+text). For git: `ev_git_snapshot` (a `git/<root>`
 snapshot) and `res_git_diff` (written as the desktop's code writes them,
 `git_fixtures_are_desktop_output` in `crates/app`), `req_git_diff`,
 `req_git_stage`, `req_git_commit`, `res_git_commit`, `res_git_branches`,
@@ -1307,8 +1332,8 @@ character before a match: column counting), `ev_search_done` and
 `ev_search_error` (the matches and error checked against the desktop's
 output in `crates/app`'s search tests).
 `hello_desktop_2b` is a current desktop's hello, with every feature
-(`hello_desktop_2a` the one before `term`, `buffer_edit`, `git` and
-`search`). Each file is one
+(`hello_desktop_2a` the one before `term`, `buffer_edit`, `git`,
+`search` and `buffer_revert`). Each file is one
 application message. Decode it, re-encode it, and compare as JSON values.
 
 `fold/*.json` are not messages either: each is

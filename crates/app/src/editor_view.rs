@@ -987,6 +987,26 @@ impl Editor {
         true
     }
 
+    /// A paired device's Reload: take `loaded` (the file as just read) the
+    /// way the conflict bar's Reload does, as one undoable step that leaves
+    /// the buffer clean. False, changing nothing, while the text loads.
+    pub(crate) fn revert_for_link(
+        &mut self,
+        loaded: sai_buffer::Loaded,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.loading {
+            return false;
+        }
+        self.end_composition();
+        self.marked = None;
+        let stamp = loaded.stamp().map(Into::into);
+        self.apply_reload(loaded, stamp);
+        self.status = Some("Reloaded from disk by a device; undo to get the edits back".into());
+        cx.notify();
+        true
+    }
+
     /// Save for a paired device, behind the same guard as Save here: a
     /// file changed on disk since it was last read or written isn't
     /// overwritten unless `force`. `Ok(false)`: it changed on disk.

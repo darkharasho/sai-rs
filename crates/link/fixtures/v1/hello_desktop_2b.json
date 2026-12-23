@@ -1,1 +1,1 @@
-{"t":"hello","version":1,"min_version":0,"name":"workstation","os":"linux","app_version":"0.9.0","features":["chat","workspaces","notify","files","buffer","canvas","chat_unqueue","attachments","term","buffer_edit","git","search"]}
+{"t":"hello","version":1,"min_version":0,"name":"workstation","os":"linux","app_version":"0.9.0","features":["chat","workspaces","notify","files","buffer","canvas","chat_unqueue","attachments","term","buffer_edit","git","search","buffer_revert"]}

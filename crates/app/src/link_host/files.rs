@@ -361,6 +361,7 @@ pub(super) fn request(
         ops::BUFFER_SPANS => buffer_spans(st, args, reply.clone(), cx),
         ops::BUFFER_EDIT => edit::buffer_edit(st, peer, args, reply.clone(), cx),
         ops::BUFFER_SAVE => edit::buffer_save(st, peer, args, reply.clone(), cx),
+        ops::BUFFER_REVERT => edit::buffer_revert(st, args, reply.clone(), cx),
         ops::CANVAS_LIST => canvas_list(args, reply.clone(), cx),
         ops::CANVAS_TOGGLE => canvas_toggle(st, args, reply.clone(), cx),
         _ => Err(format!("unknown op: {op}")),

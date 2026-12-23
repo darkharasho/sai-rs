@@ -557,6 +557,7 @@ fn start_server(
                 features::BUFFER_EDIT,
                 features::GIT,
                 features::SEARCH,
+                features::BUFFER_REVERT,
             ]
             .map(String::from)
             .to_vec(),
@@ -1259,6 +1260,7 @@ fn request(st: &Shared, peer: &Peer, op: &str, args: Value, reply: Reply, cx: &m
         | ops::BUFFER_SPANS
         | ops::BUFFER_EDIT
         | ops::BUFFER_SAVE
+        | ops::BUFFER_REVERT
         | ops::CANVAS_LIST
         | ops::CANVAS_TOGGLE => {
             files::request(st, peer, op, &args, reply, cx);

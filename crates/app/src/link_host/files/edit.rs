@@ -1,5 +1,5 @@
-//! Devices editing and saving files (`buffer.edit`, `buffer.save`;
-//! docs/link-protocol.md section 10).
+//! Devices editing, saving and reverting files (`buffer.edit`,
+//! `buffer.save`, `buffer.revert`; docs/link-protocol.md section 10).
 //!
 //! The desktop is the authority. A device's edit names the version it
 //! was made against; edits the doc got since (the desktop typing, other
@@ -43,8 +43,8 @@ use serde_json::{Value, json};
 
 use super::super::peers;
 use super::{
-    Doc, Reply, Shared, TEXT_MAX, Text, attach, delta, editor_view, open_doc, publish, source,
-    sync, target_arg,
+    Doc, Reply, Shared, TEXT_MAX, Text, attach, delta, editor_view, open_doc, publish, read_text,
+    source, sync, target_arg,
 };
 use crate::{
     editor_view::disk_stamp,
@@ -579,6 +579,152 @@ fn save(
         .get(path)
         .map_or(version, |d| d.version);
     Ok(json!({ "saved": true, "version": version }))
+}
+
+// ---- buffer.revert ----
+
+pub(super) fn buffer_revert(
+    st: &Shared,
+    args: &Value,
+    reply: Reply,
+    cx: &mut App,
+) -> Result<(), String> {
+    let version = args
+        .get("version")
+        .and_then(Value::as_u64)
+        .ok_or("missing or bad argument: version")?;
+    let open = open_doc(st, target_arg(args)?, cx);
+    let st = st.clone();
+    cx.spawn(async move |cx| {
+        let r = async {
+            let path = open.await?;
+            let p = path.clone();
+            // The disk as a buffer reads it (for an editor or the kept
+            // buffer), and as the doc reads it (when it follows the disk).
+            let (loaded, disk) = cx
+                .background_executor()
+                .spawn(async move { (Buffer::read(&p), read_text(&p)) })
+                .await;
+            let loaded = loaded.map_err(|e| format!("couldn't read {}: {e}", path.display()))?;
+            cx.update(|cx| revert(&st, &path, version, loaded, disk?, cx))
+        }
+        .await;
+        let _ = reply.send(r);
+    })
+    .detach();
+    Ok(())
+}
+
+/// Throw away the unsaved edits of the file's text at `version` and take
+/// the disk's (`loaded`, just read): in the desktop editor that has it
+/// open, as one undoable step; else the kept buffer reloads and is let go.
+/// Subscribers get the disk's text as a whole replacement.
+fn revert(
+    st: &Shared,
+    path: &Path,
+    version: u64,
+    loaded: sai_buffer::Loaded,
+    (disk, disk_stamp): (Text, Option<super::Stamp>),
+    cx: &mut App,
+) -> Result<Value, String> {
+    catch_up(st, path, cx);
+    let (editor, old_len) = {
+        let s = st.borrow();
+        let d = s.files.docs.get(path).ok_or("couldn't open that file")?;
+        if version > d.version {
+            return Err(format!("unknown version: {version}"));
+        }
+        // Something changed since the device looked: it decides again.
+        if version < d.version {
+            return Err(CONFLICT.into());
+        }
+        let Text::Full(rope) = &d.text else {
+            return Err(TOO_LARGE.into());
+        };
+        (
+            d.editor.as_ref().and_then(|a| a.editor.upgrade()),
+            rope.len_bytes(),
+        )
+    };
+    let stamp = loaded.stamp();
+    let new = if let Some(e) = editor {
+        let (v, rope) = e
+            .update(cx, |e, cx| {
+                if e.revert_for_link(loaded, cx) {
+                    e.text_snapshot()
+                } else {
+                    None
+                }
+            })
+            .ok_or("the file is still loading on the computer")?;
+        if let Some(a) = st
+            .borrow_mut()
+            .files
+            .docs
+            .get_mut(path)
+            .and_then(|d| d.editor.as_mut())
+        {
+            a.version = v;
+        }
+        rope
+    } else {
+        if let Some(m) = Projects::held_buffer_model(path, cx) {
+            m.update(cx, |m, _| {
+                if let Some(h) = m.held_buffer_mut(path) {
+                    h.buffer.reload_from(loaded);
+                    h.disk = stamp.map(Into::into);
+                    h.conflict = false;
+                }
+            });
+            // Clean now: nobody needs to hold it, and it isn't kept.
+            let holds: Vec<_> = {
+                let mut s = st.borrow_mut();
+                let keys: Vec<_> = s
+                    .files
+                    .holds
+                    .keys()
+                    .filter(|(p, _)| p == path)
+                    .cloned()
+                    .collect();
+                keys.into_iter()
+                    .filter_map(|k| s.files.holds.remove(&k))
+                    .collect()
+            };
+            drop(holds);
+            m.update(cx, |m, _| m.release_buffer(path));
+        }
+        if let Some(d) = st.borrow_mut().files.docs.get_mut(path) {
+            d.editor = None;
+            d.held = None;
+            d.stamp = disk_stamp;
+        }
+        match disk {
+            Text::Full(rope) => rope,
+            // Over the limit now: a fresh snapshot says so.
+            text @ Text::TooLarge { .. } => {
+                let version =
+                    publish(st, path, text, None, false, None).ok_or("couldn't open that file")?;
+                return Ok(json!({ "version": version }));
+            }
+        }
+    };
+    let same = matches!(&st.borrow().files.docs.get(path).map(|d| &d.text),
+        Some(Text::Full(r)) if *r == new);
+    if same {
+        return Ok(json!({ "version": version }));
+    }
+    let text = new.to_string();
+    // A whole replacement: nothing made before it can be rebased past it.
+    let version = publish(
+        st,
+        path,
+        Text::from_rope(new),
+        Some(vec![(0, old_len, text)]),
+        false,
+        None,
+    )
+    .ok_or("couldn't open that file")?;
+    Ok(json!({ "version": version }))
 }
 
 // ---- Kept buffers and the disk ----
@@ -1854,6 +2000,194 @@ mod tests {
         let fx = setup(cx);
         let features = fx.client.host_info().features;
         assert!(features.iter().any(|f| f == "buffer_edit"), "{features:?}");
+        assert!(
+            features.iter().any(|f| f == "buffer_revert"),
+            "{features:?}"
+        );
         fx.stop(cx);
+    }
+
+    fn revert_args(fx: &Fx, rel: &str, version: u64) -> Value {
+        json!({"root": fx.root, "path": rel, "version": version})
+    }
+
+    #[gpui::test]
+    fn revert_drops_kept_edits_and_reloads(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        settings(&fx, cx);
+        let file = fx.root.join("notes.txt");
+        write(&file, "one\n");
+        let rx = fx.client.subscribe(&topic(&fx, "notes.txt"), Value::Null);
+        let mut f = Follower::from(&snapshot(cx, &rx));
+        let v0 = f.version;
+        let r = call(
+            cx,
+            &fx,
+            "buffer.edit",
+            edit_args(
+                &fx,
+                "notes.txt",
+                v0,
+                json!([{"range": [3, 3], "text": " two"}]),
+            ),
+        )
+        .unwrap();
+        let v1 = r["version"].as_u64().unwrap();
+        f.reach(cx, &rx, v1);
+        assert_eq!(f.text, "one two\n");
+        // An agent writes the file under the unsaved edit.
+        std::fs::write(&file, "agent wrote this\n").unwrap();
+        // Behind the text: refused, nothing changes.
+        let e = call(cx, &fx, "buffer.revert", revert_args(&fx, "notes.txt", v0)).unwrap_err();
+        assert_eq!(e, "conflict");
+        assert!(
+            fx.model
+                .read_with(cx, |m, _| m.held_buffer(&file).is_some())
+        );
+        let e = call(
+            cx,
+            &fx,
+            "buffer.revert",
+            revert_args(&fx, "notes.txt", v1 + 99),
+        )
+        .unwrap_err();
+        assert!(e.starts_with("unknown version"), "{e}");
+        // At the text: the disk's, as one whole replacement.
+        let r = call(cx, &fx, "buffer.revert", revert_args(&fx, "notes.txt", v1)).unwrap();
+        let v2 = r["version"].as_u64().unwrap();
+        assert!(v2 > v1);
+        let ev = event(cx, &rx);
+        assert_eq!(
+            ev,
+            json!({"version": v2, "edits": [{"range": [0, 8], "text": "agent wrote this\n"}]})
+        );
+        f.apply(&ev);
+        // Nothing unsaved: not kept, not held, the file untouched.
+        assert!(
+            fx.model
+                .read_with(cx, |m, _| m.held_buffer(&file).is_none())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "agent wrote this\n"
+        );
+        // A whole replacement can't be rebased past.
+        let e = call(
+            cx,
+            &fx,
+            "buffer.edit",
+            edit_args(
+                &fx,
+                "notes.txt",
+                v1,
+                json!([{"range": [0, 0], "text": "x"}]),
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(e, "conflict");
+        // Already the disk's: the same version, no event.
+        let r = call(cx, &fx, "buffer.revert", revert_args(&fx, "notes.txt", v2)).unwrap();
+        assert_eq!(r["version"], v2);
+        for _ in 0..3 {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+        }
+        assert!(rx.try_recv().is_err());
+        // Edits after it go on as usual (and keep a buffer again).
+        let r = call(
+            cx,
+            &fx,
+            "buffer.edit",
+            edit_args(
+                &fx,
+                "notes.txt",
+                v2,
+                json!([{"range": [0, 5], "text": "an"}]),
+            ),
+        )
+        .unwrap();
+        f.reach(cx, &rx, r["version"].as_u64().unwrap());
+        assert_eq!(f.text, "an wrote this\n");
+        fx.stop(cx);
+    }
+
+    #[gpui::test]
+    fn revert_in_open_editor_is_one_undo_step(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        settings(&fx, cx);
+        let file = fx.root.join("src/main.rs");
+        write(&file, "fn main() {}\n");
+        let editor = open_editor(cx, &file);
+        let rx = fx.client.subscribe(&topic(&fx, "src/main.rs"), Value::Null);
+        let mut f = Follower::from(&snapshot(cx, &rx));
+        let r = call(
+            cx,
+            &fx,
+            "buffer.edit",
+            edit_args(
+                &fx,
+                "src/main.rs",
+                f.version,
+                json!([{"range": [11, 11], "text": "\n    run();\n"}]),
+            ),
+        )
+        .unwrap();
+        let v1 = r["version"].as_u64().unwrap();
+        f.reach(cx, &rx, v1);
+        assert!(editor.read_with(cx, |e, _| e.is_dirty()));
+        let r = call(
+            cx,
+            &fx,
+            "buffer.revert",
+            revert_args(&fx, "src/main.rs", v1),
+        )
+        .unwrap();
+        let v2 = r["version"].as_u64().unwrap();
+        // The editor has the disk's text, clean.
+        assert_eq!(editor_text(cx, &editor), "fn main() {}\n");
+        assert!(!editor.read_with(cx, |e, _| e.is_dirty()));
+        let ev = event(cx, &rx);
+        assert_eq!(ev["version"], v2);
+        assert_eq!(
+            ev["edits"],
+            json!([{"range": [0, 25], "text": "fn main() {}\n"}])
+        );
+        f.apply(&ev);
+        assert_eq!(f.text, "fn main() {}\n");
+        // Undo there brings the device's edit back.
+        editor.update(cx, |e, cx| e.undo_for_test(cx));
+        assert_eq!(editor_text(cx, &editor), "fn main() {\n    run();\n}\n");
+        assert!(editor.read_with(cx, |e, _| e.is_dirty()));
+        fx.stop(cx);
+    }
+
+    /// The protocol's revert example applies to the text it names.
+    #[test]
+    fn revert_fixture_fits_its_text() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../link/fixtures/v1");
+        let read = |n: &str| -> Value {
+            serde_json::from_str(&std::fs::read_to_string(dir.join(n)).unwrap()).unwrap()
+        };
+        let snap = read("ev_buffer_snapshot.json")["data"]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut f = Follower {
+            text: snap.clone(),
+            version: 12,
+        };
+        f.apply(&read("ev_buffer_edits.json")["data"]);
+        f.apply(&read("ev_buffer_device_edit.json")["data"]);
+        let req = read("req_buffer_revert.json");
+        assert_eq!(req["op"], "buffer.revert");
+        assert_eq!(req["args"]["version"], f.version);
+        let ev = read("ev_buffer_revert.json")["data"].clone();
+        assert_eq!(ev["edits"][0]["range"], json!([0, f.text.len()]));
+        assert_eq!(
+            read("res_buffer_revert.json")["data"]["version"],
+            ev["version"]
+        );
+        f.apply(&ev);
+        assert_eq!(f.text, snap);
     }
 }

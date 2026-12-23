@@ -138,6 +138,7 @@ pub mod ops {
     pub const GIT_SWITCH: &str = "git.switch";
     pub const GIT_PULL: &str = "git.pull";
     pub const GIT_PUSH: &str = "git.push";
+    pub const BUFFER_REVERT: &str = "buffer.revert";
 }
 
 /// Subscription topics. `project/<root>`, `chat/<id>`,
@@ -205,6 +206,8 @@ pub mod features {
     pub const GIT: &str = "git";
     /// The desktop serves `search/<root>` topics.
     pub const SEARCH: &str = "search";
+    /// The desktop serves `buffer.revert`.
+    pub const BUFFER_REVERT: &str = "buffer_revert";
 }
 
 #[cfg(test)]
