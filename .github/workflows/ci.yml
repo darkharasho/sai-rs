@@ -31,6 +31,11 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
 
+      # release.yml prints Xcode errors only through this filter (names must
+      # never reach a log).
+      - name: Xcode error redaction
+        run: scripts/redact-xcode-errors-test.sh
+
       - name: Linux system libraries
         run: |
           sudo apt-get update

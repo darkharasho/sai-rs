@@ -161,7 +161,8 @@ Before the next `v*` tag can reach TestFlight:
    value from stdin, so it never lands in shell history or logs).
 4. Try it without uploading, from any branch:
    `gh workflow run release.yml --ref <branch> -f platforms=ios -f store_upload=false`
-   now makes an App Store signed IPA (the `ios` artifact, kept 7 days). A run
+   makes the `ios` artifact (kept 7 days): an App Store signed IPA once the App
+   Store Connect record and secrets exist, an ad-hoc one until then. A run
    from `main` with `store_upload=true` uploads to TestFlight, gets a
    `shorebird/ios` tag, and the hourly reconcile then sends it to App Store
    review, so only do that with a build you'd ship.
@@ -192,4 +193,7 @@ The Windows verify step prints only the signature status. Never print the
 certificate subject in logs or release notes. For the same reason the iOS
 export writes Xcode's output (certificate and team names) to a file that is
 never printed or uploaded; the log shows only a status line, or on failure the
-`error:` lines with every quoted or bracketed string blanked out.
+`error:` lines through `scripts/redact-xcode-errors.sh`: signing errors are
+withheld whole, others cut at their first quote or bracket (tested by
+`scripts/redact-xcode-errors-test.sh` in `ci.yml`). Reproduce an export failure
+locally to see the full message.

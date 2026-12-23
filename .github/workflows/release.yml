@@ -501,8 +501,9 @@ jobs:
       # Xcode's export output can name the signing certificate and the team, and
       # for an individual account both are a personal name. So it goes to a file
       # in $RUNNER_TEMP that is never printed or uploaded: the log gets a status
-      # line, and on failure only the `error:` lines with every quoted or
-      # bracketed string blanked out.
+      # line, and on failure only the `error:` lines through
+      # scripts/redact-xcode-errors.sh (signing errors withheld, others cut at
+      # their first quote or bracket).
       - name: Sign and export
         env:
           SIGNED: ${{ steps.store.outputs.signed }}
@@ -542,9 +543,8 @@ jobs:
               -authenticationKeyIssuerID "$ASC_ISSUER_ID" >"$log" 2>&1; then
               echo "xcodebuild -exportArchive ($1): succeeded"
             else
-              echo "::error::xcodebuild -exportArchive ($1) failed. Its errors, names blanked out:"
-              grep -E 'error:' "$log" | head -20 \
-                | sed -E 's/"[^"]*"/"…"/g; s/“[^”]*”/“…”/g; s/'"'"'[^'"'"']*'"'"'/'"'"'…'"'"'/g; s/\([^)]*\)/(…)/g; s/\[[^]]*\]/[…]/g; s/<[^>]*>/<…>/g; s/((Apple|iPhone|iOS|Mac) (Distribution|Development|Developer)):[^,;]*/\1: …/g; s/([Tt]eam) [^,.;:]+/\1 …/g' || true
+              echo "::error::xcodebuild -exportArchive ($1) failed. Its errors, redacted (reproduce locally for details):"
+              ../scripts/redact-xcode-errors.sh "$log"
               return 1
             fi
           }
