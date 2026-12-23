@@ -111,6 +111,19 @@ class Connections extends Notifier<ConnectionsState> {
   static const retryOffline = Duration(seconds: 15);
   static const backgroundGrace = Duration(seconds: 30);
 
+  /// Hidden longer than this, every link is replaced on resume: iOS
+  /// suspends the app about 5 s after it leaves, and a socket that slept
+  /// through that may be dead without knowing it yet (the protocol sends
+  /// fresh snapshots on the new link, so this is cheap).
+  static const staleAfter = Duration(seconds: 5);
+
+  /// The wall clock (tests replace it). Wall time, not a timer: timers
+  /// don't run while iOS has the app suspended.
+  DateTime Function() now = DateTime.now;
+
+  /// When the app was last hidden, until it comes back.
+  DateTime? _hiddenAt;
+
   Timer? _poll;
   Timer? _background;
   bool _running = false;
@@ -160,10 +173,14 @@ class Connections extends Notifier<ConnectionsState> {
   /// The app came back: links that died while it was away are replaced at
   /// once instead of waiting out their backoff, and computers that refused
   /// this device get one more try (it may have been paired again there).
+  /// After more than [staleAfter] hidden, every link is replaced.
   Future<void> resumed() async {
+    final hiddenAt = _hiddenAt;
+    _hiddenAt = null;
+    final stale = hiddenAt != null && now().difference(hiddenAt) > staleAfter;
     for (final m in state.machines) {
       final l = m.link;
-      final dead = l != null && (!l.isConnected || l.isRefused);
+      final dead = l != null && (stale || !l.isConnected || l.isRefused);
       if (dead || (l == null && m.state == ConnState.notPaired)) {
         _drop(m.id, ConnState.connecting);
       }
@@ -192,6 +209,7 @@ class Connections extends Notifier<ConnectionsState> {
   /// The app went to the background: close the links after
   /// [backgroundGrace].
   void backgrounded() {
+    _hiddenAt ??= now();
     if (!_running || _background != null) return;
     _background = Timer(backgroundGrace, _sleep);
   }

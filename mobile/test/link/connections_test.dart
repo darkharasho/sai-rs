@@ -67,10 +67,13 @@ void main() {
     expect(api.connectCalls, hasLength(1));
     expect(c.read(connectionsProvider).of('d1')!.state, ConnState.lan);
     final first = api.link('d1');
+    var now = DateTime(2026, 12, 22, 12);
+    c.read(connectionsProvider.notifier).now = () => now;
 
     // A short trip to the background keeps the link.
     background(tester);
-    await tester.pump(const Duration(seconds: 20));
+    await tester.pump(const Duration(seconds: 4));
+    now = now.add(const Duration(seconds: 4));
     foreground(tester);
     await tester.pumpAndSettle();
     expect(first.closed, isFalse);
@@ -93,6 +96,35 @@ void main() {
     expect(second, isNot(same(first)));
     expect(second, same(api.link('d1')));
     expect(first.closed, isTrue);
+  });
+
+  testWidgets('resume_after_5s_hidden_replaces_every_link', (tester) async {
+    final api = FakeLinkApi()
+      ..paired.addAll([FakeLinkApi.machine('d1'), FakeLinkApi.machine('d2')]);
+    await tester.pumpWidget(managed(api));
+    await tester.pumpAndSettle();
+    final c = containerIn(tester);
+    var now = DateTime(2026, 12, 22, 12);
+    c.read(connectionsProvider.notifier).now = () => now;
+    final (a, b) = (api.link('d1'), api.link('d2'));
+    background(tester);
+    // iOS froze the app (no timers ran) for 6 s; the sockets look fine
+    // but may be dead.
+    now = now.add(const Duration(seconds: 6));
+    foreground(tester);
+    await tester.pumpAndSettle();
+    expect((a.closeCalls, b.closeCalls), (1, 1));
+    expect(api.connectCalls, hasLength(4));
+    expect(c.read(connectionsProvider).of('d1')!.link, isNot(same(a)));
+    expect(c.read(connectionsProvider).of('d1')!.state, ConnState.lan);
+    // The next quick trip keeps the new links.
+    final fresh = c.read(connectionsProvider).of('d1')!.link;
+    background(tester);
+    now = now.add(const Duration(seconds: 2));
+    foreground(tester);
+    await tester.pumpAndSettle();
+    expect(c.read(connectionsProvider).of('d1')!.link, same(fresh));
+    expect(api.connectCalls, hasLength(4));
   });
 
   testWidgets('resume_replaces_a_link_that_dropped', (tester) async {
