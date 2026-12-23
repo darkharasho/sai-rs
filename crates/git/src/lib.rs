@@ -229,8 +229,8 @@ pub const STOP_GRACE: Duration = Duration::from_secs(2);
 /// as `Interrupted` and `TimedOut` errors. The command runs in a process
 /// group of its own (a Job on Windows), and stopping it stops the group
 /// (hooks, ssh, credential helpers it started): SIGTERM, then SIGKILL
-/// after [`STOP_GRACE`]. Whatever it leaves running once it exits is
-/// killed too.
+/// after [`STOP_GRACE`]. After a normal exit what it left running stays
+/// (git's credential-cache and fsmonitor daemons).
 pub fn output_limited(
     mut cmd: Command,
     stdin: Option<Vec<u8>>,
@@ -244,7 +244,7 @@ pub fn output_limited(
     })
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
-    let tree = sai_host::Tree::spawn(&mut cmd, true)?;
+    let tree = sai_host::Tree::spawn_keeping(&mut cmd)?;
     let (pin, pout, perr) = tree.with_child(|c| (c.stdin.take(), c.stdout.take(), c.stderr.take()));
     let feed = pin.zip(stdin).map(|(mut pipe, bytes)| {
         std::thread::spawn(move || {
@@ -860,6 +860,38 @@ mod tests {
             assert!(Instant::now() < end, "child {pid} outlived its group");
             std::thread::sleep(Duration::from_millis(20));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a command leaves running after a normal exit stays (git's
+    /// credential-cache daemon).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn helpers_outlive_a_normal_exit() {
+        let dir = std::env::temp_dir().join(format!("sai-git-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pidfile = dir.join("pid");
+        let mut sh = Command::new("sh");
+        // The helper's output goes elsewhere, as a daemon's does, so the
+        // pipes close when `sh` exits.
+        sh.arg("-c")
+            .arg("sleep 30 >/dev/null 2>&1 & echo $! > \"$1\"")
+            .arg("sh")
+            .arg(&pidfile);
+        let never = AtomicBool::new(false);
+        let out = output_limited(sh, None, Duration::from_secs(10), &never).unwrap();
+        assert!(out.status.success());
+        let pid = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .to_string();
+        std::thread::sleep(Duration::from_millis(200));
+        let alive = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|s| s.split(' ').nth(2) != Some("Z"));
+        assert!(alive, "helper {pid} was killed after a normal exit");
+        // Clean up the helper.
+        let _ = Command::new("kill").arg(&pid).status();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

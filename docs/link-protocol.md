@@ -755,9 +755,10 @@ run one at a time per project: one sent while another runs there fails
 at once with `git is busy` (the device may retry). Afterwards followers
 of `git/<root>` get the new status (after the `res`). An op that runs
 longer than 120 seconds (30 seconds for `git.diff` and `git.branches`)
-is stopped, with everything it started (hooks, ssh), and fails with `git
-didn't finish`. A failing git command fails the op with git's own
-message cut to one line: its
+is stopped, with everything it started (hooks, ssh; outside Flatpak),
+and fails with `git didn't finish`. After a normal exit, helpers git
+leaves running (its credential cache) stay. A failing git command fails
+the op with git's own message cut to one line: its
 `fatal: ` or `error: ` line without that prefix, else its first line (for
 example `No configured push destination.`). All need feature `git`.
 

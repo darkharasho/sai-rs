@@ -141,6 +141,10 @@ pub struct Tree {
     child: Mutex<Child>,
     exited: Mutex<Option<ExitStatus>>,
     group: bool,
+    /// What the child leaves running in its group is killed when it
+    /// exits (and, on Windows, when the Tree goes). Off for a child whose
+    /// helpers must outlive a normal exit (git's credential cache).
+    reap: bool,
     #[cfg(windows)]
     job: Option<std::os::windows::io::OwnedHandle>,
 }
@@ -148,6 +152,18 @@ pub struct Tree {
 impl Tree {
     /// Start `cmd` (made with [`command`]).
     pub fn spawn(cmd: &mut Command, group: bool) -> io::Result<Self> {
+        Self::spawn_with(cmd, group, true)
+    }
+
+    /// Start `cmd` in a group of its own whose members are left alone
+    /// when it exits normally: only [`Tree::stop`] or [`Tree::kill`] (a
+    /// timeout, a cancel) take the group down. For git, whose daemons
+    /// (credential-cache, fsmonitor) must survive a successful run.
+    pub fn spawn_keeping(cmd: &mut Command) -> io::Result<Self> {
+        Self::spawn_with(cmd, true, false)
+    }
+
+    fn spawn_with(cmd: &mut Command, group: bool, reap: bool) -> io::Result<Self> {
         // In a Flatpak the child is flatpak-spawn; it forwards SIGTERM to
         // the host process and can't be grouped with it.
         let group = group && !flatpak();
@@ -158,11 +174,16 @@ impl Tree {
         }
         let child = cmd.spawn()?;
         #[cfg(windows)]
-        let job = if group { job::attach(&child) } else { None };
+        let job = if group {
+            job::attach(&child, reap)
+        } else {
+            None
+        };
         Ok(Self {
             child: Mutex::new(child),
             exited: Mutex::new(None),
             group,
+            reap,
             #[cfg(windows)]
             job,
         })
@@ -191,7 +212,9 @@ impl Tree {
                 *exited = Some(status);
                 // What it left running goes with it. Its group id can't be
                 // reused while any member is alive, so this can't hit others.
-                self.kill_group(child.id());
+                if self.reap {
+                    self.kill_group(child.id());
+                }
             }
         }
         *exited
@@ -239,16 +262,16 @@ impl Tree {
 
     /// Stop the child and its group gently: SIGTERM to the group (so git,
     /// say, removes its lock files and its hooks end too), then SIGKILL
-    /// to what's left after `grace`. Once the child exits the rest of its
-    /// group is killed at once ([`Tree::try_wait`]). Windows has no
-    /// gentle stop: the Job (or the child) is terminated.
+    /// to the whole group after `grace`, or as soon as the child has
+    /// exited, whatever the mode ([`Tree::spawn_keeping`] included).
+    /// Windows has no gentle stop: the Job (or the child) is terminated.
     pub fn stop(&self, grace: Duration) {
         if self.try_wait().is_some() {
             return;
         }
         #[cfg(unix)]
         {
-            {
+            let pid = {
                 let exited = self.exited.lock().unwrap_or_else(|e| e.into_inner());
                 if exited.is_some() {
                     return;
@@ -263,10 +286,14 @@ impl Tree {
                         libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
                     }
                 }
-            }
+                child.id()
+            };
             let end = std::time::Instant::now() + grace;
             while std::time::Instant::now() < end {
                 if self.try_wait().is_some() {
+                    // The rest of the group: its id can't be reused while
+                    // any member is alive.
+                    self.kill_group(pid);
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(20));
@@ -323,10 +350,11 @@ mod job {
         SetInformationJobObject, TerminateJobObject,
     };
 
-    /// Put `child` in a new Job Object that kills everything in it when
-    /// the last handle closes (also when sai-rs itself dies). Processes the
-    /// child starts join the job. None if Windows refuses.
-    pub(super) fn attach(child: &Child) -> Option<OwnedHandle> {
+    /// Put `child` in a new Job Object; with `kill_on_close` everything in
+    /// it is killed when the last handle closes (also when sai-rs itself
+    /// dies). Processes the child starts join the job. None if Windows
+    /// refuses.
+    pub(super) fn attach(child: &Child, kill_on_close: bool) -> Option<OwnedHandle> {
         // SAFETY: plain Win32 calls; the job handle is owned right away
         // and closed on every path, the process handle is borrowed from
         // the live `Child`.
@@ -337,7 +365,9 @@ mod job {
             }
             let job = OwnedHandle::from_raw_handle(raw as _);
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if kill_on_close {
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            }
             let ok = SetInformationJobObject(
                 job.as_raw_handle() as _,
                 JobObjectExtendedLimitInformation,
