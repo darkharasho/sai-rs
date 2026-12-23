@@ -1,0 +1,39 @@
+# Publishes site/ (home, support and privacy pages for the App Store listing) to GitHub Pages:
+# https://darkharasho.github.io/sai-rs/
+name: pages
+
+on:
+  push:
+    branches: [main]
+    paths: ["site/**", "assets/logo.svg", "assets/fonts/**", ".github/workflows/pages.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+      - name: Assemble
+        run: |
+          mkdir -p _site/fonts
+          cp -r site/. _site/
+          cp assets/logo.svg _site/
+          cp assets/fonts/lilex/Lilex-Regular.ttf assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf _site/fonts/
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
+        with:
+          path: _site
+      - id: deploy
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
