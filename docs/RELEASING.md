@@ -99,8 +99,10 @@ App Store catching up on its own.
     export (`xcodebuild -exportArchive -allowProvisioningUpdates`, automatic
     signing with the App Store Connect API key: Xcode makes the distribution
     certificate and profile) and uploads it to TestFlight.
-  - When the build doesn't go to TestFlight, the IPA is the `ios` workflow
-    artifact (kept 7 days).
+  - Only an ad-hoc signed IPA (no App Store Connect setup yet) becomes the
+    `ios` workflow artifact (kept 7 days). An App Store signed IPA is never
+    uploaded as an artifact: its profile and signature carry the account
+    holder's name and the repo is public. The run only logs a status line.
   - `shorebird-shipped` tags the build `shorebird/ios/<version>+<build>` once
     TestFlight has it. Dry runs and failed uploads get no tag, so they're never
     patched.
@@ -161,8 +163,9 @@ Before the next `v*` tag can reach TestFlight:
    value from stdin, so it never lands in shell history or logs).
 4. Try it without uploading, from any branch:
    `gh workflow run release.yml --ref <branch> -f platforms=ios -f store_upload=false`
-   makes the `ios` artifact (kept 7 days): an App Store signed IPA once the App
-   Store Connect record and secrets exist, an ad-hoc one until then. A run
+   archives and exports the app. Until the App Store Connect record and
+   secrets exist it makes the ad-hoc `ios` artifact (kept 7 days); after that
+   the App Store signed export only reports a status line. A run
    from `main` with `store_upload=true` uploads to TestFlight, gets a
    `shorebird/ios` tag, and the hourly reconcile then sends it to App Store
    review, so only do that with a build you'd ship.

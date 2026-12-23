@@ -355,7 +355,8 @@ jobs:
   # - no App Store Connect secrets: an ad-hoc signed IPA (installable on nothing,
   #   proof the archive builds) instead of an App Store signed one;
   # - no App Store Connect app record: no upload.
-  # The IPA is a workflow artifact either way. publish doesn't wait for this job.
+  # Only the ad-hoc IPA is a workflow artifact (an App Store signed one carries
+  # the account holder's name). publish doesn't wait for this job.
   ios:
     needs: version
     if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || contains(inputs.platforms, 'ios')
@@ -548,8 +549,11 @@ jobs:
               return 1
             fi
           }
+          # The App Store signed IPA stays in $RUNNER_TEMP: its provisioning
+          # profile and signature carry the account holder's name, so it is
+          # never copied to dist/ or uploaded as an artifact (public repo).
           export_to export "$RUNNER_TEMP/export"
-          cp "$RUNNER_TEMP"/export/*.ipa "../dist/sai-rs-$NAME-$NUMBER.ipa"
+          ls "$RUNNER_TEMP"/export/*.ipa >/dev/null
           if [ "$UPLOAD" = true ]; then
             export_to upload "$RUNNER_TEMP/upload"
             echo "Uploaded sai-rs $NAME ($NUMBER) to App Store Connect; it shows in TestFlight once processed." >> "$GITHUB_STEP_SUMMARY"
@@ -562,18 +566,20 @@ jobs:
         if: steps.store.outputs.upload == 'true'
         run: echo "version=$NAME+$NUMBER" >> "$GITHUB_OUTPUT"
 
-      # The IPA only when it didn't go to TestFlight (dry runs and degraded builds).
+      # Only the ad-hoc IPA is ever an artifact (dry runs and degraded builds):
+      # it carries no personal name. An App Store signed export only gets the
+      # status line above.
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
-        if: steps.store.outputs.upload != 'true'
+        if: steps.store.outputs.signed != 'true'
         with:
           name: ios
-          path: dist/*.ipa
+          path: dist/*-adhoc.ipa
           if-no-files-found: error
           retention-days: 7
 
       - name: Remove the key and the export logs
         if: always()
-        run: rm -f "$RUNNER_TEMP"/AuthKey_*.p8 "$RUNNER_TEMP"/xcodebuild-*.log
+        run: rm -rf "$RUNNER_TEMP"/AuthKey_*.p8 "$RUNNER_TEMP"/xcodebuild-*.log "$RUNNER_TEMP"/export "$RUNNER_TEMP"/upload
 
   # Tags each Shorebird release that reached TestFlight as
   # shorebird/ios/<NAME+NUMBER>. patch.yml patches the newest tagged ones, so dry
