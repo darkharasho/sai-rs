@@ -122,7 +122,11 @@ jobs:
 
       - name: Install flutter_rust_bridge_codegen
         if: steps.frb.outputs.cache-hit != 'true'
-        run: cargo install flutter_rust_bridge_codegen --version 2.13.0 --locked
+        # Another cache can bring an older or matching binary back; replace
+        # it unless it is already this version.
+        run: |
+          flutter_rust_bridge_codegen --version 2>/dev/null | grep -q '2\.13\.0' ||
+            cargo install flutter_rust_bridge_codegen --version 2.13.0 --locked --force
 
       - name: FFI bindings are current
         working-directory: mobile
