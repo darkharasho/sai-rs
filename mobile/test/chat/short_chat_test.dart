@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sai_rs/chat/chat_data.dart' show isEchoOf;
 import 'package:sai_rs/chat/chat_screen.dart';
@@ -31,6 +32,7 @@ Future<void> openChatOn(
   ChatDesk desk,
   Size size, {
   EdgeInsets insets = EdgeInsets.zero,
+  List<Override> overrides = const [],
 }) async {
   useScreen(tester, size);
   const r = 3.0;
@@ -44,7 +46,7 @@ Future<void> openChatOn(
   tester.view.viewPadding = pad;
   addTearDown(tester.view.resetPadding);
   addTearDown(tester.view.resetViewPadding);
-  await tester.pumpWidget(shellApp(desk.api));
+  await tester.pumpWidget(shellApp(desk.api, overrides: overrides));
   await tester.pumpAndSettle();
   container(tester).read(shellProvider.notifier).openChat('d1', root, 'c1');
   await tester.pumpAndSettle();
@@ -266,36 +268,25 @@ void main() {
   });
 
   testWidgets('nothing_under_the_cutout_landscape', (tester) async {
-    // Landscape: the cutout on the left.
+    // A phone turned: the camera's side and the other alike (no rail).
     await openChatOn(
       tester,
       busyDesk(),
       const Size(678, 466),
-      insets: const EdgeInsets.only(left: duoTop, bottom: duoBottom),
-    );
-    expect(
-      overlapping(tester, const Rect.fromLTWH(0, 0, duoTop, 466)),
-      isEmpty,
-    );
-    expect(
-      overlapping(
-        tester,
-        const Rect.fromLTWH(0, 466 - duoBottom, 678, duoBottom),
+      insets: const EdgeInsets.only(
+        left: duoTop,
+        right: duoTop,
+        bottom: duoBottom,
       ),
-      isEmpty,
     );
-    // And on the right, turned the other way.
-    await tester.pumpWidget(const SizedBox());
-    await openChatOn(
-      tester,
-      busyDesk(),
-      const Size(678, 466),
-      insets: const EdgeInsets.only(right: duoTop, bottom: duoBottom),
-    );
-    expect(
-      overlapping(tester, const Rect.fromLTWH(678 - duoTop, 0, duoTop, 466)),
-      isEmpty,
-    );
+    expect(find.byKey(ShellKeys.rail), findsNothing);
+    for (final band in [
+      const Rect.fromLTWH(0, 0, duoTop, 466),
+      const Rect.fromLTWH(678 - duoTop, 0, duoTop, 466),
+      const Rect.fromLTWH(0, 466 - duoBottom, 678, duoBottom),
+    ]) {
+      expect(overlapping(tester, band), isEmpty, reason: '$band');
+    }
   });
 
   testWidgets('queued_messages_render_in_transcript_short', (tester) async {

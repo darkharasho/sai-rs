@@ -14,6 +14,8 @@ import '../theme/sai_theme.dart';
 import '../theme/tokens.g.dart';
 import 'breakpoints.dart';
 import 'hinge.dart';
+import 'rail.dart';
+import 'screen.dart';
 import 'shell_state.dart';
 import 'shortcuts.dart';
 import 'views.dart';
@@ -30,20 +32,81 @@ class SaiScaffold extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final shell = ref.read(shellProvider.notifier);
-    final layout = layoutFor(MediaQuery.sizeOf(context).width);
+    final mq = MediaQuery.of(context);
+    final layout = layoutFor(mq.size.width);
     final hinge = Hinge.of(context);
+    final column = SideColumn.of(mq, ref.watch(nativeScreenProvider));
+    final rail = column != null;
+    Widget body = switch (layout) {
+      SaiLayout.compact => _Compact(rail: rail),
+      SaiLayout.medium => _Medium(hinge: hinge, rail: rail),
+      SaiLayout.expanded => _Expanded(hinge: hinge),
+    };
+    if (column != null) {
+      // The column is the rail's: the layout runs up to it, with no inset
+      // left on that side.
+      body = Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (!column.right) _Rail(column: column),
+          Expanded(
+            child: MediaQuery.removePadding(
+              context: context,
+              removeLeft: !column.right,
+              removeRight: column.right,
+              child: body,
+            ),
+          ),
+          if (column.right) _Rail(column: column),
+        ],
+      );
+    }
     return KeyedSubtree(
       key: ShellKeys.root,
       child: ShellShortcuts(
         onNewChat: shell.newChat,
         onSwitch: () => unawaited(showSwitcher(context)),
         onView: shell.setView,
-        child: switch (layout) {
-          SaiLayout.compact => const _Compact(),
-          SaiLayout.medium => _Medium(hinge: hinge),
-          SaiLayout.expanded => _Expanded(hinge: hinge),
-        },
+        child: body,
       ),
+    );
+  }
+}
+
+/// Opens the compact drawer from outside it (the rail's menu).
+class DrawerRequest extends Notifier<int> {
+  @override
+  int build() => 0;
+
+  void open() => state++;
+}
+
+final drawerRequestProvider = NotifierProvider<DrawerRequest, int>(
+  DrawerRequest.new,
+);
+
+/// [SideRail] for the current place: the menu opens the compact drawer
+/// (or the switcher in wider layouts), the clock shows the open chat's
+/// running turn.
+class _Rail extends ConsumerWidget {
+  const _Rail({required this.column});
+
+  final SideColumn column;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final place = ref.watch(shellPlaceProvider);
+    final shell = ref.read(shellProvider.notifier);
+    final compact =
+        layoutFor(MediaQuery.sizeOf(context).width) == SaiLayout.compact;
+    return SideRail(
+      column: column,
+      active: place.state.view,
+      onView: shell.setView,
+      onMenu: compact
+          ? ref.read(drawerRequestProvider.notifier).open
+          : () => unawaited(showSwitcher(context)),
+      clock: _TurnClock(place: place, vertical: true),
     );
   }
 }
@@ -299,7 +362,11 @@ class _ViewBarState extends State<ViewBar> {
 // Compact
 
 class _Compact extends ConsumerStatefulWidget {
-  const _Compact();
+  const _Compact({this.rail = false});
+
+  /// The side rail holds the menu, the clock and the views: the top bar
+  /// and the foot have none.
+  final bool rail;
 
   @override
   ConsumerState<_Compact> createState() => _CompactState();
@@ -318,6 +385,7 @@ class _CompactState extends ConsumerState<_Compact>
   @override
   void initState() {
     super.initState();
+    ref.listenManual(drawerRequestProvider, (_, _) => _open());
     // Back closes an open drawer: rebuild the PopScope when it opens or
     // shuts.
     _drawer.addStatusListener((_) {
@@ -358,7 +426,8 @@ class _CompactState extends ConsumerState<_Compact>
     final c = SaiTheme.of(context).colors;
     final home = place.project == null;
     final shell = ref.read(shellProvider.notifier);
-    final views = short
+    final rail = widget.rail;
+    final views = short && !rail
         ? Row(
             key: ShellKeys.headerViews,
             mainAxisSize: MainAxisSize.min,
@@ -378,8 +447,10 @@ class _CompactState extends ConsumerState<_Compact>
       key: ShellKeys.topBar,
       child: PaneRow(
         children: [
-          _MenuButton(onTap: _open),
-          const SizedBox(width: SaiSpace.s),
+          if (!rail) ...[
+            _MenuButton(onTap: _open),
+            const SizedBox(width: SaiSpace.s),
+          ],
           if (home) ...[
             SaiLabel('01/', color: c.accent),
             const SizedBox(width: SaiSpace.xs),
@@ -395,9 +466,9 @@ class _CompactState extends ConsumerState<_Compact>
             const SizedBox(width: SaiSpace.xs),
             const Expanded(child: _PlaceName()),
             const SizedBox(width: SaiSpace.s),
-            if (short)
+            if (short && !rail)
               _TurnClock(place: place)
-            else
+            else if (!short)
               SaiLabel(place.state.view.label, color: c.accent),
           ],
           if (views != null) ...[const SizedBox(width: SaiSpace.s), views],
@@ -422,6 +493,9 @@ class _CompactState extends ConsumerState<_Compact>
     final slots = ref.watch(viewSlotsProvider);
     final shell = ref.read(shellProvider.notifier);
     final short = isShortLayout(MediaQuery.sizeOf(context));
+    // The views are in the bottom strip, unless the header or the rail
+    // has them.
+    final strip = !short && !widget.rail;
     final s = place.state;
     // Who takes the home indicator: the strip (tall), the chat's composer
     // (short; its surface runs under it), or a safe area.
@@ -430,7 +504,7 @@ class _CompactState extends ConsumerState<_Compact>
         s.machineId != null &&
         (s.chatId != null || (s.newChat && s.project != null));
     final Widget body;
-    if (!short) {
+    if (strip) {
       body = MediaQuery.removePadding(
         context: context,
         removeBottom: true,
@@ -463,7 +537,7 @@ class _CompactState extends ConsumerState<_Compact>
                   SafeArea(bottom: false, child: _topBar(place, short: short)),
                   const Hairline(),
                   Expanded(child: body),
-                  if (!short)
+                  if (strip)
                     ViewBar(
                       key: ShellKeys.bottomStrip,
                       strip: true,
@@ -515,7 +589,7 @@ class _CompactState extends ConsumerState<_Compact>
                         child: GestureDetector(
                           onHorizontalDragUpdate: _dragUpdate,
                           onHorizontalDragEnd: _dragEnd,
-                          child: _Drawer(onClose: _close, short: short),
+                          child: _Drawer(onClose: _close, short: !strip),
                         ),
                       ),
                     ],
@@ -638,9 +712,12 @@ class _Drawer extends ConsumerWidget {
 /// The short top bar's spinner and elapsed time, while the open chat's
 /// turn runs.
 class _TurnClock extends ConsumerWidget {
-  const _TurnClock({required this.place});
+  const _TurnClock({required this.place, this.vertical = false});
 
   final ShellPlace place;
+
+  /// Spinner above the time (the side rail).
+  final bool vertical;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -651,7 +728,7 @@ class _TurnClock extends ConsumerWidget {
       chatProvider(ChatKey(m, id)).select((s) => s.busy ? s.turnStart : null),
     );
     if (started == null) return const SizedBox.shrink();
-    return HeaderClock(started: started);
+    return HeaderClock(started: started, vertical: vertical);
   }
 }
 
@@ -698,9 +775,12 @@ class _ChatStatus extends ConsumerWidget {
 // Medium
 
 class _Medium extends ConsumerWidget {
-  const _Medium({this.hinge});
+  const _Medium({this.hinge, this.rail = false});
 
   final Hinge? hinge;
+
+  /// The side rail has the views: no strip in the list pane.
+  final bool rail;
 
   static const listWidth = 320.0;
 
@@ -736,15 +816,16 @@ class _Medium extends ConsumerWidget {
             ),
             // Only the views there are: at 320 dp the faint ones would
             // crowd the strip (compact and expanded still list them).
-            ViewBar(
-              strip: true,
-              views: [
-                for (final v in SaiView.values)
-                  if (v.available) v,
-              ],
-              active: view,
-              onView: shell.setView,
-            ),
+            if (!rail)
+              ViewBar(
+                strip: true,
+                views: [
+                  for (final v in SaiView.values)
+                    if (v.available) v,
+                ],
+                active: view,
+                onView: shell.setView,
+              ),
             const Hairline(),
             Expanded(child: list),
           ],

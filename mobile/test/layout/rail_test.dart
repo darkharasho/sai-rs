@@ -1,0 +1,179 @@
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:sai_rs/chat/chat_screen.dart';
+import 'package:sai_rs/chat/working.dart';
+import 'package:sai_rs/inbox/machines_screen.dart';
+import 'package:sai_rs/layout/screen.dart';
+import 'package:sai_rs/layout/shell_state.dart';
+import 'package:sai_rs/layout/views.dart';
+import 'package:sai_rs/theme/tokens.g.dart';
+
+import '../chat/chat_test.dart' show container;
+import '../chat/short_chat_test.dart';
+
+/// iOS's answer on the Duo cover screen: the status bar runs down the
+/// right-hand column, under the camera.
+class _DuoScreen extends NativeScreenNotifier {
+  @override
+  NativeScreen build() => const NativeScreen(
+    statusBar: Rect.fromLTWH(407, 0, 59, 230),
+    safeArea: EdgeInsets.fromLTRB(0, 0, 59, 21),
+  );
+}
+
+const duoRight = EdgeInsets.only(right: 59, bottom: 21);
+
+Future<void> openDuoRight(WidgetTester tester, {Size size = duo}) => openChatOn(
+  tester,
+  busyDesk(),
+  size,
+  insets: duoRight,
+  overrides: [nativeScreenProvider.overrideWith(_DuoScreen.new)],
+);
+
+void main() {
+  testWidgets('rail_appears_for_a_trailing_column', (tester) async {
+    await openDuoRight(tester);
+    final rail = find.byKey(ShellKeys.rail);
+    expect(rail, findsOneWidget);
+    expect(tester.getRect(rail), const Rect.fromLTWH(407, 0, 59, 678));
+    // Menu, then the clock, then the views at the foot; all below the
+    // status bar.
+    final menu = tester.getRect(find.byKey(ShellKeys.menu));
+    expect(menu.top, greaterThanOrEqualTo(230));
+    expect(menu.left, greaterThanOrEqualTo(407));
+    final clock = find.descendant(of: rail, matching: find.text('34s'));
+    expect(clock, findsOneWidget);
+    expect(tester.getRect(clock).top, greaterThan(menu.top));
+    final views = tester.getRect(find.byKey(ShellKeys.railViews));
+    expect(views.bottom, lessThanOrEqualTo(678 - 21));
+    expect(views.top, greaterThan(tester.getRect(clock).bottom));
+    // Every label fits the column (the font decides which set).
+    for (final e
+        in find
+            .descendant(
+              of: find.byKey(ShellKeys.railViews),
+              matching: find.byType(RichText),
+            )
+            .evaluate()) {
+      final r = tester.getRect(find.byWidget(e.widget));
+      expect(r.left, greaterThanOrEqualTo(407));
+      expect(r.right, lessThanOrEqualTo(466));
+    }
+    // Each tab is a full touch target.
+    for (final e
+        in find
+            .descendant(
+              of: find.byKey(ShellKeys.railViews),
+              matching: find.byType(GestureDetector),
+            )
+            .evaluate()) {
+      expect(
+        (e.renderObject! as RenderBox).size.height,
+        greaterThanOrEqualTo(44),
+      );
+    }
+    // The header has no menu, tabs or clock of its own; no strip.
+    final header = find.byKey(ShellKeys.topBar);
+    expect(
+      find.descendant(of: header, matching: find.text('CHAT')),
+      findsNothing,
+    );
+    expect(
+      find.descendant(of: header, matching: find.byType(SpinnerGlyph)),
+      findsNothing,
+    );
+    expect(find.byKey(ShellKeys.menu), findsOneWidget);
+    expect(find.byKey(ShellKeys.bottomStrip), findsNothing);
+    expect(tester.takeException(), isNull);
+    // The menu opens the drawer.
+    await tester.tap(find.byKey(ShellKeys.menu));
+    await tester.pumpAndSettle();
+    expect(find.byKey(ShellKeys.drawer), findsOneWidget);
+  });
+
+  testWidgets('rail_appears_in_tall_windows_too', (tester) async {
+    await openDuoRight(tester, size: const Size(466, 900));
+    expect(find.byKey(ShellKeys.rail), findsOneWidget);
+    expect(find.byKey(ShellKeys.bottomStrip), findsNothing);
+    expect(find.byKey(ShellKeys.headerViews), findsNothing);
+  });
+
+  testWidgets('rail_tabs_switch_views', (tester) async {
+    await openDuoRight(tester);
+    await tester.tap(find.byKey(ShellKeys.railTab(SaiView.files)));
+    await tester.pumpAndSettle();
+    expect(container(tester).read(shellProvider).view, SaiView.files);
+    await tester.tap(find.byKey(ShellKeys.railTab(SaiView.canvas)));
+    await tester.pumpAndSettle();
+    expect(container(tester).read(shellProvider).view, SaiView.canvas);
+    await tester.tap(find.byKey(ShellKeys.railTab(SaiView.chat)));
+    await tester.pumpAndSettle();
+    expect(container(tester).read(shellProvider).view, SaiView.chat);
+  });
+
+  testWidgets('no_rail_without_a_side_column', (tester) async {
+    await openShort(tester, busyDesk());
+    expect(find.byKey(ShellKeys.rail), findsNothing);
+    expect(find.byKey(ShellKeys.headerViews), findsOneWidget);
+  });
+
+  testWidgets('content_reaches_the_rail', (tester) async {
+    await openDuoRight(tester);
+    final rail = tester.getRect(find.byKey(ShellKeys.rail));
+    final transcript = tester.getRect(find.byKey(ChatKeys.transcript));
+    expect(transcript.right, rail.left);
+    expect(transcript.left, 0);
+    final send = tester.getRect(find.byKey(ChatKeys.send));
+    expect(rail.left - send.right, SaiSpace.m);
+    expect(tester.getRect(find.byKey(ShellKeys.topBar)).right, rail.left);
+  });
+
+  testWidgets('nothing_under_the_status_bar_part_of_the_column', (
+    tester,
+  ) async {
+    await openDuoRight(tester);
+    expect(overlapping(tester, const Rect.fromLTWH(407, 0, 59, 230)), isEmpty);
+    expect(
+      overlapping(tester, const Rect.fromLTWH(0, 678 - 21, 466, 21)),
+      isEmpty,
+    );
+  });
+
+  testWidgets('rail_labels_shorten_in_a_narrow_column', (tester) async {
+    await openChatOn(
+      tester,
+      busyDesk(),
+      duo,
+      insets: const EdgeInsets.only(right: 34, bottom: 21),
+    );
+    final rail = find.byKey(ShellKeys.rail);
+    expect(
+      find.descendant(of: rail, matching: find.text('CANVAS')),
+      findsNothing,
+    );
+    for (final e
+        in find
+            .descendant(of: rail, matching: find.byType(RichText))
+            .evaluate()) {
+      final r = tester.getRect(find.byWidget(e.widget));
+      expect(r.right, lessThanOrEqualTo(466.5));
+      expect(r.left, greaterThanOrEqualTo(466 - 34 - 0.5));
+    }
+  });
+
+  testWidgets('screen_info_shows_insets', (tester) async {
+    await openDuoRight(tester);
+    showMachines(tester.element(find.byKey(ShellKeys.root)));
+    await tester.pumpAndSettle();
+    final info = find.byKey(MachinesKeys.screenInfo);
+    expect(info, findsOneWidget);
+    final text = tester
+        .widget<Text>(find.descendant(of: info, matching: find.byType(Text)))
+        .data!;
+    expect(text, contains('466×678'));
+    expect(text, contains('R59'));
+    expect(text, contains('B21'));
+    expect(text, contains('status bar 407,0 59×230'));
+  });
+}

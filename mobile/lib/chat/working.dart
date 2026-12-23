@@ -277,9 +277,12 @@ class WorkedLine extends StatelessWidget {
 
 /// The short layout's header part: the spinner and the elapsed time.
 class HeaderClock extends StatelessWidget {
-  const HeaderClock({super.key, required this.started});
+  const HeaderClock({super.key, required this.started, this.vertical = false});
 
   final DateTime started;
+
+  /// The spinner above the time (a side rail), not beside it.
+  final bool vertical;
 
   @override
   Widget build(BuildContext context) {
@@ -287,23 +290,41 @@ class HeaderClock extends StatelessWidget {
     final c = t.colors;
     return TurnClock(
       started: started,
-      builder: (context, elapsed) => Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          SpinnerGlyph(
-            frame: spinnerStep(elapsed),
-            color: c.accent,
-            size: t.type.bodyLine,
-          ),
-          const SizedBox(width: SaiSpace.xxs),
-          Text(
-            fmtDuration(elapsed),
-            maxLines: 1,
-            softWrap: false,
-            style: t.caption.copyWith(color: c.muted),
-          ),
-        ],
-      ),
+      builder: (context, elapsed) {
+        final glyph = SpinnerGlyph(
+          frame: spinnerStep(elapsed),
+          color: c.accent,
+          size: t.type.bodyLine,
+        );
+        final time = Text(
+          fmtDuration(elapsed),
+          maxLines: 1,
+          softWrap: false,
+          overflow: TextOverflow.fade,
+          style: t.caption.copyWith(color: c.muted),
+        );
+        if (vertical) {
+          return Padding(
+            padding: const EdgeInsets.symmetric(vertical: SaiSpace.xs),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                glyph,
+                const SizedBox(height: SaiSpace.xxs),
+                time,
+              ],
+            ),
+          );
+        }
+        return Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            glyph,
+            const SizedBox(width: SaiSpace.xxs),
+            time,
+          ],
+        );
+      },
     );
   }
 }
