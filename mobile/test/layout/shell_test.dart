@@ -1,6 +1,5 @@
 import 'dart:ui';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -348,8 +347,6 @@ void main() {
   });
 
   testWidgets('super_key_counts_as_cmd_on_linux', (tester) async {
-    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
-    addTearDown(() => debugDefaultTargetPlatformOverride = null);
     await pumpShell(tester, oneDesk(), ipad);
     final c = container(tester);
     // GTK reports the ⌘/Windows key as Super (logical) on Meta Left
@@ -386,7 +383,7 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(c.read(shellProvider).view, SaiView.files);
-  });
+  }, variant: TargetPlatformVariant.only(TargetPlatform.linux));
 
   testWidgets('super_is_not_cmd_off_linux', (tester) async {
     await pumpShell(tester, oneDesk(), ipad);
@@ -549,8 +546,6 @@ void main() {
   });
 
   testWidgets('shortcuts_leave_a_focused_text_field_alone', (tester) async {
-    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-    addTearDown(() => debugDefaultTargetPlatformOverride = null);
     final text = TextEditingController();
     addTearDown(text.dispose);
     final copied = <String>[];
@@ -608,5 +603,5 @@ void main() {
     await tester.pumpAndSettle();
     expect(copied, ['123']);
     expect(c.read(shellProvider).view, SaiView.chat);
-  });
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 }
