@@ -681,6 +681,10 @@ class _Drawer extends ConsumerWidget {
 
   final VoidCallback onClose;
 
+  /// The most of the drawer's list height an open section above the last
+  /// open one takes.
+  static const cap = 0.4;
+
   /// The short layout: the views that are on the computer for now are
   /// listed here (there's no bottom strip).
   final bool short;
@@ -724,25 +728,41 @@ class _Drawer extends ConsumerWidget {
               .folder('')
               .entries
               ?.length;
-    // Each open section shares the height (by flex); a folded one is its
-    // header. With all folded the headers sit at the top.
-    List<Widget> section(
-      ListSection s,
-      String label,
-      int? count,
-      int flex,
-      Widget body,
-    ) => [
-      SectionHeader(
-        key: ShellKeys.section(s.name),
-        label: label,
-        count: count,
-        collapsed: folded(s),
-        onToggle: () => sections.toggle(s, projectOpen: projectOpen),
+    Widget body(ListSection s, {required bool shrink}) => switch (s) {
+      ListSection.projects => ListView(
+        padding: EdgeInsets.zero,
+        shrinkWrap: shrink,
+        children: [
+          for (final (m, w) in projects)
+            SaiRow(
+              title: w.name,
+              detail: m.$2,
+              selected: place.machineId == m.$1 && place.project == w.root,
+              onTap: () {
+                shell.openProject(m.$1, w.root);
+              },
+            ),
+        ],
       ),
-      if (!folded(s)) Expanded(flex: flex, child: body),
-    ];
-    final allFolded = ListSection.values.every(folded);
+      ListSection.chats => ProjectChats(onOpened: onClose, shrinkWrap: shrink),
+      _ =>
+        place.project == null || files == null
+            ? Padding(
+                padding: const EdgeInsets.all(SaiSpace.m),
+                child: Text(
+                  'Pick a project.',
+                  style: t.body.copyWith(color: c.muted),
+                ),
+              )
+            : files(context, place),
+    };
+    const order = [ListSection.projects, ListSection.chats, ListSection.files];
+    final counts = {
+      ListSection.projects: projects.length,
+      ListSection.chats: chats,
+      ListSection.files: rootEntries,
+    };
+    final open = order.where((s) => !folded(s)).toList();
     return DecoratedBox(
       key: ShellKeys.drawer,
       decoration: BoxDecoration(
@@ -754,50 +774,39 @@ class _Drawer extends ConsumerWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            ...section(
-              ListSection.projects,
-              'projects',
-              projects.length,
-              2,
-              ListView(
-                padding: EdgeInsets.zero,
-                children: [
-                  for (final (m, w) in projects)
-                    SaiRow(
-                      title: w.name,
-                      detail: m.$2,
-                      selected:
-                          place.machineId == m.$1 && place.project == w.root,
-                      onTap: () {
-                        shell.openProject(m.$1, w.root);
-                      },
-                    ),
-                ],
+            // Open sections take what their rows need, up to [_Drawer.cap]
+            // of the height each (scrolling inside); the last open one
+            // takes the rest. A folded one is its header.
+            Expanded(
+              child: LayoutBuilder(
+                builder: (context, box) => Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (final s in order) ...[
+                      SectionHeader(
+                        key: ShellKeys.section(s.name),
+                        label: s.name,
+                        count: counts[s],
+                        collapsed: folded(s),
+                        onToggle: () =>
+                            sections.toggle(s, projectOpen: projectOpen),
+                      ),
+                      if (!folded(s))
+                        if (s == open.last)
+                          Expanded(child: body(s, shrink: false))
+                        else
+                          ConstrainedBox(
+                            key: ShellKeys.sectionBody(s.name),
+                            constraints: BoxConstraints(
+                              maxHeight: box.maxHeight * cap,
+                            ),
+                            child: body(s, shrink: true),
+                          ),
+                    ],
+                  ],
+                ),
               ),
             ),
-            ...section(
-              ListSection.chats,
-              'chats',
-              chats,
-              3,
-              ProjectChats(onOpened: onClose),
-            ),
-            ...section(
-              ListSection.files,
-              'files',
-              rootEntries,
-              2,
-              place.project == null || files == null
-                  ? Padding(
-                      padding: const EdgeInsets.all(SaiSpace.m),
-                      child: Text(
-                        'Pick a project.',
-                        style: t.body.copyWith(color: c.muted),
-                      ),
-                    )
-                  : files(context, place),
-            ),
-            if (allFolded) const Spacer(),
             if (short) ...[
               const Hairline(),
               Padding(
@@ -1036,9 +1045,13 @@ class _Expanded extends ConsumerWidget {
     final centreSlot = slotOf(slots, centre);
     final chatFront = place.state.view == SaiView.chat;
     final centreList = centreSlot.list;
+    // Files and canvases fold apart.
+    final listSection = centre == SaiView.canvas
+        ? ListSection.canvases
+        : ListSection.files;
     final filesFolded = Sections.collapsedIn(
       ref.watch(sectionsProvider),
-      ListSection.files,
+      listSection,
       projectOpen: true,
     );
 
@@ -1057,16 +1070,16 @@ class _Expanded extends ConsumerWidget {
           const Hairline(),
           const Expanded(flex: 3, child: InboxList()),
           // The centre view's list (files, canvases), foldable like the
-          // drawer's sections (one remembered state for both).
+          // drawer's sections (files shares the drawer's FILES state).
           if (place.project != null && centreList != null) ...[
             const Hairline(),
             SectionHeader(
-              key: ShellKeys.section(ListSection.files.name),
+              key: ShellKeys.section(listSection.name),
               label: centre.label,
               collapsed: filesFolded,
               onToggle: () => ref
                   .read(sectionsProvider.notifier)
-                  .toggle(ListSection.files, projectOpen: true),
+                  .toggle(listSection, projectOpen: true),
             ),
             if (!filesFolded)
               Expanded(flex: 2, child: centreList(context, place)),

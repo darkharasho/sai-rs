@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sai_rs/kit/icons.dart';
@@ -74,5 +75,16 @@ void main() {
     expect(icon.icon!.fontPackage, 'lucide_icons_flutter');
     expect(icon.size, SaiIcon.small);
     expect(icon.color, isNotNull);
+  });
+
+  test('lucide_isc_notice_is_registered', () async {
+    registerLucideLicense();
+    final entries = await LicenseRegistry.licenses.toList();
+    final lucide = entries.where((e) => e.packages.contains('lucide'));
+    expect(lucide, isNotEmpty);
+    expect(
+      lucide.first.paragraphs.map((p) => p.text).join('\n'),
+      contains('ISC License'),
+    );
   });
 }

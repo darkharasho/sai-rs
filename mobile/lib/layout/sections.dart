@@ -59,10 +59,35 @@ final uiPrefsProvider = Provider<UiPrefs>((ref) => SharedUiPrefs());
 enum ListSection {
   projects,
   chats,
-  files;
+  files,
+
+  /// The expanded sidebar's canvas list.
+  canvases;
 
   String get prefKey => 'sections.collapsed.$name';
 }
+
+/// The saved choices, read before the first frame (main.dart) so the
+/// drawer never shows the defaults and then flips. Null: read them
+/// after start (tests, or if reading failed).
+final sectionsSeedProvider = Provider<Map<String, bool>?>((ref) => null);
+
+/// Read the saved choices for [sectionsSeedProvider]; null if they can't
+/// be read quickly.
+Future<Map<String, bool>?> loadSectionsSeed(UiPrefs prefs) async {
+  try {
+    return await prefs
+        .bools('sections.')
+        .timeout(const Duration(milliseconds: 500));
+  } catch (e) {
+    debugPrint('sai sections: $e');
+    return null;
+  }
+}
+
+Map<ListSection, bool> _fromSaved(Map<String, bool> saved) => {
+  for (final s in ListSection.values) s: ?saved[s.prefKey],
+};
 
 /// Which sections the user folded or opened. A section never touched
 /// follows its default: PROJECTS folded once a project is open, the rest
@@ -70,6 +95,8 @@ enum ListSection {
 class Sections extends Notifier<Map<ListSection, bool>> {
   @override
   Map<ListSection, bool> build() {
+    final seed = ref.read(sectionsSeedProvider);
+    if (seed != null) return _fromSaved(seed);
     unawaited(_load());
     return const {};
   }
@@ -78,11 +105,8 @@ class Sections extends Notifier<Map<ListSection, bool>> {
     try {
       final saved = await ref.read(uiPrefsProvider).bools('sections.');
       if (!ref.mounted) return;
-      state = {
-        for (final s in ListSection.values) s: ?saved[s.prefKey],
-        // A tap before the load finished wins.
-        ...state,
-      };
+      // A tap before the load finished wins.
+      state = {..._fromSaved(saved), ...state};
     } catch (e) {
       debugPrint('sai sections: $e');
     }

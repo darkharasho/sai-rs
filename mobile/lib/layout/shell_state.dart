@@ -171,6 +171,8 @@ abstract final class ShellKeys {
   static const drawer = ValueKey('shell-drawer');
   static ValueKey<String> section(String name) =>
       ValueKey('shell-section-$name');
+  static ValueKey<String> sectionBody(String name) =>
+      ValueKey('shell-section-body-$name');
   static const listPane = ValueKey('shell-list-pane');
   static const contentPane = ValueKey('shell-content-pane');
   static const sidebar = ValueKey('shell-sidebar');
