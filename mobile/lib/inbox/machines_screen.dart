@@ -11,6 +11,7 @@ import '../layout/screen.dart';
 import '../layout/views.dart';
 import '../link/connections.dart';
 import '../pairing/pair_screen.dart';
+import '../push/push.dart';
 import '../theme/sai_theme.dart';
 import '../theme/tokens.g.dart';
 import 'inbox_list.dart';
@@ -19,6 +20,8 @@ export 'inbox_list.dart' show connStateLook;
 
 abstract final class MachinesKeys {
   static const screenInfo = ValueKey('machines-screen-info');
+  static ValueKey<String> notifications(String id) =>
+      ValueKey('machines-notifications-$id');
 }
 
 /// The screen as the app sees it, on one line, so real numbers can be
@@ -54,8 +57,52 @@ Future<void> showPairing(BuildContext context) => Navigator.of(context).push(
   PageRouteBuilder<void>(pageBuilder: (context, _, _) => const PairScreen()),
 );
 
-/// The paired computers: each with its connection state and path, and
-/// Forget; plus pairing a new one.
+/// Whether [m] gets a Notifications toggle: it serves `push`, or (while
+/// there is no link to ask) it has notification settings already.
+bool _showsPush(MachineConnection m, PushState push) {
+  final f = m.features;
+  if (f != null) return f.contains(pushFeature);
+  return push.data.machines.containsKey(m.id);
+}
+
+/// "Notifications" for one computer: a checkbox row under its name.
+class _NotificationsRow extends ConsumerWidget {
+  const _NotificationsRow({required this.machine, required this.push});
+
+  final MachineConnection machine;
+  final PushState push;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final t = SaiTheme.of(context);
+    final c = t.colors;
+    final on = push.isOn(machine.id);
+    final note = switch (push.status) {
+      PushStatus.denied => 'off in iOS settings',
+      PushStatus.failed => "relay didn't answer",
+      _ => null,
+    };
+    return Semantics(
+      toggled: on,
+      label: 'Notifications from ${machine.machine.name}',
+      child: SaiRow(
+        key: MachinesKeys.notifications(machine.id),
+        title: 'Notifications',
+        detail: note,
+        leading: SaiIcon(
+          on ? SaiIcons.boxChecked : SaiIcons.box,
+          color: on ? c.accent : c.muted,
+        ),
+        onTap: () => unawaited(
+          ref.read(pushProvider.notifier).setEnabled(machine.id, !on),
+        ),
+      ),
+    );
+  }
+}
+
+/// The paired computers: each with its connection state and path, its
+/// Notifications toggle, and Forget; plus pairing a new one.
 class MachinesScreen extends ConsumerWidget {
   const MachinesScreen({super.key});
 
@@ -116,6 +163,7 @@ class MachinesScreen extends ConsumerWidget {
     final t = SaiTheme.of(context);
     final c = t.colors;
     final conns = ref.watch(connectionsProvider);
+    final push = ref.watch(pushProvider);
     final canClose = Navigator.of(context).canPop();
     return SafeArea(
       child: Column(
@@ -150,8 +198,9 @@ class MachinesScreen extends ConsumerWidget {
                   )
                 : ListView(
                     children: [
-                      for (final m in conns.machines)
+                      for (final m in conns.machines) ...[
                         SaiRow(
+                          divider: !_showsPush(m, push),
                           title: m.machine.name,
                           trailing: Row(
                             mainAxisSize: MainAxisSize.min,
@@ -171,6 +220,9 @@ class MachinesScreen extends ConsumerWidget {
                             ],
                           ),
                         ),
+                        if (_showsPush(m, push))
+                          _NotificationsRow(machine: m, push: push),
+                      ],
                     ],
                   ),
           ),

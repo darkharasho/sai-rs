@@ -5,6 +5,7 @@ import 'inbox/inbox_data.dart';
 import 'layout/sai_scaffold.dart';
 import 'link/connections.dart';
 import 'pairing/pair_screen.dart';
+import 'push/push.dart';
 import 'theme/sai_theme.dart';
 import 'theme/tokens.g.dart';
 
@@ -56,13 +57,14 @@ class SaiApp extends StatelessWidget {
   }
 }
 
-/// The app's home, as main.dart builds it: the connection manager around
-/// the [HomeGate].
+/// The app's home, as main.dart builds it: the connection manager and
+/// notifications around the [HomeGate].
 class SaiHome extends StatelessWidget {
   const SaiHome({super.key});
 
   @override
-  Widget build(BuildContext context) => const LinkLifecycle(child: HomeGate());
+  Widget build(BuildContext context) =>
+      const LinkLifecycle(child: PushLifecycle(child: HomeGate()));
 }
 
 /// Pairing on first run (no paired computers), else the shell. Pairing

@@ -498,8 +498,8 @@ jobs:
 
       # Export keeps the entitlements the archived app was signed with, and an
       # unsigned archive has none, so ad-hoc sign it (nested frameworks first)
-      # with Runner.entitlements when the app has one. It has none today: the
-      # device-name entitlement needs Apple's approval first (docs/RELEASING.md).
+      # with Runner.entitlements when the app has one (push: aps-environment,
+      # which the App Store export signs as production; docs/RELEASING.md).
       - name: Ad-hoc sign the archive
         run: |
           app="$RUNNER_TEMP/Runner.xcarchive/Products/Applications/Runner.app"

@@ -182,8 +182,19 @@ entitlement, which Apple grants on request (Certificates, Identifiers &
 Profiles → the App ID → Additional Capabilities, after applying). Automatic
 signing can't provision it until then, so the app doesn't claim it and
 desktops see "iPhone". Once Apple approves it, add it to
-`mobile/ios/Runner/Runner.entitlements` (and `CODE_SIGN_ENTITLEMENTS` in the
-Runner target); the release job signs with that file when it exists.
+`mobile/ios/Runner/Runner.entitlements` (the Runner target's
+`CODE_SIGN_ENTITLEMENTS`); the release job signs with that file.
+
+### Push notifications
+
+`mobile/ios/Runner/Runner.entitlements` claims `aps-environment`
+(`development`, as FamChat's: debug builds use the APNs sandbox and the App
+Store export signs it as `production`). The App ID `com.project96.sairs`
+needs the Push Notifications capability (Certificates, Identifiers &
+Profiles → Identifiers → the App ID). Automatic signing at export normally
+turns it on; if the export fails on a profile without push, enable it there
+and run the release again. Notifications need the relay's APNs secrets too
+(below).
 
 ## Secrets
 

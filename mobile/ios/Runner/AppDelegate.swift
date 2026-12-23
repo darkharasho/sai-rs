@@ -1,6 +1,8 @@
+import CryptoKit
 import Flutter
 import UIKit
 import UniformTypeIdentifiers
+import UserNotifications
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
@@ -14,11 +16,23 @@ import UniformTypeIdentifiers
   /// `sai/files`: keep a folder (unsent edits) out of backups and its
   /// files encrypted while the phone is locked (lib/files/unsent_store.dart).
   private var filesChannel: FlutterMethodChannel?
+  /// `sai/push`: notifications from paired desktops (lib/push/push_native.dart):
+  /// APNs registration, taps, and opening a sealed note with CryptoKit.
+  private var pushChannel: FlutterMethodChannel?
+  /// `register` calls waiting for APNs to hand over the device token.
+  private var tokenWaiters: [FlutterResult] = []
+  /// A notification tapped before Dart asked for taps (`takeTap`): the
+  /// one that launched the app.
+  private var pendingTap: [String: Any]?
+  /// Dart asked: later taps go to it as `tap`.
+  private var tapsReady = false
 
   override func application(
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
+    // Set before launch ends, so the tap that launched the app arrives.
+    UNUserNotificationCenter.current().delegate = self
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 
@@ -65,6 +79,119 @@ import UniformTypeIdentifiers
       }
       filesChannel = channel
     }
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "SaiPush") {
+      let channel = FlutterMethodChannel(
+        name: "sai/push", binaryMessenger: registrar.messenger())
+      channel.setMethodCallHandler { [weak self] call, result in
+        guard let self = self else { return result(nil) }
+        switch call.method {
+        case "register":
+          self.registerForPush(result)
+        case "takeTap":
+          self.tapsReady = true
+          result(self.pendingTap)
+          self.pendingTap = nil
+        case "open":
+          let args = call.arguments as? [String: Any]
+          guard let key = (args?["key"] as? FlutterStandardTypedData)?.data,
+            let sealed = args?["sealed"] as? String
+          else {
+            return result(nil)
+          }
+          result(AppDelegate.openSealed(key: key, sealed: sealed))
+        default:
+          result(FlutterMethodNotImplemented)
+        }
+      }
+      pushChannel = channel
+    }
+  }
+
+  /// Ask to show notifications (iOS asks the user once), then register
+  /// with APNs. `result` gets `{token, env}`, or nil when the user said no.
+  private func registerForPush(_ result: @escaping FlutterResult) {
+    UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) {
+      granted, _ in
+      DispatchQueue.main.async {
+        guard granted else { return result(nil) }
+        self.tokenWaiters.append(result)
+        UIApplication.shared.registerForRemoteNotifications()
+      }
+    }
+  }
+
+  override func application(
+    _ application: UIApplication,
+    didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
+  ) {
+    let token = deviceToken.map { String(format: "%02x", $0) }.joined()
+    // Debug builds are signed for the APNs sandbox; TestFlight and App
+    // Store builds for production.
+    #if DEBUG
+      let env = "sandbox"
+    #else
+      let env = "production"
+    #endif
+    let waiters = tokenWaiters
+    tokenWaiters = []
+    for w in waiters { w(["token": token, "env": env]) }
+    super.application(application, didRegisterForRemoteNotificationsWithDeviceToken: deviceToken)
+  }
+
+  override func application(
+    _ application: UIApplication,
+    didFailToRegisterForRemoteNotificationsWithError error: Error
+  ) {
+    let waiters = tokenWaiters
+    tokenWaiters = []
+    for w in waiters {
+      w(FlutterError(code: "apns", message: error.localizedDescription, details: nil))
+    }
+    super.application(application, didFailToRegisterForRemoteNotificationsWithError: error)
+  }
+
+  /// A tap on a notification: its sealed note (`s`) goes to Dart, which
+  /// opens the chat.
+  override func userNotificationCenter(
+    _ center: UNUserNotificationCenter,
+    didReceive response: UNNotificationResponse,
+    withCompletionHandler completionHandler: @escaping () -> Void
+  ) {
+    if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
+      var info: [String: Any] = [:]
+      if let s = response.notification.request.content.userInfo["s"] as? String {
+        info["s"] = s
+      }
+      if tapsReady, let channel = pushChannel {
+        channel.invokeMethod("tap", arguments: info)
+      } else {
+        pendingTap = info
+      }
+    }
+    completionHandler()
+  }
+
+  /// In front, a desktop pushes only when its link is down: show it.
+  override func userNotificationCenter(
+    _ center: UNUserNotificationCenter,
+    willPresent notification: UNNotification,
+    withCompletionHandler completionHandler:
+      @escaping (UNNotificationPresentationOptions) -> Void
+  ) {
+    completionHandler([.banner, .list, .sound])
+  }
+
+  /// Open a desktop's sealed note: standard base64 of nonce (12),
+  /// ciphertext and tag (16), AES-256-GCM (docs/link-protocol.md, Push).
+  /// Nil when `key` doesn't open it.
+  private static func openSealed(key: Data, sealed: String) -> FlutterStandardTypedData? {
+    guard key.count == 32, let data = Data(base64Encoded: sealed),
+      let box = try? AES.GCM.SealedBox(combined: data),
+      let plain = try? AES.GCM.open(box, using: SymmetricKey(data: key))
+    else {
+      return nil
+    }
+    return FlutterStandardTypedData(bytes: plain)
   }
 
   /// Keep the folder at `path` out of iCloud and device backups, and give
