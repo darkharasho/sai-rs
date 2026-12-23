@@ -53,21 +53,39 @@ type Stamp = (SystemTime, u64);
 
 type SubReply = mpsc::Sender<Result<u64, String>>;
 
+/// The last buffer version handed out, by any server this process ran:
+/// versions only go up, across files and server restarts.
+static LAST_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The files and canvases devices follow or asked about.
-#[derive(Default)]
 pub(super) struct Files {
     docs: HashMap<PathBuf, Doc>,
     canvases: HashMap<PathBuf, Canvas>,
     /// Buffers kept for devices' unsaved edits, by (file, device key).
     holds: HashMap<(PathBuf, [u8; 32]), edit::Hold>,
-    /// The last version handed out: versions only go up, across files.
-    version: u64,
+}
+
+impl Default for Files {
+    /// Versions start past the wall clock in milliseconds (and past any
+    /// this process handed out), so a device never sees one again after
+    /// link or the app restarts, as long as fewer than a thousand versions
+    /// a second went out before.
+    fn default() -> Self {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        LAST_VERSION.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+        Files {
+            docs: HashMap::new(),
+            canvases: HashMap::new(),
+            holds: HashMap::new(),
+        }
+    }
 }
 
 impl Files {
     fn next_version(&mut self) -> u64 {
-        self.version += 1;
-        self.version
+        LAST_VERSION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
     }
 }
 
@@ -1521,6 +1539,24 @@ mod tests {
             changed(toggle_task("- [ ] b", 3, true, Some("b"))),
             "the canvas changed"
         );
+    }
+
+    /// Versions never repeat, across servers (each makes a new `Files`),
+    /// and start past the wall clock.
+    #[test]
+    fn versions_never_repeat_across_restarts() {
+        let start = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let mut a = super::Files::default();
+        let first = a.next_version();
+        assert!(first > start, "{first} after the clock's {start}");
+        let last = (0..5000).map(|_| a.next_version()).last().unwrap();
+        // Link restarts right away, after more versions than milliseconds.
+        drop(a);
+        let mut b = super::Files::default();
+        assert!(b.next_version() > last);
     }
 
     #[test]

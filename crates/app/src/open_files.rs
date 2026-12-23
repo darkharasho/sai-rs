@@ -81,32 +81,37 @@ pub fn open_urls(urls: Vec<String>, cx: &mut App) {
             crate::workspace::open(path, |_, _, _| {}, cx).detach();
             continue;
         }
-        let front = cx
-            .active_window()
-            .and_then(|w| w.downcast::<crate::host::Host>())
-            .or_else(|| {
-                cx.windows()
-                    .into_iter()
-                    .find_map(|w| w.downcast::<crate::host::Host>())
-            });
-        let opened = front.is_some_and(|w| {
-            w.update(cx, |host, window, cx| {
-                host.active_shell()
-                    .clone()
-                    .update(cx, |shell, cx| shell.open_file(&path, window, cx));
-                window.activate_window();
-            })
-            .is_ok()
+        open_file(path, cx);
+    }
+}
+
+/// Open a file in the window in front (or a new one for its folder).
+pub fn open_file(path: PathBuf, cx: &mut App) {
+    let front = cx
+        .active_window()
+        .and_then(|w| w.downcast::<crate::host::Host>())
+        .or_else(|| {
+            cx.windows()
+                .into_iter()
+                .find_map(|w| w.downcast::<crate::host::Host>())
         });
-        if !opened {
-            let root = path.parent().map(PathBuf::from).unwrap_or_default();
-            crate::workspace::open(
-                root,
-                move |shell, window, cx| shell.open_file(&path, window, cx),
-                cx,
-            )
-            .detach();
-        }
+    let opened = front.is_some_and(|w| {
+        w.update(cx, |host, window, cx| {
+            host.active_shell()
+                .clone()
+                .update(cx, |shell, cx| shell.open_file(&path, window, cx));
+            window.activate_window();
+        })
+        .is_ok()
+    });
+    if !opened {
+        let root = path.parent().map(PathBuf::from).unwrap_or_default();
+        crate::workspace::open(
+            root,
+            move |shell, window, cx| shell.open_file(&path, window, cx),
+            cx,
+        )
+        .detach();
     }
 }
 

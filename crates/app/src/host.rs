@@ -11,7 +11,7 @@ use gpui::{
     WindowHandle, div,
 };
 
-use crate::project_model::{ChatLoss, Holding, chats_lost};
+use crate::project_model::{ChatLoss, Holding, Projects, chats_lost, unsaved_device_files};
 use crate::shell::Shell;
 
 /// What an open workspace is doing, for the switcher and title bar.
@@ -64,13 +64,17 @@ impl Loss {
         loss
     }
 
-    /// Quitting: `shells`' unsaved files, and every live chat in the app,
-    /// those only a paired device holds too (link stops with the app).
+    /// Quitting: `shells`' unsaved files, the unsaved edits paired devices
+    /// left that no tab shows (kept by the projects), and every live chat
+    /// in the app, those only a paired device holds too (link stops with
+    /// the app).
     fn quitting<'a>(shells: impl IntoIterator<Item = &'a Entity<Shell>>, cx: &App) -> Self {
         let mut loss = Loss::default();
         for s in shells {
             loss.files.extend(s.read(cx).unsaved(cx));
         }
+        loss.files
+            .extend(unsaved_device_files(cx).into_iter().map(SharedString::from));
         loss.chats = chats_lost(None, cx);
         loss
     }
@@ -213,10 +217,23 @@ fn quit_now(cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
     .detach();
 }
 
-/// Save every unsaved file in `shells`. On a failure, says which files in
-/// their workspace and returns false.
+/// Save every unsaved file in `shells`, and the unsaved edits paired
+/// devices left. On a failure, says which files in their workspace (device
+/// edits: the first one) and returns false.
 fn save_all(shells: &[Entity<Shell>], cx: &mut App) -> bool {
     let mut ok = true;
+    let failed: Vec<String> = Projects::list(cx)
+        .into_iter()
+        .flat_map(|m| m.update(cx, |m, _| m.save_buffers()))
+        .collect();
+    if !failed.is_empty() {
+        ok = false;
+        if let Some(s) = shells.first() {
+            s.update(cx, |s, cx| {
+                s.set_notice(format!("Couldn't save {}", failed.join(", ")), cx)
+            });
+        }
+    }
     for s in shells {
         let left = s.update(cx, |s, cx| {
             let left = s.save_all(cx);
@@ -659,6 +676,48 @@ impl Render for Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Unsaved edits a paired device left in a kept buffer count as an
+    /// unsaved file when quitting (not when one window closes: the app
+    /// keeps them).
+    #[gpui::test]
+    fn quit_prompt_counts_dirty_held_buffers(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let file = root.join("notes.txt");
+        std::fs::write(&file, "one\n").unwrap();
+        let model = cx.new(|_| crate::project_model::ProjectModel::new(root.clone()));
+        cx.update(|cx| {
+            cx.set_global(Projects::default());
+            Projects::insert(model.clone(), cx);
+        });
+        let quit = |cx: &mut gpui::TestAppContext| {
+            cx.update(|cx| {
+                let l = Loss::quitting(&[], cx);
+                (l.is_empty(), l.detail())
+            })
+        };
+        assert_eq!(quit(cx), (true, String::new()));
+        model.update(cx, |m, _| {
+            let b = sai_buffer::Buffer::open(&file).unwrap();
+            m.add_buffer(file.clone(), b, crate::editor_view::disk_stamp(&file));
+            assert!(m.unsaved_buffers().is_empty(), "clean: nothing to lose");
+            let h = m.held_buffer_mut(&file).unwrap();
+            h.buffer.insert(3, " two");
+            h.origin = Some("Pixel 9".into());
+        });
+        assert_eq!(
+            quit(cx),
+            (
+                false,
+                "Unsaved changes: notes.txt (from Pixel 9).".to_string()
+            )
+        );
+        // Save and Quit saves them.
+        cx.update(|cx| assert!(save_all(&[], cx)));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one two\n");
+        assert_eq!(quit(cx), (true, String::new()));
+    }
 
     #[test]
     fn chats_line_names_device_started_chats() {

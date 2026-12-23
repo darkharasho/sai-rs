@@ -3,10 +3,19 @@
 //! org.freedesktop.Notifications on Linux, the notification center on
 //! macOS, toasts on Windows) off the UI thread. Clicking one brings its
 //! window forward and shows its chat.
+//!
+//! One more kind is about a file: a paired device left unsaved edits that
+//! the desktop keeps ([`post_unsaved`]); clicking it opens the file, which
+//! takes those edits up.
 
-use std::{cell::RefCell, collections::HashMap};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
-use gpui::{AnyWindowHandle, App, Entity, SharedString, SystemNotification, WeakEntity};
+use gpui::{AnyWindowHandle, App, Entity, Global, SharedString, SystemNotification, WeakEntity};
 
 use crate::{
     app_settings::AppSettings,
@@ -92,16 +101,84 @@ thread_local! {
 /// Set the app's identity and handle clicks. Call once at start-up.
 pub fn init(cx: &mut App) {
     cx.set_app_identity(APP_ID, "sai-rs");
-    cx.on_system_notification_response(|response, cx| {
-        let Some((window_id, chat_id)) = parse_tag(&response.tag) else {
-            return;
-        };
-        let Some((window, view)) = REGISTRY.with(|r| r.borrow().views.get(&window_id).cloned())
-        else {
-            return;
-        };
-        let _ = window.update(cx, |_, window, _| window.activate_window());
-        let _ = view.update(cx, |view, cx| view.show_chat(&chat_id, cx));
+    cx.on_system_notification_response(|response, cx| respond(&response.tag, cx));
+}
+
+/// Opens a file (see [`FileOpener`]).
+pub type OpenFile = Rc<dyn Fn(PathBuf, &mut App)>;
+
+/// Opens the file a notification is about (tests put their own here).
+pub struct FileOpener(pub OpenFile);
+
+impl Global for FileOpener {}
+
+/// A notification with `tag` was clicked.
+pub fn respond(tag: &str, cx: &mut App) {
+    if let Some(path) = parse_file_tag(tag) {
+        match cx.try_global::<FileOpener>().map(|o| o.0.clone()) {
+            Some(open) => open(path, cx),
+            None => crate::open_files::open_file(path, cx),
+        }
+        return;
+    }
+    let Some((window_id, chat_id)) = parse_tag(tag) else {
+        return;
+    };
+    let Some((window, view)) = REGISTRY.with(|r| r.borrow().views.get(&window_id).cloned()) else {
+        return;
+    };
+    let _ = window.update(cx, |_, window, _| window.activate_window());
+    let _ = view.update(cx, |view, cx| view.show_chat(&chat_id, cx));
+}
+
+fn file_tag(path: &Path) -> String {
+    format!("sai-rs-file:{}", path.display())
+}
+
+fn parse_file_tag(tag: &str) -> Option<PathBuf> {
+    tag.strip_prefix("sai-rs-file:").map(PathBuf::from)
+}
+
+/// The headline and body for unsaved edits `device` left in `path`.
+pub fn unsaved_text(device: Option<&str>, path: &Path) -> (String, String) {
+    let file = crate::project_model::file_name(path);
+    let title = match device {
+        Some(d) => format!("Unsaved edits from {d} in {file}"),
+        None => format!("Unsaved edits from a paired device in {file}"),
+    };
+    (title, "Click to open the file.".into())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Notifications posted, as (tag, title, body).
+    pub static POSTED: RefCell<Vec<(String, String, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Tell the user a paired device left unsaved edits in `path` that the
+/// desktop keeps; a click opens the file. Posted unless notifications are
+/// off (whether or not a window is focused: it is about lost work).
+pub fn post_unsaved(device: Option<&str>, path: &Path, cx: &App) {
+    let mode = if cx.has_global::<AppSettings>() {
+        Mode::from_setting(&AppSettings::get(cx).chat.notifications)
+    } else {
+        Mode::Unfocused
+    };
+    if mode == Mode::Off {
+        return;
+    }
+    let (title, body) = unsaved_text(device, path);
+    let tag = file_tag(path);
+    #[cfg(test)]
+    POSTED.with(|p| {
+        p.borrow_mut()
+            .push((tag.clone(), title.clone(), body.clone()))
+    });
+    cx.show_system_notification(SystemNotification {
+        tag: SharedString::from(tag),
+        title: title.into(),
+        body: body.into(),
+        actions: Vec::new(),
     });
 }
 

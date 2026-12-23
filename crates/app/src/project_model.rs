@@ -12,7 +12,10 @@
 //! [`HeldBuffer`] (held by a [`BufferLease`]), and a desktop editor opened
 //! on it later takes that same buffer, unsaved device edits and undo
 //! history included (`Projects::take_held_buffer`). While an editor has
-//! the file open, device edits go to the editor's buffer instead.
+//! the file open, device edits go to the editor's buffer instead. A kept
+//! buffer with unsaved edits is never dropped, held or not: it waits for
+//! a device or a desktop editor to take it up, and quitting asks about it
+//! like an unsaved tab.
 
 use std::{
     cell::Cell,
@@ -369,6 +372,7 @@ impl ProjectModel {
             buffer,
             disk,
             conflict: false,
+            origin: None,
             holds: Rc::default(),
         });
     }
@@ -397,12 +401,63 @@ impl ProjectModel {
             .is_some_and(|b| Rc::ptr_eq(&b.holds, &lease.0))
     }
 
-    /// A holder let go of the buffer at `path`: once nothing holds it, it
-    /// is dropped, unsaved edits and all.
-    pub fn release_buffer(&mut self, path: &Path) {
-        if self.buffers.get(path).is_some_and(|b| b.holds.get() == 0) {
+    /// A holder let go of the buffer at `path`: once nothing holds it and
+    /// it has no unsaved edits, it is dropped. One with unsaved edits stays
+    /// (see the module docs). Returns whether it is still kept.
+    pub fn release_buffer(&mut self, path: &Path) -> bool {
+        if self
+            .buffers
+            .get(path)
+            .is_some_and(|b| b.holds.get() == 0 && !b.buffer.is_dirty())
+        {
             self.buffers.remove(path);
         }
+        self.buffers.contains_key(path)
+    }
+
+    /// Kept buffers with unsaved edits: their paths and the device that
+    /// last edited each.
+    pub fn unsaved_buffers(&self) -> Vec<(PathBuf, Option<String>)> {
+        let mut out: Vec<_> = self
+            .buffers
+            .iter()
+            .filter(|(_, b)| b.buffer.is_dirty())
+            .map(|(p, b)| (p.clone(), b.origin.clone()))
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Save every kept buffer with unsaved edits, behind the desktop
+    /// editor's guard (a file changed on disk since is left alone). Saved
+    /// ones nobody holds are dropped. Returns the file names not saved.
+    pub fn save_buffers(&mut self) -> Vec<String> {
+        let mut failed = Vec::new();
+        let paths: Vec<PathBuf> = self.unsaved_buffers().into_iter().map(|(p, _)| p).collect();
+        for path in paths {
+            let Some(b) = self.buffers.get_mut(&path) else {
+                continue;
+            };
+            let on_disk = crate::editor_view::disk_stamp(&path);
+            let ok = !(on_disk.is_some() && on_disk != b.disk) && b.buffer.save().is_ok();
+            if ok {
+                b.disk = crate::editor_view::disk_stamp(&path);
+                b.conflict = false;
+                self.release_buffer(&path);
+            } else {
+                if on_disk != b.disk {
+                    b.conflict = true;
+                }
+                failed.push(file_name(&path));
+            }
+        }
+        failed
+    }
+
+    /// The holds on the buffer kept for `path` (0 if none is).
+    #[cfg(test)]
+    pub fn buffer_holds(&self, path: &Path) -> usize {
+        self.buffers.get(path).map_or(0, |b| b.holds.get())
     }
 
     /// Hand the buffer at `path` over to a desktop editor opening it.
@@ -1124,7 +1179,32 @@ pub struct HeldBuffer {
     /// The file changed on disk under unsaved edits: saving waits for an
     /// explicit overwrite.
     pub conflict: bool,
+    /// The paired device that last edited it, by name.
+    pub origin: Option<String>,
     holds: Rc<Cell<usize>>,
+}
+
+/// A file's name for the loss prompt and notifications.
+pub fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Every project's kept buffers with unsaved device edits, for the quit
+/// prompt: "notes.txt (from Pixel 9)".
+pub fn unsaved_device_files(cx: &App) -> Vec<String> {
+    let mut out = Vec::new();
+    for model in Projects::list(cx) {
+        for (path, origin) in model.read(cx).unsaved_buffers() {
+            out.push(match origin {
+                Some(d) => format!("{} (from {d})", file_name(&path)),
+                None => file_name(&path),
+            });
+        }
+    }
+    out.sort();
+    out
 }
 
 /// A hold on something a device keeps in a project: a terminal it made

@@ -557,6 +557,12 @@ time the desktop looks at a followed file (see `buffer/<root>/<path>`).
     edits made since. An edit made since that ends where a device edit
     starts counts as before it (two insertions at one place keep the one
     the desktop has first), one that starts where it ends as after it.
+    The desktop's own typing counts as one edit per look at the editor
+    (worked out by comparing texts, not keystroke by keystroke), covering
+    everything typed since the last one: a device edit close to it can be
+    refused where a finer record would let it through, and next to a run
+    of equal characters the desktop's text may sit on either side of the
+    device's.
   - If a device edit overlaps an edit made since, or `base_version` is too
     old for the desktop to rebase from (it remembers the last 256 versions
     of a followed file; a whole-text change from disk, or a fresh
@@ -588,7 +594,13 @@ time the desktop looks at a followed file (see `buffer/<root>/<path>`).
   buffer, device edits and all. The desktop keeps it while the device is
   connected and for 10 minutes after it disconnects (the same time as
   section 9's resume), until the device saves it, or until a desktop
-  editor takes it over; after that, unsaved device edits are dropped and
+  editor takes it over. Unsaved device edits are never dropped: when no
+  device holds the buffer any more (that time ran out, or link stopped),
+  a buffer with unsaved edits stays on the desktop, which shows a
+  notification ("Unsaved edits from <device> in <file>") that opens the
+  file in an editor, and asks about it when quitting like an unsaved tab.
+  It is still the file's text for every device (and a device that edits
+  it again holds it again). A buffer with nothing unsaved is let go, and
   the text is the disk's again (subscribers get that as an event). While
   kept, the file is watched like an open editor's: changed on disk with
   no unsaved edits, the buffer reloads (an event); changed under unsaved
@@ -599,7 +611,8 @@ time the desktop looks at a followed file (see `buffer/<root>/<path>`).
   file changed on disk since the desktop last read or wrote it, nothing is
   written and it returns `{saved: false, conflict: "disk"}` (not an
   error). The device shows the conflict and can save again with
-  `force: true` to overwrite, or re-subscribe for the text. On success it
+  `force: true`, which overwrites whatever is on disk now (the other
+  change is lost), or re-subscribe for the text. On success it
   returns `{saved: true, version}`, `version` being the version saved:
   saving through an open desktop editor applies the editor's save
   settings (trimming trailing whitespace, adding a final newline), which
@@ -796,9 +809,11 @@ Snapshot `data`:
 
 - `path`: the file's canonical path on the desktop.
 - `version`: the text's version, an integer. It changes with every change
-  of the text and only goes up (across files too) while link is serving
-  (a restart of the desktop app or of link starts again), so a device can match
-  `buffer.spans` answers to the text it shows.
+  of the text and only goes up, across files and across restarts of link
+  or the desktop app (versions start past the desktop's clock in
+  milliseconds), so a device can match `buffer.spans` answers and
+  `buffer.edit` base versions to the text it shows and never mistakes an
+  old version for a new one.
 - `lines`: the number of lines: line feeds + 1 (a file ending in a line
   feed has an empty last line; an empty file has 1).
 - `language`: the desktop's name for the file's language (`Rust`, `Python`,

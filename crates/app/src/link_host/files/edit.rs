@@ -14,10 +14,19 @@
 //! project keeps for devices (`ProjectModel::add_buffer`), read from disk
 //! on the first edit. A desktop editor opened later takes that buffer
 //! over. The device holds the kept buffer until it saves, or until it has
-//! been disconnected for [`PARK_TTL`]; then, if nobody else holds it, it
-//! is dropped and the text is the disk's again. Saving uses the desktop
-//! editor's guard: a file changed on disk since it was read or written is
-//! not overwritten unless the device says `force`.
+//! been disconnected for [`PARK_TTL`] (or link stops). A kept buffer
+//! nobody holds is dropped only if it has no unsaved edits; one with
+//! unsaved edits stays, the desktop posts a notification that opens it
+//! ([`notifications::post_unsaved`]), and quitting asks about it. Saving
+//! uses the desktop editor's guard: a file changed on disk since it was
+//! read or written is not overwritten unless the device says `force`.
+//!
+//! The desktop's own typing reaches history as one edit per sync, worked
+//! out by comparing texts (`delta`): it covers everything typed since the
+//! last sync, so a device edit near it may be refused where a finer diff
+//! would have let it through, and inside a run of equal characters (an
+//! insertion into `aaa`) the diff can't tell where the desktop's text went,
+//! so a device edit right there may land on the other side of it.
 
 use std::{
     collections::HashSet,
@@ -39,6 +48,7 @@ use super::{
 };
 use crate::{
     editor_view::disk_stamp,
+    notifications,
     project_model::{BufferLease, ProjectModel, Projects},
 };
 
@@ -60,6 +70,8 @@ const TOO_LARGE: &str = "too large: the file is over 2 MiB";
 pub(super) struct Hold {
     model: Entity<ProjectModel>,
     lease: BufferLease,
+    /// The device's name, for the notification about edits it left.
+    device: String,
     /// Lets go once the device has been gone for [`PARK_TTL`].
     expiry: Option<Task<()>>,
 }
@@ -89,21 +101,27 @@ pub(super) fn record(d: &mut Doc, version: u64, spans: Option<Vec<Span>>) {
 /// that ends where a device edit starts goes before it (so two insertions
 /// at one place keep the earlier one first); one that starts where it ends
 /// goes after it. `None` if any two overlap.
+/// Malformed ranges (start after end, or offsets that would overflow)
+/// give `None` too, never a panic.
 pub(super) fn rebase(edits: &[Wire], since: &[Span]) -> Option<Vec<Wire>> {
+    // `p` moved by an edit that took out `old` bytes and put in `new`.
+    let shift = |p: usize, old: usize, new: usize| p.checked_sub(old)?.checked_add(new);
     let mut edits = edits.to_vec();
     for &(xs, xe, xl) in since {
         // `x` as it would apply after the device edits looked at so far.
         let (mut xs, mut xe) = (xs, xe);
+        let x_old = xe.checked_sub(xs)?;
         for c in edits.iter_mut() {
             let (s, e, l) = (c.0, c.1, c.2.len());
+            let c_old = e.checked_sub(s)?;
             if xe <= s {
                 // Before it: the device edit moves by what `x` changed.
-                c.0 = c.0 - (xe - xs) + xl;
-                c.1 = c.1 - (xe - xs) + xl;
+                c.0 = shift(s, x_old, xl)?;
+                c.1 = shift(e, x_old, xl)?;
             } else if xs >= e {
                 // After it: `x` moves by what the device edit changed.
-                xs = xs - (e - s) + l;
-                xe = xe - (e - s) + l;
+                xs = shift(xs, c_old, l)?;
+                xe = shift(xe, c_old, l)?;
             } else {
                 return None;
             }
@@ -156,6 +174,10 @@ fn wire_edits(args: &Value) -> Result<Vec<Wire>, String> {
             return Err(bad());
         };
         let text = e.get("text").and_then(Value::as_str).ok_or_else(bad)?;
+        // No text is longer than that, before or after any edit.
+        if s > end || end > TEXT_MAX {
+            return Err(format!("bad range: [{s}, {end}]"));
+        }
         total += text.len();
         out.push((s as usize, end as usize, text.to_string()));
     }
@@ -185,10 +207,22 @@ pub(super) fn buffer_edit(
         Some(_) => return Err("bad argument: edit_id".into()),
     };
     let open = open_doc(st, target_arg(args)?, cx);
-    let (st, who) = (st.clone(), peer.public);
+    let (st, peer) = (st.clone(), peer.clone());
     cx.spawn(async move |cx| {
         let r = async {
             let path = open.await?;
+            // Nothing to do: nothing to keep or hold either.
+            if edits.is_empty() {
+                return cx.update(|cx| {
+                    catch_up(&st, &path, cx);
+                    let s = st.borrow();
+                    let d = s.files.docs.get(&path).ok_or("couldn't open that file")?;
+                    if base > d.version {
+                        return Err(format!("unknown version: {base}"));
+                    }
+                    Ok(json!({ "version": d.version }))
+                });
+            }
             // Something to edit: an open editor, or a kept buffer (read
             // from disk now if need be).
             if cx.update(|cx| needs_buffer(&st, &path, cx))? {
@@ -198,9 +232,9 @@ pub(super) fn buffer_edit(
                     .spawn(async move { Buffer::read(&p) })
                     .await
                     .map_err(|e| format!("couldn't read {}: {e}", path.display()))?;
-                cx.update(|cx| keep(&st, &path, loaded, cx))?;
+                cx.update(|cx| keep(&st, &peer, &path, loaded, cx))?;
             }
-            cx.update(|cx| apply(&st, who, &path, base, &edits, edit_id.as_deref(), cx))
+            cx.update(|cx| apply(&st, &peer, &path, base, &edits, edit_id.as_deref(), cx))
         }
         .await;
         let _ = reply.send(r);
@@ -223,9 +257,15 @@ fn needs_buffer(st: &Shared, path: &Path, cx: &App) -> Result<bool, String> {
         && Projects::held_buffer_model(path, cx).is_none())
 }
 
-/// Keep the file just read for devices to edit, unless something to edit
-/// turned up meanwhile.
-fn keep(st: &Shared, path: &Path, loaded: sai_buffer::Loaded, cx: &mut App) -> Result<(), String> {
+/// Keep the file just read for devices to edit, held for `peer` at once,
+/// unless something to edit turned up meanwhile.
+fn keep(
+    st: &Shared,
+    peer: &Peer,
+    path: &Path,
+    loaded: sai_buffer::Loaded,
+    cx: &mut App,
+) -> Result<(), String> {
     if !needs_buffer(st, path, cx)? {
         return Ok(());
     }
@@ -234,12 +274,13 @@ fn keep(st: &Shared, path: &Path, loaded: sai_buffer::Loaded, cx: &mut App) -> R
     model.update(cx, |m, _| {
         m.add_buffer(path.to_path_buf(), Buffer::from_loaded(loaded), disk)
     });
+    hold(st, peer, path, &model, cx);
     Ok(())
 }
 
-/// Hold the buffer `model` keeps for `path` for device `who`.
-fn hold(st: &Shared, who: [u8; 32], path: &Path, model: &Entity<ProjectModel>, cx: &mut App) {
-    let key = (path.to_path_buf(), who);
+/// Hold the buffer `model` keeps for `path` for device `peer`.
+fn hold(st: &Shared, peer: &Peer, path: &Path, model: &Entity<ProjectModel>, cx: &mut App) {
+    let key = (path.to_path_buf(), peer.public);
     let holding = st
         .borrow()
         .files
@@ -257,6 +298,7 @@ fn hold(st: &Shared, who: [u8; 32], path: &Path, model: &Entity<ProjectModel>, c
         Hold {
             model: model.clone(),
             lease,
+            device: peer.name.clone(),
             expiry: None,
         },
     );
@@ -287,6 +329,7 @@ fn catch_up(st: &Shared, path: &Path, cx: &mut App) {
                 return;
             }
             let fresh = (!same).then(|| attach(st, path, &e, v, cx));
+            prune_holds(st, path, cx);
             let mut s = st.borrow_mut();
             let Some(d) = s.files.docs.get_mut(path) else {
                 return;
@@ -325,9 +368,26 @@ fn catch_up(st: &Shared, path: &Path, cx: &mut App) {
     }
 }
 
+/// Forget devices' holds on a kept buffer for `path` a desktop editor
+/// has taken over (they hold nothing any more).
+fn prune_holds(st: &Shared, path: &Path, cx: &App) {
+    let stale: Vec<_> = st
+        .borrow()
+        .files
+        .holds
+        .iter()
+        .filter(|((p, _), h)| p == path && !h.model.read(cx).holds(path, &h.lease))
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in stale {
+        let h = st.borrow_mut().files.holds.remove(&k);
+        drop(h);
+    }
+}
+
 fn apply(
     st: &Shared,
-    who: [u8; 32],
+    peer: &Peer,
     path: &Path,
     base: u64,
     edits: &[Wire],
@@ -351,7 +411,7 @@ fn apply(
         None => Some(Projects::held_buffer_model(path, cx).ok_or("couldn't open that file")?),
     };
     if let Some(m) = &model {
-        hold(st, who, path, m, cx);
+        hold(st, peer, path, m, cx);
     }
     let (rope, current, rebased) = {
         let s = st.borrow();
@@ -395,6 +455,7 @@ fn apply(
                 if h.buffer.is_read_only() {
                     return None;
                 }
+                h.origin = Some(peer.name.clone());
                 h.buffer.begin_batch();
                 for (range, text) in &chars {
                     h.buffer.edit(range.clone(), text, range.start, range.start);
@@ -434,7 +495,8 @@ pub(super) fn buffer_save(
         .ok_or("missing or bad argument: version")?;
     let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
     let open = open_doc(st, target_arg(args)?, cx);
-    let (st, who) = (st.clone(), peer.public);
+    let who = peer.public;
+    let st = st.clone();
     cx.spawn(async move |cx| {
         let r = match open.await {
             Ok(path) => cx.update(|cx| save(&st, who, &path, version, force, cx)),
@@ -455,16 +517,18 @@ fn save(
     force: bool,
     cx: &mut App,
 ) -> Result<Value, String> {
+    // In step with its source, which is what gets saved: the editor the
+    // doc follows, else the kept buffer.
     catch_up(st, path, cx);
-    let aliases = {
+    let editor = {
         let s = st.borrow();
         let d = s.files.docs.get(path).ok_or("couldn't open that file")?;
         if version > d.version {
             return Err(format!("unknown version: {version}"));
         }
-        d.aliases.clone()
+        d.editor.as_ref().and_then(|a| a.editor.upgrade())
     };
-    let saved = if let Some(e) = editor_view::open_editor_at(&aliases, cx) {
+    let saved = if let Some(e) = editor {
         let r = e.update(cx, |e, cx| e.save_for_link(force, cx));
         // Saving may tidy the text (trailing spaces, a final newline).
         catch_up(st, path, cx);
@@ -472,6 +536,11 @@ fn save(
     } else if let Some(m) = Projects::held_buffer_model(path, cx) {
         let saved = m.update(cx, |m, _| -> Result<bool, String> {
             let h = m.held_buffer_mut(path).ok_or("couldn't open that file")?;
+            // Nothing unsaved: nothing to write (and nothing to clobber,
+            // even with `force`).
+            if !h.buffer.is_dirty() {
+                return Ok(true);
+            }
             let on_disk = disk_stamp(path);
             if !force && on_disk.is_some() && on_disk != h.disk {
                 h.conflict = true;
@@ -484,18 +553,16 @@ fn save(
             h.conflict = false;
             Ok(true)
         })?;
-        // Clean now: nothing left to hold for this device.
+        // Clean now: nothing left to hold for this device, and nothing to
+        // keep if nobody else holds it.
         if saved {
             let held = st
                 .borrow_mut()
                 .files
                 .holds
                 .remove(&(path.to_path_buf(), who));
-            if let Some(h) = held {
-                let model = h.model.clone();
-                drop(h);
-                model.update(cx, |m, _| m.release_buffer(path));
-            }
+            drop(held);
+            m.update(cx, |m, _| m.release_buffer(path));
         }
         saved
     } else {
@@ -620,10 +687,9 @@ pub(in crate::link_host) fn peers_changed(st: &Shared, cx: &mut App) {
                 };
                 let held = st.borrow_mut().files.holds.remove(&k);
                 if let Some(h) = held {
-                    let model = h.model.clone();
-                    drop(h);
-                    model.update(cx, |m, _| m.release_buffer(&k.0));
-                    // Subscribers see the text go back to the disk's.
+                    let_go(&st, &k.0, h, cx);
+                    // Subscribers see the text go back to the disk's, if
+                    // it had no unsaved edits.
                     sync(&st, &k.0, cx);
                 }
             });
@@ -636,11 +702,28 @@ pub(in crate::link_host) fn peers_changed(st: &Shared, cx: &mut App) {
 
 /// The server is gone: let go of every kept buffer it held.
 pub(in crate::link_host) fn release_all(st: &Shared, cx: &mut App) {
-    let holds = std::mem::take(&mut st.borrow_mut().files.holds);
+    let holds: Vec<_> = st.borrow_mut().files.holds.drain().collect();
     for ((path, _), h) in holds {
-        let model = h.model.clone();
-        drop(h);
-        model.update(cx, |m, _| m.release_buffer(&path));
+        let_go(st, &path, h, cx);
+    }
+}
+
+/// A device's hold `h` on the buffer kept for `path` ended (it is out of
+/// `Files.holds` already). A buffer still kept, held by no other device,
+/// has unsaved edits: tell the user where they are.
+fn let_go(st: &Shared, path: &Path, h: Hold, cx: &mut App) {
+    let (model, device) = (h.model.clone(), h.device.clone());
+    let was_holding = model.read(cx).holds(path, &h.lease);
+    drop(h);
+    let kept = model.update(cx, |m, _| m.release_buffer(path));
+    let others = st.borrow().files.holds.keys().any(|(p, _)| p == path);
+    if was_holding && kept && !others {
+        let origin = model
+            .read(cx)
+            .held_buffer(path)
+            .and_then(|b| b.origin.clone())
+            .unwrap_or(device);
+        notifications::post_unsaved(Some(&origin), path, cx);
     }
 }
 
@@ -1248,8 +1331,9 @@ mod tests {
         assert_eq!(r["saved"], true);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "one two\n");
 
-        // Gone for good: dropped after PARK_TTL, the disk's text is back.
-        let v = snapshot_version(cx, &client, &fx);
+        // Gone for good: the hold ends after PARK_TTL, but the unsaved edit
+        // stays with the project (never dropped), the disk untouched.
+        let (_rx2, v) = snapshot_version(cx, &client, &fx);
         call_on(
             cx,
             &client,
@@ -1265,14 +1349,225 @@ mod tests {
         cx.executor()
             .advance_clock(PARK_TTL + Duration::from_secs(1));
         cx.run_until_parked();
-        assert_eq!(held(cx), None);
+        assert_eq!(held(cx).as_deref(), Some("xone two\n"));
+        assert_eq!(fx.model.read_with(cx, |m, _| m.buffer_holds(&file)), 0);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "one two\n");
         cx.update(super::super::super::stop);
     }
 
-    fn snapshot_version(cx: &mut TestAppContext, client: &Arc<LinkClient>, fx: &Fx) -> u64 {
+    fn posted() -> Vec<(String, String, String)> {
+        crate::notifications::POSTED.with(|p| p.borrow().clone())
+    }
+
+    fn gone_for(cx: &mut TestAppContext, client: &LinkClient, ttl: Duration) {
+        client.close();
+        until(cx, |cx| cx.update(|cx| peers(cx).is_empty()));
+        std::thread::sleep(Duration::from_millis(100));
+        cx.run_until_parked();
+        cx.executor().advance_clock(ttl);
+        cx.run_until_parked();
+    }
+
+    /// A kept buffer nobody holds any more is dropped only without unsaved
+    /// edits. One with them outlives the device's PARK_TTL and link going
+    /// off; the desktop says so in a notification each time it is left
+    /// unheld.
+    #[gpui::test]
+    fn dirty_held_buffer_survives_ttl_and_link_off(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        settings(&fx, cx);
+        let (clean, dirty) = (fx.root.join("a.txt"), fx.root.join("notes.txt"));
+        write(&clean, "\u{e9}\n");
+        write(&dirty, "one\n");
+        let (_notes, v) = snapshot_version(cx, &fx.client, &fx);
+        // A refused edit still made a kept buffer, held but clean.
+        let e = call(
+            cx,
+            &fx,
+            "buffer.edit",
+            edit_args(
+                &fx,
+                "a.txt",
+                u64::MAX / 2,
+                json!([{"range": [1, 1], "text": "x"}]),
+            ),
+        );
+        assert!(e.is_err());
+        let rx = fx.client.subscribe(&topic(&fx, "a.txt"), Value::Null);
+        let va = snapshot(cx, &rx)["version"].as_u64().unwrap();
+        let e = call(
+            cx,
+            &fx,
+            "buffer.edit",
+            edit_args(&fx, "a.txt", va, json!([{"range": [1, 1], "text": "x"}])),
+        )
+        .unwrap_err();
+        assert!(e.contains("bad range"), "{e}");
+        call(
+            cx,
+            &fx,
+            "buffer.edit",
+            edit_args(
+                &fx,
+                "notes.txt",
+                v,
+                json!([{"range": [3, 3], "text": " two"}]),
+            ),
+        )
+        .unwrap();
+        let kept = |cx: &mut TestAppContext, f: &Path| {
+            fx.model.read_with(cx, |m, _| {
+                m.held_buffer(f)
+                    .map(|h| (h.buffer.rope().to_string(), h.buffer.is_dirty()))
+            })
+        };
+        assert_eq!(kept(cx, &clean), Some(("\u{e9}\n".into(), false)));
+        assert!(posted().is_empty());
+        drop(rx);
+
+        gone_for(cx, &fx.client, PARK_TTL + Duration::from_secs(1));
+        assert_eq!(kept(cx, &clean), None, "clean: let go");
+        assert_eq!(kept(cx, &dirty), Some(("one two\n".into(), true)));
+        let tag = format!("sai-rs-file:{}", dirty.display());
+        assert_eq!(
+            posted(),
+            [(
+                tag.clone(),
+                "Unsaved edits from Pixel 9 in notes.txt".to_string(),
+                "Click to open the file.".to_string()
+            )]
+        );
+
+        // Back: still the file's text, and holding it again.
+        let client = fx.reconnect();
+        until(cx, |cx| cx.update(|cx| !peers(cx).is_empty()));
+        let rx = client.subscribe(&topic(&fx, "notes.txt"), Value::Null);
+        let snap = snapshot(cx, &rx);
+        assert_eq!(snap["text"], "one two\n");
+        let v = snap["version"].as_u64().unwrap();
+        call_on(
+            cx,
+            &client,
+            "buffer.edit",
+            edit_args(&fx, "notes.txt", v, json!([{"range": [7, 7], "text": "!"}])),
+        )
+        .unwrap();
+        assert_eq!(fx.model.read_with(cx, |m, _| m.buffer_holds(&dirty)), 1);
+
+        // Link off: kept, not held, told about again.
+        drop(rx);
+        cx.update(super::super::super::stop);
+        // The server stops off the UI thread; then its holds end.
+        until(cx, |_| posted().len() == 2);
+        assert_eq!(kept(cx, &dirty), Some(("one two!\n".into(), true)));
+        assert_eq!(fx.model.read_with(cx, |m, _| m.buffer_holds(&dirty)), 0);
+        assert_eq!(posted().len(), 2);
+        assert_eq!(posted()[1].0, tag);
+        assert_eq!(std::fs::read_to_string(&dirty).unwrap(), "one\n");
+    }
+
+    /// Clicking the notification opens the file in a desktop editor, which
+    /// takes the kept buffer over, device edits and all.
+    #[gpui::test]
+    fn notification_opens_and_adopts(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        settings(&fx, cx);
+        let file = fx.root.join("notes.txt");
+        write(&file, "one\n");
+        let (_notes, v) = snapshot_version(cx, &fx.client, &fx);
+        call(
+            cx,
+            &fx,
+            "buffer.edit",
+            edit_args(
+                &fx,
+                "notes.txt",
+                v,
+                json!([{"range": [3, 3], "text": " two"}]),
+            ),
+        )
+        .unwrap();
+        cx.update(super::super::super::stop);
+        until(cx, |_| !posted().is_empty());
+        let (tag, ..) = posted().pop().expect("a notification");
+        // What the shell does with a file to open, without a window.
+        let opened: std::rc::Rc<std::cell::RefCell<Option<Entity<Editor>>>> = Default::default();
+        let o = opened.clone();
+        cx.update(|cx| {
+            cx.set_global(crate::notifications::FileOpener(std::rc::Rc::new(
+                move |path, cx| {
+                    *o.borrow_mut() = Some(cx.new(|cx| Editor::open(path, cx)));
+                },
+            )));
+            crate::notifications::respond(&tag, cx);
+        });
+        let editor = opened.borrow().clone().expect("opened");
+        until(cx, |cx| {
+            editor.read_with(cx, |e, _| e.text_snapshot().is_some())
+        });
+        assert_eq!(
+            editor.read_with(cx, |e, _| e.path().map(Path::to_path_buf)),
+            Some(file.clone())
+        );
+        assert_eq!(editor_text(cx, &editor), "one two\n");
+        assert!(editor.read_with(cx, |e, _| e.is_dirty()));
+        assert!(
+            fx.model
+                .read_with(cx, |m, _| m.held_buffer(&file).is_none())
+        );
+    }
+
+    /// Ranges that make no sense are refused, also against an old version
+    /// where they'd be rebased: never a panic on the UI thread.
+    #[gpui::test]
+    fn malformed_ranges_are_refused_not_panics(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        settings(&fx, cx);
+        let file = fx.root.join("notes.txt");
+        write(&file, "hello world\n");
+        let editor = open_editor(cx, &file);
+        let (_notes, v0) = snapshot_version(cx, &fx.client, &fx);
+        editor.update(cx, |e, cx| e.edit_for_test(0..0, "A", cx));
+        let huge = u64::MAX - 2;
+        for range in [json!([10, 5]), json!([huge, huge]), json!([3, huge])] {
+            let e = call(
+                cx,
+                &fx,
+                "buffer.edit",
+                edit_args(&fx, "notes.txt", v0, json!([{"range": range, "text": "x"}])),
+            )
+            .unwrap_err();
+            assert!(e.contains("bad range"), "{range}: {e}");
+        }
+        assert_eq!(editor_text(cx, &editor), "Ahello world\n");
+        // Still serving.
+        let r = call(
+            cx,
+            &fx,
+            "buffer.edit",
+            edit_args(
+                &fx,
+                "notes.txt",
+                v0,
+                json!([{"range": [6, 11], "text": "there"}]),
+            ),
+        )
+        .unwrap();
+        assert!(r["version"].as_u64().is_some());
+        assert_eq!(editor_text(cx, &editor), "Ahello there\n");
+        fx.stop(cx);
+    }
+
+    /// Follow `notes.txt` (the doc stays while followed): the
+    /// subscription and the version it starts at.
+    fn snapshot_version(
+        cx: &mut TestAppContext,
+        client: &Arc<LinkClient>,
+        fx: &Fx,
+    ) -> (async_channel::Receiver<ClientEvent>, u64) {
         let rx = client.subscribe(&topic(fx, "notes.txt"), Value::Null);
-        snapshot(cx, &rx)["version"].as_u64().unwrap()
+        let v = snapshot(cx, &rx)["version"].as_u64().unwrap();
+        (rx, v)
     }
 
     /// A desktop editor opened after the device subscribed, typed in
@@ -1360,6 +1655,14 @@ mod tests {
             rebase(&[w(5, 7, "")], &[(2, 5, 0)]),
             Some(vec![w(2, 4, "")])
         );
+        // Malformed: refused, no panic.
+        assert_eq!(rebase(&[w(10, 5, "x")], &[(1, 3, 0)]), None);
+        assert_eq!(rebase(&[w(10, 5, "x")], &[(20, 20, 1)]), None);
+        assert_eq!(
+            rebase(&[w(usize::MAX - 1, usize::MAX, "")], &[(0, 0, 5)]),
+            None
+        );
+        assert_eq!(rebase(&[w(0, 0, "x")], &[(5, 2, 0)]), None);
         // Overlaps, and an insertion inside a replaced range, are refused.
         assert_eq!(rebase(&[w(2, 6, "")], &[(4, 8, 0)]), None);
         assert_eq!(rebase(&[w(4, 4, "x")], &[(2, 6, 1)]), None);
