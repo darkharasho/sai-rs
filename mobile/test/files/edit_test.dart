@@ -555,6 +555,53 @@ void main() {
     );
   });
 
+  testWidgets('typing_waits_during_reload', (tester) async {
+    final answer = Completer<void>();
+    final desk = deskWith('a.rs', 'hello\n', server: EditServer('a.rs'));
+    final topic = desk.link.topic(bufferTopic('a.rs'));
+    desk.link.on('buffer.revert', (_) async {
+      await answer.future;
+      return {'version': v0 + 2};
+    });
+    final ime = await openEditing(tester, desk, 'a.rs', col: 5);
+    await ime.type('!');
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pumpAndSettle();
+    final ctrl = ctrlOf(tester, 'a.rs');
+    unawaited(ctrl.reload());
+    await tester.pump();
+    // Asked, not answered: typing waits.
+    ctrl.edit(const EditorSelection((0, 0), (0, 0)), 'X');
+    expect(bufferOf(tester, 'a.rs').text!.text, 'hello!\n');
+    answer.complete();
+    await tester.pump();
+    // Answered, the text not in yet: still waits.
+    ctrl.edit(const EditorSelection((0, 0), (0, 0)), 'X');
+    ctrl.undo();
+    expect(bufferOf(tester, 'a.rs').text!.text, 'hello!\n');
+    topic.event({
+      'version': v0 + 2,
+      'edits': [
+        {
+          'range': [0, 7],
+          'text': 'hello\n',
+        },
+      ],
+    });
+    await tester.pumpAndSettle();
+    var s = bufferOf(tester, 'a.rs');
+    expect(s.text!.text, 'hello\n');
+    expect(s.unsaved, isFalse);
+    expect(desk.link.sent('buffer.edit'), hasLength(1));
+    // In: typing works again.
+    ctrl.edit(const EditorSelection((0, 0), (0, 0)), 'X');
+    s = bufferOf(tester, 'a.rs');
+    expect(s.text!.text, 'Xhello\n');
+    expect(s.unsaved, isTrue);
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pumpAndSettle();
+  });
+
   testWidgets('lost_echo_then_desktop_types_same_line_keeps_both', (
     tester,
   ) async {

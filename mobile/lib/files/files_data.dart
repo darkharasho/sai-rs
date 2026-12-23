@@ -553,6 +553,13 @@ class BufferController extends Notifier<BufferState> {
   /// text reaches it, the text from before goes on the undo stack.
   (int, String)? _reverted;
 
+  /// A Reload is asked and not yet in the text.
+  bool _reloading = false;
+
+  /// Editing waits while a Reload is on its way: an edit made on the
+  /// text it replaces would be lost or clash.
+  bool get _held => _reloading || _reverted != null;
+
   // Unsent edits kept on the phone (`unsent_store.dart`).
   late final UnsentStore _store = ref.read(unsentStoreProvider);
   String get _storeId => '${key.machineId}\n${key.root}\n${key.path}';
@@ -727,6 +734,7 @@ class BufferController extends Notifier<BufferState> {
         canRedo: _redo.isNotEmpty,
         unsent: _pending.isNotEmpty,
       );
+      _revertedIn();
       _flush();
       _keepSoon();
       return;
@@ -782,6 +790,7 @@ class BufferController extends Notifier<BufferState> {
       canRedo: _redo.isNotEmpty,
       editing: state.editing && t != null,
     );
+    _revertedIn();
   }
 
   static const _clashNote =
@@ -1312,7 +1321,7 @@ class BufferController extends Notifier<BufferState> {
     bool typing = false,
   }) {
     final t = _text;
-    if (t == null || state.tooLarge || !state.editing) return;
+    if (t == null || state.tooLarge || !state.editing || _held) return;
     final a = t.offsetAt(range.start);
     final b = t.offsetAt(range.end);
     if (a == b && text.isEmpty) return;
@@ -1394,7 +1403,7 @@ class BufferController extends Notifier<BufferState> {
 
   void _step(List<_Step> from, List<_Step> to) {
     final t = _text;
-    if (from.isEmpty || t == null || state.tooLarge) return;
+    if (from.isEmpty || t == null || state.tooLarge || _held) return;
     final s = from.removeLast();
     _local(s.edits, into: to);
     final last = s.edits.last;
@@ -1614,6 +1623,8 @@ class BufferController extends Notifier<BufferState> {
       _resubscribe();
       return;
     }
+    if (_held) return;
+    _reloading = true;
     String? note;
     try {
       if (!await _drain()) {
@@ -1641,6 +1652,8 @@ class BufferController extends Notifier<BufferState> {
           : 'Not reloaded: ${errorText(e)}';
     } catch (e) {
       note = 'Not reloaded: ${errorText(e)}';
+    } finally {
+      _reloading = false;
     }
     if (note != null && ref.mounted) state = state.copyWith(note: () => note);
   }
