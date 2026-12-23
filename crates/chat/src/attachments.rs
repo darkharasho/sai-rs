@@ -233,7 +233,12 @@ pub fn save_named_in(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<PathBuf
         format!("{stem}-{}.{ext}", &id[..8])
     };
     let path = dir.join(file);
-    std::fs::write(&path, bytes)?;
+    // Never over an existing file, however unlikely the suffix repeats.
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    io::Write::write_all(&mut f, bytes)?;
     Ok(path)
 }
 
