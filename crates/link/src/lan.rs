@@ -299,7 +299,12 @@ mod tests {
         let start = Instant::now();
         let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         assert!(dial(addr, Duration::from_secs(5)).is_err());
-        assert!(start.elapsed() < Duration::from_secs(2));
+        // Windows retries a refused connect a few times before giving up
+        // (about 2 s). Turning that off would also drop
+        // SYN retries on a lossy Wi-Fi LAN, and the desktop races relay
+        // alongside LAN anyway; still well short of the 5 s timeout.
+        let bound = Duration::from_secs(if cfg!(windows) { 4 } else { 2 });
+        assert!(start.elapsed() < bound, "{:?}", start.elapsed());
     }
 
     #[test]
