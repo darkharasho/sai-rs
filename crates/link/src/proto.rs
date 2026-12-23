@@ -121,6 +121,8 @@ pub mod ops {
     pub const BUFFER_SPANS: &str = "buffer.spans";
     pub const CANVAS_LIST: &str = "canvas.list";
     pub const CANVAS_TOGGLE: &str = "canvas.toggle";
+    pub const CHAT_UPLOAD: &str = "chat.upload";
+    pub const CHAT_ATTACHMENT: &str = "chat.attachment";
 }
 
 /// Subscription topics. `project/<root>`, `chat/<id>`,
@@ -162,6 +164,8 @@ pub mod features {
     pub const CANVAS: &str = "canvas";
     /// The desktop serves `chat.unqueue`.
     pub const CHAT_UNQUEUE: &str = "chat_unqueue";
+    /// The desktop serves `chat.upload` and `chat.attachment`.
+    pub const ATTACHMENTS: &str = "attachments";
 }
 
 #[cfg(test)]

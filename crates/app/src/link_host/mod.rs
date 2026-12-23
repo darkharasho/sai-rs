@@ -33,6 +33,7 @@ use sai_link::{
 };
 use serde_json::{Value, json};
 
+mod attachments;
 mod files;
 
 use crate::{
@@ -535,6 +536,7 @@ fn start_server(
                 features::BUFFER,
                 features::CANVAS,
                 features::CHAT_UNQUEUE,
+                features::ATTACHMENTS,
             ]
             .map(String::from)
             .to_vec(),
@@ -1218,6 +1220,7 @@ fn request(st: &Shared, peer: &Peer, op: &str, args: Value, reply: Reply, cx: &m
         ops::FS_LIST | ops::BUFFER_SPANS | ops::CANVAS_LIST | ops::CANVAS_TOGGLE => {
             files::request(st, op, &args, reply, cx);
         }
+        ops::CHAT_UPLOAD | ops::CHAT_ATTACHMENT => attachments::request(op, args, reply, cx),
         _ => {
             let _ = reply.send(Err(format!("unknown op: {op}")));
         }
@@ -1640,6 +1643,8 @@ pub(super) mod tests {
     pub(super) struct Fx {
         pub(super) _dir: tempfile::TempDir,
         pub(super) root: PathBuf,
+        /// Where uploads go (`chat.upload`).
+        pub(super) attachments: PathBuf,
         pub(super) model: Entity<ProjectModel>,
         pub(super) client: Arc<LinkClient>,
     }
@@ -1662,7 +1667,9 @@ pub(super) mod tests {
             m.chats_dir = chats.clone();
             m
         });
+        let attachments = base.join("attachments");
         let (public, port) = cx.update(|cx| {
+            cx.set_global(attachments::AttachmentsDir(attachments.clone()));
             cx.set_global(Projects::default());
             Projects::insert(model.clone(), cx);
             let sources = Sources {
@@ -1717,6 +1724,7 @@ pub(super) mod tests {
         Fx {
             _dir: dir,
             root,
+            attachments,
             model,
             client,
         }

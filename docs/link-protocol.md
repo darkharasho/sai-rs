@@ -319,13 +319,14 @@ MUST be ignored (not an error). Fields marked optional may be absent or
 - `kind` (optional): `phone`, `tablet` or `desktop`. Sent by a device that is
   pairing; unknown values are shown as is. Desktops omit it.
 - `features` (absent means none): strings; this version defines `chat`,
-  `workspaces`, `notify`, `files`, `buffer`, `canvas` and `chat_unqueue`. A
-  side hides what the other doesn't list and ignores unknown names.
-  `files`, `buffer`, `canvas` and `chat_unqueue` were added later (phase
-  2a) without a version bump: a desktop without them answers their ops and
-  topics with `unknown op` and `unknown topic`. `chat_unqueue` means the
-  desktop serves `chat.unqueue` (it comes with `chat`). Devices send no
-  features.
+  `workspaces`, `notify`, `files`, `buffer`, `canvas`, `chat_unqueue` and
+  `attachments`. A side hides what the other doesn't list and ignores
+  unknown names. `files`, `buffer`, `canvas`, `chat_unqueue` and
+  `attachments` were added later (phase 2a and after) without a version
+  bump: a desktop without them answers their ops and topics with
+  `unknown op` and `unknown topic`. `chat_unqueue` means the desktop serves
+  `chat.unqueue` (it comes with `chat`); `attachments` that it serves
+  `chat.upload` and `chat.attachment`. Devices send no features.
 
 Each side sends exactly one `hello`: the device first, then the desktop
 (sections 4.4 and 5).
@@ -439,6 +440,8 @@ absolute desktop paths. `args` is a JSON object.
 | `buffer.spans` | `{root, path, from, to}` | `{version, lines}` |
 | `canvas.list` | `{root}` | `{canvases: [{name, modified}]}` |
 | `canvas.toggle` | `{root, name, line, checked, text?}` | `{}` |
+| `chat.upload` | `{name, kind, data}` | `{path, kind, name}` |
+| `chat.attachment` | `{path}` | `{name, kind, data}` |
 
 - `workspaces.list`: the projects the desktop has open or recent. See
   `Workspace` below. Needs feature `workspaces`.
@@ -563,6 +566,48 @@ time the desktop looks at a followed file (see `buffer/<root>/<path>`).
   `[Canvas update] <canvas title>: checked "<task>"` (or `unchecked`) after
   the text; ticking it back before then cancels it. No desktop window needs
   to be open. Subscribers of the canvas get an event.
+
+**Attachments.** A message carries files and images as marker lines after
+its text, exactly as the desktop's own composer writes them
+(`compose` in `crates/chat/src/attachments.rs`): the text with trailing
+whitespace removed, then (if the text isn't empty) a blank line, then one
+line per attachment, `[Attached image: <path>]` or
+`[Attached file: <path>]`, joined with `\n`. A message without attachments
+is sent as typed. `<path>` is the absolute desktop path `chat.upload`
+returned. The desktop reads these lines back out of `user` items (whole
+lines with an absolute path, anywhere in the message: canvas updates come
+after them) and sends images to providers that take them as image input.
+`crates/chat/fixtures/attachments.json` holds compose and split cases
+written by the desktop's code (its test fails while the file is stale;
+`SAI_UPDATE_FIXTURES=1` rewrites it); a device's port checks itself
+against them.
+
+- `chat.upload {name, kind, data}`: saves a file for a message. `name` is
+  the file's name on the device, `kind` is `image` or `file`, `data` the
+  file's bytes in standard base64 (with padding). The desktop keeps it in
+  its attachments folder under a safe form of `name` (the last part of any
+  path, only ASCII letters, digits, `.`, `-` and `_`, a short unique suffix
+  before the extension) and returns `{path, kind, name}`: the absolute
+  path to put in the marker line, the kind to use there, and the file name
+  it kept. An `image` is prepared as a pasted one is: one the providers
+  take (PNG, JPEG, GIF, WebP) within 2000 px on its longest side and
+  3 750 000 bytes is kept as sent; anything bigger is scaled down and any
+  other image format converted (to PNG, or JPEG when PNG stays too big). An
+  `image` the desktop can't read as an image (HEIC, which devices SHOULD
+  convert to JPEG first) is kept as sent with `kind` `file`. Limits: an
+  `image` up to 15 000 000 bytes, a `file` up to 25 000 000 bytes, before
+  base64; more fails with an error text starting `too large`. Needs feature
+  `attachments`. Devices SHOULD scale photos down themselves (2000 px,
+  under 3 750 000 bytes) so uploads stay small; requests this big SHOULD
+  use a long timeout (the desktop answers after the file is written).
+- `chat.attachment {path}`: a file from the attachments folder, so a
+  device can show the images of earlier messages. Returns `{name, kind,
+  data}` (`kind` `image` for PNG, JPEG, GIF and WebP by extension, else
+  `file`; `data` base64). `path` MUST be absolute and, resolved (symlinks
+  followed), lie inside the attachments folder; anything else fails with
+  `outside attachments`, whether or not it exists. A path inside it that
+  doesn't exist fails with `no such attachment: <path>`; files over
+  25 000 000 bytes with `too large: ...`. Needs feature `attachments`.
 
 Unknown chat or project, and bad args, return `ok:false` with an error text.
 
@@ -879,7 +924,10 @@ question). For files, buffers and canvases: `res_fs_list`,
 `ev_buffer_snapshot`, `ev_buffer_edits` (an edit of that snapshot's text),
 `ev_buffer_too_large`, `res_buffer_spans` (the spans for `from` 0, `to` 3, the first three lines, of
 `ev_buffer_snapshot`'s text, exactly as the desktop computes them) and
-`ev_canvas`. Each file is one
+`ev_canvas`. For attachments: `req_chat_upload`, `res_chat_upload`,
+`req_chat_attachment`, `res_chat_attachment` and
+`res_error_outside_attachments`; `hello_desktop_2a` is a current desktop's
+hello, with every feature. Each file is one
 application message. Decode it, re-encode it, and compare as JSON values.
 
 `fold/*.json` are not messages either: each is
