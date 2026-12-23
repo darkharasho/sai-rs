@@ -292,23 +292,28 @@ fn fs_list(args: &Value, reply: Reply, cx: &mut App) -> Result<(), String> {
     let roots = roots(cx);
     cx.background_executor()
         .spawn(async move {
-            let r = inside(&roots, &target).and_then(|(dir, _)| list_dir(&dir));
+            let r = inside(&roots, &target).and_then(|(dir, _)| list_dir(&dir, &roots));
             let _ = reply.send(r);
         })
         .detach();
     Ok(())
 }
 
-/// A folder's entries as the desktop's file tree shows them.
-fn list_dir(dir: &Path) -> Result<Value, String> {
+/// A folder's entries as the desktop's file tree shows them. A symlink
+/// to a folder inside a project (in `roots`) is a `dir`, so a device can
+/// open it; any other symlink is a `symlink`.
+fn list_dir(dir: &Path, roots: &[PathBuf]) -> Result<Value, String> {
     if !dir.is_dir() {
         return Err(format!("not a folder: {}", dir.display()));
     }
-    let entries: Vec<Value> = crate::file_tree::visible_entries(dir)
+    let mut entries: Vec<Value> = crate::file_tree::visible_entries(dir)
         .iter()
         .map(|e| {
             let kind = match e.file_type() {
-                Some(t) if t.is_symlink() => "symlink",
+                Some(t) if t.is_symlink() => match inside(roots, e.path()) {
+                    Ok((c, _)) if c.is_dir() => "dir",
+                    _ => "symlink",
+                },
                 Some(t) if t.is_dir() => "dir",
                 _ => "file",
             };
@@ -326,6 +331,15 @@ fn list_dir(dir: &Path) -> Result<Value, String> {
             })
         })
         .collect();
+    // Folders first (linked ones too), then by name ignoring case, as the
+    // file tree sorts.
+    let key = |v: &Value| {
+        (
+            v["kind"] != "dir",
+            v["name"].as_str().unwrap_or("").to_lowercase(),
+        )
+    };
+    entries.sort_by_key(key);
     Ok(json!({ "entries": entries }))
 }
 
@@ -1399,12 +1413,24 @@ mod tests {
         write(&r.join(".git/HEAD"), "ref: refs/heads/main\n");
         std::fs::create_dir_all(r.join("B_dir")).unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink(r.join("a.txt"), r.join("link")).unwrap();
+        {
+            std::os::unix::fs::symlink(r.join("a.txt"), r.join("link")).unwrap();
+            // A link to a folder in the project is a folder; one to a
+            // folder outside every project stays a symlink.
+            std::os::unix::fs::symlink(r.join("src"), r.join("m_src")).unwrap();
+            let out = fx._dir.path().join("elsewhere");
+            std::fs::create_dir_all(&out).unwrap();
+            std::os::unix::fs::symlink(&out, r.join("out_link")).unwrap();
+        }
 
         let list = call(cx, &fx, "fs.list", json!({"root": r, "path": ""})).unwrap();
-        let mut want = vec!["B_dir", "src", ".gitignore", "a.txt"];
+        let mut want = if cfg!(unix) {
+            vec!["B_dir", "m_src", "src", ".gitignore", "a.txt", "link"]
+        } else {
+            vec!["B_dir", "src", ".gitignore", "a.txt"]
+        };
         if cfg!(unix) {
-            want.push("link");
+            want.push("out_link");
         }
         want.push("z.rs");
         assert_eq!(names(&list), want);
@@ -1416,8 +1442,13 @@ mod tests {
         let d = entries.iter().find(|e| e["name"] == "src").unwrap();
         assert_eq!(d["kind"], "dir");
         if cfg!(unix) {
-            let l = entries.iter().find(|e| e["name"] == "link").unwrap();
-            assert_eq!(l["kind"], "symlink");
+            let kind = |n: &str| entries.iter().find(|e| e["name"] == n).unwrap()["kind"].clone();
+            assert_eq!(kind("link"), "symlink");
+            assert_eq!(kind("m_src"), "dir");
+            assert_eq!(kind("out_link"), "symlink");
+            // And it opens as the folder it points to.
+            let list = call(cx, &fx, "fs.list", json!({"root": r, "path": "m_src"})).unwrap();
+            assert_eq!(names(&list), ["main.rs"]);
         }
         // A folder inside, by its path in the project.
         let list = call(cx, &fx, "fs.list", json!({"root": r, "path": "src"})).unwrap();

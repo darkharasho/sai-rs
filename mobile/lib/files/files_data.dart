@@ -38,7 +38,9 @@ class FsEntry {
 
   final String name;
 
-  /// `file`, `dir` or `symlink`.
+  /// `file`, `dir` or `symlink`. A symlink to a folder inside a project
+  /// comes as `dir` and opens like one; `symlink` is anything else (shown
+  /// as a link, opened as a file).
   final String kind;
   final int size;
   final int modified;

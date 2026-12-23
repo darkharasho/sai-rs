@@ -507,8 +507,11 @@ time the desktop looks at a followed file (see `buffer/<root>/<path>`).
   tree shows them: what `.gitignore` files (and the global and repo
   excludes) ignore is left out, and so are `.git`, `.hg`, `.svn` and
   `.DS_Store`. Sorted folders first, then by name, ignoring case. See
-  `Entry` below. Symlinks are not followed: a link to a folder has kind
-  `symlink` and sorts with the files. A path that is not a folder fails
+  `Entry` below. A symlink to a folder that resolves inside an open
+  project has kind `dir` and sorts with the folders; listing it lists the
+  folder it points to. Any other symlink (to a file, outside every
+  project, or broken) has kind `symlink` and sorts with the files. A path
+  that is not a folder fails
   with `not a folder: <path>`. Needs feature `files`.
 - `buffer.spans {root, path, from, to}`: highlight spans for lines
   `from .. to` (0-based, `to` exclusive: `from` 0, `to` 3 is the first
@@ -715,7 +718,8 @@ An entry of `fs.list`:
 {"name":"Cargo.toml","kind":"file","size":412,"modified":1766400100}
 ```
 
-`name` is the file name. `kind` is `file`, `dir` or `symlink`. `size` is
+`name` is the file name. `kind` is `file`, `dir` (also a symlink to a
+folder inside an open project) or `symlink`. `size` is
 the size in bytes for a `file`, else 0. `modified` is seconds since the
 Unix epoch (0 if unknown).
 
