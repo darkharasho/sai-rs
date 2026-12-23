@@ -1,7 +1,8 @@
 import { DurableObject } from "cloudflare:workers";
 import { LinkRoom } from "./link";
+import { handlePush, PushRegistration } from "./push";
 
-export { LinkRoom };
+export { LinkRoom, PushRegistration };
 
 // sai-assist pairing relay. A helper opens a room and gets a 9-digit code; one
 // tech joins with it; frames are forwarded verbatim between the two. Rooms are
@@ -12,6 +13,14 @@ export interface Env {
   LINK: DurableObjectNamespace<LinkRoom>;
   TECH_LIMITER: RateLimit;
   LINK_LIMITER: RateLimit;
+  // Push relay (src/push.ts): one Durable Object per pushId, two limiters and
+  // the APNs auth key secrets.
+  PUSH: DurableObjectNamespace<PushRegistration>;
+  PUSH_LIMITER: RateLimit;
+  REGISTER_LIMITER: RateLimit;
+  APNS_KEY_P8?: string;
+  APNS_KEY_ID?: string;
+  APNS_TEAM_ID?: string;
 }
 
 const MAX_FRAME = 1024 * 1024;
@@ -65,6 +74,14 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/") return new Response("sai-assist relay\n");
+
+    const pushed = await handlePush(request, env, {
+      fetch: (input, init) => fetch(input, init),
+      now: () => Date.now(),
+      pushLimiter: env.PUSH_LIMITER,
+      registerLimiter: env.REGISTER_LIMITER,
+    });
+    if (pushed) return pushed;
 
     if (url.pathname === "/v1/helper" || url.pathname === "/v1/link/pair/host") {
       if (!isUpgrade(request)) return new Response("not found", { status: 404 });

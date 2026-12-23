@@ -195,6 +195,14 @@ Runner target); the release job signs with that file when it exists.
 | `APP_STORE_CONNECT_KEY_ID`, `APP_STORE_CONNECT_ISSUER_ID`, `APP_STORE_CONNECT_KEY` | iOS: App Store Connect API key (Admin), same as FamChat's |
 | `SHOREBIRD_TOKEN` | iOS: Shorebird API key, same as FamChat's |
 
+The relay Worker (`relay/`, deployed with `npx wrangler deploy`, not by CI)
+has its own Worker secrets for phone push: `APNS_KEY_ID`, `APNS_TEAM_ID` and
+`APNS_KEY_P8`, from the 1Password item "APNs auth key XPT9Q7XBM2 (team
+YMPSC6RQ4F, FamChat + SAI push)". Pipe the key in without printing it:
+`op read 'op://<vault>/<item>/<file>' | npx wrangler secret put APNS_KEY_P8`.
+Until all three are set, `POST /v1/push` answers `503 apns_not_configured`.
+See `relay/README.md`.
+
 The Windows verify step prints only the signature status. Never print the
 certificate subject in logs or release notes. For the same reason the iOS
 export writes Xcode's output (certificate and team names) to a file that is

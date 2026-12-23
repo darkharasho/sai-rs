@@ -4,17 +4,21 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-11-25",
   "workers_dev": true,
-  // No observability on purpose: nothing about sessions is persisted.
+  // No observability on purpose: nothing about sessions or pushes is logged.
+  // Push secrets (wrangler secret put): APNS_KEY_P8, APNS_KEY_ID, APNS_TEAM_ID.
   "observability": { "enabled": false },
   "durable_objects": {
     "bindings": [
       { "name": "ROOM", "class_name": "Room" },
-      { "name": "LINK", "class_name": "LinkRoom" }
+      { "name": "LINK", "class_name": "LinkRoom" },
+      // Push registrations: one object per pushId (APNs token + secret hashes).
+      { "name": "PUSH", "class_name": "PushRegistration" }
     ]
   },
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["Room"] },
-    { "tag": "v2", "new_sqlite_classes": ["LinkRoom"] }
+    { "tag": "v2", "new_sqlite_classes": ["LinkRoom"] },
+    { "tag": "v3", "new_sqlite_classes": ["PushRegistration"] }
   ],
   // Tech joins: 10 per minute per client IP.
   "ratelimits": [
@@ -28,6 +32,18 @@
       "name": "LINK_LIMITER",
       "namespace_id": "9612",
       "simple": { "limit": 30, "period": 60 }
+    },
+    // Pushes: 30 per minute per pushId.
+    {
+      "name": "PUSH_LIMITER",
+      "namespace_id": "9613",
+      "simple": { "limit": 30, "period": 60 }
+    },
+    // Push registrations: 10 per minute per client IP.
+    {
+      "name": "REGISTER_LIMITER",
+      "namespace_id": "9614",
+      "simple": { "limit": 10, "period": 60 }
     }
   ]
 }

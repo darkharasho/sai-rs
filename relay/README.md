@@ -1,8 +1,9 @@
 # sai-assist relay
 
-Cloudflare Worker + Durable Object that pairs a helper (the person getting
+Cloudflare Worker + Durable Objects. It pairs a helper (the person getting
 help) with one tech over WebSockets and forwards frames between them. It never
-logs or stores frame contents, and has no observability enabled.
+logs or stores frame contents, and has no observability enabled. It also
+relays sealed push notifications to the sai-rs iPhone app (see Push routes).
 
 ## Protocol
 
@@ -51,6 +52,50 @@ Used by the sai desktop app and its devices. All are WebSocket upgrades.
   Max client frame 1 MiB, host frame 1 MiB + 4. When the host goes away its
   clients are closed (1001).
 
+## Push routes
+
+Used by the sai-rs desktop (sender) and the iPhone app (registration). Plain
+HTTPS, JSON bodies of at most 8 KB. Ids are 16 random bytes and bearer tokens
+32 random bytes, both unpadded base64url. Errors are `{error, ...}`; malformed
+input is `400 {error:"invalid", field}` (or `{error:"bad_json"}`).
+
+| Method and path | Body | Response |
+| --- | --- | --- |
+| `POST /v1/register` | `{apnsToken, env:"sandbox"\|"production", pushId?, ownerToken?}` | `200 {pushId, ownerToken}`. A matching `pushId` + `ownerToken` updates the token and env in place (send secrets keep working); otherwise a new registration. 10/min per client IP (`429`). |
+| `DELETE /v1/register` | `{pushId, ownerToken}` | `200 {ok:true}`; deletes the registration and all its secrets. `401` bad owner token, `404` unknown. |
+| `POST /v1/secrets` | `{pushId, ownerToken}` | `200 {secretId, sendSecret}`, one per paired desktop, at most 32 (`409`). Other fields are ignored and never stored. |
+| `DELETE /v1/secrets` | `{pushId, ownerToken, secretId}` | `200 {ok:true}`; revokes it (idempotent). |
+| `POST /v1/push` | `{pushId, sendSecret, sealed, kind?}` | `202 {ok:true}` accepted by APNs. `401` bad secret, `404` unknown `pushId`, `413` `sealed` over 3500 chars (or body over 8 KB), `429` over 30/min for this `pushId`, `503 {error:"apns_not_configured"\|"apns_key_invalid"}`, `410 {error:"unregistered", reason}` when APNs says the token is gone (the registration is deleted unless it was re-registered to a new token meanwhile), `502 {error:"apns_error", reason}` or `502 {error:"apns_unreachable"}`. |
+
+`sealed` is standard base64 of `nonce(12) ‖ ciphertext ‖ tag(16)` (at least
+40 chars), AES-256-GCM keyed between the phone and the desktop; the relay
+cannot open it. `kind`, if sent, must be `approval | question | done | error`
+and only picks the alert text. APNs gets (`apns-push-type: alert`,
+`apns-topic: com.project96.sairs`, `apns-priority: 10`, sandbox or production
+host by the registration's env):
+
+```json
+{"aps":{"alert":{"title":"sai-rs","body":"An agent needs your approval"},"sound":"default","thread-id":"<first 16 hex of SHA-256(pushId)>"},"s":"<sealed>"}
+```
+
+Alert bodies: approval "An agent needs your approval", question "An agent has
+a question", done "An agent finished", error "An agent hit an error", none
+"sai-rs needs you". No project, chat or machine names ever reach the relay or
+APNs; the app decrypts `s` when opened (no Notification Service Extension).
+APNs `410`, or `400` `BadDeviceToken` / `DeviceTokenNotForTopic`, deletes the
+registration.
+
+Storage: one SQLite-backed Durable Object per `pushId` (`PUSH`, class
+`PushRegistration`) holding the APNs token, env, SHA-256 of the owner token,
+SHA-256 of each send secret and timestamps. No D1 database. Nothing expires:
+a registration lives until the phone unregisters or APNs reports the token
+gone. Push payloads are never stored and nothing is logged.
+
+Worker secrets: `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_KEY_P8` (pipe the `.p8`
+in: `op read 'op://<vault>/<item>/<file>' | npx wrangler secret put
+APNS_KEY_P8`). The ES256 provider token is cached for 50 minutes and re-signed
+on `ExpiredProviderToken`, never more often than every 20 minutes.
+
 ## Develop and deploy
 
 ```
@@ -62,4 +107,5 @@ npx wrangler deploy
 ```
 
 Deploys to `sai-assist-relay.<account>.workers.dev`. The rate limit binding
-`TECH_LIMITER` uses namespace id 9611 and `LINK_LIMITER` 9612.
+`TECH_LIMITER` uses namespace id 9611, `LINK_LIMITER` 9612, `PUSH_LIMITER`
+9613 (30/min per pushId) and `REGISTER_LIMITER` 9614 (10/min per IP).
