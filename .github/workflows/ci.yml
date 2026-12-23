@@ -36,6 +36,11 @@ jobs:
       - name: Xcode error redaction
         run: scripts/redact-xcode-errors-test.sh
 
+      # patch.yml and the App Store reconcile trust this check (a release's
+      # version bump must not count as native).
+      - name: Shorebird native check
+        run: scripts/shorebird-native-check-test.sh
+
       - name: Linux system libraries
         run: |
           sudo apt-get update

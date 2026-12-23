@@ -114,7 +114,9 @@ App Store catching up on its own.
   newest shipped release and, when older, the App Store's live version.
   `scripts/shorebird-native-check.sh` refuses first when anything a patch can't
   carry changed since that release: `crates/link*`, `Cargo.toml`/`Cargo.lock`
-  (the lib embeds the version), `rust-toolchain.toml`, `mobile/rust_builder`,
+  apart from version-only changes (the phone app passes its own version to the
+  lib, so a release's version bump doesn't count; a dependency bump does),
+  `rust-toolchain.toml`, `mobile/rust_builder`,
   `mobile/ios`, `mobile/assets`, `mobile/pubspec.lock` (plugins),
   `mobile/pubspec.yaml` apart from its version, `mobile/shorebird.yaml` and the
   Flutter version. Those need a `v*` tag. `-f skip_native_check=true` leaves it
@@ -124,8 +126,7 @@ App Store catching up on its own.
   submits (`gh workflow run submit.yml -f reconcile=true`).
 
 Desktop-only releases (the `desktop_release` input in FamChat) aren't wired up:
-the desktop version is `Cargo.toml`'s and the phone's Rust lib embeds it, so a
-desktop release is a full `v*` release here.
+a desktop release is a full `v*` release here.
 
 Until setup is done the iOS job degrades instead of failing, with a warning
 saying what's missing:

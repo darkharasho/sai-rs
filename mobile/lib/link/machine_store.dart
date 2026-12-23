@@ -6,7 +6,7 @@ import 'secure_kv.dart';
 /// The app's version (its build name: `--build-name`, from the `v*` tag in
 /// release builds), sent in the link hello. Dart owns it, so a version bump
 /// never touches the native library and Shorebird patches still apply.
-/// Empty when the tool didn't set it: Rust then sends its own.
+/// Empty when the tool didn't set it: the hello then says `unknown`.
 const appVersion = String.fromEnvironment('FLUTTER_BUILD_NAME');
 
 /// This device's identity and its paired computers.

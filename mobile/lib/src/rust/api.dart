@@ -133,7 +133,7 @@ abstract class PairAttempt implements RustOpaqueInterface {
 
 /// This device: its private key (32 bytes, from the keychain), the app
 /// support directory that keeps `pairings.json`, and the app's version
-/// (its build name) for the hello. Empty: this library's version. Coming
+/// (its build name) for the hello. Empty: `unknown`. Coming
 /// from Dart, a version bump never changes the native library, so it
 /// doesn't block Shorebird patches.
 class Device {

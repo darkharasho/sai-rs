@@ -97,19 +97,23 @@ pub(crate) fn device_name() -> String {
 
 /// The app version devices send in their hello, set by the app (the phone
 /// app passes its own build name, so a version bump doesn't have to change
-/// the native library). Unset: this crate's version.
+/// the native library). Unset: [`UNKNOWN_VERSION`] (not this crate's
+/// version, which would put the version into the library's bytes).
 static APP_VERSION: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
 
 /// Set the `app_version` this process's device hellos carry (pairing and
-/// connect). Empty: back to this crate's version.
+/// connect). Empty: back to [`UNKNOWN_VERSION`].
 pub fn set_app_version(v: &str) {
     *APP_VERSION.write().unwrap_or_else(|p| p.into_inner()) = v.trim().to_string();
 }
 
+/// The hello's `app_version` when the app never set one.
+pub const UNKNOWN_VERSION: &str = "unknown";
+
 pub(crate) fn app_version() -> String {
     let v = APP_VERSION.read().unwrap_or_else(|p| p.into_inner());
     if v.is_empty() {
-        env!("CARGO_PKG_VERSION").to_string()
+        UNKNOWN_VERSION.to_string()
     } else {
         v.clone()
     }
@@ -426,9 +430,6 @@ mod tests {
         set_app_version("2.4.0");
         assert_eq!(version_of(device_hello("p", None)), "2.4.0");
         set_app_version("");
-        assert_eq!(
-            version_of(device_hello("p", None)),
-            env!("CARGO_PKG_VERSION")
-        );
+        assert_eq!(version_of(device_hello("p", None)), UNKNOWN_VERSION);
     }
 }
