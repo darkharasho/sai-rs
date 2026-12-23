@@ -32,6 +32,11 @@ Rust (`crates/link-mobile`), reached through flutter_rust_bridge 2.
   is `shellProvider` (machine, project, chat, view, file, canvas). Views
   plug in through `viewSlotsProvider` (`ViewSlot`: `content` and an
   optional `list`). ⌘N, ⌘K and ⌘1–3 with a ⌘-hold overlay.
+- `lib/chat/`: the chat. `transcript.dart` folds `ChatEvent`s exactly as
+  the desktop's `Transcript::apply` (checked against
+  `crates/link/fixtures/v1/fold`); `chat_data.dart` is the `chat/<id>`
+  subscription, paging and ops; `chat_screen.dart`, `cards.dart` and
+  `markdown.dart` draw it with the kit (Markdown via `package:markdown`).
 - `lib/inbox/`: the inbox (each computer's `workspaces` and `notify`,
   pending approvals and questions first) and the machines screen.
 - `test/goldens/`: the three layouts, rendered on Linux with the bundled

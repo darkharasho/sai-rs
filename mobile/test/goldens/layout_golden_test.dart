@@ -74,9 +74,67 @@ FakeLinkApi _desks() {
     ])
     ..setup = (id, l) {
       if (id == 'd2') l.path = 'relay';
+      l.topic('chat/c1').snapshotOnSubscribe(_chat);
     };
   return api;
 }
+
+/// Chat c1 as the open chat shows it: one of most kinds of item.
+const _chat = {
+  'header': {
+    'chat_id': 'c1',
+    'provider': 'claude',
+    'project': '/home/u/code/app',
+    'created': 1766400000,
+  },
+  'items': [
+    {'kind': 'user', 'value': 'fix the build'},
+    {
+      'kind': 'thinking',
+      'value': 'The error is in the imports.\nCheck main.rs.',
+    },
+    {
+      'kind': 'assistant',
+      'value':
+          'The build fails on a **missing import** in `src/main.rs`:\n\n'
+          '```\nerror[E0432]: unresolved import `crate::cfg`\n```\n\n'
+          '- add the `use`\n- run the tests again',
+    },
+    {
+      'kind': 'tool',
+      'value': {
+        'id': 't1',
+        'name': 'Bash',
+        'input': {'command': 'cargo build'},
+        'output': 'error[E0432]',
+        'status': 'failed',
+      },
+    },
+    {
+      'kind': 'tool',
+      'value': {
+        'id': 't2',
+        'name': 'Read',
+        'input': {'file_path': 'src/main.rs'},
+        'output': 'fn main() {}\n',
+        'status': 'done',
+      },
+    },
+    {'kind': 'notice', 'value': 'rate limited, retrying'},
+    {
+      'kind': 'approval',
+      'value': {
+        'id': 'a1',
+        'title': 'Edit main.rs',
+        'detail': 'src/main.rs: add use crate::cfg;',
+        'state': 'pending',
+      },
+    },
+  ],
+  'first_index': 0,
+  'working': true,
+  'queued': ['then run clippy'],
+};
 
 Future<void> _pump(WidgetTester tester, Size size, FakeLinkApi api) async {
   tester.platformDispatcher.platformBrightnessTestValue = Brightness.dark;

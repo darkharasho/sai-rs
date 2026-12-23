@@ -1,0 +1,689 @@
+import 'dart:convert';
+
+import 'package:flutter/widgets.dart';
+
+import '../kit/kit.dart';
+import '../theme/sai_theme.dart';
+import '../theme/tokens.g.dart';
+import 'chat_data.dart';
+import 'markdown.dart';
+import 'transcript.dart';
+
+/// Lines of tool output shown before the rest folds behind a note.
+const toolOutputLines = 20;
+
+/// Keys of the chat screen's parts, for tests.
+abstract final class ChatKeys {
+  static const transcript = ValueKey('chat-transcript');
+  static const composer = ValueKey('chat-composer');
+  static const send = ValueKey('chat-send');
+  static const stop = ValueKey('chat-stop');
+  static ValueKey<String> unqueue(int i) => ValueKey('chat-unqueue-$i');
+  static ValueKey<String> tool(String id) => ValueKey('chat-tool-$id');
+  static ValueKey<String> questionReply(String id) =>
+      ValueKey('chat-q-reply-$id');
+  static ValueKey<String> questionReplySend(String id) =>
+      ValueKey('chat-q-reply-send-$id');
+}
+
+/// The short form of a tool call's input, as the desktop shows it
+/// (`summarize_input`): the command, path, pattern, URL… first line only.
+String toolSummary(String name, Object? input) {
+  String? s(String k) {
+    final v = input is Map ? input[k] : null;
+    return v is String ? v : null;
+  }
+
+  var out = switch (name) {
+    'Bash' || 'bash' || 'shell' => s('command'),
+    'Read' ||
+    'Write' ||
+    'Edit' ||
+    'MultiEdit' ||
+    'NotebookEdit' => s('file_path') ?? s('path'),
+    'Glob' || 'Grep' => s('pattern'),
+    'WebFetch' => s('url'),
+    'WebSearch' => s('query'),
+    'Task' || 'Agent' => s('description'),
+    _ => null,
+  };
+  if (out == null && input is Map) {
+    for (final v in input.values) {
+      if (v is String) {
+        out = v;
+        break;
+      }
+    }
+  }
+  final line = (out ?? '').split('\n').first;
+  return line.length > 200 ? line.substring(0, 200) : line;
+}
+
+/// One transcript item. [index] is its index in the whole chat (keys for
+/// open cards); [speaker] names who wrote a message, when it should show.
+class ChatItemView extends StatelessWidget {
+  const ChatItemView({
+    super.key,
+    required this.item,
+    required this.index,
+    required this.chat,
+    required this.controller,
+    this.speaker,
+  });
+
+  final Item item;
+  final int index;
+  final ChatState chat;
+  final ChatController controller;
+  final String? speaker;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = SaiTheme.of(context);
+    final c = t.colors;
+    final body = switch (item) {
+      UserItem(:final text) => _Message(
+        label: 'You',
+        labelColor: c.fg,
+        band: true,
+        child: SaiMarkdown(text.trim()),
+      ),
+      AssistantItem(:final text) => _Message(
+        label: speaker,
+        labelColor: c.accent,
+        child: SaiMarkdown(text.trim(), color: c.body),
+      ),
+      ThinkingItem(:final text) => _Thinking(
+        text: text,
+        open: chat.expanded.contains('think:$index'),
+        onTap: () => controller.toggle('think:$index'),
+      ),
+      final ToolItem tool => ToolCard(
+        tool: tool,
+        open: chat.expanded.contains('tool:${tool.id}'),
+        full: chat.expanded.contains('out:${tool.id}'),
+        controller: controller,
+      ),
+      final ApprovalItem a => ApprovalCard(
+        approval: a,
+        busy: chat.answering.contains(a.id),
+        error: chat.cardErrors[a.id],
+        controller: controller,
+      ),
+      final QuestionItem q => QuestionCard(
+        question: q,
+        chat: chat,
+        controller: controller,
+      ),
+      NoticeItem(:final text) => Text(
+        '— $text',
+        style: t.caption.copyWith(color: c.faint),
+      ),
+      ErrorItem(:final text) => DecoratedBox(
+        decoration: BoxDecoration(
+          border: Border.all(color: c.red),
+          borderRadius: BorderRadius.circular(SaiSpace.radius),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.all(SaiSpace.s),
+          child: Text(text, style: t.body.copyWith(color: c.red)),
+        ),
+      ),
+    };
+    final band = item is UserItem;
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+        band ? 0 : SaiSpace.m,
+        band ? SaiSpace.m : SaiSpace.s,
+        band ? 0 : SaiSpace.m,
+        0,
+      ),
+      child: body,
+    );
+  }
+}
+
+/// A message with its speaker above it. The user's sits on a raised band
+/// with hairlines, as on the desktop.
+class _Message extends StatelessWidget {
+  const _Message({
+    required this.child,
+    required this.labelColor,
+    this.label,
+    this.band = false,
+  });
+
+  final Widget child;
+  final String? label;
+  final Color labelColor;
+  final bool band;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = SaiTheme.of(context).colors;
+    final col = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (label != null) ...[
+          SaiLabel(label!, color: labelColor),
+          const SizedBox(height: SaiSpace.xxs),
+        ],
+        child,
+      ],
+    );
+    if (!band) return col;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: c.raised,
+        border: Border.symmetric(horizontal: BorderSide(color: c.line)),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(
+          horizontal: SaiSpace.m,
+          vertical: SaiSpace.s,
+        ),
+        child: col,
+      ),
+    );
+  }
+}
+
+/// Output hanging off its line by delta's ⎿ connector.
+class _Connector extends StatelessWidget {
+  const _Connector({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = SaiTheme.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(left: SaiSpace.xs),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('└', style: t.body.copyWith(color: t.colors.faint)),
+          const SizedBox(width: SaiSpace.s),
+          Expanded(child: child),
+        ],
+      ),
+    );
+  }
+}
+
+/// A tappable line: at least a touch target tall.
+class _Line extends StatelessWidget {
+  const _Line({required this.onTap, required this.children, super.key});
+
+  final VoidCallback onTap;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = SaiTheme.of(context).colors;
+    return SaiPressable(
+      onTap: onTap,
+      button: false,
+      builder: (context, pressed) => ColoredBox(
+        color: pressed ? c.highlight : const Color(0x00000000),
+        child: Row(children: children),
+      ),
+    );
+  }
+}
+
+/// Thinking: one faint line, the whole text when opened.
+class _Thinking extends StatelessWidget {
+  const _Thinking({
+    required this.text,
+    required this.open,
+    required this.onTap,
+  });
+
+  final String text;
+  final bool open;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = SaiTheme.of(context);
+    final c = t.colors;
+    if (text.trim().isEmpty) return const SizedBox.shrink();
+    final first = text
+        .split('\n')
+        .firstWhere((l) => l.trim().isNotEmpty, orElse: () => '');
+    final style = t.body.copyWith(color: c.muted, fontStyle: FontStyle.italic);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _Line(
+          onTap: onTap,
+          children: [
+            Text(open ? '↓ ' : '› ', style: t.body.copyWith(color: c.faint)),
+            Text('* ', style: t.body.copyWith(color: c.faint)),
+            Text('Thought', style: t.body.copyWith(color: c.muted)),
+          ],
+        ),
+        _Connector(
+          child: open
+              ? Text(text.trim(), style: style)
+              : Text(
+                  first.trim(),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: style,
+                ),
+        ),
+      ],
+    );
+  }
+}
+
+/// A tool call: `● Name  summary`, coloured by its status. Opened, the
+/// input and the last [toolOutputLines] lines of output, the rest behind
+/// a note.
+class ToolCard extends StatelessWidget {
+  const ToolCard({
+    super.key,
+    required this.tool,
+    required this.open,
+    required this.full,
+    required this.controller,
+  });
+
+  final ToolItem tool;
+  final bool open;
+
+  /// All of the output, not just its end.
+  final bool full;
+  final ChatController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = SaiTheme.of(context);
+    final c = t.colors;
+    final color = switch (tool.status) {
+      ToolStatus.running => c.accent,
+      ToolStatus.done => c.green,
+      ToolStatus.failed => c.red,
+    };
+    final summary = toolSummary(tool.name, tool.input);
+    final out = tool.output.trimRight();
+    final lines = out.isEmpty ? const <String>[] : out.split('\n');
+    final more = full ? 0 : lines.length - toolOutputLines;
+    final shown = more > 0 ? lines.sublist(more).join('\n') : out;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _Line(
+          key: ChatKeys.tool(tool.id),
+          onTap: () => controller.toggle('tool:${tool.id}'),
+          children: [
+            Text('● ', style: t.body.copyWith(color: color)),
+            Text(
+              tool.name,
+              style: t.body.copyWith(color: c.fg, fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(width: SaiSpace.s),
+            Expanded(
+              child: Text(
+                summary,
+                maxLines: 1,
+                softWrap: false,
+                overflow: TextOverflow.ellipsis,
+                style: t.body.copyWith(color: c.muted),
+              ),
+            ),
+            if (!open && lines.length > 1)
+              Text(
+                '${lines.length} lines',
+                style: t.caption.copyWith(color: c.faint),
+              ),
+          ],
+        ),
+        if (open) ...[
+          if (_inputText(tool.input, summary) case final input?)
+            _Connector(
+              child: Text(input, style: t.body.copyWith(color: c.faint)),
+            ),
+          if (out.isNotEmpty)
+            _Connector(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Text(
+                      shown,
+                      softWrap: false,
+                      style: t.body.copyWith(
+                        color: tool.status == ToolStatus.failed
+                            ? c.red
+                            : c.muted,
+                      ),
+                    ),
+                  ),
+                  if (more > 0)
+                    _Line(
+                      onTap: () => controller.toggle('out:${tool.id}'),
+                      children: [
+                        Text(
+                          '… +$more lines',
+                          style: t.body.copyWith(color: c.faint),
+                        ),
+                      ],
+                    ),
+                ],
+              ),
+            ),
+        ],
+      ],
+    );
+  }
+
+  /// The input in full, when the summary doesn't already say it all.
+  static String? _inputText(Object? input, String summary) {
+    if (input == null || (input is Map && input.isEmpty)) return null;
+    if (input is Map && input.length == 1 && input.values.first == summary) {
+      return null;
+    }
+    return const JsonEncoder.withIndent('  ').convert(input);
+  }
+}
+
+/// A card's frame: amber while it waits on the user.
+class _Card extends StatelessWidget {
+  const _Card({required this.open, required this.children});
+
+  final bool open;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = SaiTheme.of(context).colors;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: c.surface,
+        border: Border.all(color: open ? c.accent : c.line),
+        borderRadius: BorderRadius.circular(SaiSpace.radius),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(SaiSpace.s),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            for (var i = 0; i < children.length; i++) ...[
+              if (i > 0) const SizedBox(height: SaiSpace.s),
+              children[i],
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class ApprovalCard extends StatelessWidget {
+  const ApprovalCard({
+    super.key,
+    required this.approval,
+    required this.busy,
+    required this.controller,
+    this.error,
+  });
+
+  final ApprovalItem approval;
+
+  /// The answer is on its way.
+  final bool busy;
+  final String? error;
+  final ChatController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = SaiTheme.of(context);
+    final c = t.colors;
+    final pending = approval.state == ApprovalState.pending;
+    return _Card(
+      open: pending,
+      children: [
+        SaiLabel(approval.title, color: pending ? c.accent : c.muted),
+        if (approval.detail.isNotEmpty)
+          Text(approval.detail, style: t.body.copyWith(color: c.fg)),
+        if (pending)
+          Wrap(
+            spacing: SaiSpace.xs,
+            children: [
+              SaiButton(
+                label: 'Allow',
+                haptic: true,
+                onPressed: busy
+                    ? null
+                    : () => controller.respond(approval.id, allow: true),
+              ),
+              SaiButton(
+                label: 'Deny',
+                tone: SaiTone.ghost,
+                haptic: true,
+                onPressed: busy
+                    ? null
+                    : () => controller.respond(approval.id, allow: false),
+              ),
+            ],
+          )
+        else
+          SaiLabel(switch (approval.state) {
+            ApprovalState.allowed => 'Allowed',
+            ApprovalState.denied => 'Denied',
+            _ => 'Expired',
+          }, color: c.faint),
+        if (error != null)
+          Text(error!, style: t.caption.copyWith(color: c.red)),
+      ],
+    );
+  }
+}
+
+class QuestionCard extends StatefulWidget {
+  const QuestionCard({
+    super.key,
+    required this.question,
+    required this.chat,
+    required this.controller,
+  });
+
+  final QuestionItem question;
+  final ChatState chat;
+  final ChatController controller;
+
+  @override
+  State<QuestionCard> createState() => _QuestionCardState();
+}
+
+class _QuestionCardState extends State<QuestionCard> {
+  final _reply = TextEditingController();
+
+  @override
+  void dispose() {
+    _reply.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = SaiTheme.of(context);
+    final c = t.colors;
+    final q = widget.question;
+    final chat = widget.chat;
+    final ctl = widget.controller;
+    final pending = q.pending;
+    final busy = chat.answering.contains(q.id);
+    final picks = chat.picks[q.id];
+    final lone = q.questions.length == 1 && !q.questions[0].multiSelect;
+    final replying = chat.replying.contains(q.id);
+    final children = <Widget>[];
+    for (var qi = 0; qi < q.questions.length; qi++) {
+      final one = q.questions[qi];
+      children.add(
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (one.header.isNotEmpty)
+              SaiLabel(one.header, color: pending ? c.accent : c.muted),
+            Text(
+              one.question,
+              style: t.body.copyWith(color: pending ? c.fg : c.muted),
+            ),
+            if (pending)
+              for (var oi = 0; oi < one.options.length; oi++)
+                _Option(
+                  option: one.options[oi],
+                  multi: one.multiSelect,
+                  on: picks?.elementAtOrNull(qi)?.contains(oi) ?? false,
+                  onTap: busy ? null : () => ctl.pick(q, qi, oi),
+                )
+            else if (q.answers?.elementAtOrNull(qi) case final a?
+                when a.isNotEmpty)
+              Text('→ $a', style: t.body.copyWith(color: c.fg)),
+          ],
+        ),
+      );
+    }
+    if (pending) {
+      children.add(
+        Wrap(
+          spacing: SaiSpace.xs,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            if (!lone)
+              SaiButton(
+                label: 'Submit',
+                haptic: true,
+                onPressed: busy || !ctl.ready(q)
+                    ? null
+                    : () => ctl.submitPicks(q),
+              ),
+            SaiButton(
+              label: 'Skip',
+              tone: SaiTone.ghost,
+              onPressed: busy ? null : () => ctl.answer(q.id, const []),
+            ),
+            SaiButton(
+              label: 'Type a reply',
+              tone: SaiTone.ghost,
+              onPressed: busy ? null : () => ctl.toggleReply(q.id),
+            ),
+          ],
+        ),
+      );
+      if (replying) {
+        children.add(
+          Row(
+            children: [
+              Expanded(
+                child: SaiTextField(
+                  key: ChatKeys.questionReply(q.id),
+                  controller: _reply,
+                  placeholder: 'Your reply',
+                  maxLines: null,
+                  autofocus: true,
+                ),
+              ),
+              const SizedBox(width: SaiSpace.xs),
+              KeyedSubtree(
+                key: ChatKeys.questionReplySend(q.id),
+                child: SaiButton(
+                  label: 'Send',
+                  haptic: true,
+                  onPressed: busy
+                      ? null
+                      : () {
+                          final text = _reply.text.trim();
+                          if (text.isEmpty) return;
+                          ctl.answer(
+                            q.id,
+                            List.filled(q.questions.length, ''),
+                            reply: text,
+                          );
+                        },
+                ),
+              ),
+            ],
+          ),
+        );
+      }
+    } else if (q.reply case final r?) {
+      children.add(Text('→ $r', style: t.body.copyWith(color: c.fg)));
+    } else if (q.answers!.every((a) => a.isEmpty)) {
+      children.add(SaiLabel('Skipped', color: c.faint));
+    }
+    if (chat.cardErrors[q.id] case final e?) {
+      children.add(Text(e, style: t.caption.copyWith(color: c.red)));
+    }
+    return _Card(open: pending, children: children);
+  }
+}
+
+class _Option extends StatelessWidget {
+  const _Option({
+    required this.option,
+    required this.multi,
+    required this.on,
+    required this.onTap,
+  });
+
+  final QuestionOption option;
+  final bool multi;
+  final bool on;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = SaiTheme.of(context);
+    final c = t.colors;
+    // Glyphs Lilex has: no ballot boxes there.
+    final mark = multi ? (on ? '[x]' : '[ ]') : (on ? '●' : '○');
+    return SaiPressable(
+      onTap: onTap,
+      button: false,
+      selected: on,
+      builder: (context, pressed) => ColoredBox(
+        color: on || pressed ? c.highlight : const Color(0x00000000),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(
+            horizontal: SaiSpace.s,
+            vertical: SaiSpace.xs,
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SizedBox(
+                width: multi ? 32 : 16,
+                child: Text(
+                  mark,
+                  style: t.body.copyWith(color: on ? c.accent : c.faint),
+                ),
+              ),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      option.label,
+                      style: t.body.copyWith(color: on ? c.fg : c.muted),
+                    ),
+                    if (option.description.isNotEmpty)
+                      Text(
+                        option.description,
+                        style: t.caption.copyWith(color: c.faint),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

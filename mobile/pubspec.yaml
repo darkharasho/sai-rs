@@ -17,6 +17,7 @@ dependencies:
   flutter_rust_bridge: 2.13.0
   flutter_secure_storage: ^11.2.0
   freezed_annotation: ^3.1.0
+  markdown: ^7.4.0
   mobile_scanner: ^7.5.0
   path_provider: ^2.1.7
   sai_link_mobile:

@@ -10,6 +10,7 @@ export 'keycap.dart';
 export 'label.dart';
 export 'pressable.dart';
 export 'row.dart';
+export 'selection_menu.dart';
 export 'sheet.dart';
 export 'text_field.dart';
 

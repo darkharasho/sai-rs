@@ -1,6 +1,7 @@
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../chat/chat_screen.dart';
 import '../inbox/inbox_data.dart';
 import '../kit/kit.dart';
 import '../link/connections.dart';
@@ -121,20 +122,11 @@ class ViewSlot {
   final SlotBuilder? list;
 }
 
-/// The views' slots. Tasks 7 (chat) and 8 (files, canvas) replace the
-/// placeholders here; the shell needs no other change.
+/// The views' slots. Chat is `lib/chat`; Task 8 (files, canvas) replaces
+/// the placeholders here; the shell needs no other change.
 final viewSlotsProvider = Provider<Map<SaiView, ViewSlot>>(
   (ref) => {
-    SaiView.chat: ViewSlot(
-      content: (context, place) => SlotPlaceholder(
-        view: SaiView.chat,
-        title: place.newChat ? 'New chat' : place.chat?.title,
-        empty: place.project == null
-            ? 'Pick a chat.'
-            : 'Pick a chat or start a new one.',
-        ready: place.chatId != null || place.newChat,
-      ),
-    ),
+    SaiView.chat: ViewSlot(content: (context, place) => ChatSlot(place: place)),
     SaiView.files: ViewSlot(
       content: (context, place) => SlotPlaceholder(
         view: SaiView.files,
