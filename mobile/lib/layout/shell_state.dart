@@ -20,6 +20,8 @@ class ShellState {
     this.file,
     this.canvas,
     this.terminal,
+    this.gitPath,
+    this.gitStaged = false,
   });
 
   /// The paired computer (desktop id).
@@ -56,6 +58,11 @@ class ShellState {
   /// view knows its size).
   static const newTerminal = '';
 
+  /// The file whose diff the git view shows (relative to [project]), and
+  /// which side: the index ([gitStaged]) or the working tree.
+  final String? gitPath;
+  final bool gitStaged;
+
   ShellState copyWith({
     String? Function()? machineId,
     String? Function()? project,
@@ -66,6 +73,8 @@ class ShellState {
     String? Function()? file,
     String? Function()? canvas,
     String? Function()? terminal,
+    String? Function()? gitPath,
+    bool? gitStaged,
   }) => ShellState(
     machineId: machineId != null ? machineId() : this.machineId,
     project: project != null ? project() : this.project,
@@ -76,6 +85,8 @@ class ShellState {
     file: file != null ? file() : this.file,
     canvas: canvas != null ? canvas() : this.canvas,
     terminal: terminal != null ? terminal() : this.terminal,
+    gitPath: gitPath != null ? gitPath() : this.gitPath,
+    gitStaged: gitStaged ?? this.gitStaged,
   );
 }
 
@@ -168,6 +179,18 @@ class Shell extends Notifier<ShellState> {
 
   /// Back to the terminal list.
   void closeTerminal() => state = state.copyWith(terminal: () => null);
+
+  /// Show [path]'s diff in the git view: the staged side or the working
+  /// tree's.
+  void openDiff(String path, {bool staged = false}) => state = state.copyWith(
+    gitPath: () => path,
+    gitStaged: staged,
+    view: SaiView.git,
+    centre: SaiView.git,
+  );
+
+  /// Back to the git status.
+  void closeDiff() => state = state.copyWith(gitPath: () => null);
 
   /// Open canvas [name] in the canvas view.
   void openCanvas(String name) => state = state.copyWith(

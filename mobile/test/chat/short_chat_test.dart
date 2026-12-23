@@ -217,8 +217,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(container(tester).read(shellProvider).view, SaiView.chat);
     expect(find.byKey(ChatKeys.transcript), findsOneWidget);
-    // Terminal, git and search are in the drawer, saying where they are
-    // (terminal: a computer without it says to update).
+    // Terminal, git and search are in the drawer; a computer without
+    // them says to update.
     await tester.tap(find.byKey(ShellKeys.menu));
     await tester.pumpAndSettle();
     final drawer = find.byKey(ShellKeys.drawer);
@@ -228,7 +228,10 @@ void main() {
     );
     await tester.tap(find.descendant(of: drawer, matching: find.text('GIT')));
     await tester.pump();
-    expect(find.text('Git is on the computer for now.'), findsOneWidget);
+    expect(
+      find.text('Update sai-rs on studio to use git here.'),
+      findsOneWidget,
+    );
     expect(container(tester).read(shellProvider).view, SaiView.chat);
     await tester.pump(const Duration(seconds: 4));
   });

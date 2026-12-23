@@ -1036,6 +1036,7 @@ class _ContentTitle extends StatelessWidget {
       SaiView.chat => place.newChat ? 'New chat' : place.chat?.title,
       SaiView.files => place.file,
       SaiView.canvas => place.canvas,
+      SaiView.git => place.gitPath,
       _ => null,
     };
     return Text(
@@ -1085,6 +1086,7 @@ class _Expanded extends ConsumerWidget {
     final listSection = switch (centre) {
       SaiView.canvas => ListSection.canvases,
       SaiView.terminal => ListSection.terminals,
+      SaiView.git => ListSection.git,
       _ => ListSection.files,
     };
     final filesFolded = Sections.collapsedIn(

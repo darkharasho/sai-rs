@@ -99,16 +99,17 @@ void main() {
     expect(find.text('old chat'), findsOneWidget);
   });
 
-  testWidgets('disabled_views_say_on_the_computer', (tester) async {
+  testWidgets('disabled_views_say_to_update', (tester) async {
     await pumpShell(tester, oneDesk(), phone);
     await tester.tap(find.text('fix the build'));
     await tester.pumpAndSettle();
+    // A computer without `git` says to update it.
     await tester.tap(find.text('GIT'));
     await tester.pump();
-    expect(find.textContaining('on the computer for now'), findsOneWidget);
+    expect(find.textContaining('to use git here'), findsOneWidget);
     expect(container(tester).read(shellProvider).view, SaiView.chat);
     await tester.pump(const Duration(seconds: 5));
-    expect(find.textContaining('on the computer for now'), findsNothing);
+    expect(find.textContaining('to use git here'), findsNothing);
 
     await tester.tap(find.text('FILES'));
     await tester.pumpAndSettle();

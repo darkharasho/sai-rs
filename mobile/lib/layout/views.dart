@@ -3,10 +3,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../chat/chat_screen.dart';
 import '../files/files_slots.dart';
+import '../git/git_view.dart';
 import '../inbox/inbox_data.dart';
 import '../kit/kit.dart';
 import '../link/connections.dart';
 import '../link/link_api.dart';
+import '../search/search_view.dart';
 import '../terminal/term_slots.dart';
 import '../theme/sai_theme.dart';
 import '../theme/tokens.g.dart';
@@ -40,7 +42,16 @@ enum SaiView {
   /// come with the computer rather than the app.
   String? get feature => switch (this) {
     terminal => 'term',
+    git => 'git',
+    search => 'search',
     _ => null,
+  };
+
+  /// What an update would let the phone do, for [noteOn].
+  String get _updateWhat => switch (this) {
+    git => 'use git',
+    search => 'search the project',
+    _ => 'use the ${title.toLowerCase()}',
   };
 
   /// Shown at a place on [machine]: always for [available] views, and
@@ -55,7 +66,7 @@ enum SaiView {
   String noteOn(MachineConnection? machine) {
     final f = feature;
     if (f != null && machine != null && machine.lacks(f)) {
-      return machine.updateNote('use the ${title.toLowerCase()}');
+      return machine.updateNote(_updateWhat);
     }
     return unavailableNote;
   }
@@ -87,6 +98,8 @@ class ShellPlace {
   String? get file => state.file;
   String? get canvas => state.canvas;
   String? get terminal => state.terminal;
+  String? get gitPath => state.gitPath;
+  bool get gitStaged => state.gitStaged;
 
   /// The open chat as the computer lists it.
   ChatSummary? get chat {
@@ -150,7 +163,7 @@ class ViewSlot {
 }
 
 /// The views' slots: chat is `lib/chat`, files and canvases `lib/files`,
-/// terminals `lib/terminal`.
+/// terminals `lib/terminal`, git `lib/git` and search `lib/search`.
 final viewSlotsProvider = Provider<Map<SaiView, ViewSlot>>(
   (ref) => {
     SaiView.chat: ViewSlot(content: (context, place) => ChatSlot(place: place)),
@@ -165,6 +178,13 @@ final viewSlotsProvider = Provider<Map<SaiView, ViewSlot>>(
     SaiView.terminal: ViewSlot(
       content: (context, place) => TerminalSlot(place: place),
       list: (context, place) => TerminalListSlot(place: place),
+    ),
+    SaiView.git: ViewSlot(
+      content: (context, place) => GitSlot(place: place),
+      list: (context, place) => GitListSlot(place: place),
+    ),
+    SaiView.search: ViewSlot(
+      content: (context, place) => SearchSlot(place: place),
     ),
   },
 );

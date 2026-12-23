@@ -29,6 +29,7 @@ class SaiTextField extends StatefulWidget {
     this.autofocus = false,
     this.obscureText = false,
     this.maxLines = 1,
+    this.minLines,
     this.inputFormatters,
   });
 
@@ -46,6 +47,9 @@ class SaiTextField extends StatefulWidget {
 
   /// Null grows with the text.
   final int? maxLines;
+
+  /// The least it shows; null starts at [maxLines].
+  final int? minLines;
   final List<TextInputFormatter>? inputFormatters;
 
   @override
@@ -146,6 +150,7 @@ class _SaiTextFieldState extends State<SaiTextField>
       autofocus: widget.autofocus,
       obscureText: widget.obscureText,
       maxLines: widget.maxLines,
+      minLines: widget.minLines,
       inputFormatters: widget.inputFormatters,
       keyboardAppearance: c.isDark ? Brightness.dark : Brightness.light,
       onChanged: widget.onChanged,

@@ -65,7 +65,10 @@ enum ListSection {
   canvases,
 
   /// The expanded sidebar's terminal list.
-  terminals;
+  terminals,
+
+  /// The expanded sidebar's git status.
+  git;
 
   String get prefKey => 'sections.collapsed.$name';
 }

@@ -10,6 +10,7 @@ import '../layout/above_keyboard.dart';
 import '../theme/sai_theme.dart';
 import '../theme/tokens.g.dart';
 import 'buffer_text.dart';
+import 'file_reveal.dart';
 import 'files_data.dart';
 
 /// Keys of the files and canvas views, for tests.
@@ -964,6 +965,35 @@ class _EditorViewState extends ConsumerState<EditorView> with TextInputClient {
     }
   }
 
+  /// Scroll to [r] and select it (a search result opened here).
+  void _revealPlace(FileReveal r) {
+    ref.read(fileRevealProvider.notifier).clear();
+    final s = ref.read(bufferProvider(widget.file));
+    final text = s.text;
+    final box = _box.currentContext?.findRenderObject();
+    if (text == null || box is! RenderBox || !box.hasSize) return;
+    final m = EditorMetrics(SaiTheme.of(context), text.lineCount);
+    final line = r.line.clamp(0, text.lineCount - 1);
+    final src = text.line(line);
+    final a = charToUtf16(src, r.col);
+    final b = charToUtf16(src, r.col + r.length);
+    _ctrl.select(EditorSelection((line, a), (line, b)));
+    final h = box.size.height;
+    final y = line * m.lineHeight - h / 3;
+    if (_v.hasClients) {
+      _v.jumpTo(y.clamp(0.0, _v.position.maxScrollExtent));
+    }
+    final x = m.textLeft + a * m.cell;
+    if (_h.hasClients && x > box.size.width - m.cell * 4) {
+      _h.jumpTo(
+        (x - box.size.width / 3).clamp(0.0, _h.position.maxScrollExtent),
+      );
+    }
+    _hideMenu();
+    // While typing, the keyboard's window follows the new selection.
+    if (_typing) _placeInput();
+  }
+
   void _longPressStart(LongPressStartDetails d) {
     final p = _painter?.hit(d.localPosition);
     if (p == null) return;
@@ -1282,8 +1312,10 @@ class _EditorViewState extends ConsumerState<EditorView> with TextInputClient {
     );
     final changed = s.rev != _seenRev;
     _seenRev = s.rev;
+    final reveal = ref.watch(fileRevealProvider);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
+      if (reveal != null && reveal.file == widget.file) _revealPlace(reveal);
       _report();
       if (changed && _typing) _placeInput();
     });

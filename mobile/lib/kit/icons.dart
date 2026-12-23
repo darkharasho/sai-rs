@@ -65,6 +65,17 @@ abstract final class SaiIcons {
   static const arrowDown = LucideIcons.arrowDown;
   static const keyboard = LucideIcons.keyboard;
   static const keyboardOff = LucideIcons.keyboardOff;
+
+  // Git and search.
+  static const branch = LucideIcons.gitBranch;
+  static const pull = LucideIcons.arrowDownToLine;
+  static const push = LucideIcons.arrowUpFromLine;
+  static const stage = LucideIcons.plus;
+  static const unstage = LucideIcons.minus;
+  static const check = LucideIcons.check;
+  static const matchCase = LucideIcons.caseSensitive;
+  static const regex = LucideIcons.regex;
+  static const wholeWord = LucideIcons.wholeWord;
 }
 
 /// The icon for a tool call, by the tool's name (Claude's and Codex's).

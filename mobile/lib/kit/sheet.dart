@@ -30,41 +30,46 @@ class SaiSheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = SaiTheme.of(context);
-    final bottom = MediaQuery.maybePaddingOf(context)?.bottom ?? 0;
+    final pad = MediaQuery.maybePaddingOf(context) ?? EdgeInsets.zero;
+    final bottom = pad.bottom;
     return DecoratedBox(
       decoration: BoxDecoration(
         color: t.colors.surface,
         border: Border(top: BorderSide(color: t.colors.line)),
       ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          SizedBox(
-            height: t.type.row + SaiSpace.s,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: SaiSpace.m),
-              child: Row(
-                children: [
-                  Expanded(child: SaiLabel(title)),
-                  ?trailing,
-                ],
+      // Clear of side insets (the Duo cover's controls down the right).
+      child: Padding(
+        padding: EdgeInsets.only(left: pad.left, right: pad.right),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            SizedBox(
+              height: t.type.row + SaiSpace.s,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: SaiSpace.m),
+                child: Row(
+                  children: [
+                    Expanded(child: SaiLabel(title)),
+                    ?trailing,
+                  ],
+                ),
               ),
             ),
-          ),
-          const Hairline(),
-          Padding(
-            padding: padded
-                ? EdgeInsets.fromLTRB(
-                    SaiSpace.m,
-                    SaiSpace.m,
-                    SaiSpace.m,
-                    SaiSpace.m + bottom,
-                  )
-                : EdgeInsets.only(bottom: bottom),
-            child: child,
-          ),
-        ],
+            const Hairline(),
+            Padding(
+              padding: padded
+                  ? EdgeInsets.fromLTRB(
+                      SaiSpace.m,
+                      SaiSpace.m,
+                      SaiSpace.m,
+                      SaiSpace.m + bottom,
+                    )
+                  : EdgeInsets.only(bottom: bottom),
+              child: child,
+            ),
+          ],
+        ),
       ),
     );
   }
