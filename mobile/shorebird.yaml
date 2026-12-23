@@ -1,8 +1,6 @@
 # Shorebird (over-the-air Dart patches for the iOS app). Not a secret; it's checked in.
 # https://docs.shorebird.dev
 #
-# app_id identifies the app to Shorebird's servers. Until it is a real id, release.yml builds iOS
-# with plain Flutter and warns that the build can't be patched. To set it (once, before the first
-# release): `cd mobile && shorebird init --force --display-name sai-rs`, then commit this file.
-# Never --force again after a release: installed builds keep checking the old id.
-app_id: not-configured
+# app_id identifies the app ("sai-rs" in the Famchat org) to Shorebird's servers. Never change it
+# after a release: installed builds keep checking this id.
+app_id: 6452900a-5473-4991-a5db-516ee8ae3817

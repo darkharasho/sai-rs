@@ -145,20 +145,22 @@ Before the next `v*` tag can reach TestFlight:
    iOS, name `sai-rs`, bundle id `com.project96.sairs` (register it under
    Certificates, Identifiers & Profiles → Identifiers first if it isn't
    listed), any SKU. A new listing, separate from SAI's.
-2. **Shorebird app.** With the Shorebird CLI logged in to the account FamChat uses (add
-   `--org-id <id>` if it belongs to more than one organization):
-   `cd mobile && shorebird init --force --display-name sai-rs`, then commit
-   `mobile/shorebird.yaml` (it now holds the `app_id`) and the `pubspec.yaml`
-   change if it made one. `--force` is right only now, before any release:
-   after that, installed builds keep checking the old id.
+2. **Shorebird app.** Done on 2026-12-22: app `sai-rs` in the Famchat org,
+   id in `mobile/shorebird.yaml`. Never change that id after a release:
+   installed builds keep checking it.
 3. **Repo secrets** (the same values as FamChat's):
    - `APP_STORE_CONNECT_KEY_ID`, `APP_STORE_CONNECT_ISSUER_ID`: App Store
      Connect → Users and Access → Integrations → App Store Connect API.
    - `APP_STORE_CONNECT_KEY`: the text of that key's `.p8` (an Admin key:
      cloud-managed distribution signing refuses App Manager keys).
    - `APPLE_TEAM_ID`: already set for the macOS build.
-   - `SHOREBIRD_TOKEN`: Shorebird console → Account → API keys, "Release and
-     patch only".
+   - `SHOREBIRD_TOKEN`: a key on the Famchat org's "GitHub Actions" service
+     account (role Developer: it can release and patch but not create apps),
+     named "sai-rs repo secret SHOREBIRD_TOKEN". Shorebird console →
+     Organization → Service accounts. It expires on 2027-12-22.
+
+   All of these were set on 2026-12-22; the App Store Connect values are
+   SAI's Admin key (`B5VCPCS23R`, in 1Password).
 
    Set each with `gh secret set <NAME> -R darkharasho/sai-rs` (it reads the
    value from stdin, so it never lands in shell history or logs).
