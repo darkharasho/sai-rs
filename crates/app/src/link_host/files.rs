@@ -1474,7 +1474,8 @@ mod tests {
     #[gpui::test]
     fn buffer_snapshot_and_disk_change_event(cx: &mut TestAppContext) {
         let fx = setup(cx);
-        let file = fx.root.join("src/main.rs");
+        // Joined per component: the snapshot's path uses the OS separator.
+        let file = fx.root.join("src").join("main.rs");
         write(&file, "fn main() {}\n");
         let rx = fx
             .client
