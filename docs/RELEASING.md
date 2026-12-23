@@ -4,11 +4,19 @@
    `Cargo.lock` follows, and commit.
 2. Tag and push: `git tag v<version> && git push origin v<version>`.
 3. `.github/workflows/release.yml` builds every platform. It publishes the GitHub
-   release (with generated notes and `SHA256SUMS`) only after all of them have
-   built and passed their signing checks.
+   release (with generated notes and `SHA256SUMS`) only after all the desktop
+   platforms have built and passed their signing checks. The same tag sends the
+   phone app to TestFlight ([Phone app](#phone-app-ios)); the desktop release
+   never waits for it.
 
 A manual run (Actions → release → Run workflow) builds and signs everything but
-doesn't publish. Use it to try the pipeline.
+doesn't publish. Use it to try the pipeline. `platforms` picks a subset
+(`linux,windows,macos,ios`); `store_upload` sends the iOS build to TestFlight
+(off by default):
+
+```sh
+gh workflow run release.yml -f platforms=ios -f store_upload=false
+```
 
 ## What gets built
 
@@ -70,6 +78,99 @@ the `.app` bundle. The chip then reads `restart to update`.
 To try the updater against the latest release, run a build with
 `SAI_RS_UPDATE_FROM=0.0.1`. It then treats itself as 0.0.1.
 
+## Phone app (iOS)
+
+The phone app (`mobile/`, bundle id `com.project96.sairs`, its own App Store
+listing) ships with the desktop: one `v*` tag, one version. It follows the
+release-sync model of darkharasho's other phone apps (FamChat is the reference):
+a store build for native changes, Shorebird patches for Dart-only ones, and the
+App Store catching up on its own.
+
+- **Release** (`release.yml`, job `ios`, on the `xcode-27` image). Flutter
+  3.47.9 (a version Shorebird supports; `mobile.yml` tests with the same), Rust
+  from `rust-toolchain.toml` (cargokit reads `CARGOKIT_TOOLCHAIN`).
+  - `shorebird release ios --no-codesign`, with `--build-name` from the tag and
+    `--build-number` = minutes since the Unix epoch (plus the re-run attempt
+    minus one, so a re-run gets a new number).
+  - The archive is ad-hoc signed, then Xcode signs it for the App Store at
+    export (`xcodebuild -exportArchive -allowProvisioningUpdates`, automatic
+    signing with the App Store Connect API key: Xcode makes the distribution
+    certificate and profile) and uploads it to TestFlight.
+  - The IPA is always the `ios` workflow artifact.
+  - `shorebird-shipped` tags the build `shorebird/ios/<version>+<build>` once
+    TestFlight has it. Dry runs and failed uploads get no tag, so they're never
+    patched.
+  - `app-store-review` runs `scripts/asc-submit.py reconcile`: the build goes to
+    review unless the App Store is already on it, or an older version that has
+    to be reviewed is in flight (`scripts/review-required.sh`). A failure is a
+    warning.
+- **Patches** (`patch.yml`, manual): `gh workflow run patch.yml` patches the
+  newest shipped release and, when older, the App Store's live version.
+  `scripts/shorebird-native-check.sh` refuses first when anything a patch can't
+  carry changed since that release: `crates/link*`, `Cargo.toml`/`Cargo.lock`
+  (the lib embeds the version), `rust-toolchain.toml`, `mobile/rust_builder`,
+  `mobile/ios`, `mobile/assets`, `mobile/pubspec.lock` (plugins),
+  `mobile/pubspec.yaml` apart from its version, `mobile/shorebird.yaml` and the
+  Flutter version. Those need a `v*` tag. `-f skip_native_check=true` leaves it
+  to Shorebird's own native diff, for when only a desktop dependency moved
+  `Cargo.lock`.
+- **Review** (`submit.yml`): reconciles hourly, and by hand shows status or
+  submits (`gh workflow run submit.yml -f reconcile=true`).
+
+Desktop-only releases (the `desktop_release` input in FamChat) aren't wired up:
+the desktop version is `Cargo.toml`'s and the phone's Rust lib embeds it, so a
+desktop release is a full `v*` release here.
+
+Until setup is done the iOS job degrades instead of failing, with a warning
+saying what's missing:
+
+| Missing | What happens |
+| --- | --- |
+| Shorebird `app_id` or `SHOREBIRD_TOKEN` | plain `flutter build ipa`: no patches can reach that build, and it isn't tagged |
+| App Store Connect secrets | the IPA is only ad-hoc signed; no upload |
+| the App Store Connect app record | App Store signed IPA, no upload (`store-check.py`) |
+
+### One-time setup (darkharasho)
+
+Before the next `v*` tag can reach TestFlight:
+
+1. **App Store Connect app record.** App Store Connect → Apps → + → New App:
+   iOS, name `sai-rs`, bundle id `com.project96.sairs` (register it under
+   Certificates, Identifiers & Profiles → Identifiers first if it isn't
+   listed), any SKU. A new listing, separate from SAI's.
+2. **Shorebird app.** With the Shorebird CLI logged in to the account FamChat uses (add
+   `--org-id <id>` if it belongs to more than one organization):
+   `cd mobile && shorebird init --force --display-name sai-rs`, then commit
+   `mobile/shorebird.yaml` (it now holds the `app_id`) and the `pubspec.yaml`
+   change if it made one. `--force` is right only now, before any release:
+   after that, installed builds keep checking the old id.
+3. **Repo secrets** (the same values as FamChat's):
+   - `APP_STORE_CONNECT_KEY_ID`, `APP_STORE_CONNECT_ISSUER_ID`: App Store
+     Connect → Users and Access → Integrations → App Store Connect API.
+   - `APP_STORE_CONNECT_KEY`: the text of that key's `.p8` (an Admin key:
+     cloud-managed distribution signing refuses App Manager keys).
+   - `APPLE_TEAM_ID`: already set for the macOS build.
+   - `SHOREBIRD_TOKEN`: Shorebird console → Account → API keys, "Release and
+     patch only".
+
+   Set each with `gh secret set <NAME> -R darkharasho/sai-rs` (it reads the
+   value from stdin, so it never lands in shell history or logs).
+4. Try it: `gh workflow run release.yml -f platforms=ios -f store_upload=true`
+   uploads a build to TestFlight without a tag (it gets a `shorebird/ios` tag,
+   but no App Store review).
+
+### Device name
+
+Paired desktops list the phone by its device name. Reading the name the user
+gave the iPhone needs the
+`com.apple.developer.device-information.user-assigned-device-name`
+entitlement, which Apple grants on request (Certificates, Identifiers &
+Profiles → the App ID → Additional Capabilities, after applying). Automatic
+signing can't provision it until then, so the app doesn't claim it and
+desktops see "iPhone". Once Apple approves it, add it to
+`mobile/ios/Runner/Runner.entitlements` (and `CODE_SIGN_ENTITLEMENTS` in the
+Runner target); the release job signs with that file when it exists.
+
 ## Secrets
 
 | Secret | Source |
@@ -77,6 +178,9 @@ To try the updater against the latest release, run a build with
 | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` | `~/.claude/templates/windows-signing/set-azure-signing-secrets.sh sai-rs` |
 | `CSC_LINK` (base64 .p12), `CSC_KEY_PASSWORD` | Developer ID Application certificate, from 1Password |
 | `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID` | notarization credentials, from 1Password |
+| `APP_STORE_CONNECT_KEY_ID`, `APP_STORE_CONNECT_ISSUER_ID`, `APP_STORE_CONNECT_KEY` | iOS: App Store Connect API key (Admin), same as FamChat's |
+| `SHOREBIRD_TOKEN` | iOS: Shorebird API key, same as FamChat's |
 
 The Windows verify step prints only the signature status. Never print the
-certificate subject in logs or release notes.
+certificate subject in logs or release notes. The iOS export filters signing
+identity names out of Xcode's log for the same reason.
