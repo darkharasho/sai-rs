@@ -1004,7 +1004,7 @@ feature `term`. Snapshot `data`:
 Event `data` (`snapshot:false`):
 
 ```json
-{"rows":{"0":[{"text":"a.txt","cols":5,"fg":"#5fafff"},{"text":"   ","cols":3}],"1":[{"text":"$ ","cols":2,"fg":2,"bold":true},{"text":"日本","cols":4},{"text":"é","cols":1},{"text":" ","cols":1,"inverse":true}]},"cursor":[1,7],"title":"sh","scroll":[[{"text":"$ ls","cols":4,"fg":2,"bold":true},{"text":"    ","cols":4}]]}
+{"rows":{"0":[{"text":"a.txt","cols":5,"fg":"#5fafff"},{"text":"   ","cols":3}],"1":[{"text":"$ ","cols":2,"fg":2,"bold":true},{"text":"日本","cols":4,"wide":true},{"text":"é","cols":1},{"text":" ","cols":1,"inverse":true}]},"cursor":[1,7],"title":"sh","scroll":[[{"text":"$ ls","cols":4,"fg":2,"bold":true},{"text":"    ","cols":4}]]}
 ```
 
 - `scroll` (optional): lines that scrolled off the top into the
@@ -1137,10 +1137,13 @@ A stretch of a terminal line with one look:
 
 `text` is what the cells show. `cols` (always present) is how many cells
 the run covers. A run is uniform: either every character in it is narrow
-(one cell each) or every one is wide (two cells each, CJK and the like),
-so `cols` is its character count, or twice it; combining marks (they
-follow their base character in `text`) take no cell of their own. A
-device lays runs out by `cols`, not by measuring `text`. `fg`
+(one cell each) or every one is wide (two cells each, CJK and the like);
+`wide` (absent when false) is `true` for a run of wide characters. So
+`cols` is its character count, or twice it, not counting zero-width
+characters: combining marks, the zero-width joiner (U+200D) and
+variation selectors follow the character they attach to in `text` and
+take no cell of their own (a fixture's `é` is `e` then U+0301). A device
+lays runs out by `cols` and `wide`, not by measuring `text`. `fg`
 and `bg` are a colour: an integer 0-15 is that ANSI colour (8-15 the
 bright ones) in the device's terminal theme; a string `#rrggbb` is that
 colour (256-colour and true-colour output). Absent means the theme's

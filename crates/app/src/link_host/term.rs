@@ -745,6 +745,9 @@ fn runs(line: &[Run]) -> Value {
 /// for the default; reverse video on default colours as `inverse`.
 fn run(r: &Run) -> Value {
     let mut v = json!({ "text": r.text, "cols": r.cols });
+    if r.wide {
+        v["wide"] = json!(true);
+    }
     let inverse = r.fg == BG || r.bg == Some(FG);
     let (fg, bg) = if inverse {
         (r.bg, Some(r.fg))
@@ -1165,7 +1168,10 @@ mod tests {
             json!({"text": "e", "cols": 1, "fg": 9, "bold": true})
         );
         // Cell widths: wide characters take two; combining marks none.
-        assert_eq!(run(&wide_of("日本")), json!({"text": "日本", "cols": 4}));
+        assert_eq!(
+            run(&wide_of("日本")),
+            json!({"text": "日本", "cols": 4, "wide": true})
+        );
         assert_eq!(
             run(&run_of("e\u{301}x", FG, None)),
             json!({"text": "e\u{301}x", "cols": 2})
