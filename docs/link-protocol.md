@@ -426,6 +426,7 @@ absolute desktop paths. `args` is a JSON object.
 | `chat.new` | `{project, provider, approval_mode?}` | `{chat_id}` |
 | `chat.send` | `{chat_id, text}` | `{queued: bool}` |
 | `chat.queue` | `{chat_id, text}` | `{}` |
+| `chat.unqueue` | `{chat_id, index, text}` | `{}` |
 | `chat.inject` | `{chat_id, text}` | `{}` |
 | `chat.interrupt` | `{chat_id}` | `{}` |
 | `chat.respond` | `{chat_id, approval_id, allow}` | `{}` |
@@ -462,6 +463,12 @@ absolute desktop paths. `args` is a JSON object.
 - `chat.queue`: adds the message to the chat's queue, sent when the turn
   ends. With no turn running it is sent at once, like `chat.send` (and it
   fails the same way if the agent can't start).
+- `chat.unqueue`: takes queued message `index` (0 = oldest, as in the
+  chat's `queued`) back out of the queue, unsent. `text` must be that
+  message's text, so a queue that changed meanwhile doesn't lose the wrong
+  one: if it isn't, nothing changes and the request fails with
+  `not in the queue any more`. Subscribers get the new `queued`. A desktop
+  older than this op answers `unknown op: chat.unqueue`.
 - `chat.inject`: adds the message to the running turn. With a provider
   that can't take messages mid-turn, the desktop queues it instead (sent
   when the turn ends) and still answers `{}`; the change shows in the
@@ -852,6 +859,14 @@ question). For files, buffers and canvases: `res_fs_list`,
 `ev_buffer_snapshot`'s text, exactly as the desktop computes them) and
 `ev_canvas`. Each file is one
 application message. Decode it, re-encode it, and compare as JSON values.
+
+`fold/*.json` are not messages either: each is
+`{"events":[ChatEvent],"items":[Item],"working":bool,"working_after":[bool]}`:
+the items and `working` the folding rules make of those events, starting
+from an empty chat, and `working` after each event in turn. They are written by the desktop's own `Transcript::apply`
+(`crates/link/tests/fold_fixtures.rs`, which fails while they are stale;
+`SAI_UPDATE_FIXTURES=1` rewrites them). A device folds each `events` list
+and compares its items with `items` as JSON values.
 
 `frames/plaintext.json` is not a message: it holds the plaintext frames of
 section 3 as hex (the QR mode frame and the three refusal frames).

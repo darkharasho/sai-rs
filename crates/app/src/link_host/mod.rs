@@ -1186,6 +1186,7 @@ fn request(st: &Shared, peer: &Peer, op: &str, args: Value, reply: Reply, cx: &m
         }
         ops::CHAT_SEND
         | ops::CHAT_QUEUE
+        | ops::CHAT_UNQUEUE
         | ops::CHAT_INJECT
         | ops::CHAT_INTERRUPT
         | ops::CHAT_RESPOND
@@ -1310,6 +1311,27 @@ fn run_chat_op(
                     .update(cx, |m, cx| m.send(id, text, None, cx))
                     .map(|()| json!({}))
             }
+        }
+        ops::CHAT_UNQUEUE => {
+            // By index and text, so a queue that changed meanwhile (sent,
+            // or taken back elsewhere) doesn't lose the wrong message.
+            let index = args
+                .get("index")
+                .and_then(Value::as_u64)
+                .ok_or("missing or bad argument: index")? as usize;
+            let text = str_arg(args, "text")?;
+            let at = model
+                .read(cx)
+                .core(id)
+                .ok_or("unknown chat")?
+                .queued
+                .get(index)
+                .is_some_and(|q| *q == text);
+            if !at {
+                return Err("not in the queue any more".into());
+            }
+            model.update(cx, |m, cx| m.unqueue(id, index, cx));
+            Ok(json!({}))
         }
         ops::CHAT_INJECT => {
             let text = str_arg(args, "text")?;
@@ -1973,6 +1995,47 @@ pub(super) mod tests {
         );
         assert_eq!(r, Ok(json!({})));
         assert_eq!(session.calls()[1], "answer q1 [\"Yes\", \"\"] None");
+        fx.stop(cx);
+    }
+
+    /// A queued message comes back out by index and text; a stale pair
+    /// (the queue moved on) changes nothing.
+    #[gpui::test]
+    fn unqueue_takes_a_queued_message_back(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let (id, _session, _tx) = working_chat(&fx, cx);
+        let _view = hold(&fx, &id, cx);
+        for text in ["one", "two", "three"] {
+            let r = call(cx, &fx, "chat.queue", json!({"chat_id": id, "text": text}));
+            assert_eq!(r, Ok(json!({})));
+        }
+        let queued = |cx: &mut TestAppContext| {
+            fx.model
+                .read_with(cx, |m, _| m.core(&id).unwrap().queued.clone())
+        };
+        let r = call(
+            cx,
+            &fx,
+            "chat.unqueue",
+            json!({"chat_id": id, "index": 0, "text": "two"}),
+        );
+        assert!(r.unwrap_err().contains("not in the queue"));
+        let r = call(
+            cx,
+            &fx,
+            "chat.unqueue",
+            json!({"chat_id": id, "index": 1, "text": "two"}),
+        );
+        assert_eq!(r, Ok(json!({})));
+        assert_eq!(queued(cx), ["one", "three"]);
+        let r = call(
+            cx,
+            &fx,
+            "chat.unqueue",
+            json!({"chat_id": id, "index": 5, "text": "one"}),
+        );
+        assert!(r.is_err());
+        assert_eq!(queued(cx), ["one", "three"]);
         fx.stop(cx);
     }
 

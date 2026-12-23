@@ -110,6 +110,7 @@ pub mod ops {
     pub const CHAT_NEW: &str = "chat.new";
     pub const CHAT_SEND: &str = "chat.send";
     pub const CHAT_QUEUE: &str = "chat.queue";
+    pub const CHAT_UNQUEUE: &str = "chat.unqueue";
     pub const CHAT_INJECT: &str = "chat.inject";
     pub const CHAT_INTERRUPT: &str = "chat.interrupt";
     pub const CHAT_RESPOND: &str = "chat.respond";
