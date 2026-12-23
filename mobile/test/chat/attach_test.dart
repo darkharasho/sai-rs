@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:sai_rs/chat/attach_sources.dart';
+import 'package:sai_rs/chat/attach_ui.dart' show AttachmentChips;
 import 'package:sai_rs/chat/attachments.dart';
 import 'package:sai_rs/chat/chat_data.dart';
 import 'package:sai_rs/chat/chat_screen.dart';
@@ -224,7 +225,17 @@ void main() {
     await openChat(tester, desk, overrides: attachOverrides(sources));
     await pickPhotos(tester);
     expect(find.byKey(ChatKeys.attachRetry(0)), findsOneWidget);
-    expect(find.text('disk full'), findsOneWidget);
+    // The full reason under the chips, and why Send is off.
+    final why = find.byKey(ChatKeys.attachError);
+    expect(
+      find.descendant(
+        of: why,
+        matching: find.text(
+          'IMG_1.png: disk full. Retry or remove it to send.',
+        ),
+      ),
+      findsOneWidget,
+    );
     // Can't send with a failed one waiting.
     await tester.enterText(find.byKey(ChatKeys.composer), 'see');
     await tester.tap(find.byKey(ChatKeys.send), warnIfMissed: false);
@@ -234,6 +245,7 @@ void main() {
     await tester.tap(find.byKey(ChatKeys.attachRetry(0)));
     await tester.pumpAndSettle();
     expect(find.byKey(ChatKeys.attachRetry(0)), findsNothing);
+    expect(find.byKey(ChatKeys.attachError), findsNothing);
     expect(desk.link.sent('chat.upload'), hasLength(2));
     await tester.tap(find.byKey(ChatKeys.send));
     await tester.pumpAndSettle();
@@ -256,8 +268,162 @@ void main() {
     await tester.tap(find.byKey(ChatKeys.attachSource('files')));
     await tester.pumpAndSettle();
     expect(desk.link.sent('chat.upload'), isEmpty);
-    expect(find.textContaining('Too large'), findsOneWidget);
+    expect(
+      find.text('big.bin: Too large (max 25 MB). Remove it to send.'),
+      findsOneWidget,
+    );
     expect(find.byKey(ChatKeys.attachRetry(0)), findsNothing);
+  });
+
+  test('too_large_picks_are_never_read', () async {
+    var reads = 0;
+    Future<Uint8List> read() async {
+      reads++;
+      return Uint8List(4);
+    }
+
+    final big = await readPicked(
+      name: 'movie.mov',
+      kind: AttachKind.file,
+      size: maxUploadFileBytes + 1,
+      read: read,
+    );
+    expect(reads, 0);
+    expect(big.bytes, isEmpty);
+    expect(big.length, maxUploadFileBytes + 1);
+    // Images stop at the desktop's 15 MB.
+    final photo = await readPicked(
+      name: 'IMG.HEIC',
+      kind: AttachKind.image,
+      size: maxUploadImageBytes + 1,
+      read: read,
+    );
+    expect(reads, 0);
+    expect(photo.length, maxUploadImageBytes + 1);
+    final small = await readPicked(
+      name: 'a.txt',
+      kind: AttachKind.file,
+      size: 4,
+      read: read,
+    );
+    expect(reads, 1);
+    expect(small.bytes, hasLength(4));
+  });
+
+  testWidgets('unread_too_large_file_fails_on_its_chip', (tester) async {
+    final sources = FakeAttachSources()
+      ..nextFiles = [
+        PickedAttachment(
+          name: 'movie.mov',
+          bytes: Uint8List(0),
+          kind: AttachKind.file,
+          size: 2000000000,
+        ),
+      ];
+    final desk = attachDesk(snap([]));
+    await openChat(tester, desk, overrides: attachOverrides(sources));
+    await tester.tap(find.byKey(ChatKeys.attach));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(ChatKeys.attachSource('files')));
+    await tester.pumpAndSettle();
+    expect(desk.link.sent('chat.upload'), isEmpty);
+    expect(find.textContaining('Too large (max 25 MB)'), findsOneWidget);
+  });
+
+  testWidgets('failed_chip_scrolls_into_view', (tester) async {
+    final sources = FakeAttachSources()
+      ..nextPhotos = [for (var i = 0; i < 5; i++) photo('IMG_$i.png')];
+    final desk = attachDesk(
+      snap([item('user', 'hi')]),
+      upload: (args) {
+        final a = args! as Map;
+        if (a['name'] == 'IMG_4.png') {
+          throw const LinkError(LinkErrorKind.failed, 'disk full');
+        }
+        return {'path': '$attDir/${a['name']}', 'kind': 'image'};
+      },
+    );
+    await openDuoRight(tester, desk: desk, overrides: attachOverrides(sources));
+    await pickPhotos(tester);
+    final row = tester.getRect(find.byKey(ChatKeys.attachChips));
+    final chip = tester.getRect(find.byKey(ChatKeys.attachChip(4)));
+    expect(chip.left, greaterThanOrEqualTo(row.left - 0.5));
+    expect(chip.right, lessThanOrEqualTo(row.right + 0.5));
+    expect(find.byKey(ChatKeys.attachRetry(4)), findsOneWidget);
+    expect(
+      find.text('IMG_4.png: disk full. Retry or remove it to send.'),
+      findsOneWidget,
+    );
+    // Still one row of chips above the field.
+    expect(row.height, AttachmentChips.height);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('thumbnail_retries_after_a_transient_failure', (tester) async {
+    final old = '$attDir/old.png';
+    var down = true;
+    final desk = attachDesk(
+      snap([item('user', '[Attached image: $old]')]),
+      setup: (link) => link.on('chat.attachment', (args) {
+        if (down) throw const LinkError(LinkErrorKind.timeout, 'slow');
+        return {
+          'name': 'old.png',
+          'kind': 'image',
+          'data': base64Encode(pngBytes(20, 10)),
+        };
+      }),
+    );
+    await openChat(
+      tester,
+      desk,
+      overrides: attachOverrides(FakeAttachSources()),
+    );
+    Finder image() => find.descendant(
+      of: find.byKey(ChatKeys.thumb(old)),
+      matching: find.byType(Image),
+    );
+    expect(image(), findsNothing);
+    expect(desk.link.sent('chat.attachment'), hasLength(1));
+    // A tap on the placeholder asks again.
+    await tester.tap(find.byKey(ChatKeys.thumb(old)));
+    await tester.pumpAndSettle();
+    expect(desk.link.sent('chat.attachment'), hasLength(2));
+    expect(image(), findsNothing);
+    // The computer drops off and comes back: asked again by itself.
+    down = false;
+    desk.link.connected = false;
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
+    expect(desk.link.sent('chat.attachment'), hasLength(2));
+    desk.link.connected = true;
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
+    expect(desk.link.sent('chat.attachment'), hasLength(3));
+    expect(image(), findsOneWidget);
+  });
+
+  testWidgets('thumbnail_outside_attachments_is_not_asked_again', (
+    tester,
+  ) async {
+    final old = '$attDir/../secret.png';
+    final desk = attachDesk(
+      snap([item('user', '[Attached image: /etc/secret.png]')]),
+      setup: (link) => link.on('chat.attachment', (args) {
+        throw const LinkError(LinkErrorKind.failed, 'outside attachments');
+      }),
+    );
+    await openChat(
+      tester,
+      desk,
+      overrides: attachOverrides(FakeAttachSources()),
+    );
+    expect(old, isNotEmpty);
+    await tester.tap(
+      find.byKey(ChatKeys.thumb('/etc/secret.png')),
+      warnIfMissed: false,
+    );
+    await tester.pumpAndSettle();
+    expect(desk.link.sent('chat.attachment'), hasLength(1));
   });
 
   testWidgets('transcript_shows_attachment_thumbnails', (tester) async {

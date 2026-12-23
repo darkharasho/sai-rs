@@ -7,7 +7,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:sai_rs/chat/attach_sources.dart';
 import 'package:sai_rs/chat/attachments.dart';
+import 'package:sai_rs/chat/chat_data.dart' show errorText;
 import 'package:sai_rs/chat/image_prep.dart';
+import 'package:sai_rs/link/link_api.dart';
 
 /// Written by the desktop's own `compose` and `split`
 /// (crates/chat/src/attachments.rs, `compose_split_fixture_is_current`).
@@ -117,5 +119,47 @@ void main() {
         isNull,
       );
     });
+  });
+
+  test('error_text_words_link_errors_for_people', () {
+    expect(
+      errorText(
+        const LinkError(LinkErrorKind.failed, 'unknown op: chat.upload'),
+      ),
+      'Update sai-rs on the computer to do this from the phone.',
+    );
+    expect(
+      errorText(const LinkError(LinkErrorKind.failed, 'unknown topic')),
+      'Update sai-rs on the computer to do this from the phone.',
+    );
+    // The computer's own words stay.
+    expect(
+      errorText(
+        const LinkError(LinkErrorKind.failed, 'too large: files up to 25 MB'),
+      ),
+      'too large: files up to 25 MB',
+    );
+    expect(
+      errorText(const LinkError(LinkErrorKind.offline)),
+      "Can't reach the computer right now.",
+    );
+    expect(
+      errorText(const LinkError(LinkErrorKind.timeout, 'request timed out')),
+      "The computer didn't answer in time.",
+    );
+    expect(
+      errorText(const LinkError(LinkErrorKind.other, 'noise: decrypt failed')),
+      'Something went wrong. Try again.',
+    );
+    expect(errorText(StateError('x')), 'Something went wrong. Try again.');
+  });
+
+  test('big_photos_go_to_the_platform_decoder', () {
+    // Over 12 MP the image package would decode at full size: not here.
+    final big = img.Image(width: 4000, height: 3001);
+    expect(
+      prepareImageSync(img.encodeJpg(big, quality: 10), 'IMG.jpg'),
+      isNull,
+    );
   });
 }

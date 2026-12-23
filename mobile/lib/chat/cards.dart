@@ -39,6 +39,7 @@ abstract final class ChatKeys {
   static const attach = ValueKey('chat-attach');
   static const attachSheet = ValueKey('chat-attach-sheet');
   static const attachChips = ValueKey('chat-attach-chips');
+  static const attachError = ValueKey('chat-attach-error');
   static const sendBusy = ValueKey('chat-send-busy');
   static const imageViewer = ValueKey('chat-image-viewer');
   static const imageViewerClose = ValueKey('chat-image-viewer-close');

@@ -481,6 +481,10 @@ class _Composer extends ConsumerStatefulWidget {
 
 class _ComposerState extends ConsumerState<_Composer> {
   late final TextEditingController _text;
+
+  /// When the uploads Send waits for began: the spinner's clock, kept so
+  /// a rebuild doesn't restart it.
+  DateTime? _uploadingSince;
   final _focus = FocusNode();
 
   @override
@@ -536,6 +540,7 @@ class _ComposerState extends ConsumerState<_Composer> {
           a.state == UploadState.preparing || a.state == UploadState.uploading,
     );
     final held = pending.any((a) => a.state != UploadState.done);
+    _uploadingSince = uploading ? (_uploadingSince ?? DateTime.now()) : null;
     final canSend = widget.enabled && !widget.sending && !held;
     final attach = widget.attachable
         ? AttachButton(
@@ -547,7 +552,7 @@ class _ComposerState extends ConsumerState<_Composer> {
     final busy = KeyedSubtree(
       key: ChatKeys.sendBusy,
       child: TurnClock(
-        started: DateTime.now(),
+        started: _uploadingSince ?? DateTime.now(),
         builder: (context, elapsed) =>
             SpinnerGlyph(frame: spinnerStep(elapsed), color: c.faint, size: 12),
       ),

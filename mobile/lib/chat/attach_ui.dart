@@ -14,6 +14,7 @@ import '../kit/kit.dart';
 import '../layout/views.dart' show PaneRow;
 import '../theme/sai_theme.dart';
 import '../theme/tokens.g.dart';
+import '../link/connections.dart';
 import 'attach_sources.dart';
 import 'attachments.dart';
 import 'cards.dart' show ChatKeys;
@@ -22,13 +23,13 @@ import 'markdown.dart';
 import 'working.dart';
 
 /// The paperclip before the composer's field: borderless, a full touch
-/// target tall, narrow so the short layout's row keeps its field.
+/// target square.
 class AttachButton extends StatelessWidget {
   const AttachButton({super.key, required this.onTap});
 
   final VoidCallback? onTap;
 
-  static const width = 30.0;
+  static const width = SaiKit.minTouch;
 
   @override
   Widget build(BuildContext context) {
@@ -37,12 +38,10 @@ class AttachButton extends StatelessWidget {
       key: ChatKeys.attach,
       onTap: onTap,
       label: 'Attach photos or files',
-      // The icon on the composer's margin, the gap after it.
       builder: (context, pressed) => SizedBox(
         width: width,
         height: SaiKit.minTouch,
-        child: Align(
-          alignment: Alignment.centerLeft,
+        child: Center(
           child: SaiIcon(
             SaiIcons.paperclip,
             size: SaiIcon.large,
@@ -136,8 +135,10 @@ String fmtBytes(int n) => n < 1000
     ? '${(n / 1000).round()} KB'
     : '${(n / 1000000).toStringAsFixed(1)} MB';
 
-/// The attachments waiting above the composer, in one scrolling row.
-class AttachmentChips extends ConsumerWidget {
+/// The attachments waiting above the composer, in one scrolling row. A
+/// chip that fails scrolls into view, and the first failure's full error
+/// shows under the row (it is why Send is off).
+class AttachmentChips extends ConsumerStatefulWidget {
   const AttachmentChips({super.key, required this.attachments});
 
   final AttachmentsKey attachments;
@@ -145,25 +146,84 @@ class AttachmentChips extends ConsumerWidget {
   static const height = SaiKit.minTouch;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final list = ref.watch(pendingAttachmentsProvider(attachments));
-    final ctl = ref.read(pendingAttachmentsProvider(attachments).notifier);
-    if (list.isEmpty) return const SizedBox.shrink();
-    return SizedBox(
-      key: ChatKeys.attachChips,
-      height: height,
-      child: ListView.separated(
-        scrollDirection: Axis.horizontal,
-        padding: EdgeInsets.zero,
-        itemCount: list.length,
-        separatorBuilder: (_, _) => const SizedBox(width: SaiSpace.xs),
-        itemBuilder: (context, i) => _Chip(
-          key: ChatKeys.attachChip(list[i].id),
-          a: list[i],
-          onRemove: () => ctl.remove(list[i].id),
-          onRetry: () => ctl.retry(list[i].id),
-        ),
+  ConsumerState<AttachmentChips> createState() => _AttachmentChipsState();
+}
+
+class _AttachmentChipsState extends ConsumerState<AttachmentChips> {
+  final _keys = <int, GlobalKey>{};
+
+  /// Failed chips already brought into view.
+  final _shown = <int>{};
+
+  void _reveal(int id) => WidgetsBinding.instance.addPostFrameCallback((_) {
+    final c = _keys[id]?.currentContext;
+    if (c == null || !c.mounted) return;
+    unawaited(
+      Scrollable.ensureVisible(
+        c,
+        duration: const Duration(milliseconds: 150),
+        alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
       ),
+    );
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final t = SaiTheme.of(context);
+    final list = ref.watch(pendingAttachmentsProvider(widget.attachments));
+    final ctl = ref.read(
+      pendingAttachmentsProvider(widget.attachments).notifier,
+    );
+    if (list.isEmpty) return const SizedBox.shrink();
+    _keys.removeWhere((id, _) => !list.any((a) => a.id == id));
+    // A chip that just failed scrolls into view (once per failure).
+    _shown.removeWhere(
+      (id) => !list.any((a) => a.id == id && a.state == UploadState.failed),
+    );
+    for (final a in list) {
+      if (a.state == UploadState.failed && _shown.add(a.id)) _reveal(a.id);
+    }
+    final failed = list.where((a) => a.state == UploadState.failed).firstOrNull;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SizedBox(
+          key: ChatKeys.attachChips,
+          height: AttachmentChips.height,
+          // A few chips: all built, so a failed one can be scrolled to.
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                for (final (i, a) in list.indexed) ...[
+                  if (i > 0) const SizedBox(width: SaiSpace.xs),
+                  KeyedSubtree(
+                    key: _keys.putIfAbsent(a.id, GlobalKey.new),
+                    child: _Chip(
+                      key: ChatKeys.attachChip(a.id),
+                      a: a,
+                      onRemove: () => ctl.remove(a.id),
+                      onRetry: () => ctl.retry(a.id),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        if (failed != null)
+          Padding(
+            key: ChatKeys.attachError,
+            padding: const EdgeInsets.only(top: SaiSpace.xxs),
+            child: Text(
+              '${failed.name}: ${failed.error ?? 'not uploaded'}. '
+              '${failed.canRetry ? 'Retry or remove it' : 'Remove it'} '
+              'to send.',
+              style: t.caption.copyWith(color: t.colors.red),
+            ),
+          ),
+      ],
     );
   }
 }
@@ -208,7 +268,8 @@ class _ChipState extends State<_Chip> {
       UploadState.preparing => ('preparing…', c.faint),
       UploadState.uploading => ('uploading…', c.faint),
       UploadState.done => (fmtBytes(a.bytes.length), c.faint),
-      UploadState.failed => (a.error ?? 'failed', c.red),
+      // The full reason shows under the row.
+      UploadState.failed => ('not uploaded', c.red),
     };
     return DecoratedBox(
       decoration: BoxDecoration(
@@ -319,7 +380,7 @@ class _ChipButton extends StatelessWidget {
       onTap: onTap,
       label: label,
       builder: (context, pressed) => SizedBox(
-        width: 30,
+        width: SaiKit.minTouch,
         child: Center(child: SaiIcon(icon, color: pressed ? c.fg : color)),
       ),
     );
@@ -484,12 +545,23 @@ class _ThumbnailState extends ConsumerState<Thumbnail> {
     }
   }
 
+  /// The computer said it won't give it: no retry.
+  bool get _forGood => ref
+      .read(attachmentCacheProvider)
+      .failedForGood(widget.machineId, widget.attachment.path);
+
+  void _retry() {
+    if (!mounted || _bytes != null || !_failed || _forGood) return;
+    setState(() => _failed = false);
+    _fetch();
+  }
+
   void _fetch() {
     final cache = ref.read(attachmentCacheProvider);
     final path = widget.attachment.path;
     _have(cache.peek(widget.machineId, path));
     if (_bytes != null) return;
-    if (cache.failed(widget.machineId, path)) {
+    if (_forGood) {
       _failed = true;
       return;
     }
@@ -506,6 +578,17 @@ class _ThumbnailState extends ConsumerState<Thumbnail> {
 
   @override
   Widget build(BuildContext context) {
+    // Failed while the computer was away: ask again once it's back.
+    ref.listen(
+      connectionsProvider.select((cs) {
+        final m = cs.of(widget.machineId);
+        final up = m?.state == ConnState.lan || m?.state == ConnState.relay;
+        return up ? m?.link : null;
+      }),
+      (before, now) {
+        if (now != null && !identical(before, now)) _retry();
+      },
+    );
     final t = SaiTheme.of(context);
     final c = t.colors;
     final h = widget.height;
@@ -519,7 +602,11 @@ class _ThumbnailState extends ConsumerState<Thumbnail> {
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            SaiIcon(SaiIcons.image, color: c.faint),
+            // Failed for now: tap to ask again.
+            SaiIcon(
+              _failed && !_forGood ? SaiIcons.retry : SaiIcons.image,
+              color: c.faint,
+            ),
             if (_failed)
               Padding(
                 padding: const EdgeInsets.symmetric(
@@ -557,11 +644,13 @@ class _ThumbnailState extends ConsumerState<Thumbnail> {
       );
     }
     return SaiPressable(
-      onTap: bytes == null
-          ? null
-          : () => unawaited(
+      onTap: bytes != null
+          ? () => unawaited(
               showImageViewer(context, bytes, widget.attachment.name),
-            ),
+            )
+          : _failed && !_forGood
+          ? _retry
+          : null,
       button: false,
       minHeight: 0,
       label: widget.attachment.name,

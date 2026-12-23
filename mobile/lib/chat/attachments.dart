@@ -138,12 +138,66 @@ class PickedAttachment {
     required this.name,
     required this.bytes,
     required this.kind,
+    this.size,
   });
 
   final String name;
+
+  /// Empty for a file left unread because it is too large ([size]).
   final Uint8List bytes;
   final AttachKind kind;
+
+  /// Its size when known without reading it; else [bytes]' length.
+  final int? size;
+
+  int get length => size ?? bytes.length;
 }
+
+/// The most the desktop takes of [kind].
+int maxUploadOf(AttachKind kind) =>
+    kind == AttachKind.image ? maxUploadImageBytes : maxUploadFileBytes;
+
+/// What a chip says about something over [maxUploadOf].
+String tooLargeText(AttachKind kind) =>
+    'Too large (max ${maxUploadOf(kind) ~/ 1000000} MB)';
+
+/// A picked file of [size] bytes (null: unknown), read with [read] only
+/// when it isn't over the limit for [kind] (a 2 GB video never comes into
+/// memory).
+Future<PickedAttachment> readPicked({
+  required String name,
+  required AttachKind kind,
+  required int? size,
+  required Future<Uint8List> Function() read,
+}) async {
+  if (size != null && size > maxUploadOf(kind)) {
+    return PickedAttachment(
+      name: name,
+      bytes: Uint8List(0),
+      kind: kind,
+      size: size,
+    );
+  }
+  return PickedAttachment(name: name, bytes: await read(), kind: kind);
+}
+
+/// Above this, encoding and decoding go off the UI isolate.
+const _isolateBytes = 256 * 1024;
+
+String _uploadJson((Uint8List, String, String) a) =>
+    jsonEncode({'name': a.$2, 'kind': a.$3, 'data': base64Encode(a.$1)});
+
+Uint8List? _attachmentBytes(String json) {
+  final r = jsonDecode(json);
+  final data = r is Map ? r['data'] : null;
+  return data is String ? base64Decode(data) : null;
+}
+
+/// Errors that won't go away by asking again.
+bool _permanent(Object e) =>
+    e is LinkError &&
+    (e.message.startsWith('outside attachments') ||
+        e.message.startsWith('no such attachment'));
 
 /// Makes a picked image fit to send (`image_prep.dart`); tests swap it.
 typedef UploadPrep = Future<PickedAttachment> Function(PickedAttachment p);
@@ -293,6 +347,12 @@ class PendingAttachments extends Notifier<List<PendingAttachment>> {
   Future<void> _send(int id) async {
     var a = _of(id);
     if (a == null) return;
+    // Over the limit as picked (a file left unread, an image the desktop
+    // wouldn't take even before scaling): no upload, no retry.
+    if (a.picked.length > maxUploadOf(a.picked.kind)) {
+      _fail(id, tooLargeText(a.picked.kind), canRetry: false);
+      return;
+    }
     var prepared = a.prepared;
     if (prepared == null) {
       if (a.picked.kind == AttachKind.image) {
@@ -308,17 +368,9 @@ class PendingAttachments extends Notifier<List<PendingAttachment>> {
       }
       if (!ref.mounted || _of(id) == null) return;
     }
-    final max = prepared.kind == AttachKind.image
-        ? maxUploadImageBytes
-        : maxUploadFileBytes;
-    if (prepared.bytes.length > max) {
+    if (prepared.bytes.length > maxUploadOf(prepared.kind)) {
       _set(id, (a) => a.copyWith(prepared: prepared));
-      _fail(
-        id,
-        'Too large: ${prepared.kind == AttachKind.image ? 'images' : 'files'} '
-        'up to ${max ~/ 1000000} MB.',
-        canRetry: false,
-      );
+      _fail(id, tooLargeText(prepared.kind), canRetry: false);
       return;
     }
     _set(
@@ -331,15 +383,18 @@ class PendingAttachments extends Notifier<List<PendingAttachment>> {
         throw const LinkError(LinkErrorKind.offline, 'not connected');
       }
       final bytes = prepared.bytes;
-      // A big file's base64 off the UI isolate.
-      final data = bytes.length > 512 * 1024
-          ? await compute(base64Encode, bytes)
-          : base64Encode(bytes);
-      final r = await link.call('chat.upload', {
-        'name': prepared.name,
-        'kind': prepared.kind.name,
-        'data': data,
-      }, uploadTimeout);
+      final args = (bytes, prepared.name, prepared.kind.name);
+      // A big file's base64 and JSON off the UI isolate.
+      final json = bytes.length > _isolateBytes
+          ? await compute(_uploadJson, args)
+          : _uploadJson(args);
+      final r = jsonDecode(
+        await link.request(
+          'chat.upload',
+          argsJson: json,
+          timeout: uploadTimeout,
+        ),
+      );
       final m = r is Map ? r : const {};
       final path = m['path'];
       if (path is! String) {
@@ -347,8 +402,11 @@ class PendingAttachments extends Notifier<List<PendingAttachment>> {
       }
       final kind = AttachKind.fromWire(m['kind']);
       if (!ref.mounted) return;
-      // Shown from here in the transcript, never fetched back.
-      ref.read(attachmentCacheProvider).put(key.machineId, path, bytes);
+      // Shown from here in the transcript, never fetched back (only
+      // images are ever shown).
+      if (kind == AttachKind.image) {
+        ref.read(attachmentCacheProvider).put(key.machineId, path, bytes);
+      }
       if (_of(id) == null) return;
       _set(
         id,
@@ -387,7 +445,9 @@ class AttachmentCache {
   final _bytes = <String, Uint8List>{};
   final _loading = <String, Future<Uint8List?>>{};
 
-  /// Paths that failed recently, so a scroll doesn't ask again each frame.
+  /// Paths the computer won't give (outside its attachments, gone): not
+  /// asked again this session. Other failures (offline, a timeout) are
+  /// asked again when the caller retries.
   final _failed = <String>{};
   int _total = 0;
 
@@ -400,7 +460,8 @@ class AttachmentCache {
     return b;
   }
 
-  bool failed(String machineId, String path) =>
+  /// The computer said it won't give this one.
+  bool failedForGood(String machineId, String path) =>
       _failed.contains(_key(machineId, path));
 
   void put(String machineId, String path, Uint8List bytes) {
@@ -426,26 +487,26 @@ class AttachmentCache {
       try {
         final link = _link(machineId);
         if (link == null) return null;
-        final r = await link.call('chat.attachment', {
-          'path': path,
-        }, uploadTimeout);
-        final data = r is Map ? r['data'] : null;
-        if (data is! String) return null;
-        final bytes = base64Decode(data);
+        final json = await link.request(
+          'chat.attachment',
+          argsJson: jsonEncode({'path': path}),
+          timeout: uploadTimeout,
+        );
+        final bytes = json.length > _isolateBytes
+            ? await compute(_attachmentBytes, json)
+            : _attachmentBytes(json);
+        if (bytes == null) return null;
         put(machineId, path, bytes);
         return bytes;
       } catch (e) {
         debugPrint('sai attachments: $path: $e');
-        _failed.add(k);
+        if (_permanent(e)) _failed.add(k);
         return null;
       } finally {
         unawaited(Future(() => _loading.remove(k)));
       }
     }();
   }
-
-  /// Forget failures (the link came back).
-  void retryFailed() => _failed.clear();
 }
 
 final attachmentCacheProvider = Provider<AttachmentCache>(

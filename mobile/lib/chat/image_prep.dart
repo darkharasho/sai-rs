@@ -22,6 +22,11 @@ const maxImageBytes = 3750000;
 /// Refuse images bigger than this many pixels before decoding.
 const _maxSourcePixels = 80 * 1000 * 1000;
 
+/// Above this many pixels the `image` package (which decodes at full size)
+/// hands over to the platform's decoder, which decodes straight to the
+/// target size: a 48 MP photo would take ~190 MB as RGBA otherwise.
+const maxPackageDecodePixels = 12 * 1000 * 1000;
+
 const _jpegQuality = 85;
 
 /// [p] ready to upload. An image no decoder here can read is sent as a
@@ -72,7 +77,7 @@ PickedAttachment? prepareImageSync(Uint8List bytes, String name) {
   if (decoder == null) return null;
   final info = decoder.startDecode(bytes);
   if (info == null) return null;
-  if (info.width * info.height > _maxSourcePixels) return null;
+  if (info.width * info.height > maxPackageDecodePixels) return null;
   final png = decoder is img.PngDecoder;
   final keep = png || decoder is img.GifDecoder || decoder is img.WebPDecoder;
   // Already fine, in a format the providers take and with no camera

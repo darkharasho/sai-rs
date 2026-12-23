@@ -108,10 +108,12 @@ class PlatformAttachSources implements AttachSources {
     final picked = await FilePicker.pickFiles();
     return [
       for (final f in picked)
-        PickedAttachment(
+        await readPicked(
           name: f.name,
-          bytes: await f.readAsBytes(),
           kind: kindOfName(f.name),
+          // Known without reading it: too large stays unread.
+          size: f.lengthSync() ?? await f.length(),
+          read: f.readAsBytes,
         ),
     ];
   }
