@@ -149,18 +149,18 @@ pub fn bold_lead(src: &str) -> String {
             '`' => in_code = !in_code,
             '[' if !in_code => in_link = true,
             ']' if !in_code => in_link = false,
-            '.' | '!' | '?' if !in_code && !in_link => {
-                if chars.peek().is_some_and(|(_, n)| n.is_whitespace()) {
-                    let end = i + c.len_utf8();
-                    let rest = &src[end..];
-                    if rest.trim().is_empty() {
-                        return src.to_string();
-                    }
-                    if src[..end].contains("**") {
-                        return src.to_string();
-                    }
-                    return format!("**{}**{}", &src[..end], rest);
+            '.' | '!' | '?'
+                if !in_code && !in_link && chars.peek().is_some_and(|(_, n)| n.is_whitespace()) =>
+            {
+                let end = i + c.len_utf8();
+                let rest = &src[end..];
+                if rest.trim().is_empty() {
+                    return src.to_string();
                 }
+                if src[..end].contains("**") {
+                    return src.to_string();
+                }
+                return format!("**{}**{}", &src[..end], rest);
             }
             _ => {}
         }
