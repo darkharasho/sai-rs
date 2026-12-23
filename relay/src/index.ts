@@ -18,6 +18,7 @@ export interface Env {
   PUSH: DurableObjectNamespace<PushRegistration>;
   PUSH_LIMITER: RateLimit;
   REGISTER_LIMITER: RateLimit;
+  PUSH_IP_LIMITER: RateLimit;
   APNS_KEY_P8?: string;
   APNS_KEY_ID?: string;
   APNS_TEAM_ID?: string;
@@ -80,6 +81,7 @@ export default {
       now: () => Date.now(),
       pushLimiter: env.PUSH_LIMITER,
       registerLimiter: env.REGISTER_LIMITER,
+      ipLimiter: env.PUSH_IP_LIMITER,
     });
     if (pushed) return pushed;
 

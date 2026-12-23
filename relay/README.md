@@ -58,6 +58,9 @@ Used by the sai-rs desktop (sender) and the iPhone app (registration). Plain
 HTTPS, JSON bodies of at most 8 KB. Ids are 16 random bytes and bearer tokens
 32 random bytes, both unpadded base64url. Errors are `{error, ...}`; malformed
 input is `400 {error:"invalid", field}` (or `{error:"bad_json"}`).
+`POST /v1/push`, `DELETE /v1/register` and `POST`/`DELETE /v1/secrets` are
+also limited to 120/min per client IP (`429 {error:"rate_limited"}`), checked
+before any registration is looked up.
 
 | Method and path | Body | Response |
 | --- | --- | --- |
@@ -71,7 +74,8 @@ input is `400 {error:"invalid", field}` (or `{error:"bad_json"}`).
 40 chars), AES-256-GCM keyed between the phone and the desktop; the relay
 cannot open it. `kind`, if sent, must be `approval | question | done | error`
 and only picks the alert text. APNs gets (`apns-push-type: alert`,
-`apns-topic: com.project96.sairs`, `apns-priority: 10`, sandbox or production
+`apns-topic: com.project96.sairs`, `apns-priority: 10`, `apns-expiration`
+one hour ahead, sandbox or production
 host by the registration's env):
 
 ```json
@@ -87,14 +91,17 @@ registration.
 
 Storage: one SQLite-backed Durable Object per `pushId` (`PUSH`, class
 `PushRegistration`) holding the APNs token, env, SHA-256 of the owner token,
-SHA-256 of each send secret and timestamps. No D1 database. Nothing expires:
-a registration lives until the phone unregisters or APNs reports the token
-gone. Push payloads are never stored and nothing is logged.
+SHA-256 of each send secret and timestamps. No D1 database. A registration
+lives until the phone unregisters, APNs reports the token gone, or 180 days
+pass without a register for it (a DO alarm deletes it and its secrets). The
+phone re-registers with its `pushId` and `ownerToken` on every launch, which
+refreshes the 180 days. Push payloads are never stored and nothing is logged.
 
 Worker secrets: `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_KEY_P8` (pipe the `.p8`
 in: `op read 'op://<vault>/<item>/<file>' | npx wrangler secret put
 APNS_KEY_P8`). The ES256 provider token is cached for 50 minutes and re-signed
-on `ExpiredProviderToken`, never more often than every 20 minutes.
+on `ExpiredProviderToken`, never more often than every 20 minutes (APNs
+rejects faster refreshes, so pushes in that window get `502`).
 
 ## Develop and deploy
 
@@ -108,4 +115,5 @@ npx wrangler deploy
 
 Deploys to `sai-assist-relay.<account>.workers.dev`. The rate limit binding
 `TECH_LIMITER` uses namespace id 9611, `LINK_LIMITER` 9612, `PUSH_LIMITER`
-9613 (30/min per pushId) and `REGISTER_LIMITER` 9614 (10/min per IP).
+9613 (30/min per pushId), `REGISTER_LIMITER` 9614 (10/min per IP) and
+`PUSH_IP_LIMITER` 9615 (120/min per IP).

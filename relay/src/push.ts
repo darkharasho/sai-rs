@@ -23,8 +23,16 @@ export const MAX_BODY_BYTES = 8 * 1024;
 export const MAX_SEALED_CHARS = 3500;
 export const MAX_SECRETS = 32;
 const JWT_TTL_MS = 50 * 60_000;
-/** APNs answers TooManyProviderTokenUpdates if a key is re-signed more often than this. */
+/**
+ * APNs answers TooManyProviderTokenUpdates if a key is re-signed more often
+ * than every 20 minutes, so a token is kept at least this long, even after an
+ * ExpiredProviderToken (those pushes get 502 until the window passes).
+ */
 const JWT_MIN_RESIGN_MS = 20 * 60_000;
+/** A registration not refreshed for this long is deleted (the phone re-registers on launch). */
+export const REGISTRATION_TTL_MS = 180 * 24 * 60 * 60_000;
+/** APNs keeps an undelivered notification for at most this long. */
+const APNS_EXPIRATION_S = 60 * 60;
 
 const ID_RE = /^[A-Za-z0-9_-]{22}$/; // 16 random bytes, base64url (pushId, secretId)
 const TOKEN_RE = /^[A-Za-z0-9_-]{43}$/; // 32 random bytes, base64url (ownerToken, sendSecret)
@@ -51,6 +59,8 @@ export interface PushDeps {
   now: () => number;
   pushLimiter?: Limiter;
   registerLimiter?: Limiter;
+  /** Coarse per-IP limit on routes that wake a registration's Durable Object. */
+  ipLimiter?: Limiter;
 }
 
 interface Registration {
@@ -77,23 +87,37 @@ export class PushRegistration extends DurableObject {
 
   async create(r: Registration): Promise<void> {
     await this.ctx.storage.put(REG, r);
+    await this.ctx.storage.setAlarm(r.updatedAt + REGISTRATION_TTL_MS);
   }
 
+  /** Moves the token in place and pushes the expiry out again. */
   async update(apnsToken: string, env: ApnsEnv, now: number): Promise<void> {
     const r = await this.get();
-    if (r) await this.ctx.storage.put(REG, { ...r, apnsToken, env, updatedAt: now });
+    if (!r) return;
+    await this.ctx.storage.put(REG, { ...r, apnsToken, env, updatedAt: now });
+    await this.ctx.storage.setAlarm(now + REGISTRATION_TTL_MS);
   }
 
   /** Deletes the registration and all of its secrets. */
   async remove(): Promise<void> {
+    await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
+  }
+
+  /** Expiry: deletes a registration not refreshed within REGISTRATION_TTL_MS. */
+  async alarm(): Promise<void> {
+    const r = await this.get();
+    if (!r) return this.remove();
+    const due = r.updatedAt + REGISTRATION_TTL_MS;
+    if (Date.now() >= due) await this.remove();
+    else await this.ctx.storage.setAlarm(due);
   }
 
   /** Deletes everything only if the registration still points at `apnsToken` (the phone may have re-registered). */
   async removeIfToken(apnsToken: string): Promise<boolean> {
     const r = await this.get();
     if (!r || r.apnsToken !== apnsToken) return false;
-    await this.ctx.storage.deleteAll();
+    await this.remove();
     return true;
   }
 
@@ -218,6 +242,12 @@ async function limited(limiter: Limiter | undefined, key: string): Promise<boole
   }
 }
 
+/** Checked first on every route that wakes a registration's object, so random pushIds can't wake them unbounded. */
+async function ipGate(req: Request, deps: PushDeps): Promise<void> {
+  const ip = req.headers.get("cf-connecting-ip") ?? "unknown";
+  if (await limited(deps.ipLimiter, ip)) throw new HttpError(429, { error: "rate_limited" });
+}
+
 const stub = (env: PushEnv, pushId: string) => env.PUSH.get(env.PUSH.idFromName(pushId));
 
 async function authOwner(env: PushEnv, pushId: string, ownerToken: string) {
@@ -291,7 +321,13 @@ type ApnsOutcome =
   | { kind: "error"; reason: string }
   | { kind: "unreachable" };
 
-async function sendApns(f: typeof fetch, jwt: string, reg: Registration, body: string): Promise<ApnsOutcome> {
+async function sendApns(
+  f: typeof fetch,
+  jwt: string,
+  reg: Registration,
+  body: string,
+  nowMs: number,
+): Promise<ApnsOutcome> {
   const host = reg.env === "production" ? "api.push.apple.com" : "api.sandbox.push.apple.com";
   let res: Response;
   try {
@@ -302,6 +338,7 @@ async function sendApns(f: typeof fetch, jwt: string, reg: Registration, body: s
         "apns-push-type": "alert",
         "apns-topic": APNS_TOPIC,
         "apns-priority": "10",
+        "apns-expiration": String(Math.floor(nowMs / 1000) + APNS_EXPIRATION_S),
         "content-type": "application/json",
       },
       body,
@@ -361,7 +398,8 @@ async function register(req: Request, env: PushEnv, deps: PushDeps): Promise<Res
   return json(200, fresh);
 }
 
-async function unregister(req: Request, env: PushEnv): Promise<Response> {
+async function unregister(req: Request, env: PushEnv, deps: PushDeps): Promise<Response> {
+  await ipGate(req, deps);
   const body = await readJson(req);
   const s = await authOwner(env, str(body, "pushId", ID_RE), str(body, "ownerToken", TOKEN_RE));
   await s.remove();
@@ -369,6 +407,7 @@ async function unregister(req: Request, env: PushEnv): Promise<Response> {
 }
 
 async function createSecret(req: Request, env: PushEnv, deps: PushDeps): Promise<Response> {
+  await ipGate(req, deps);
   const body = await readJson(req);
   // Any other field (an older phone's `label`) is ignored and never stored.
   const s = await authOwner(env, str(body, "pushId", ID_RE), str(body, "ownerToken", TOKEN_RE));
@@ -380,7 +419,8 @@ async function createSecret(req: Request, env: PushEnv, deps: PushDeps): Promise
   return json(200, { secretId, sendSecret });
 }
 
-async function deleteSecret(req: Request, env: PushEnv): Promise<Response> {
+async function deleteSecret(req: Request, env: PushEnv, deps: PushDeps): Promise<Response> {
+  await ipGate(req, deps);
   const body = await readJson(req);
   const pushId = str(body, "pushId", ID_RE);
   const ownerToken = str(body, "ownerToken", TOKEN_RE);
@@ -391,6 +431,7 @@ async function deleteSecret(req: Request, env: PushEnv): Promise<Response> {
 }
 
 async function pushRoute(req: Request, env: PushEnv, deps: PushDeps): Promise<Response> {
+  await ipGate(req, deps);
   const body = await readJson(req);
   const pushId = str(body, "pushId", ID_RE);
   const sendSecret = str(body, "sendSecret", TOKEN_RE);
@@ -423,7 +464,7 @@ async function pushRoute(req: Request, env: PushEnv, deps: PushDeps): Promise<Re
     throw new HttpError(503, { error: "apns_key_invalid" });
   }
 
-  const out = await sendApns(deps.fetch, jwt, reg, await apnsBody(pushId, sealed, kind as string | undefined));
+  const out = await sendApns(deps.fetch, jwt, reg, await apnsBody(pushId, sealed, kind as string | undefined), deps.now());
   switch (out.kind) {
     case "ok":
       return json(202, { ok: true });

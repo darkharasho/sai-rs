@@ -1,7 +1,7 @@
 import { env, exports } from "cloudflare:workers";
-import { runInDurableObject } from "cloudflare:test";
+import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
-import { _resetJwtCache, handlePush, type PushDeps, type PushEnv, type Limiter } from "../src/push";
+import { _resetJwtCache, handlePush, REGISTRATION_TTL_MS, type PushDeps, type PushEnv, type Limiter } from "../src/push";
 
 // APNs is mocked through the injectable `fetch` in PushDeps; nothing here
 // reaches Apple.
@@ -18,14 +18,14 @@ interface Captured {
   body: string;
 }
 
-async function makeP8(): Promise<string> {
+async function makeP8(): Promise<{ pem: string; publicKey: CryptoKey }> {
   const pair = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, [
     "sign",
     "verify",
   ])) as CryptoKeyPair;
   const der = new Uint8Array((await crypto.subtle.exportKey("pkcs8", pair.privateKey)) as ArrayBuffer);
   const b64 = btoa(String.fromCharCode(...der)).replace(/(.{64})/g, "$1\n");
-  return `-----BEGIN PRIVATE KEY-----\n${b64}\n-----END PRIVATE KEY-----\n`;
+  return { pem: `-----BEGIN PRIVATE KEY-----\n${b64}\n-----END PRIVATE KEY-----\n`, publicKey: pair.publicKey };
 }
 
 const allowAll = (): Limiter => ({ limit: async () => ({ success: true }) });
@@ -50,20 +50,27 @@ interface Harness {
   deps: PushDeps;
   calls: Captured[];
   reply: { status: number; body?: string };
+  clock: number;
+  publicKey?: CryptoKey;
   call(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<Response>;
 }
 
-async function harness(opts: { apns?: boolean; pushLimiter?: Limiter; registerLimiter?: Limiter } = {}) {
+async function harness(
+  opts: { apns?: boolean; pushLimiter?: Limiter; registerLimiter?: Limiter; ipLimiter?: Limiter } = {},
+) {
   _resetJwtCache();
+  const key = opts.apns === false ? undefined : await makeP8();
   const pushEnv: PushEnv = {
     PUSH: env.PUSH,
-    ...(opts.apns === false ? {} : { APNS_KEY_P8: await makeP8(), APNS_KEY_ID: "KEYID12345", APNS_TEAM_ID: "TEAMID6789" }),
+    ...(key ? { APNS_KEY_P8: key.pem, APNS_KEY_ID: "KEYID12345", APNS_TEAM_ID: "TEAMID6789" } : {}),
   };
   const calls: Captured[] = [];
   const h: Harness = {
     env: pushEnv,
     calls,
     reply: { status: 200 },
+    clock: Date.now(),
+    publicKey: key?.publicKey,
     deps: undefined as unknown as PushDeps,
     async call(method, path, body, headers = {}) {
       const init: RequestInit = { method, headers: { "content-type": "application/json", ...headers } };
@@ -74,9 +81,10 @@ async function harness(opts: { apns?: boolean; pushLimiter?: Limiter; registerLi
     },
   };
   h.deps = {
-    now: () => 1_800_000_000_000,
+    now: () => h.clock,
     pushLimiter: opts.pushLimiter ?? allowAll(),
     registerLimiter: opts.registerLimiter ?? allowAll(),
+    ipLimiter: opts.ipLimiter ?? allowAll(),
     fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
       const req = new Request(input, init);
       const headers: Record<string, string> = {};
@@ -109,6 +117,17 @@ async function mint(h: Harness, reg: Reg): Promise<Sec> {
 const push = (h: Harness, reg: Reg, sec: Sec, extra: Record<string, unknown> = {}) =>
   h.call("POST", "/v1/push", { pushId: reg.pushId, sendSecret: sec.sendSecret, sealed: sealed(), ...extra });
 
+function unb64url(s: string): Uint8Array {
+  return Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+}
+
+const jwtOf = (c: Captured) => c.headers.authorization!.replace(/^bearer /, "");
+
+async function alarmAt(pushId: string): Promise<number | null> {
+  const stub = env.PUSH.get(env.PUSH.idFromName(pushId));
+  return runInDurableObject(stub, (_obj, state) => state.storage.getAlarm());
+}
+
 async function stored(pushId: string): Promise<Record<string, unknown>> {
   const stub = env.PUSH.get(env.PUSH.idFromName(pushId));
   return runInDurableObject(stub, async (_obj, state) => Object.fromEntries(await state.storage.list()));
@@ -135,6 +154,7 @@ describe("push relay", () => {
     expect(c.headers["apns-topic"]).toBe("com.project96.sairs");
     expect(c.headers["apns-push-type"]).toBe("alert");
     expect(c.headers["apns-priority"]).toBe("10");
+    expect(c.headers["apns-expiration"]).toBe(String(Math.floor(h.clock / 1000) + 3600));
     expect(c.headers.authorization).toMatch(/^bearer [\w-]+\.[\w-]+\.[\w-]+$/);
     const payload = JSON.parse(c.body);
     expect(payload.s).toBe(blob);
@@ -314,5 +334,115 @@ describe("push relay", () => {
     expect(res.status).toBe(404);
     expect(await res.json()).toEqual({ error: "unknown_push_id" });
     expect((await exports.default.fetch("https://relay.test/v1/push")).status).toBe(404);
+  });
+
+  it("per-IP limit gates the routes that wake a registration", async () => {
+    const ipLimiter = countingLimiter(3);
+    const h = await harness({ ipLimiter });
+    const reg = await register(h);
+    const ip = { "cf-connecting-ip": "198.51.100.9" };
+    const random = () => ({ pushId: crypto.randomUUID().replace(/-/g, "").slice(0, 22), sendSecret: "q".repeat(43), sealed: sealed() });
+    for (let i = 0; i < 3; i++) expect((await h.call("POST", "/v1/push", random(), ip)).status).toBe(404);
+    expect((await h.call("POST", "/v1/push", random(), ip)).status).toBe(429);
+    // The same IP is also refused on the owner routes, before any object is touched.
+    expect((await h.call("POST", "/v1/secrets", reg, ip)).status).toBe(429);
+    expect((await h.call("DELETE", "/v1/secrets", { ...reg, secretId: "A".repeat(22) }, ip)).status).toBe(429);
+    expect((await h.call("DELETE", "/v1/register", reg, ip)).status).toBe(429);
+    expect(ipLimiter.keys.every((k) => k === "198.51.100.9")).toBe(true);
+    // Another IP is unaffected, and register is not gated by it.
+    expect((await h.call("POST", "/v1/secrets", reg, { "cf-connecting-ip": "198.51.100.10" })).status).toBe(200);
+    expect(ipLimiter.keys).toHaveLength(8);
+  });
+
+  it("registrations expire 180 days after the last register", async () => {
+    const h = await harness();
+    const reg = await register(h);
+    expect(await alarmAt(reg.pushId)).toBe(h.clock + REGISTRATION_TTL_MS);
+    // Re-registering refreshes the expiry.
+    h.clock += 1000;
+    await register(h, { ...reg });
+    expect(await alarmAt(reg.pushId)).toBe(h.clock + REGISTRATION_TTL_MS);
+    // An alarm firing early (not yet due) keeps it and reschedules.
+    const stub = env.PUSH.get(env.PUSH.idFromName(reg.pushId));
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect(await stored(reg.pushId)).toHaveProperty("reg");
+    expect(await alarmAt(reg.pushId)).toBe(h.clock + REGISTRATION_TTL_MS);
+
+    // Once due, the alarm deletes the registration and its secrets. Backdate
+    // a live one (with a secret) and fire its alarm.
+    const old = await register(h);
+    await mint(h, old);
+    const oldStub = env.PUSH.get(env.PUSH.idFromName(old.pushId));
+    await runInDurableObject(oldStub, async (_obj, state) => {
+      const r = (await state.storage.get<Record<string, unknown>>("reg"))!;
+      await state.storage.put("reg", { ...r, updatedAt: Date.now() - REGISTRATION_TTL_MS - 60_000 });
+    });
+    expect(await runDurableObjectAlarm(oldStub)).toBe(true);
+    expect(await stored(old.pushId)).toEqual({});
+    expect(await alarmAt(old.pushId)).toBeNull();
+    expect((await h.call("POST", "/v1/secrets", old)).status).toBe(404);
+  });
+
+  it("provider JWT is ES256, verifies, and is reused across pushes", async () => {
+    const h = await harness();
+    const reg = await register(h);
+    const sec = await mint(h, reg);
+    expect((await push(h, reg, sec)).status).toBe(202);
+    expect((await push(h, reg, sec)).status).toBe(202);
+    const jwt = jwtOf(h.calls[0]!);
+    expect(jwtOf(h.calls[1]!)).toBe(jwt);
+
+    const [header, claims, sig] = jwt.split(".") as [string, string, string];
+    const dec = (p: string) => JSON.parse(new TextDecoder().decode(unb64url(p)));
+    expect(dec(header)).toEqual({ alg: "ES256", kid: "KEYID12345" });
+    expect(dec(claims)).toEqual({ iss: "TEAMID6789", iat: Math.floor(h.clock / 1000) });
+    const ok = await crypto.subtle.verify(
+      { name: "ECDSA", hash: "SHA-256" },
+      h.publicKey!,
+      unb64url(sig),
+      new TextEncoder().encode(`${header}.${claims}`),
+    );
+    expect(ok).toBe(true);
+
+    // Still the same token 49 minutes later; a fresh one after 50.
+    h.clock += 49 * 60_000;
+    expect((await push(h, reg, sec)).status).toBe(202);
+    expect(jwtOf(h.calls[2]!)).toBe(jwt);
+    h.clock += 2 * 60_000;
+    expect((await push(h, reg, sec)).status).toBe(202);
+    expect(jwtOf(h.calls[3]!)).not.toBe(jwt);
+  });
+
+  it("ExpiredProviderToken re-signs, but not within 20 minutes", async () => {
+    const h = await harness();
+    const reg = await register(h);
+    const sec = await mint(h, reg);
+    expect((await push(h, reg, sec)).status).toBe(202);
+    const first = jwtOf(h.calls[0]!);
+
+    h.clock += 5 * 60_000;
+    h.reply = { status: 403, body: JSON.stringify({ reason: "ExpiredProviderToken" }) };
+    const res = await push(h, reg, sec);
+    expect(res.status).toBe(502);
+    expect(await res.json()).toEqual({ error: "apns_error", reason: "ExpiredProviderToken" });
+    h.reply = { status: 200 };
+    // Marked stale, but only 5-19 minutes old: still reused.
+    h.clock += 14 * 60_000;
+    expect((await push(h, reg, sec)).status).toBe(202);
+    expect(jwtOf(h.calls[2]!)).toBe(first);
+    // Past 20 minutes a stale token is re-signed (well before the 50-minute TTL).
+    h.clock += 2 * 60_000;
+    expect((await push(h, reg, sec)).status).toBe(202);
+    expect(jwtOf(h.calls[3]!)).not.toBe(first);
+
+    // InvalidProviderToken is not fixed by re-signing: the token is kept.
+    const current = jwtOf(h.calls[3]!);
+    h.clock += 25 * 60_000;
+    h.reply = { status: 403, body: JSON.stringify({ reason: "InvalidProviderToken" }) };
+    expect((await push(h, reg, sec)).status).toBe(502);
+    h.reply = { status: 200 };
+    h.clock += 1000;
+    expect((await push(h, reg, sec)).status).toBe(202);
+    expect(jwtOf(h.calls[5]!)).toBe(current);
   });
 });

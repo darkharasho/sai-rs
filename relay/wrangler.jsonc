@@ -44,6 +44,14 @@
       "name": "REGISTER_LIMITER",
       "namespace_id": "9614",
       "simple": { "limit": 10, "period": 60 }
+    },
+    // Push routes that wake a registration (push, unregister, secrets):
+    // 120 per minute per client IP, so random pushIds can't wake objects
+    // without bound.
+    {
+      "name": "PUSH_IP_LIMITER",
+      "namespace_id": "9615",
+      "simple": { "limit": 120, "period": 60 }
     }
   ]
 }
