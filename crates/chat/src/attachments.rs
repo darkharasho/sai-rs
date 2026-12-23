@@ -155,8 +155,24 @@ fn parse_line(line: &str) -> Option<Attachment> {
     } else {
         (Kind::File, line.strip_prefix(FILE)?)
     };
-    let path = PathBuf::from(rest.strip_suffix(']')?);
-    path.is_absolute().then_some(Attachment { path, kind })
+    let path = rest.strip_suffix(']')?;
+    absolute(path).then(|| Attachment {
+        path: PathBuf::from(path),
+        kind,
+    })
+}
+
+/// An absolute desktop path on any OS: `/…`, `C:\…` / `C:/…` or `\\server\…`.
+/// The same on every desktop (and the device port), so a message splits
+/// alike wherever it's read, as `fixtures/attachments.json` has it.
+fn absolute(p: &str) -> bool {
+    let b = p.as_bytes();
+    p.starts_with('/')
+        || p.starts_with(r"\\")
+        || (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'/' | b'\\'))
 }
 
 /// The images attached to `text`, to send as image input.
@@ -489,6 +505,16 @@ mod tests {
     /// The compose/split cases the phone's port checks itself against
     /// (`mobile/test/chat/attachments_test.dart`), written by this code.
     /// `SAI_UPDATE_FIXTURES=1` rewrites the file.
+    #[test]
+    fn absolute_paths_are_the_same_on_every_os() {
+        for p in ["/a", r"C:\a", "c:/a", r"\\server\a"] {
+            assert!(absolute(p), "{p}");
+        }
+        for p in ["a", "./a", "C:", "C:a", r"\a", ""] {
+            assert!(!absolute(p), "{p}");
+        }
+    }
+
     #[test]
     fn compose_split_fixture_is_current() {
         use serde_json::{Value, json};
