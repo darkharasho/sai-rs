@@ -268,10 +268,16 @@ fn kill_tree(child: &mut std::process::Child) {
 
 /// Read up to `min(max_bytes, cap)` bytes from `offset`, as text.
 pub fn read_file(path: &str, offset: u64, max_bytes: u64, cap: u64) -> Result<Value, String> {
+    // Checked before opening: Windows won't open a folder as a file
+    // ("Access is denied"), which would hide the hint.
+    let folder = || format!("{path} is a folder; use list_dir");
+    if fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+        return Err(folder());
+    }
     let mut f = fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
     let meta = f.metadata().map_err(|e| format!("{path}: {e}"))?;
     if meta.is_dir() {
-        return Err(format!("{path} is a folder; use list_dir"));
+        return Err(folder());
     }
     let size = meta.len();
     let want = max_bytes.min(cap);
@@ -399,8 +405,13 @@ mod tests {
         assert_eq!(r.exit_code, Some(0));
         assert_eq!(r.stdout.trim(), "hi");
         assert!(!r.timed_out);
+        // Windows PowerShell 5.1 has no `1>&2`.
         let r = run_command(
-            "echo oops 1>&2; exit 3",
+            if cfg!(windows) {
+                "[Console]::Error.WriteLine('oops'); exit 3"
+            } else {
+                "echo oops 1>&2; exit 3"
+            },
             None,
             Duration::from_secs(10),
             OUTPUT_CAP,

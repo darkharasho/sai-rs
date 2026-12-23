@@ -127,7 +127,9 @@ pub(super) struct TestShell {
 #[cfg(test)]
 impl TestShell {
     /// `/bin/sh` with a plain prompt and no startup files, whatever the
-    /// environment the tests run in sets (a distrobox's fancy `PS1`).
+    /// environment the tests run in sets (a distrobox's fancy `PS1`). On
+    /// Windows, PowerShell (the app's own default there); tests give it a
+    /// plain prompt themselves.
     pub(super) fn clean(home: &std::path::Path) -> Self {
         let env = [
             ("PS1", "$ "),
@@ -141,7 +143,12 @@ impl TestShell {
         .chain([("HOME".to_string(), home.to_string_lossy().into_owned())])
         .collect();
         TestShell {
-            program: "/bin/sh".into(),
+            program: if cfg!(windows) {
+                "powershell.exe"
+            } else {
+                "/bin/sh"
+            }
+            .into(),
             env,
         }
     }
@@ -892,6 +899,45 @@ mod tests {
         assert_eq!(r, Ok(json!({})));
     }
 
+    /// What tests type, in the test shell's language. Each prints a line
+    /// its echoed input doesn't show (`sai-42` from `sai-$((40+2))`).
+    #[cfg(not(windows))]
+    mod cmd {
+        pub const ECHO_42: &str = "echo sai-$((40+2))\r";
+        pub const DESK_42: &str = "echo sai-desk-$((6*7))\r";
+        /// 1 to 50 then `sai-end-42`.
+        pub const SEQ_50: &str = "seq 1 50; echo sai-end-$((6*7))\r";
+        /// A flood, then 60 slow lines, then `sai-end-42`.
+        pub const FLOOD: &str = "head -c 1000000 /dev/zero | tr '\\0' x; echo; \
+             for i in $(seq 1 60); do echo $i; sleep 0.01; done; echo sai-end-$((6*7))\r";
+    }
+
+    #[cfg(windows)]
+    mod cmd {
+        pub const ECHO_42: &str = "echo \"sai-$(40+2)\"\r";
+        pub const DESK_42: &str = "echo \"sai-desk-$(6*7)\"\r";
+        pub const SEQ_50: &str = "1..50; \"sai-end-$(6*7)\"\r";
+        pub const FLOOD: &str = "'x' * 300000; ''; \
+             foreach ($i in 1..60) { $i; Start-Sleep -Milliseconds 10 }; \"sai-end-$(6*7)\"\r";
+    }
+
+    /// PowerShell starts with a banner and a long prompt: give it `$ ` on a
+    /// clear screen, as `/bin/sh` has. Nothing to do elsewhere.
+    fn plain_prompt(
+        cx: &mut TestAppContext,
+        fx: &Fx,
+        id: &str,
+        rx: &async_channel::Receiver<ClientEvent>,
+        screen: &mut Screen,
+    ) {
+        if cfg!(windows) {
+            type_in(cx, fx, id, "function prompt { '$ ' }; Clear-Host\r");
+            screen.until(cx, rx, |s| {
+                s.lines[0] == "$" && s.lines[1..].iter().all(String::is_empty)
+            });
+        }
+    }
+
     #[gpui::test]
     fn term_create_input_echoes(cx: &mut TestAppContext) {
         let fx = setup(cx);
@@ -906,7 +952,8 @@ mod tests {
         assert_eq!(snap["owner"], "device");
         assert_eq!(snap["lines"].as_array().unwrap().len(), 24);
         let mut screen = Screen::from(&snap);
-        type_in(cx, &fx, &id, "echo sai-$((40+2))\r");
+        plain_prompt(cx, &fx, &id, &rx, &mut screen);
+        type_in(cx, &fx, &id, cmd::ECHO_42);
         screen.until(cx, &rx, |s| s.lines.iter().any(|l| l == "sai-42"));
         // Bad input is refused, and an unknown terminal too.
         let e = call(cx, &fx, "term.input", json!({"id": id, "data": "%%"}));
@@ -947,6 +994,7 @@ mod tests {
         let snap = snapshot(cx, &rx);
         assert_eq!(snap["lines"].as_array().unwrap().len(), 10);
         let mut screen = Screen::from(&snap);
+        plain_prompt(cx, &fx, &id, &rx, &mut screen);
         // Wait for the prompt, then type without enter: one row changes.
         screen.until(cx, &rx, |s| s.lines.iter().any(|l| !l.is_empty()));
         let prompt = screen.lines.iter().position(|l| !l.is_empty()).unwrap();
@@ -966,7 +1014,7 @@ mod tests {
         screen.until(cx, &rx, |s| {
             s.lines.windows(2).any(|w| w[0] == "ab" && !w[1].is_empty())
         });
-        type_in(cx, &fx, &id, "seq 1 50; echo sai-end-$((6*7))\r");
+        type_in(cx, &fx, &id, cmd::SEQ_50);
         screen.until(cx, &rx, |s| s.lines.iter().any(|l| l == "sai-end-42"));
         let all: Vec<&String> = screen.scrollback.iter().chain(&screen.lines).collect();
         let first = all.iter().position(|l| *l == "1").expect("1 scrolled by");
@@ -982,17 +1030,13 @@ mod tests {
         let id = create(cx, &fx, 80, 24);
         let rx = fx.client.subscribe(&format!("term/{id}"), Value::Null);
         let mut screen = Screen::from(&snapshot(cx, &rx));
+        plain_prompt(cx, &fx, &id, &rx, &mut screen);
+        let seen = screen.events.len();
         let start = cx.executor().now();
-        type_in(
-            cx,
-            &fx,
-            &id,
-            "head -c 1000000 /dev/zero | tr '\\0' x; echo; \
-             for i in $(seq 1 60); do echo $i; sleep 0.01; done; echo sai-end-$((6*7))\r",
-        );
+        type_in(cx, &fx, &id, cmd::FLOOD);
         screen.until(cx, &rx, |s| s.lines.iter().any(|l| l == "sai-end-42"));
         let elapsed = cx.executor().now() - start;
-        let n = screen.events.len() as u32;
+        let n = (screen.events.len() - seen) as u32;
         // At most one event per 33 ms (30 a second), though the clock
         // moves on 10 ms per look.
         assert!(n >= 5, "{n}");
@@ -1038,7 +1082,8 @@ mod tests {
         let size = view.read_with(cx, |v, _| v.terminal().unwrap().size());
         assert_eq!(size, (80, 24));
         // But the owner can type into it from the phone.
-        type_in(cx, &fx, &id, "echo sai-desk-$((6*7))\r");
+        plain_prompt(cx, &fx, &id, &rx, &mut screen);
+        type_in(cx, &fx, &id, cmd::DESK_42);
         screen.until(cx, &rx, |s| s.lines.iter().any(|l| l == "sai-desk-42"));
         // Gone with its tab.
         drop(view);

@@ -387,11 +387,34 @@ pub fn shell_dirs(cmd: &str, cwd: &Path) -> Vec<PathBuf> {
             },
             None => resolve(&dir, d),
         };
+        dir = lexical(&dir);
         let broad = dir.parent().is_none()
             || home.as_ref().is_some_and(|h| same_dir(h, &dir))
             || cwd.starts_with(&dir);
         if !broad && dir.is_dir() && !out.contains(&dir) {
             out.push(dir.clone());
+        }
+    }
+    out
+}
+
+/// `p` with `.` and `..` worked out from its words, as the shell's own `cd`
+/// does (`/repo/..` is `/`, whether or not `/repo` exists).
+fn lexical(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                // `..` of the root is the root.
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(c),
+            },
+            c => out.push(c),
         }
     }
     out
@@ -1375,7 +1398,13 @@ mod tests {
     #[test]
     fn shell_dirs_are_its_cd_targets() {
         let tmp = std::env::temp_dir();
-        let cmd = format!("cd {} && ls; cd / && ls; cd /repo/.. && ls", tmp.display());
+        // `..` is worked out as the shell does, so `/repo/..` is the root
+        // (on Windows too, where `C:\repo\..` is a folder even without
+        // `C:\repo`).
+        let cmd = format!(
+            "cd {0} && ls; cd / && ls; cd /repo/.. && ls; cd {0}/nope/.. && ls",
+            tmp.display()
+        );
         assert_eq!(shell_dirs(&cmd, &cwd()), vec![tmp]);
     }
 
