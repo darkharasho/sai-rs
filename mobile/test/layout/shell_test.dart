@@ -103,7 +103,7 @@ void main() {
     await pumpShell(tester, oneDesk(), phone);
     await tester.tap(find.text('fix the build'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('TERMINAL'));
+    await tester.tap(find.text('GIT'));
     await tester.pump();
     expect(find.textContaining('on the computer for now'), findsOneWidget);
     expect(container(tester).read(shellProvider).view, SaiView.chat);

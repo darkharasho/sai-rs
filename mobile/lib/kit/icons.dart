@@ -57,6 +57,14 @@ abstract final class SaiIcons {
   static const image = LucideIcons.image;
   static const camera = LucideIcons.camera;
   static const clipboard = LucideIcons.clipboard;
+
+  // Terminal.
+  static const arrowLeft = LucideIcons.arrowLeft;
+  static const arrowRight = LucideIcons.arrowRight;
+  static const arrowUp = LucideIcons.arrowUp;
+  static const arrowDown = LucideIcons.arrowDown;
+  static const keyboard = LucideIcons.keyboard;
+  static const keyboardOff = LucideIcons.keyboardOff;
 }
 
 /// The icon for a tool call, by the tool's name (Claude's and Codex's).

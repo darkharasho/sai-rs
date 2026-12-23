@@ -19,6 +19,7 @@ class ShellState {
     this.centre = SaiView.files,
     this.file,
     this.canvas,
+    this.terminal,
   });
 
   /// The paired computer (desktop id).
@@ -47,6 +48,14 @@ class ShellState {
   /// The canvas open in the canvas view (its name).
   final String? canvas;
 
+  /// The terminal open in the terminal view (its id), or [newTerminal]
+  /// while one is being started.
+  final String? terminal;
+
+  /// [terminal] while a new terminal starts (it gets its id once the
+  /// view knows its size).
+  static const newTerminal = '';
+
   ShellState copyWith({
     String? Function()? machineId,
     String? Function()? project,
@@ -56,6 +65,7 @@ class ShellState {
     SaiView? centre,
     String? Function()? file,
     String? Function()? canvas,
+    String? Function()? terminal,
   }) => ShellState(
     machineId: machineId != null ? machineId() : this.machineId,
     project: project != null ? project() : this.project,
@@ -65,6 +75,7 @@ class ShellState {
     centre: centre ?? this.centre,
     file: file != null ? file() : this.file,
     canvas: canvas != null ? canvas() : this.canvas,
+    terminal: terminal != null ? terminal() : this.terminal,
   );
 }
 
@@ -122,9 +133,11 @@ class Shell extends Notifier<ShellState> {
       state = state.copyWith(chatId: () => chatId, newChat: false);
 
   /// Bring [view] to the front. Views that live on the computer for now
-  /// are ignored.
+  /// (or that it doesn't serve) are ignored.
   void setView(SaiView view) {
-    if (!view.available) return;
+    final id = state.machineId;
+    final m = id == null ? null : ref.read(connectionsProvider).of(id);
+    if (!view.availableOn(m)) return;
     state = state.copyWith(
       view: view,
       centre: view == SaiView.chat ? null : view,
@@ -144,6 +157,17 @@ class Shell extends Notifier<ShellState> {
 
   /// Back to the canvas list.
   void closeCanvas() => state = state.copyWith(canvas: () => null);
+
+  /// Open terminal [id] in the terminal view ([ShellState.newTerminal] to
+  /// start one).
+  void openTerminal(String id) => state = state.copyWith(
+    terminal: () => id,
+    view: SaiView.terminal,
+    centre: SaiView.terminal,
+  );
+
+  /// Back to the terminal list.
+  void closeTerminal() => state = state.copyWith(terminal: () => null);
 
   /// Open canvas [name] in the canvas view.
   void openCanvas(String name) => state = state.copyWith(

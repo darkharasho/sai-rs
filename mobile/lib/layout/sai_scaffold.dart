@@ -283,12 +283,16 @@ class ViewBar extends StatefulWidget {
     required this.active,
     required this.onView,
     this.strip = false,
+    this.machine,
   });
 
   final List<SaiView> views;
   final SaiView? active;
   final ValueChanged<SaiView> onView;
   final bool strip;
+
+  /// The computer of the place: views it serves are enabled.
+  final MachineConnection? machine;
 
   static const noteFor = Duration(seconds: 3);
 
@@ -301,14 +305,14 @@ class _ViewBarState extends State<ViewBar> {
   Timer? _clear;
 
   void _tap(SaiView v) {
-    if (v.available) {
+    if (v.availableOn(widget.machine)) {
       _clear?.cancel();
       setState(() => _note = null);
       widget.onView(v);
       return;
     }
     _clear?.cancel();
-    setState(() => _note = v.unavailableNote);
+    setState(() => _note = v.noteOn(widget.machine));
     _clear = Timer(ViewBar.noteFor, () {
       if (mounted) setState(() => _note = null);
     });
@@ -324,11 +328,12 @@ class _ViewBarState extends State<ViewBar> {
     final t = SaiTheme.of(context);
     final c = t.colors;
     final on = v == widget.active;
+    final available = v.availableOn(widget.machine);
     return SaiPressable(
       onTap: () => _tap(v),
       button: true,
       selected: on,
-      label: v.available ? null : '${v.title}, on the computer for now',
+      label: available ? null : '${v.title}, on the computer for now',
       builder: (context, pressed) => DecoratedBox(
         decoration: BoxDecoration(
           color: on ? c.fg : (pressed ? c.highlight : null),
@@ -345,7 +350,7 @@ class _ViewBarState extends State<ViewBar> {
                 v.label,
                 color: on
                     ? c.bg
-                    : v.available
+                    : available
                     ? c.muted
                     : c.faint,
               ),
@@ -616,6 +621,7 @@ class _CompactState extends ConsumerState<_Compact>
                       views: SaiView.values,
                       active: place.state.view,
                       onView: shell.setView,
+                      machine: place.machine,
                     ),
                 ],
               ),
@@ -835,10 +841,14 @@ class _Drawer extends ConsumerWidget {
                 child: ViewBar(
                   views: [
                     for (final v in SaiView.values)
-                      if (!v.available) v,
+                      if (!SaiView.numbered.contains(v)) v,
                   ],
-                  active: null,
-                  onView: shell.setView,
+                  active: place.state.view,
+                  machine: place.machine,
+                  onView: (v) {
+                    onClose();
+                    shell.setView(v);
+                  },
                 ),
               ),
             ],
@@ -970,10 +980,11 @@ class _Medium extends ConsumerWidget {
                 strip: true,
                 views: [
                   for (final v in SaiView.values)
-                    if (v.available) v,
+                    if (v.availableOn(place.machine)) v,
                 ],
                 active: view,
                 onView: shell.setView,
+                machine: place.machine,
               ),
             const Hairline(),
             Expanded(child: list),
@@ -1067,9 +1078,11 @@ class _Expanded extends ConsumerWidget {
     final chatFront = place.state.view == SaiView.chat;
     final centreList = centreSlot.list;
     // Files and canvases fold apart.
-    final listSection = centre == SaiView.canvas
-        ? ListSection.canvases
-        : ListSection.files;
+    final listSection = switch (centre) {
+      SaiView.canvas => ListSection.canvases,
+      SaiView.terminal => ListSection.terminals,
+      _ => ListSection.files,
+    };
     final filesFolded = Sections.collapsedIn(
       ref.watch(sectionsProvider),
       listSection,
@@ -1119,6 +1132,7 @@ class _Expanded extends ConsumerWidget {
             views: centreViews,
             active: centre,
             onView: shell.setView,
+            machine: place.machine,
           ),
           const Hairline(),
         ],

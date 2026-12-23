@@ -7,6 +7,7 @@ import '../inbox/inbox_data.dart';
 import '../kit/kit.dart';
 import '../link/connections.dart';
 import '../link/link_api.dart';
+import '../terminal/term_slots.dart';
 import '../theme/sai_theme.dart';
 import '../theme/tokens.g.dart';
 import 'shell_state.dart';
@@ -35,6 +36,30 @@ enum SaiView {
   /// What a disabled view says when tapped.
   String get unavailableNote => '$title is on the computer for now.';
 
+  /// The feature a computer must list for this view, for views that
+  /// come with the computer rather than the app.
+  String? get feature => switch (this) {
+    terminal => 'term',
+    _ => null,
+  };
+
+  /// Shown at a place on [machine]: always for [available] views, and
+  /// for the others when the computer serves them.
+  bool availableOn(MachineConnection? machine) {
+    if (available) return true;
+    final f = feature;
+    return f != null && (machine?.features?.contains(f) ?? false);
+  }
+
+  /// What the view says when tapped while not [availableOn] [machine].
+  String noteOn(MachineConnection? machine) {
+    final f = feature;
+    if (f != null && machine != null && machine.lacks(f)) {
+      return machine.updateNote('use the ${title.toLowerCase()}');
+    }
+    return unavailableNote;
+  }
+
   /// ⌘1–3.
   static const numbered = [chat, files, canvas];
 }
@@ -61,6 +86,7 @@ class ShellPlace {
   bool get newChat => state.newChat;
   String? get file => state.file;
   String? get canvas => state.canvas;
+  String? get terminal => state.terminal;
 
   /// The open chat as the computer lists it.
   ChatSummary? get chat {
@@ -123,7 +149,8 @@ class ViewSlot {
   final SlotBuilder? list;
 }
 
-/// The views' slots: chat is `lib/chat`, files and canvases `lib/files`.
+/// The views' slots: chat is `lib/chat`, files and canvases `lib/files`,
+/// terminals `lib/terminal`.
 final viewSlotsProvider = Provider<Map<SaiView, ViewSlot>>(
   (ref) => {
     SaiView.chat: ViewSlot(content: (context, place) => ChatSlot(place: place)),
@@ -134,6 +161,10 @@ final viewSlotsProvider = Provider<Map<SaiView, ViewSlot>>(
     SaiView.canvas: ViewSlot(
       content: (context, place) => CanvasSlot(place: place),
       list: (context, place) => CanvasListSlot(place: place),
+    ),
+    SaiView.terminal: ViewSlot(
+      content: (context, place) => TerminalSlot(place: place),
+      list: (context, place) => TerminalListSlot(place: place),
     ),
   },
 );
