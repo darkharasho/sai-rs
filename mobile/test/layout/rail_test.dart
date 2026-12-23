@@ -10,7 +10,8 @@ import 'package:sai_rs/layout/shell_state.dart';
 import 'package:sai_rs/layout/views.dart';
 import 'package:sai_rs/theme/tokens.g.dart';
 
-import '../chat/chat_test.dart' show container;
+import '../chat/chat_test.dart' show ChatDesk, container, item;
+import '../chat/working_test.dart' show busySnap;
 import '../chat/short_chat_test.dart';
 
 /// iOS's answer on the Duo cover screen: the status bar runs down the
@@ -273,5 +274,86 @@ void main() {
       );
       debugDefaultTargetPlatformOverride = null;
     }
+  });
+
+  testWidgets('scroll_survives_rail_toggle', (tester) async {
+    final desk = ChatDesk(
+      busySnap([
+        item('user', 'go'),
+        for (var i = 0; i < 60; i++) item('notice', 'step $i'),
+      ], elapsedMs: 1000),
+    );
+    await openChatOn(tester, desk, duo);
+    await tester.drag(find.byKey(ChatKeys.transcript), const Offset(0, 400));
+    await tester.pumpAndSettle();
+    final state = tester.state(find.byType(ChatScreen));
+    final offset = tester
+        .state<ScrollableState>(
+          find.descendant(
+            of: find.byKey(ChatKeys.transcript),
+            matching: find.byType(Scrollable),
+          ),
+        )
+        .position
+        .pixels;
+    expect(offset, greaterThan(100));
+    // The rail comes: the same screen, scrolled where it was.
+    final pad = FakeViewPadding(right: 59 * 3, bottom: 21 * 3);
+    tester.view.padding = pad;
+    tester.view.viewPadding = pad;
+    await tester.pumpAndSettle();
+    expect(find.byKey(ShellKeys.rail), findsOneWidget);
+    expect(tester.state(find.byType(ChatScreen)), same(state));
+    expect(
+      tester
+          .state<ScrollableState>(
+            find.descendant(
+              of: find.byKey(ChatKeys.transcript),
+              matching: find.byType(Scrollable),
+            ),
+          )
+          .position
+          .pixels,
+      offset,
+    );
+  });
+
+  test('empty_status_bar_frame_counts_as_unknown', () {
+    const size = Size(466, 678);
+    const vp = EdgeInsets.only(right: 59, bottom: 21);
+    final empty = SideColumn.of(
+      size,
+      vp,
+      const NativeScreen(statusBar: Rect.zero),
+      native: true,
+    )!;
+    expect(empty.anchorLow, isTrue);
+    final known = SideColumn.of(
+      size,
+      vp,
+      const NativeScreen(statusBar: Rect.fromLTWH(407, 0, 59, 230)),
+      native: true,
+    )!;
+    expect(known.anchorLow, isFalse);
+    expect(known.top, 230);
+    expect(
+      NativeScreen.from({
+        'statusBarFrame': [0, 0, 0, 0],
+      }).statusBar!.isEmpty,
+      isTrue,
+    );
+  });
+
+  testWidgets('drawer_toggle_while_closing_reopens', (tester) async {
+    await openDuoRight(tester);
+    await tester.tap(find.byKey(ShellKeys.menu));
+    await tester.pumpAndSettle();
+    // Shut it, and change your mind halfway.
+    await tester.tap(find.byKey(ShellKeys.menu));
+    await tester.pump(const Duration(milliseconds: 40));
+    expect(find.byKey(ShellKeys.drawer), findsOneWidget);
+    await tester.tap(find.byKey(ShellKeys.menu));
+    await tester.pumpAndSettle();
+    expect(find.byKey(ShellKeys.drawer), findsOneWidget);
   });
 }

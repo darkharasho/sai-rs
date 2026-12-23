@@ -105,16 +105,16 @@ class RemoveSidePadding extends StatelessWidget {
   final bool right;
   final bool bottom;
 
+  // Always the same wrapper, flags or not, so the child's element (and
+  // its state) survives the flags changing.
   @override
-  Widget build(BuildContext context) => !left && !right && !bottom
-      ? child
-      : MediaQuery.removePadding(
-          context: context,
-          removeLeft: left,
-          removeRight: right,
-          removeBottom: bottom,
-          child: child,
-        );
+  Widget build(BuildContext context) => MediaQuery.removePadding(
+    context: context,
+    removeLeft: left,
+    removeRight: right,
+    removeBottom: bottom,
+    child: child,
+  );
 }
 
 /// What the rail asks of the compact drawer.
@@ -440,7 +440,13 @@ class _CompactState extends ConsumerState<_Compact>
     ref.listenManual(drawerRequestProvider, (_, r) {
       switch (r?.$2) {
         case DrawerCommand.toggle:
-          _drawer.value > 0 ? _close() : _open();
+          // By where it's heading: a drawer on its way shut opens again.
+          switch (_drawer.status) {
+            case AnimationStatus.forward || AnimationStatus.completed:
+              _close();
+            case AnimationStatus.reverse || AnimationStatus.dismissed:
+              _open();
+          }
         case DrawerCommand.close:
           if (_drawer.value > 0) _close();
         case null:

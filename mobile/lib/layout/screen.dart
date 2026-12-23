@@ -199,7 +199,8 @@ class SideColumn {
       width: width,
       top: top,
       bottom: viewPadding.bottom,
-      anchorLow: native && bar == null,
+      // No frame, or an empty one (0×0): not known.
+      anchorLow: native && (bar == null || bar.isEmpty),
     );
   }
 }
