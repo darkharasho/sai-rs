@@ -89,8 +89,11 @@ After changing `crates/link-mobile/src/api.rs`, regenerate the glue
 once; the version must match the crate's `flutter_rust_bridge`):
 
 ```sh
-cd mobile && flutter_rust_bridge_codegen generate
+cd mobile && flutter_rust_bridge_codegen generate && cargo fmt -p sai-link-mobile
 ```
+
+CI (`mobile.yml`) regenerates it the same way and fails if the committed
+glue differs.
 
 After changing `crates/theme`:
 

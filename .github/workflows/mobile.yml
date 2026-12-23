@@ -109,6 +109,31 @@ jobs:
         # releases, whose SDK-pinned packages can differ from this pin.
         run: flutter pub get
 
+      # The FFI glue (crates/link-mobile/src/frb_generated.rs, lib/src/rust)
+      # is generated from crates/link-mobile/src/api.rs and must match it.
+      # The codegen is built once per version and cached; its version must
+      # equal the crate's flutter_rust_bridge.
+      - name: Cache flutter_rust_bridge_codegen
+        id: frb
+        uses: actions/cache@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
+        with:
+          path: ~/.cargo/bin/flutter_rust_bridge_codegen
+          key: frb-codegen-2.13.0-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install flutter_rust_bridge_codegen
+        if: steps.frb.outputs.cache-hit != 'true'
+        run: cargo install flutter_rust_bridge_codegen --version 2.13.0 --locked
+
+      - name: FFI bindings are current
+        working-directory: mobile
+        run: |
+          flutter_rust_bridge_codegen generate
+          # The codegen's own rustfmt pass doesn't use the workspace edition.
+          cargo fmt -p sai-link-mobile
+          dart format lib/src/rust >/dev/null
+          git diff --exit-code -- ../crates/link-mobile/src/frb_generated.rs lib/src/rust || {
+            echo "::error::The FFI bindings are stale: run flutter_rust_bridge_codegen generate in mobile/ (mobile/README.md)"; exit 1; }
+
       - name: Format
         working-directory: mobile
         run: dart format --output=none --set-exit-if-changed lib test
