@@ -88,6 +88,12 @@ struct LinkMeta {
     /// Why the last start failed (say, another sai serves link from the
     /// same data folder), until a start works or link is turned off.
     error: Option<String>,
+    /// A start is being retried because another process held the link
+    /// dir (an updated app starting while the old one still exits).
+    retrying: bool,
+    /// Tests: [`start`] serves on loopback only (no relay, no mDNS).
+    #[cfg(test)]
+    offline: bool,
 }
 
 impl Global for LinkMeta {}
@@ -383,6 +389,11 @@ pub fn start(cx: &mut App) {
     if running(cx) {
         return;
     }
+    start_once(cx);
+}
+
+/// One try at starting the server; a busy link dir schedules retries.
+fn start_once(cx: &mut App) {
     let name = cx
         .try_global::<AppSettings>()
         .map(|s| s.file.settings.link.display_name())
@@ -395,19 +406,65 @@ pub fn start(cx: &mut App) {
     let relay = sai_link::relay_url();
     let push_base = push::relay_base(&relay);
     let d = dir.clone();
+    #[cfg(test)]
+    let offline = meta(cx).offline;
     let r = start_server(cx, name, sources, dir, push_base, move |host| {
+        #[cfg(test)]
+        if offline {
+            let opts = sai_link::ServerOptions {
+                relay_url: None,
+                lan: true,
+                mdns: false,
+                ..sai_link::ServerOptions::default()
+            };
+            return LinkServer::start_with(d, host, opts);
+        }
         LinkServer::start(d, host, Some(relay))
     });
-    set_start_error(r.err().map(|e| e.to_string()), cx);
+    let error = r.err().map(|e| e.to_string());
+    let busy = error.as_deref() == Some(sai_link::DIR_IN_USE);
+    set_start_error(error, cx);
+    if busy {
+        retry_start(cx);
+    }
+}
+
+/// Another process holds the link dir: try again now and then while link
+/// is on. After an update the new app starts while the old one is still
+/// exiting, and a second instance may close later; link must come up then
+/// without a restart.
+fn retry_start(cx: &mut App) {
+    if std::mem::replace(&mut meta(cx).retrying, true) {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        let mut wait = Duration::from_secs(1);
+        loop {
+            cx.background_executor().timer(wait).await;
+            wait = (wait * 2).min(Duration::from_secs(15));
+            let again = cx.update(|cx| {
+                if running(cx) || meta(cx).enabled != Some(true) {
+                    return false;
+                }
+                start_once(cx);
+                !running(cx) && meta(cx).error.as_deref() == Some(sai_link::DIR_IN_USE)
+            });
+            if !again {
+                break;
+            }
+        }
+        cx.update(|cx| meta(cx).retrying = false);
+    })
+    .detach();
 }
 
 /// Remember why link didn't start (or that it did), and tell the UI.
 pub(crate) fn set_start_error(error: Option<String>, cx: &mut App) {
-    if let Some(e) = &error {
-        eprintln!("sai-rs: sai link didn't start: {e}");
-    }
     if meta(cx).error == error {
         return;
+    }
+    if let Some(e) = &error {
+        eprintln!("sai-rs: sai link didn't start: {e}");
     }
     meta(cx).error = error;
     let ui = LinkUi::global(cx);
@@ -1770,6 +1827,80 @@ pub(super) mod tests {
         desktop: Pairing,
         /// The desktop's folder (its pairings).
         pub(super) desk: PathBuf,
+    }
+
+    /// After an update the new app starts while the old one still holds
+    /// the link dir: link comes up once it's free, with no restart.
+    #[gpui::test]
+    fn start_retries_while_another_process_holds_the_dir(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = dunce::canonicalize(tmp.path()).unwrap().join("link");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Another process's lock: a separate open file, not this process's
+        // server registry.
+        let other = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("link.lock"))
+            .unwrap();
+        other.try_lock().unwrap();
+        cx.update(|cx| {
+            cx.set_global(Projects::default());
+            let m = meta(cx);
+            m.dir = Some(dir.clone());
+            m.offline = true;
+            m.enabled = Some(true);
+            start(cx);
+            assert!(!running(cx));
+            assert_eq!(start_error(cx).as_deref(), Some(sai_link::DIR_IN_USE));
+        });
+        // Still held: retries keep failing quietly.
+        cx.executor().advance_clock(Duration::from_secs(3));
+        cx.run_until_parked();
+        assert!(cx.update(|cx| !running(cx)));
+        drop(other);
+        cx.executor().advance_clock(Duration::from_secs(16));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(running(cx), "link didn't come up once the dir was free");
+            assert_eq!(start_error(cx), None);
+            stop(cx);
+        });
+    }
+
+    /// Turning link off stops the retries.
+    #[gpui::test]
+    fn retries_stop_when_link_is_turned_off(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = dunce::canonicalize(tmp.path()).unwrap().join("link");
+        std::fs::create_dir_all(&dir).unwrap();
+        let other = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("link.lock"))
+            .unwrap();
+        other.try_lock().unwrap();
+        cx.update(|cx| {
+            cx.set_global(Projects::default());
+            let m = meta(cx);
+            m.dir = Some(dir.clone());
+            m.offline = true;
+            m.enabled = Some(true);
+            start(cx);
+            meta(cx).enabled = Some(false);
+            stop(cx);
+        });
+        drop(other);
+        cx.executor().advance_clock(Duration::from_secs(20));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(!running(cx));
+            assert!(!meta(cx).retrying);
+        });
     }
 
     pub(super) fn setup(cx: &mut TestAppContext) -> Fx {
