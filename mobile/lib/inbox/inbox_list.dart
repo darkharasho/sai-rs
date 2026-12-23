@@ -1,6 +1,7 @@
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../files/unsent_store.dart';
 import '../kit/kit.dart';
 import '../layout/shell_state.dart';
 import '../layout/views.dart';
@@ -191,6 +192,7 @@ class InboxList extends ConsumerWidget {
             ),
           ),
         ),
+      if (chats) UnsentNotes(machineId: m.id, onOpened: opened),
       for (final w in feed.sorted()) ...[
         if (chats)
           _ProjectHeader(
@@ -232,6 +234,45 @@ class InboxList extends ConsumerWidget {
             ),
       ],
     ];
+  }
+}
+
+/// Files of computer [machineId] with edits kept on the phone that
+/// hadn't reached it: "Unsent edits in `file` — open", which opens the
+/// file (and so brings them back).
+class UnsentNotes extends ConsumerWidget {
+  const UnsentNotes({super.key, required this.machineId, this.onOpened});
+
+  final String machineId;
+  final VoidCallback? onOpened;
+
+  static ValueKey<String> keyOf(String machineId, UnsentEntry e) =>
+      ValueKey('unsent-$machineId-${e.root}-${e.path}');
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final entries = {
+      ...?ref.watch(unsentEntriesProvider(machineId)).value,
+    }.toList()..sort((a, b) => a.path.compareTo(b.path));
+    if (entries.isEmpty) return const SizedBox.shrink();
+    final c = SaiTheme.of(context).colors;
+    final shell = ref.read(shellProvider.notifier);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (final e in entries)
+          SaiRow(
+            key: keyOf(machineId, e),
+            title: 'Unsent edits in ${e.path}',
+            trailing: SaiLabel('open', color: c.accent),
+            onTap: () {
+              shell.openProject(machineId, e.root);
+              shell.openFile(e.path);
+              onOpened?.call();
+            },
+          ),
+      ],
+    );
   }
 }
 

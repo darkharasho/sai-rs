@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../files/unsent_store.dart';
 import 'lan_browser.dart';
 import 'link_api.dart';
 import 'providers.dart';
@@ -300,6 +301,8 @@ class Connections extends Notifier<ConnectionsState> {
   /// Forget [desktopId] on this device and close its link.
   Future<void> forget(String desktopId) async {
     await ref.read(machineStoreProvider).forget(desktopId);
+    // Edits kept for its files go with it.
+    await ref.read(unsentStoreProvider).forget(desktopId);
     if (!ref.mounted) return;
     // Read the link now: it may have been replaced while forgetting.
     _gen[desktopId] = (_gen[desktopId] ?? 0) + 1;

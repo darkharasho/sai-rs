@@ -11,6 +11,9 @@ import UniformTypeIdentifiers
   /// reading it, so iOS shows no paste prompt) and the image itself, for
   /// attachments (lib/chat/attach_sources.dart).
   private var clipboardChannel: FlutterMethodChannel?
+  /// `sai/files`: keep a folder (unsent edits) out of backups and its
+  /// files unreadable while the phone is locked (lib/files/unsent_store.dart).
+  private var filesChannel: FlutterMethodChannel?
 
   override func application(
     _ application: UIApplication,
@@ -47,6 +50,39 @@ import UniformTypeIdentifiers
         }
       }
       clipboardChannel = channel
+    }
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "SaiFiles") {
+      let channel = FlutterMethodChannel(
+        name: "sai/files", binaryMessenger: registrar.messenger())
+      channel.setMethodCallHandler { call, result in
+        guard call.method == "protect",
+          let path = (call.arguments as? [String: Any])?["path"] as? String
+        else {
+          result(FlutterMethodNotImplemented)
+          return
+        }
+        result(AppDelegate.protect(path))
+      }
+      filesChannel = channel
+    }
+  }
+
+  /// Keep the folder at `path` out of iCloud and device backups, and give
+  /// it (and so the files made in it) complete file protection. False
+  /// when either fails.
+  private static func protect(_ path: String) -> Bool {
+    var url = URL(fileURLWithPath: path, isDirectory: true)
+    do {
+      try FileManager.default.createDirectory(
+        at: url, withIntermediateDirectories: true, attributes: nil)
+      try FileManager.default.setAttributes(
+        [.protectionKey: FileProtectionType.complete], ofItemAtPath: path)
+      var values = URLResourceValues()
+      values.isExcludedFromBackup = true
+      try url.setResourceValues(values)
+      return true
+    } catch {
+      return false
     }
   }
 

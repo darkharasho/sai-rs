@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sai_rs/files/unsent_store.dart';
 import 'package:sai_rs/link/connections.dart';
 import 'package:sai_rs/link/lan_browser.dart';
 import 'package:sai_rs/link/link_api.dart';
@@ -211,8 +212,14 @@ void main() {
     await tester.pumpWidget(managed(api));
     await tester.pumpAndSettle();
     final c = containerIn(tester);
+    // Unsent edits kept for its files go with it; another's stay.
+    final store = c.read(unsentStoreProvider);
+    await store.write('d1', 'a', '/r', 'a.rs', {'base': ''});
+    await store.write('d2', 'b', '/r', 'b.rs', {'base': ''});
     await c.read(connectionsProvider.notifier).forget('d1');
     await tester.pumpAndSettle();
+    expect(await store.list('d1'), isEmpty);
+    expect(await store.list('d2'), [const UnsentEntry('/r', 'b.rs')]);
     expect(api.link('d1').closed, isTrue);
     expect(api.forgotten, ['d1']);
     expect(c.read(connectionsProvider).machines.map((m) => m.id), ['d2']);

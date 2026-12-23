@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -171,6 +172,11 @@ List<BufferEdit> diffEdits(String from, String to) {
   }
   return out;
 }
+
+/// [diffEdits] from each of [from] to [to], on another isolate (big
+/// texts: the UI isolate stays free).
+Future<List<List<BufferEdit>>> diffInBackground(List<String> from, String to) =>
+    Isolate.run(() => [for (final f in from) diffEdits(f, to)]);
 
 /// [s] cut after each line feed (joined, they give [s] back).
 List<String> _lines(String s) {

@@ -575,8 +575,40 @@ class BufferController extends Notifier<BufferState> {
   /// first snapshot waits for it.
   bool _savedRead = false;
   Map<String, Object?>? _saved;
+  Map<String, Object?>? _savedClash;
   Object? _heldSnapshot;
   AppLifecycleListener? _lifecycle;
+
+  /// Restored edits that clashed and became an undo step stay kept as
+  /// this entry until that step is used, the file is saved or reloaded.
+  String get _clashId => '$_storeId\nclash';
+  _Step? _clashStep;
+  bool _clashStored = false;
+
+  /// The computer's text last kept, as a string, and what it was of: not
+  /// joined again (nor encoded again by the store) while it's the same.
+  String? _baseText;
+  BufferText? _baseOf;
+  int _baseRev = -1;
+
+  /// Bumped when [_server] changes in place.
+  int _serverRev = 0;
+
+  /// A snapshot is being worked out off the UI isolate: events wait in
+  /// [_queued], and nothing is sent.
+  bool _diffing = false;
+  final _queued = <Object?>[];
+
+  /// Bumped per snapshot and subscription: a late diff for an older one
+  /// is dropped.
+  int _snapSeq = 0;
+
+  /// Snapshots over this many UTF-16 units are diffed off the UI isolate.
+  static const bigDiff = 64 * 1024;
+
+  /// Runs the diffs of a big snapshot (an isolate; tests may swap it).
+  static Future<List<List<BufferEdit>>> Function(List<String>, String)
+  diffRunner = diffInBackground;
 
   @override
   BufferState build() {
@@ -663,14 +695,29 @@ class BufferController extends Notifier<BufferState> {
           _snapshot(_decode(field0));
         case LinkEvent_Event(:final field0):
           delivered = true;
-          _event(_decode(field0));
+          final j = _decode(field0);
+          if (_diffing) {
+            _queued.add(j);
+          } else {
+            _event(j);
+          }
       }
     }, onError: (Object e) => debugPrint('sai files: ${key.topic}: $e'));
     _sub = sub;
+    _newSubscription();
+  }
+
+  /// A subscription started or ended: a snapshot being worked out for
+  /// the one before is dropped.
+  void _newSubscription() {
+    _snapSeq++;
+    _diffing = false;
+    _queued.clear();
   }
 
   void _lost(LinkHandle link, bool delivered) {
     _sub = null;
+    _newSubscription();
     // An edit's event may be lost with it: the next snapshot tells.
     if (_pending.any((b) => b.sent)) _awaitSnapshot = true;
     if (!delivered && link.isConnected && !link.isRefused) {
@@ -702,18 +749,65 @@ class BufferController extends Notifier<BufferState> {
       _heldSnapshot = j;
       return;
     }
-    final version = j['version'];
-    final tooLarge = j['too_large'] == true;
+    final seq = ++_snapSeq;
+    _diffing = false;
     final text = j['text'];
-    final lines = j['lines'];
-    final language = j['language'];
-    final fresh = !tooLarge && text is String ? text : null;
-    final v = version is int ? version : 0;
+    final fresh = j['too_large'] != true && text is String ? text : null;
     final saved = _saved;
     _saved = null;
+    final clash = _savedClash;
+    _savedClash = null;
     final restored =
         saved != null && fresh != null && _text == null && _restore(saved);
-    if (fresh != null && _keepsLocal(fresh)) {
+    final readings = _readings();
+    if (fresh != null && readings != null && fresh.length > bigDiff) {
+      // A big text: worked out off the UI isolate, events held meanwhile.
+      final known = [for (final (b, _) in readings) b.text];
+      final server = _server;
+      final first = _pending.first;
+      _diffing = true;
+      unawaited(() async {
+        List<List<BufferEdit>>? diffs;
+        try {
+          diffs = await diffRunner(known, fresh);
+        } catch (e) {
+          debugPrint('sai files: diffing ${key.path}: $e');
+        }
+        if (!ref.mounted || seq != _snapSeq) return;
+        _diffing = false;
+        // Still the same text and edits out: the diffs hold.
+        final same =
+            identical(_server, server) &&
+            _pending.isNotEmpty &&
+            identical(_pending.first, first) &&
+            _lostText == null;
+        _applySnapshot(j, fresh, saved, clash, restored, same ? diffs : null);
+        final queued = [..._queued];
+        _queued.clear();
+        for (final e in queued) {
+          if (!ref.mounted || seq != _snapSeq || _diffing) break;
+          _event(e);
+        }
+      }());
+      return;
+    }
+    _applySnapshot(j, fresh, saved, clash, restored, null);
+  }
+
+  void _applySnapshot(
+    Map<Object?, Object?> j,
+    String? fresh,
+    Map<String, Object?>? saved,
+    Map<String, Object?>? clash,
+    bool restored,
+    List<List<BufferEdit>>? diffs,
+  ) {
+    final version = j['version'];
+    final tooLarge = j['too_large'] == true;
+    final lines = j['lines'];
+    final language = j['language'];
+    final v = version is int ? version : 0;
+    if (fresh != null && _keepsLocal(fresh, diffs)) {
       _awaitSnapshot = false;
       final t = _text!;
       _newVersion(settle: false);
@@ -734,6 +828,7 @@ class BufferController extends Notifier<BufferState> {
         canRedo: _redo.isNotEmpty,
         unsent: _pending.isNotEmpty,
       );
+      _offerClash(clash);
       _revertedIn();
       _flush();
       _keepSoon();
@@ -768,8 +863,12 @@ class BufferController extends Notifier<BufferState> {
     String? note = state.note;
     if (mine != null && fresh != null && mine != fresh) {
       final back = diffEdit(fresh, mine)!;
-      _undo.add(_Step([back]));
+      final step = _Step([back]);
+      _undo.add(step);
       note = why;
+      // Restored edits that clash: kept on the phone until the step is
+      // used (or the file saved or reloaded), so another kill keeps them.
+      if (restored && saved != null) _holdClash(step, saved);
     }
     _newVersion(settle: false);
     final t = _text;
@@ -790,7 +889,60 @@ class BufferController extends Notifier<BufferState> {
       canRedo: _redo.isNotEmpty,
       editing: state.editing && t != null,
     );
+    _offerClash(clash);
     _revertedIn();
+  }
+
+  /// Restored edits that clashed before the app closed last ([clash],
+  /// as kept): offered again as an undo step, still kept.
+  void _offerClash(Map<String, Object?>? clash) {
+    final t = _text;
+    if (clash == null) return;
+    final base = clash['base'];
+    final list = clash['batches'];
+    String? theirs;
+    if (base is String && list is List) {
+      final c = BufferText(base);
+      var ok = true;
+      for (final b in list) {
+        final edits = BufferEdit.listFrom(b);
+        if (edits == null || !c.apply(edits)) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) theirs = c.text;
+    }
+    final back = t == null || theirs == null ? null : diffEdit(t.text, theirs);
+    if (back == null) {
+      final store = _store;
+      final (m, id) = (key.machineId, _clashId);
+      _storeOps = _storeOps.then((_) => store.remove(m, id));
+      return;
+    }
+    final step = _Step([back]);
+    _undo.add(step);
+    _clashStep = step;
+    _clashStored = true;
+    state = state.copyWith(note: () => _restoredClashNote, canUndo: true);
+  }
+
+  void _holdClash(_Step step, Map<String, Object?> saved) {
+    _clashStep = step;
+    _clashStored = true;
+    final store = _store;
+    final (m, id, root, path) = (key.machineId, _clashId, key.root, key.path);
+    _storeOps = _storeOps.then((_) => store.write(m, id, root, path, saved));
+  }
+
+  /// The clashing restored edits are dealt with: not kept any more.
+  void _releaseClash() {
+    _clashStep = null;
+    if (!_clashStored) return;
+    _clashStored = false;
+    final store = _store;
+    final (m, id) = (key.machineId, _clashId);
+    _storeOps = _storeOps.then((_) => store.remove(m, id));
   }
 
   static const _clashNote =
@@ -806,27 +958,25 @@ class BufferController extends Notifier<BufferState> {
   /// they still stand on it, moved past whatever changed on the computer
   /// meanwhile (as the computer would move them), and they're kept to
   /// send again. False when they overlap a change there.
-  bool _keepsLocal(String fresh) {
-    final server = _server;
+  bool _keepsLocal(String fresh, [List<List<BufferEdit>>? diffs]) {
     final t = _text;
-    if (_lostText != null || server == null || t == null || _pending.isEmpty) {
-      return false;
-    }
+    final readings = _readings();
+    if (readings == null || t == null) return false;
+    if (diffs != null && diffs.length != readings.length) diffs = null;
     // Once sent and unanswered, the first batch may or may not be in:
     // the reading that explains the fresh text with less change wins
     // (counted in characters), and "in" on a tie.
-    final readings = <(BufferText, int)>[(server, 0)];
-    final first = _pending.first;
-    if (first.sent) {
-      final after = server.copy();
-      if (after.apply(first.edits)) readings.add((after, 1));
-    }
     List<BufferEdit>? remote;
     var skip = 0;
     var cost = -1;
-    for (final (base, n) in readings) {
-      final known = base.text;
-      final r = known == fresh ? const <BufferEdit>[] : diffEdits(known, fresh);
+    for (final (i, (base, n)) in readings.indexed) {
+      final List<BufferEdit> r;
+      if (diffs != null) {
+        r = diffs[i];
+      } else {
+        final known = base.text;
+        r = known == fresh ? const <BufferEdit>[] : diffEdits(known, fresh);
+      }
       final c = editCost(r);
       if (cost < 0 || c < cost || (c == cost && n > 0)) {
         remote = r;
@@ -850,6 +1000,26 @@ class BufferController extends Notifier<BufferState> {
     _server = BufferText(fresh);
     if (_pending.isEmpty) _settled();
     return true;
+  }
+
+  /// What the computer's text may be while the phone has edits out: as
+  /// it last said, and (when the first batch was sent and not answered)
+  /// with that batch in. Null when nothing is out.
+  List<(BufferText, int)>? _readings() {
+    final server = _server;
+    if (_lostText != null ||
+        server == null ||
+        _text == null ||
+        _pending.isEmpty) {
+      return null;
+    }
+    final readings = <(BufferText, int)>[(server, 0)];
+    final first = _pending.first;
+    if (first.sent) {
+      final after = server.copy();
+      if (after.apply(first.edits)) readings.add((after, 1));
+    }
+    return readings;
   }
 
   /// Bring back edits kept from before the app closed ([saved]): the
@@ -891,13 +1061,16 @@ class BufferController extends Notifier<BufferState> {
 
   Future<void> _readSaved() async {
     Map<String, Object?>? saved;
+    Map<String, Object?>? clash;
     try {
-      saved = await _store.read(_storeId);
+      saved = await _store.read(key.machineId, _storeId);
+      clash = await _store.read(key.machineId, _clashId);
     } catch (e) {
       debugPrint('sai files: unsent edits of ${key.path}: $e');
     }
     if (!ref.mounted) return;
     _saved = saved;
+    _savedClash = clash;
     _savedRead = true;
     final held = _heldSnapshot;
     _heldSnapshot = null;
@@ -919,17 +1092,24 @@ class BufferController extends Notifier<BufferState> {
     final server = _server;
     final id = _storeId;
     final store = _store;
+    final m = key.machineId;
     if (_pending.isEmpty || server == null) {
       if (!_stored) return;
       _stored = false;
-      _storeOps = _storeOps.then((_) => store.remove(id));
+      _storeOps = _storeOps.then((_) => store.remove(m, id));
       return;
+    }
+    // Joined (and encoded by the store) only when it changed.
+    if (!identical(server, _baseOf) || _baseRev != _serverRev) {
+      _baseText = server.text;
+      _baseOf = server;
+      _baseRev = _serverRev;
     }
     final data = <String, Object?>{
       'machine': key.machineId,
       'root': key.root,
       'path': key.path,
-      'base': server.text,
+      'base': _baseText,
       'first_sent': _pending.first.sent,
       'batches': [
         for (final b in _pending)
@@ -943,7 +1123,8 @@ class BufferController extends Notifier<BufferState> {
       ],
     };
     _stored = true;
-    _storeOps = _storeOps.then((_) => store.write(id, data));
+    final (root, path) = (key.root, key.path);
+    _storeOps = _storeOps.then((_) => store.write(m, id, root, path, data));
   }
 
   void _event(Object? j) {
@@ -979,6 +1160,7 @@ class BufferController extends Notifier<BufferState> {
         // The phone's own edit, in.
         _pending.removeAt(0);
         _rebased = 0;
+        _serverRev++;
         if (!server.apply(edits)) return _refused('bad range');
         if (!sameEdits(edits, first.edits)) {
           // The computer placed it otherwise (next to its own typing):
@@ -1003,6 +1185,7 @@ class BufferController extends Notifier<BufferState> {
         final flat = [for (final b in _pending) ...b.edits];
         final tr = transformEdits(edits, flat);
         if (tr == null) return _refused('conflict', rebase: true);
+        _serverRev++;
         if (!server.apply(edits)) return _refused('bad range');
         var i = 0;
         for (final b in _pending) {
@@ -1405,6 +1588,7 @@ class BufferController extends Notifier<BufferState> {
     final t = _text;
     if (from.isEmpty || t == null || state.tooLarge || _held) return;
     final s = from.removeLast();
+    if (identical(s, _clashStep)) _releaseClash();
     _local(s.edits, into: to);
     final last = s.edits.last;
     final p = t.positionAt(last.start + utf8Length(last.text));
@@ -1481,7 +1665,9 @@ class BufferController extends Notifier<BufferState> {
   /// Send the first batch, when it's due and nothing is out.
   void _flush() {
     final link = _link;
-    if (_awaitSnapshot || link == null || _pending.isEmpty) return;
+    if (_awaitSnapshot || _diffing || link == null || _pending.isEmpty) {
+      return;
+    }
     final b = _pending.first;
     if (b.sent || !b.due) return;
     if (b.edits.isEmpty) {
@@ -1597,6 +1783,7 @@ class BufferController extends Notifier<BufferState> {
       unsaved: saved >= state.version && _pending.isEmpty ? false : null,
       note: () => out.$2,
     );
+    if (saved >= state.version && _pending.isEmpty) _releaseClash();
     return out;
   }
 
@@ -1665,6 +1852,7 @@ class BufferController extends Notifier<BufferState> {
     final t = _text;
     if (r == null || t == null || state.version < r.$1) return;
     _reverted = null;
+    _releaseClash();
     final back = diffEdit(t.text, r.$2);
     if (back != null) {
       _undo.add(_Step([back]));

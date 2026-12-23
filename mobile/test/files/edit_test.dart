@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sai_rs/files/edit_ops.dart' show diffEdits;
 import 'package:sai_rs/files/editor_view.dart';
 import 'package:sai_rs/files/buffer_text.dart' show utf8Length;
 import 'package:sai_rs/files/files_data.dart';
@@ -821,6 +822,169 @@ void main() {
     // In now: nothing left to keep.
     await tester.pump(BufferController.keepAfter);
     expect(store.values, isEmpty);
+  });
+
+  testWidgets('restored_clash_stays_kept_until_undo_is_used', (tester) async {
+    final store = MemoryUnsentStore();
+    final lines = [for (var i = 0; i < 10; i++) 'line $i\n'].join();
+    var text = lines;
+    var version = v0 + 2;
+    final desk = FilesDesk(
+      setup: (link) {
+        link
+            .topic(bufferTopic('a.rs'))
+            .snapshotOnSubscribe(bufferSnap(text, version: version));
+        link.on('buffer.spans', (a) => spansFor(a, version));
+        EditServer('a.rs', version: v0 + 2).install(link);
+      },
+    );
+    Future<void> launch() async {
+      await tester.pumpWidget(shellApp(desk.api, unsent: store));
+      await tester.pumpAndSettle();
+      final shell = container(tester).read(shellProvider.notifier);
+      shell.openProject('d1', root);
+      await tester.pumpAndSettle();
+      shell.openFile('a.rs');
+      await tester.pump(const Duration(milliseconds: 200));
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> kill() async {
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpAndSettle();
+    }
+
+    usePhone(tester);
+    await launch();
+    await tester.tap(find.byKey(FilesKeys.editToggle));
+    await tester.pumpAndSettle();
+    await tapAt(tester, 6, 2);
+    desk.link.connected = false;
+    await Ime(tester).type('Z');
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pump(BufferController.keepAfter);
+    expect(store.values, hasLength(1));
+    await kill();
+    // The computer changed the same words meanwhile: a clash.
+    text = lines.replaceFirst('line 6', 'LINE SIX');
+    version = v0 + 3;
+    desk.link.connected = true;
+    await launch();
+    expect(bufferOf(tester, 'a.rs').text!.text, text);
+    expect(find.textContaining('clash with'), findsOneWidget);
+    await tester.pump(BufferController.keepAfter);
+    // Still kept (as the clash), so another kill doesn't lose it.
+    expect(store.values.keys.single, endsWith('\nclash'));
+    await kill();
+    await launch();
+    expect(bufferOf(tester, 'a.rs').text!.text, text);
+    expect(bufferOf(tester, 'a.rs').canUndo, isTrue);
+    expect(find.textContaining('clash with'), findsOneWidget);
+    expect(store.values, hasLength(1));
+    // Undo brings them back: sent, and not kept any more once in.
+    ctrlOf(tester, 'a.rs').undo();
+    expect(
+      bufferOf(tester, 'a.rs').text!.text,
+      lines.replaceFirst('line 6', 'liZne 6'),
+    );
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pumpAndSettle();
+    await tester.pump(BufferController.keepAfter);
+    expect(desk.link.sent('buffer.edit'), isNotEmpty);
+    expect(store.values, isEmpty);
+  });
+
+  testWidgets('inbox_notes_unsent_edits_and_opens_the_file', (tester) async {
+    final store = MemoryUnsentStore();
+    const text = 'abc\n';
+    final desk = deskWith('a.rs', text, server: EditServer('a.rs'));
+    await store.write('d1', 'd1\n$root\na.rs', root, 'a.rs', {
+      'base': text,
+      'first_sent': false,
+      'batches': [
+        [
+          {
+            'range': [3, 3],
+            'text': '!',
+          },
+        ],
+      ],
+    });
+    usePhone(tester);
+    await tester.pumpWidget(shellApp(desk.api, unsent: store));
+    await tester.pumpAndSettle();
+    expect(find.text('Unsent edits in a.rs'), findsOneWidget);
+    await tester.tap(find.text('Unsent edits in a.rs'));
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pumpAndSettle();
+    expect(container(tester).read(shellProvider).file, 'a.rs');
+    expect(bufferOf(tester, 'a.rs').text!.text, 'abc!\n');
+    await tester.pump(BufferController.keepAfter);
+    expect(store.values, isEmpty);
+  });
+
+  testWidgets('big_snapshot_is_diffed_off_the_ui_isolate', (tester) async {
+    final gate = Completer<void>();
+    final runner = BufferController.diffRunner;
+    var diffs = 0;
+    BufferController.diffRunner = (from, to) async {
+      diffs++;
+      await gate.future;
+      return [for (final f in from) diffEdits(f, to)];
+    };
+    addTearDown(() => BufferController.diffRunner = runner);
+    final lines = [for (var i = 0; i < 4000; i++) 'line $i of a long file\n']
+        .join();
+    expect(lines.length, greaterThan(BufferController.bigDiff));
+    final server = EditServer('a.rs', version: v0 + 5)
+      ..manual = true
+      ..gate = Completer<void>();
+    final desk = deskWith('a.rs', lines, server: server);
+    final ime = await openEditing(tester, desk, 'a.rs', line: 30);
+    desk.link.connected = false;
+    desk.link.topic(bufferTopic('a.rs')).lose();
+    await tester.pump();
+    await ime.type('X');
+    await tester.pump(const Duration(seconds: 3));
+    final before = desk.link.sent('buffer.edit').length;
+    final theirs = lines.replaceFirst('line 1 of', 'LINE ONE of');
+    desk.link
+        .topic(bufferTopic('a.rs'))
+        .snapshotOnSubscribe(bufferSnap(theirs, version: v0 + 5));
+    desk.link.connected = true;
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pump();
+    expect(diffs, 1);
+    // While it's worked out: an event waits, nothing is sent.
+    desk.link.topic(bufferTopic('a.rs')).event({
+      'version': v0 + 6,
+      'edits': [
+        {
+          'range': [0, 0],
+          'text': 'Q',
+        },
+      ],
+    });
+    await tester.pump();
+    expect(desk.link.sent('buffer.edit'), hasLength(before));
+    gate.complete();
+    await tester.pump();
+    await tester.pump();
+    final want = 'Q${theirs.replaceFirst('line 30 of', 'Xline 30 of')}';
+    final s = bufferOf(tester, 'a.rs');
+    expect(s.text!.text, want);
+    expect(s.version, v0 + 6);
+    final sent = desk.link.sent('buffer.edit');
+    expect(sent, hasLength(before + 1));
+    final a = sent.last.args! as Map;
+    expect(a['base_version'], v0 + 5);
+    final at = utf8Length(theirs, theirs.indexOf('line 30 of'));
+    expect(a['edits'], [
+      {
+        'range': [at, at],
+        'text': 'X',
+      },
+    ]);
   });
 
   testWidgets('going_to_background_sends_at_once', (tester) async {

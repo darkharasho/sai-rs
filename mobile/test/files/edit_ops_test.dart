@@ -147,6 +147,14 @@ void main() {
     expect(applyAll('a\nb', diffEdits('a\nb', '')), '');
   });
 
+  test('diff_in_background_matches', () async {
+    const from = 'a\nb\nc\n';
+    const to = 'a\nB\nc\nd\n';
+    final r = await diffInBackground([from, 'a\n'], to);
+    expect(applyAll(from, r[0]), to);
+    expect(applyAll('a\n', r[1]), to);
+  });
+
   test('diff_edits_turn_one_text_into_another', () {
     final r = Random(7);
     const words = ['a\n', 'b\n', 'é\n', '😀\n', 'cc\n', 'd', '\n'];
