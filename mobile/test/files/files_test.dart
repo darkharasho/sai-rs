@@ -497,7 +497,13 @@ void main() {
       'name': 'plan',
       'line': 2,
       'checked': true,
+      'text': 'two',
     });
+    // The request is the fixture's shape (docs/link-protocol.md).
+    final req = jsonDecode(
+      File('${fixtures.path}/req_canvas_toggle.json').readAsStringSync(),
+    ) as Map<String, Object?>;
+    expect(desk.link.sent('canvas.toggle').single.args, req['args']);
     // `[!]` counts as ticked: tapping it unticks.
     await tester.tap(find.byKey(const ValueKey('canvas-task-3')));
     await tester.pumpAndSettle();
@@ -506,6 +512,7 @@ void main() {
       'name': 'plan',
       'line': 3,
       'checked': false,
+      'text': 'blocked',
     });
 
     // The computer's new text comes in live.
@@ -553,6 +560,56 @@ void main() {
           .checked,
       isFalse,
     );
+  });
+
+  testWidgets('canvas_changed_refreshes_and_notes', (tester) async {
+    final changed = jsonDecode(
+      File('${fixtures.path}/res_error_canvas_changed.json').readAsStringSync(),
+    ) as Map<String, Object?>;
+    final desk = FilesDesk(
+      setup: (link) {
+        link.topic('canvas/$root/plan').snapshotOnSubscribe({
+          'text': '- [ ] two\n',
+        });
+        link.on(
+          'canvas.toggle',
+          (_) => throw LinkError(
+            LinkErrorKind.failed,
+            changed['error']! as String,
+          ),
+        );
+      },
+    );
+    await openProject(tester, desk);
+    container(tester).read(shellProvider.notifier).openCanvas('plan');
+    await tester.pumpAndSettle();
+    final topic = desk.link.topic('canvas/$root/plan');
+    expect(topic.subscribes, hasLength(1));
+    // The computer's canvas moved on before the tap reached it.
+    topic.snapshotOnSubscribe({'text': '- [ ] new\n- [ ] two\n'});
+    await tester.tap(find.byKey(const ValueKey('canvas-task-0')));
+    await tester.pumpAndSettle();
+    expect(desk.link.sent('canvas.toggle').single.args, {
+      'root': root,
+      'name': 'plan',
+      'line': 0,
+      'checked': true,
+      'text': 'two',
+    });
+    // Subscribed again for the latest text, with a short note.
+    expect(topic.subscribes, hasLength(2));
+    expect(
+      find.text(
+        'The canvas changed on the computer. This is the latest; tap again.',
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('the canvas changed'), findsNothing);
+    final first = tester.widget<CanvasTask>(
+      find.byKey(const ValueKey('canvas-task-0')),
+    );
+    expect((first.text, first.checked), ('new', false));
+    expect(find.byKey(const ValueKey('canvas-task-1')), findsOneWidget);
   });
 
   testWidgets('transport_error_retries_spans_chunk', (tester) async {

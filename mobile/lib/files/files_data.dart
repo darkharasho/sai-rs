@@ -990,8 +990,13 @@ class CanvasController extends Notifier<CanvasState> {
     );
   }
 
-  /// Tick (or untick) the task on [line].
-  Future<void> toggle(int line, bool checked) async {
+  /// What `canvas.toggle` answers when [line] isn't the task the phone
+  /// showed any more.
+  static const canvasChanged = 'the canvas changed';
+
+  /// Tick (or untick) the task on [line], whose text the phone shows as
+  /// [text] (the computer refuses if that line changed meanwhile).
+  Future<void> toggle(int line, bool checked, String text) async {
     final link = _link;
     state = state.copyWith(
       pending: {...state.pending, line: checked},
@@ -1006,15 +1011,30 @@ class CanvasController extends Notifier<CanvasState> {
         'name': key.name,
         'line': line,
         'checked': checked,
+        'text': text.trim(),
       });
       // The tick shows until the computer's new text replaces it.
     } catch (e) {
       if (!ref.mounted) return;
+      final changed = e is LinkError && e.message == canvasChanged;
       state = state.copyWith(
         pending: {...state.pending}..remove(line),
-        toggleError: () => errorText(e),
+        toggleError: () => changed
+            ? 'The canvas changed on the computer. This is the latest; tap again.'
+            : errorText(e),
       );
+      if (changed) _refresh();
     }
+  }
+
+  /// Subscribe again for a fresh snapshot of the canvas.
+  void _refresh() {
+    final link = _link;
+    if (link == null || _stopped || !link.isConnected) return;
+    _retry?.cancel();
+    unawaited(_sub?.cancel());
+    _sub = null;
+    _listen(link);
   }
 }
 

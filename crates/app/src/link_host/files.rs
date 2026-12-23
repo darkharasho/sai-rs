@@ -1110,13 +1110,19 @@ fn canvas_toggle(st: &Shared, args: &Value, reply: Reply, cx: &mut App) -> Resul
         .get("checked")
         .and_then(Value::as_bool)
         .ok_or("missing or bad argument: checked")?;
+    // The task text the device showed on that line, if it says.
+    let expect = match args.get("text") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(t)) => Some(t.clone()),
+        Some(_) => return Err("missing or bad argument: text".into()),
+    };
     let roots = roots(cx);
     let st = st.clone();
     let n = name.clone();
     let work = cx.background_executor().spawn(async move {
         let (root, file) = canvas_file(&roots, &root, &n)?;
         let text = read_lossy(&file)?;
-        let (new, task, changed) = toggle_task(&text, line, checked)?;
+        let (new, task, changed) = toggle_task(&text, line, checked, expect.as_deref())?;
         if changed {
             sai_settings::write_atomic(&file, new.as_bytes())
                 .map_err(|e| format!("couldn't write {}: {e}", file.display()))?;
@@ -1162,10 +1168,24 @@ fn canvas_toggle(st: &Shared, args: &Value, reply: Reply, cx: &mut App) -> Resul
     Ok(())
 }
 
+/// The error `canvas.toggle` answers when the line no longer holds the
+/// task the device showed.
+pub(crate) const CANVAS_CHANGED: &str = "the canvas changed";
+
 /// Set the task box on line `line` (0-based) of `text` to `checked`.
 /// Returns the new text, the task's text, and whether anything changed.
-fn toggle_task(text: &str, line: usize, checked: bool) -> Result<(String, String, bool), String> {
-    let not_task = || format!("line {line} is not a task");
+/// With `expect` (the task text the device showed there), a line that
+/// isn't that task any more fails with [`CANVAS_CHANGED`].
+fn toggle_task(
+    text: &str,
+    line: usize,
+    checked: bool,
+    expect: Option<&str>,
+) -> Result<(String, String, bool), String> {
+    let not_task = || match expect {
+        Some(_) => CANVAS_CHANGED.to_string(),
+        None => format!("line {line} is not a task"),
+    };
     let start = match line {
         0 => 0,
         n => text
@@ -1178,6 +1198,9 @@ fn toggle_task(text: &str, line: usize, checked: bool) -> Result<(String, String
     let l = &text[start..end];
     let at = task_box(l).ok_or_else(not_task)?;
     let task = l[at + 2..].trim().to_string();
+    if expect.is_some_and(|e| e.trim() != task) {
+        return Err(CANVAS_CHANGED.into());
+    }
     let was = l.as_bytes()[at] != b' ';
     if was == checked {
         return Ok((text.to_string(), task, false));
@@ -1306,15 +1329,31 @@ mod tests {
         assert_eq!(task_box("-[ ] a"), None);
         assert_eq!(task_box("[ ] a"), None);
         assert_eq!(task_box("- [?] a"), None);
-        let (t, task, changed) = toggle_task("a\n- [x] b\r\n", 1, false).unwrap();
+        let (t, task, changed) = toggle_task("a\n- [x] b\r\n", 1, false, None).unwrap();
         assert_eq!(
             (t.as_str(), task.as_str(), changed),
             ("a\n- [ ] b\r\n", "b", true)
         );
-        let (_, _, changed) = toggle_task("- [ ] b", 0, false).unwrap();
+        let (_, _, changed) = toggle_task("- [ ] b", 0, false, None).unwrap();
         assert!(!changed);
-        assert!(toggle_task("- [ ] b\n", 1, true).is_err());
-        assert!(toggle_task("- [ ] b", 5, true).is_err());
+        assert!(toggle_task("- [ ] b\n", 1, true, None).is_err());
+        assert!(toggle_task("- [ ] b", 5, true, None).is_err());
+        // With the text the device showed: it must still be that task.
+        let (t, _, _) = toggle_task("- [ ] b \n", 0, true, Some("b")).unwrap();
+        assert_eq!(t, "- [x] b \n");
+        let changed = |r: Result<(String, String, bool), String>| r.unwrap_err();
+        assert_eq!(
+            changed(toggle_task("- [ ] c\n", 0, true, Some("b"))),
+            "the canvas changed"
+        );
+        assert_eq!(
+            changed(toggle_task("text\n", 0, true, Some("b"))),
+            "the canvas changed"
+        );
+        assert_eq!(
+            changed(toggle_task("- [ ] b", 3, true, Some("b"))),
+            "the canvas changed"
+        );
     }
 
     #[test]
@@ -1740,6 +1779,18 @@ mod tests {
         assert!(call(cx, &fx, "canvas.toggle", toggle(40, true)).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), want);
         assert_eq!(heard.borrow().len(), 1);
+        // The device says which task it saw: a different one is refused.
+        let mut t = toggle(1, true);
+        t["text"] = json!("two");
+        let e = call(cx, &fx, "canvas.toggle", t).unwrap_err();
+        assert_eq!(e, "the canvas changed");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), want);
+        let mut t = toggle(1, true);
+        t["text"] = json!("one");
+        call(cx, &fx, "canvas.toggle", t).unwrap();
+        let want = "# Plan\n- [x] one\n- [x] two\ntext\n";
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), want);
+        let _ = next_ticking(cx, &rx);
         // A canvas changed on disk reaches the device.
         std::fs::write(&file, "# Plan\n- [x] one\n").unwrap();
         let ev = match next_ticking(cx, &rx) {

@@ -436,7 +436,7 @@ absolute desktop paths. `args` is a JSON object.
 | `fs.list` | `{root, path}` | `{entries: [Entry]}` |
 | `buffer.spans` | `{root, path, from, to}` | `{version, lines}` |
 | `canvas.list` | `{root}` | `{canvases: [{name, modified}]}` |
-| `canvas.toggle` | `{root, name, line, checked}` | `{}` |
+| `canvas.toggle` | `{root, name, line, checked, text?}` | `{}` |
 
 - `workspaces.list`: the projects the desktop has open or recent. See
   `Workspace` below. Needs feature `workspaces`.
@@ -533,7 +533,7 @@ time the desktop looks at a followed file (see `buffer/<root>/<path>`).
   the file name without `.md`, `modified` seconds since the Unix epoch.
   Newest first, then by name. No canvases: an empty array. Needs feature
   `canvas`.
-- `canvas.toggle {root, name, line, checked}`: sets the task box on line
+- `canvas.toggle {root, name, line, checked, text?}`: sets the task box on line
   `line` (0-based) of canvas `name` to ticked (`checked` true) or not, and
   writes the file. A task line is a list item (`-`, `*`, `+`, `1.` or
   `1)`, then whitespace) whose text starts with `[ ]`, `[x]`, `[X]` or `[!]`
@@ -542,9 +542,15 @@ time the desktop looks at a followed file (see `buffer/<root>/<path>`).
   that isn't a task, or doesn't exist, fails with
   `line <line> is not a task` and nothing is written. A box already in
   that state answers `{}` and changes nothing. The line is looked up in the
-  file as it is when the request arrives: there is no guard against a
-  canvas that changed since the device last saw it, so a device SHOULD
-  toggle from the latest `canvas/...` text. A change is handled like a
+  file as it is when the request arrives. `text` (optional) guards against
+  a canvas that changed since the device last saw it: it is the task's text
+  as the device showed it (what follows the box, trimmed of surrounding
+  whitespace). If line `line` isn't a task with that text any more (or
+  isn't a task, or doesn't exist), the request fails with
+  `the canvas changed` and nothing is written; the device SHOULD then show
+  the latest `canvas/...` text and let the user tap again. Devices SHOULD
+  send `text`; without it there is no guard. A desktop older than `text`
+  ignores it. A change is handled like a
   tick on the desktop: the project keeps it, and the next message sent to
   any chat of that project (typed on the desktop, or `chat.send`,
   `chat.queue` or `chat.inject` from a device) carries it as a line

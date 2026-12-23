@@ -502,7 +502,7 @@ class _CanvasViewState extends ConsumerState<CanvasView> {
               checked: checked,
               onTap: () {
                 HapticFeedback.selectionClick();
-                unawaited(_ctrl.toggle(b.line, !checked));
+                unawaited(_ctrl.toggle(b.line, !checked, b.text));
               },
             ),
           );
