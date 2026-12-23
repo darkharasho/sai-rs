@@ -77,3 +77,26 @@ The mock reviewed with darkharasho: "iPhone Duo cover screen mock (466×678 pt)"
 Exact spacing values within the sai-rs look; how the header chips collapse if
 the project name is long (truncate the name first); the font used for spinner
 glyphs.
+
+## Addendum (2026-12-23): the Duo's trailing control column
+
+On the real iPhone Duo cover screen, the app built with the iOS 27.1 SDK fills
+the display, but the camera, Dynamic Island and status bar run down the
+trailing (right) edge, and Apple's HIG puts toolbars and tab bars in that same
+column below them: "toolbars, tab bars, and navigation controls that are
+typically at the top and bottom of the display move to the side", in the order
+Dynamic Island, status bar, toolbar, tab bar from top to bottom. iOS reports the
+column to Flutter as a plain right inset, so our layout left the whole column
+empty. Apple publishes no point sizes, so the app measures at runtime.
+
+- **Rail.** When the window's trailing inset is clearly larger than the leading
+  one (or the leading one when it's larger, mirrored), the app draws a rail in
+  that column: empty down to the bottom of the status bar (iOS's
+  `statusBarFrame` via a small method channel, falling back to the top safe
+  inset), then a toolbar part (menu, live spinner with elapsed time), a spacer,
+  and the CHAT / FILES / CANVAS tab bar at the bottom, vertically stacked. The
+  header drops its tabs; content uses the full width to the rail.
+- **Screen info.** The Machines screen shows a one-line "Screen info": window
+  size, padding, viewPadding and the status bar frame, so the owner can read the
+  real numbers off the device.
+- Everything else from this design stays.
