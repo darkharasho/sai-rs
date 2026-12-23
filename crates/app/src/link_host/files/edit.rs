@@ -687,7 +687,7 @@ pub(in crate::link_host) fn peers_changed(st: &Shared, cx: &mut App) {
                 };
                 let held = st.borrow_mut().files.holds.remove(&k);
                 if let Some(h) = held {
-                    let_go(&st, &k.0, h, cx);
+                    end_hold(&st, &k.0, h, cx);
                     // Subscribers see the text go back to the disk's, if
                     // it had no unsaved edits.
                     sync(&st, &k.0, cx);
@@ -703,28 +703,58 @@ pub(in crate::link_host) fn peers_changed(st: &Shared, cx: &mut App) {
 /// The server is gone: let go of every kept buffer it held.
 pub(in crate::link_host) fn release_all(st: &Shared, cx: &mut App) {
     let holds: Vec<_> = st.borrow_mut().files.holds.drain().collect();
+    // Every lease goes first, then one notice per file left with edits.
+    let mut left: Vec<(PathBuf, Entity<ProjectModel>, String)> = Vec::new();
     for ((path, _), h) in holds {
-        let_go(st, &path, h, cx);
+        if let Some(l) = let_go(&path, h, cx)
+            && !left.iter().any(|(p, ..)| *p == path)
+        {
+            left.push((path, l.0, l.1));
+        }
+    }
+    for (path, model, device) in left {
+        notify_left(st, &path, &model, device, cx);
     }
 }
 
 /// A device's hold `h` on the buffer kept for `path` ended (it is out of
-/// `Files.holds` already). A buffer still kept, held by no other device,
-/// has unsaved edits: tell the user where they are.
-fn let_go(st: &Shared, path: &Path, h: Hold, cx: &mut App) {
+/// `Files.holds` already): let go of it, and tell the user if that left
+/// unsaved edits with nobody holding them.
+fn end_hold(st: &Shared, path: &Path, h: Hold, cx: &mut App) {
+    if let Some((model, device)) = let_go(path, h, cx) {
+        notify_left(st, path, &model, device, cx);
+    }
+}
+
+/// Drop hold `h` on the buffer kept for `path`. If it was holding the
+/// buffer kept now, returns the model and the device's name, to see
+/// whether that left anything ([`notify_left`]).
+fn let_go(path: &Path, h: Hold, cx: &mut App) -> Option<(Entity<ProjectModel>, String)> {
     let (model, device) = (h.model.clone(), h.device.clone());
     let was_holding = model.read(cx).holds(path, &h.lease);
     drop(h);
-    let kept = model.update(cx, |m, _| m.release_buffer(path));
+    model.update(cx, |m, _| m.release_buffer(path));
+    was_holding.then_some((model, device))
+}
+
+/// The buffer kept for `path` has unsaved edits and no device holds it:
+/// tell the user where they are.
+fn notify_left(
+    st: &Shared,
+    path: &Path,
+    model: &Entity<ProjectModel>,
+    device: String,
+    cx: &mut App,
+) {
     let others = st.borrow().files.holds.keys().any(|(p, _)| p == path);
-    if was_holding && kept && !others {
-        let origin = model
-            .read(cx)
-            .held_buffer(path)
-            .and_then(|b| b.origin.clone())
-            .unwrap_or(device);
-        notifications::post_unsaved(Some(&origin), path, cx);
+    let Some(b) = model.read(cx).held_buffer(path) else {
+        return;
+    };
+    if others || !b.buffer.is_dirty() {
+        return;
     }
+    let origin = b.origin.clone().unwrap_or(device);
+    notifications::post_unsaved(Some(&origin), path, cx);
 }
 
 #[cfg(test)]
@@ -1464,6 +1494,71 @@ mod tests {
         assert_eq!(posted().len(), 2);
         assert_eq!(posted()[1].0, tag);
         assert_eq!(std::fs::read_to_string(&dirty).unwrap(), "one\n");
+    }
+
+    /// Two devices hold a kept buffer: link going off posts nothing while
+    /// it's clean, and one notice (not one per device) once it's dirty.
+    #[gpui::test]
+    fn link_off_notifies_once_and_only_for_unsaved(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        settings(&fx, cx);
+        let (clean, dirty) = (fx.root.join("a.txt"), fx.root.join("notes.txt"));
+        write(&clean, "\u{e9}\n");
+        write(&dirty, "one\n");
+        let other = fx.pair_another("Tablet", cx);
+        until(cx, |cx| cx.update(|cx| peers(cx).len() == 2));
+        let rx = fx.client.subscribe(&topic(&fx, "a.txt"), Value::Null);
+        let va = snapshot(cx, &rx)["version"].as_u64().unwrap();
+        let (_notes, v) = snapshot_version(cx, &fx.client, &fx);
+        // Both hold a clean buffer of a.txt (refused edits), and a dirty
+        // one of notes.txt.
+        for client in [&fx.client, &other] {
+            let e = call_on(
+                cx,
+                client,
+                "buffer.edit",
+                edit_args(&fx, "a.txt", va, json!([{"range": [1, 1], "text": "x"}])),
+            );
+            assert!(e.unwrap_err().contains("bad range"));
+        }
+        let r = call_on(
+            cx,
+            &fx.client,
+            "buffer.edit",
+            edit_args(
+                &fx,
+                "notes.txt",
+                v,
+                json!([{"range": [3, 3], "text": " two"}]),
+            ),
+        )
+        .unwrap();
+        let v = r["version"].as_u64().unwrap();
+        call_on(
+            cx,
+            &other,
+            "buffer.edit",
+            edit_args(&fx, "notes.txt", v, json!([{"range": [7, 7], "text": "!"}])),
+        )
+        .unwrap();
+        assert_eq!(fx.model.read_with(cx, |m, _| m.buffer_holds(&clean)), 2);
+        assert_eq!(fx.model.read_with(cx, |m, _| m.buffer_holds(&dirty)), 2);
+        drop(rx);
+        cx.update(super::super::super::stop);
+        until(cx, |cx| {
+            fx.model.read_with(cx, |m, _| m.buffer_holds(&dirty) == 0)
+        });
+        // Let anything else the stop does settle.
+        std::thread::sleep(Duration::from_millis(100));
+        cx.run_until_parked();
+        assert!(
+            fx.model
+                .read_with(cx, |m, _| m.held_buffer(&clean).is_none())
+        );
+        let notes = posted();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0].0, format!("sai-rs-file:{}", dirty.display()));
+        assert_eq!(notes[0].1, "Unsaved edits from Tablet in notes.txt");
     }
 
     /// Clicking the notification opens the file in a desktop editor, which

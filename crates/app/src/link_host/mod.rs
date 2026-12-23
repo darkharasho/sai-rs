@@ -1678,6 +1678,8 @@ pub(super) mod tests {
         /// to connect again ([`Fx::reconnect`]).
         dev: PathBuf,
         desktop: Pairing,
+        /// The desktop's folder (its pairings).
+        desk: PathBuf,
     }
 
     pub(super) fn setup(cx: &mut TestAppContext) -> Fx {
@@ -1723,6 +1725,7 @@ pub(super) mod tests {
         });
         let device = Identity::load_or_create(&dev).unwrap();
         let mut store = PairingStore::load(&desk).unwrap();
+        let desk_dir = desk.clone();
         store
             .add(Pairing {
                 name: "Pixel 9".into(),
@@ -1760,6 +1763,7 @@ pub(super) mod tests {
             client,
             dev,
             desktop,
+            desk: desk_dir,
         }
     }
 
@@ -1767,6 +1771,31 @@ pub(super) mod tests {
         /// The same device, connected again.
         pub(super) fn reconnect(&self) -> Arc<LinkClient> {
             Arc::new(LinkClient::connect(self.dev.clone(), self.desktop.clone()).unwrap())
+        }
+
+        /// Pair another device named `name` and connect it.
+        pub(super) fn pair_another(&self, name: &str, cx: &mut TestAppContext) -> Arc<LinkClient> {
+            let dir = self.desk.with_file_name(format!("dev-{name}"));
+            let device = Identity::load_or_create(&dir).unwrap();
+            let mut store = PairingStore::load(&self.desk).unwrap();
+            store
+                .add(Pairing {
+                    name: name.into(),
+                    public: device.public,
+                    kind: PeerKind::Phone,
+                    added: 1,
+                    last_seen: None,
+                    relay: None,
+                    lan_addr: None,
+                    may_open_workspaces: false,
+                    may_start_agent_chats: false,
+                })
+                .unwrap();
+            cx.update(|cx| {
+                let s = cx.global::<LinkHandle>().0.as_ref().unwrap();
+                s.reload_pairings().unwrap();
+            });
+            Arc::new(LinkClient::connect(dir, self.desktop.clone()).unwrap())
         }
 
         pub(super) fn stop(self, cx: &mut TestAppContext) {
