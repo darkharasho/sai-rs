@@ -1,0 +1,1 @@
+{"t":"ev","sub":9,"seq":2,"snapshot":false,"data":{"matches":[{"path":"a.txt","line":1,"col":7,"preview":"let needle = 1;","ranges":[[4,10]]},{"path":"src/b.rs","line":1,"col":4,"preview":"fn needle() {}","ranges":[[3,9]]}]}}

@@ -320,10 +320,10 @@ MUST be ignored (not an error). Fields marked optional may be absent or
   pairing; unknown values are shown as is. Desktops omit it.
 - `features` (absent means none): strings; this version defines `chat`,
   `workspaces`, `notify`, `files`, `buffer`, `canvas`, `chat_unqueue`,
-  `attachments`, `term`, `buffer_edit` and `git`. A side hides what the
-  other doesn't list and ignores unknown names. `files`, `buffer`,
-  `canvas`, `chat_unqueue`, `attachments`, `term`, `buffer_edit` and `git`
-  were added later
+  `attachments`, `term`, `buffer_edit`, `git` and `search`. A side hides
+  what the other doesn't list and ignores unknown names. `files`,
+  `buffer`, `canvas`, `chat_unqueue`, `attachments`, `term`,
+  `buffer_edit`, `git` and `search` were added later
   (phase 2a and after) without a version bump: a desktop without them
   answers their ops and topics with `unknown op` and `unknown topic`.
   `chat_unqueue` means the desktop serves `chat.unqueue` (it comes with
@@ -331,7 +331,8 @@ MUST be ignored (not an error). Fields marked optional may be absent or
   `chat.attachment`; `term` that it serves the `term.*` ops and
   `term/<id>` topics; `buffer_edit` that it serves `buffer.edit` and
   `buffer.save` (it comes with `buffer`); `git` that it serves the
-  `git.*` ops and `git/<root>` topics. Devices send no features.
+  `git.*` ops and `git/<root>` topics; `search` that it serves
+  `search/<root>` topics. Devices send no features.
 
 Each side sends exactly one `hello`: the device first, then the desktop
 (sections 4.4 and 5).
@@ -1024,6 +1025,56 @@ There are no incremental events: the desktop looks at the repository every
 3 seconds while anyone follows it, and right after each `git.*` op there,
 and sends a fresh snapshot when the status changed. `args` unused.
 
+### `search/<root>`
+
+A search of the open project at `root` (the path rule of section 10;
+`root` must be a project's root), the desktop's own project search. Needs
+feature `search`. `args`:
+
+```json
+{"query":"needle","case":false,"regex":false,"whole_word":false}
+```
+
+- `query`: the text to find (at most 1000 bytes). An empty query finds
+  nothing.
+- `case` (optional, default `false`): match case exactly. Without it the
+  search ignores case unless `query` has an uppercase letter (smart case).
+- `regex` (optional): `query` is a regular expression (Rust `regex`
+  syntax), else literal text. `whole_word` (optional): only matches that
+  are whole words.
+
+Missing or wrong-typed args fail the `sub`. The search covers the files
+under `root`, leaving out what `.gitignore` files (and the global and
+repo excludes) ignore and `.git` folders; hidden files are searched and
+binary files skipped.
+
+Snapshot `data` is `{"matches":[]}`. Then events (`snapshot:false`) come
+as files are searched, each a batch of matches (in no particular order
+across files):
+
+```json
+{"matches":[{"path":"a.txt","line":1,"col":7,"preview":"let needle = 1;","ranges":[[4,10]]}]}
+```
+
+- `path`: the file, relative to `root`, with `/` between parts.
+- `line`: the 1-based line number. `col`: the 1-based char (Unicode
+  scalar) column of the line's first match. One entry per matching line.
+- `preview`: the line, without its leading whitespace, at most 200 chars.
+  When the first match is far along the line (160 chars or more past the
+  indent), it starts 40 chars before that match with `…`; a longer line
+  ends with `…`. The desktop reads at most the first 400 chars of a line.
+- `ranges`: the matches in `preview`, as `[start, end]` char columns
+  (0-based, end exclusive), cut to what `preview` shows.
+
+The last event is `{"done":true,"total":N}`: `total` matches were sent.
+At most 2000 are: past that the search stops and the last event has
+`"capped":true`. A query the desktop can't use ends with
+`{"done":true,"total":0,"error":"bad regex: unclosed group"}` (the
+reason, one line). Nothing comes after the last event. Unsubscribing
+stops a search that is still running. Subscribing again (with no
+`since`) searches again; to search for something else, unsubscribe and
+subscribe with the new `args`.
+
 ## 12. Data shapes
 
 ### `Run`
@@ -1225,9 +1276,13 @@ question). For files, buffers and canvases: `res_fs_list`,
 snapshot) and `res_git_diff` (written as the desktop's code writes them,
 `git_fixtures_are_desktop_output` in `crates/app`), `req_git_diff`,
 `req_git_stage`, `req_git_commit`, `res_git_commit`, `res_git_branches`,
-`res_error_git` (a git failure) and `res_error_git_timeout`.
+`res_error_git` (a git failure) and `res_error_git_timeout`. For search:
+`sub_search` (a `sub` with `args`), `ev_search_matches`, `ev_search_done`
+and `ev_search_error` (checked against the desktop's output in
+`crates/app`'s search tests).
 `hello_desktop_2b` is a current desktop's hello, with every feature
-(`hello_desktop_2a` the one before `term`, `buffer_edit` and `git`). Each file is one
+(`hello_desktop_2a` the one before `term`, `buffer_edit`, `git` and
+`search`). Each file is one
 application message. Decode it, re-encode it, and compare as JSON values.
 
 `fold/*.json` are not messages either: each is

@@ -141,8 +141,8 @@ pub mod ops {
 }
 
 /// Subscription topics. `project/<root>`, `chat/<id>`,
-/// `buffer/<root>/<path>`, `canvas/<root>/<name>`, `term/<id>` and
-/// `git/<root>` are prefixes.
+/// `buffer/<root>/<path>`, `canvas/<root>/<name>`, `term/<id>`,
+/// `git/<root>` and `search/<root>` are prefixes.
 pub mod topics {
     pub const WORKSPACES: &str = "workspaces";
     pub const NOTIFY: &str = "notify";
@@ -152,6 +152,7 @@ pub mod topics {
     pub const CANVAS_PREFIX: &str = "canvas/";
     pub const TERM_PREFIX: &str = "term/";
     pub const GIT_PREFIX: &str = "git/";
+    pub const SEARCH_PREFIX: &str = "search/";
 
     pub fn project(root: &str) -> String {
         format!("{PROJECT_PREFIX}{root}")
@@ -178,6 +179,10 @@ pub mod topics {
     pub fn git(root: &str) -> String {
         format!("{GIT_PREFIX}{root}")
     }
+
+    pub fn search(root: &str) -> String {
+        format!("{SEARCH_PREFIX}{root}")
+    }
 }
 
 /// Names for `Hello.features`.
@@ -198,6 +203,8 @@ pub mod features {
     pub const BUFFER_EDIT: &str = "buffer_edit";
     /// The desktop serves the `git.*` ops and `git/<root>` topics.
     pub const GIT: &str = "git";
+    /// The desktop serves `search/<root>` topics.
+    pub const SEARCH: &str = "search";
 }
 
 #[cfg(test)]

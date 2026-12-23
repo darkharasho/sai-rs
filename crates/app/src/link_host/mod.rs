@@ -36,6 +36,7 @@ use serde_json::{Value, json};
 mod attachments;
 mod files;
 mod git;
+mod search;
 mod term;
 
 use crate::{
@@ -300,6 +301,8 @@ enum Topic {
     Term(String),
     /// A project's repository, by canonical project root (`git/<root>`).
     Git(PathBuf),
+    /// A project search (`search/<root>`), stopped by setting its flag.
+    Search(Arc<std::sync::atomic::AtomicBool>),
 }
 
 struct Sub {
@@ -552,6 +555,7 @@ fn start_server(
                 features::TERM,
                 features::BUFFER_EDIT,
                 features::GIT,
+                features::SEARCH,
             ]
             .map(String::from)
             .to_vec(),
@@ -594,6 +598,11 @@ fn release_all(st: &Shared, cx: &mut App) {
         s.projects_sub = None;
         (std::mem::take(&mut s.subs), std::mem::take(&mut s.work))
     };
+    for sub in subs.values() {
+        if let Topic::Search(stop) = &sub.topic {
+            search::stop(stop);
+        }
+    }
     files::release_all(st, cx);
     st.borrow_mut().files = files::Files::default();
     term::release_all(st, cx);
@@ -1568,7 +1577,7 @@ fn read_header(path: &Path) -> Option<log::Header> {
 fn subscribe(
     st: &Shared,
     topic: &str,
-    _args: Value,
+    args: Value,
     sink: EventSink,
     reply: mpsc::Sender<Result<u64, String>>,
     cx: &mut App,
@@ -1637,6 +1646,8 @@ fn subscribe(
         term::subscribe(st, id, sink, reply, cx);
     } else if let Some(root) = topic.strip_prefix(topics::GIT_PREFIX) {
         git::subscribe(st, root, sink, reply, cx);
+    } else if let Some(root) = topic.strip_prefix(topics::SEARCH_PREFIX) {
+        search::subscribe(st, root, &args, sink, reply, cx);
     } else {
         let _ = reply.send(Err(format!("unknown topic: {topic}")));
     }
@@ -1675,6 +1686,7 @@ fn unsubscribe(st: &Shared, key: u64, cx: &mut App) {
         Some(Topic::Canvas(path)) => files::canvas_unsubscribed(st, &path),
         Some(Topic::Term(id)) => term::unsubscribed(st, &id),
         Some(Topic::Git(root)) => git::unsubscribed(st, &root),
+        Some(Topic::Search(stop)) => search::stop(&stop),
         _ => {}
     }
 }
