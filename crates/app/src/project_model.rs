@@ -290,11 +290,12 @@ impl ProjectModel {
         &mut self,
         cwd: PathBuf,
         shell: Option<String>,
+        env: &[(String, String)],
         cols: usize,
         rows: usize,
         cx: &mut Context<Self>,
     ) -> std::io::Result<String> {
-        let term = Terminal::spawn(cwd, shell, cols, rows, &[])?;
+        let term = Terminal::spawn(cwd, shell, cols, rows, env)?;
         let entity = cx.new(|cx| DeviceTerminal::new(term, cx));
         self.prune_terminals();
         let id = next_term_id();

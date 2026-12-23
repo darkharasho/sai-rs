@@ -1734,6 +1734,9 @@ pub(super) mod tests {
             base.join("dev"),
         );
         std::fs::create_dir_all(&root).unwrap();
+        let home = base.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        cx.update(|cx| cx.set_global(term::TestShell::clean(&home)));
         let model = cx.new(|_| {
             let mut m = ProjectModel::new(root.clone());
             m.chats_dir = chats.clone();
@@ -1814,6 +1817,18 @@ pub(super) mod tests {
 
         /// Pair another device named `name` and connect it.
         pub(super) fn pair_another(&self, name: &str, cx: &mut TestAppContext) -> Arc<LinkClient> {
+            // The server saves the pairings file when the first device
+            // goes live (its `last_seen`): wait for that, so it can't
+            // overwrite (or race) the file written here.
+            let first = Identity::load_or_create(&self.dev).unwrap().public;
+            until(cx, |cx| {
+                cx.update(|cx| {
+                    let s = cx.global::<LinkHandle>().0.as_ref().unwrap();
+                    s.pairings()
+                        .iter()
+                        .any(|p| p.public == first && p.last_seen.is_some())
+                })
+            });
             let dir = self.desk.with_file_name(format!("dev-{name}"));
             let device = Identity::load_or_create(&dir).unwrap();
             let mut store = PairingStore::load(&self.desk).unwrap();

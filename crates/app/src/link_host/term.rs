@@ -117,20 +117,48 @@ struct Base {
     desktop: bool,
 }
 
-/// The desktop's own sessions' shell in tests (`/bin/sh`).
+/// The shell device terminals run in tests, and its environment.
 #[cfg(test)]
-pub(super) struct TestShell(pub(super) String);
+pub(super) struct TestShell {
+    pub(super) program: String,
+    pub(super) env: Vec<(String, String)>,
+}
+
+#[cfg(test)]
+impl TestShell {
+    /// `/bin/sh` with a plain prompt and no startup files, whatever the
+    /// environment the tests run in sets (a distrobox's fancy `PS1`).
+    pub(super) fn clean(home: &std::path::Path) -> Self {
+        let env = [
+            ("PS1", "$ "),
+            ("PS2", "> "),
+            ("ENV", ""),
+            ("BASH_ENV", ""),
+            ("PROMPT_COMMAND", ""),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .chain([("HOME".to_string(), home.to_string_lossy().into_owned())])
+        .collect();
+        TestShell {
+            program: "/bin/sh".into(),
+            env,
+        }
+    }
+}
 
 #[cfg(test)]
 impl gpui::Global for TestShell {}
 
-fn shell(cx: &App) -> Option<String> {
+/// The shell for a device terminal (the user's, outside tests) and extra
+/// environment for it.
+fn shell(cx: &App) -> (Option<String>, Vec<(String, String)>) {
     #[cfg(test)]
     if let Some(s) = cx.try_global::<TestShell>() {
-        return Some(s.0.clone());
+        return (Some(s.program.clone()), s.env.clone());
     }
     let _ = cx;
-    None
+    (None, Vec::new())
 }
 
 // ---- Requests ----
@@ -284,9 +312,11 @@ fn start(
     cx: &mut App,
 ) -> Result<Value, String> {
     let model = model_at(root, cx).ok_or("no such project")?;
-    let shell = shell(cx);
+    let (shell, env) = shell(cx);
     let id = model
-        .update(cx, |m, cx| m.create_terminal(cwd, shell, cols, rows, cx))
+        .update(cx, |m, cx| {
+            m.create_terminal(cwd, shell, &env, cols, rows, cx)
+        })
         .map_err(|e| format!("couldn't start a shell: {e}"))?;
     let lease = model
         .read(cx)
@@ -847,7 +877,6 @@ mod tests {
     }
 
     fn create(cx: &mut TestAppContext, fx: &Fx, cols: u64, rows: u64) -> String {
-        cx.update(|cx| cx.set_global(TestShell("/bin/sh".into())));
         let r = call(
             cx,
             fx,
@@ -972,7 +1001,8 @@ mod tests {
     fn attach_desktop_terminal_read_only_size(cx: &mut TestAppContext) {
         let fx = setup(cx);
         let root = fx.root.clone();
-        let view = cx.new(|cx| TerminalView::new(root, Vec::new(), cx));
+        let env = cx.read(|cx| cx.global::<TestShell>().env.clone());
+        let view = cx.new(|cx| TerminalView::new(root, env, cx));
         let id = fx
             .model
             .update(cx, |m, _| m.add_desktop_terminal(view.downgrade()));

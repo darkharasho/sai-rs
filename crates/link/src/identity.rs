@@ -14,11 +14,30 @@ fn other(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
+/// The temp file for one write of `path`: unique per process and write,
+/// so two writers at once (two stores of one folder) never share one and
+/// each rename finds its own file.
+fn temp_path(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    path.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()))
+}
+
 /// Write `bytes` to `path` via a temp file in the same dir plus rename.
 fn write_atomic(path: &Path, bytes: &[u8], secret: bool) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
+    let tmp = temp_path(path);
+    let r = write_then_rename(&tmp, path, bytes, secret);
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+fn write_then_rename(tmp: &Path, path: &Path, bytes: &[u8], secret: bool) -> io::Result<()> {
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     if secret {
         use std::os::unix::fs::OpenOptionsExt;
@@ -26,11 +45,11 @@ fn write_atomic(path: &Path, bytes: &[u8], secret: bool) -> io::Result<()> {
     }
     #[cfg(not(unix))]
     let _ = secret;
-    let mut f = opts.open(&tmp)?;
+    let mut f = opts.open(tmp)?;
     f.write_all(bytes)?;
     f.sync_all()?;
     drop(f);
-    std::fs::rename(&tmp, path)
+    std::fs::rename(tmp, path)
 }
 
 /// This machine's long-term Noise static keypair.
@@ -298,6 +317,30 @@ mod tests {
         let s = PairingStore::load(tmp.path()).unwrap();
         assert_eq!(s.list().len(), 1);
         assert_eq!(s.list()[0].name, "b");
+    }
+
+    #[test]
+    fn concurrent_writes_never_share_a_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pairings.json");
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for j in 0..50 {
+                        write_atomic(&path, format!("{i}-{j}").as_bytes(), false).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("pairings.json")]);
     }
 
     #[test]
