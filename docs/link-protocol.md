@@ -1064,22 +1064,37 @@ across files):
 {"matches":[{"path":"a.txt","line":1,"col":7,"preview":"let needle = 1;","ranges":[[4,10]]}]}
 ```
 
-- `path`: the file, relative to `root`, with `/` between parts.
-- `line`: the 1-based line number. `col`: the 1-based char (Unicode
-  scalar) column of the line's first match. One entry per matching line.
-- `preview`: the line, without its leading whitespace, at most 200 chars.
-  When the first match is far along the line (160 chars or more past the
-  indent), it starts 40 chars before that match with `…`; a longer line
-  ends with `…`. The desktop reads at most the first 400 chars of a line.
-- `ranges`: the matches in `preview`, as `[start, end]` char columns
-  (0-based, end exclusive), cut to what `preview` shows.
+All columns here count **Unicode scalar values** (code points), not
+bytes and not UTF-16 code units: `🦀` is one. In Dart, index the line's
+`runes` (`String.fromCharCodes(s.runes.toList().sublist(a, b))`), not
+the `String` itself, whose `length` and indexes count UTF-16 units (`🦀`
+is two there).
 
-The last event is `{"done":true,"total":N}`: `total` matches were sent.
-At most 2000 are: past that the search stops and the last event has
-`"capped":true`. A query the desktop can't use ends with
+- `path`: the file, relative to `root`, with `/` between parts.
+- `line`: the 1-based line number. One entry per matching line: a line
+  with several matches comes once, with each match in `ranges`. At most
+  1000 lines per file are reported.
+- `col`: the 1-based column of the line's first match in the whole line
+  (leading whitespace included); 1 when `ranges` is empty.
+- `preview`: the line with its leading whitespace dropped (all but what
+  a match in it covers), at most 200 chars. When the first match is far along the line (160 chars or more
+  past the indent), it starts 40 chars before that match with `…`; a
+  longer line ends with `…`. The desktop reads at most the first 400 chars
+  of a line.
+- `ranges`: the matches in `preview`, as `[start, end]` columns (0-based,
+  end exclusive), at most 50 per line, cut to what `preview` shows (the
+  first match is always shown). It is empty when the line's matches all
+  lie past its first 400 chars.
+
+The last event is `{"done":true,"total":N}`: `total` entries (matching
+lines) were sent. At most 2000 are: past that the search stops and the
+last event has `"capped":true`. A query the desktop can't use ends with
 `{"done":true,"total":0,"error":"bad regex: unclosed group"}` (the
-reason, one line). Nothing comes after the last event. Unsubscribing
-stops a search that is still running. Subscribing again (with no
+reason, one line). A device runs at most two searches at once: a third
+stops its oldest running one, which ends with
+`{"done":true,"total":N,"error":"stopped: another search started"}`.
+Nothing comes after the last event. Unsubscribing stops a search that is
+still running. Subscribing again (with no
 `since`) searches again; to search for something else, unsubscribe and
 subscribe with the new `args`.
 
@@ -1286,9 +1301,10 @@ snapshot) and `res_git_diff` (written as the desktop's code writes them,
 `req_git_stage`, `req_git_commit`, `res_git_commit`, `res_git_branches`,
 `res_error_git` (a git failure), `res_error_git_timeout` and
 `res_error_git_busy`. For search:
-`sub_search` (a `sub` with `args`), `ev_search_matches`, `ev_search_done`
-and `ev_search_error` (checked against the desktop's output in
-`crates/app`'s search tests).
+`sub_search` (a `sub` with `args`), `ev_search_matches` (with an astral
+character before a match: column counting), `ev_search_done` and
+`ev_search_error` (the matches and error checked against the desktop's
+output in `crates/app`'s search tests).
 `hello_desktop_2b` is a current desktop's hello, with every feature
 (`hello_desktop_2a` the one before `term`, `buffer_edit`, `git` and
 `search`). Each file is one

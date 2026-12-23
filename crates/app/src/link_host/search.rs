@@ -19,7 +19,7 @@ use std::{
 };
 
 use gpui::App;
-use sai_link::EventSink;
+use sai_link::{EventSink, Peer};
 use sai_search::{FileMatches, Query};
 use serde_json::{Value, json};
 
@@ -27,6 +27,9 @@ use super::{Shared, Topic, files, register, str_arg};
 
 /// Most matches one search sends.
 const CAP: usize = 2000;
+/// Most searches one device runs at once; a new one stops its oldest.
+const PER_PEER: usize = 2;
+const EVICTED: &str = "stopped: another search started";
 /// About this many matches per event.
 const BATCH: usize = 200;
 /// Longest query, in bytes.
@@ -91,13 +94,50 @@ fn bad_query(q: &Query, e: &str) -> String {
     format!("bad {what}: {why}")
 }
 
+/// A running search's controls, kept in its subscription.
+pub(super) struct Ctl {
+    /// The search's cancel flag: set by an unsubscribe, the cap or an
+    /// eviction.
+    cancel: Arc<AtomicBool>,
+    /// Stopped for a newer search of the same device.
+    evicted: AtomicBool,
+    /// Its last event hasn't gone out yet.
+    running: AtomicBool,
+    peer: [u8; 32],
+    /// Start order.
+    seq: u64,
+}
+
 /// Stop a search (its device unsubscribed, or link stopped).
-pub(super) fn stop(flag: &AtomicBool) {
-    flag.store(true, Ordering::SeqCst);
+pub(super) fn stop(ctl: &Ctl) {
+    ctl.cancel.store(true, Ordering::SeqCst);
+}
+
+/// Make room for one more search of `peer`: stop its oldest running ones
+/// past [`PER_PEER`] - 1.
+fn evict(st: &Shared, peer: &[u8; 32]) {
+    let mut running: Vec<Arc<Ctl>> = st
+        .borrow()
+        .subs
+        .values()
+        .filter_map(|s| match &s.topic {
+            Topic::Search(c) if &c.peer == peer && c.running.load(Ordering::SeqCst) => {
+                Some(c.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    running.sort_by_key(|c| c.seq);
+    let over = (running.len() + 1).saturating_sub(PER_PEER);
+    for c in running.iter().take(over) {
+        c.evicted.store(true, Ordering::SeqCst);
+        stop(c);
+    }
 }
 
 pub(super) fn subscribe(
     st: &Shared,
+    peer: &Peer,
     root: &str,
     args: &Value,
     sink: EventSink,
@@ -116,7 +156,7 @@ pub(super) fn subscribe(
     let check = cx
         .background_executor()
         .spawn(async move { files::project_of(&roots, &root) });
-    let st = st.clone();
+    let (st, peer) = (st.clone(), peer.public);
     cx.spawn(async move |cx| {
         let root = match check.await {
             Ok(r) => r,
@@ -125,13 +165,22 @@ pub(super) fn subscribe(
                 return;
             }
         };
-        let cancel = Arc::new(AtomicBool::new(false));
-        let rx = cx.update(|cx| {
-            sink.snapshot(json!({ "matches": [] }));
-            register(&st, Topic::Search(cancel.clone()), sink.clone(), reply, cx);
-            start(&root, q.clone(), cancel.clone(), cx)
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let ctl = Arc::new(Ctl {
+            cancel: Arc::new(AtomicBool::new(false)),
+            evicted: AtomicBool::new(false),
+            running: AtomicBool::new(true),
+            peer,
+            seq: SEQ.fetch_add(1, Ordering::Relaxed) as u64,
         });
-        stream(&root, &q, &cancel, &rx.0, &rx.1, &sink).await;
+        let rx = cx.update(|cx| {
+            evict(&st, &peer);
+            sink.snapshot(json!({ "matches": [] }));
+            register(&st, Topic::Search(ctl.clone()), sink.clone(), reply, cx);
+            start(&root, q.clone(), ctl.cancel.clone(), cx)
+        });
+        stream(&root, &q, &ctl, &rx.0, &rx.1, &sink).await;
+        ctl.running.store(false, Ordering::SeqCst);
     })
     .detach();
 }
@@ -196,13 +245,14 @@ fn start(
 async fn stream(
     root: &Path,
     q: &Query,
-    cancel: &AtomicBool,
+    ctl: &Ctl,
     rx: &async_channel::Receiver<Found>,
     capped: &AtomicBool,
     sink: &EventSink,
 ) {
-    // Set without `capped`: the device unsubscribed.
-    let gone = || cancel.load(Ordering::SeqCst) && !capped.load(Ordering::SeqCst);
+    let evicted = || ctl.evicted.load(Ordering::SeqCst);
+    // Set for neither the cap nor an eviction: the device unsubscribed.
+    let gone = || ctl.cancel.load(Ordering::SeqCst) && !capped.load(Ordering::SeqCst) && !evicted();
     let mut sent = 0;
     let mut end = None;
     while end.is_none() {
@@ -221,6 +271,10 @@ async fn stream(
             }
         }
         if gone() {
+            return;
+        }
+        if evicted() {
+            sink.send(json!({ "done": true, "total": sent, "error": EVICTED }));
             return;
         }
         if !batch.is_empty() {
@@ -281,7 +335,8 @@ fn preview(text: &str, ranges: &[Range<usize>]) -> (String, Vec<[usize; 2]>, usi
     let (start, lead) = if first >= indent + FAR {
         (first - LEAD, "…")
     } else {
-        (indent, "")
+        // A match in the indent itself (a search for spaces) keeps it.
+        (indent.min(first), "")
     };
     let lead_n = lead.chars().count();
     let room = PREVIEW_MAX - lead_n;
@@ -362,6 +417,8 @@ mod tests {
         )
         .unwrap();
         std::fs::write(fx.root.join("src/b.rs"), "fn needle() {}\n").unwrap();
+        // Columns count Unicode scalars: the crab is one.
+        std::fs::write(fx.root.join("src/c.rs"), "// \u{1f980} needle\n").unwrap();
         std::fs::write(fx.root.join("ignored/c.txt"), "needle\n").unwrap();
 
         let (mut all, done) = collect(cx, &search(&fx, json!({"query": "needle"})));
@@ -372,9 +429,10 @@ mod tests {
                 json!({"path": "a.txt", "line": 1, "col": 7, "preview": "let needle = 1;", "ranges": [[4, 10]]}),
                 json!({"path": "a.txt", "line": 3, "col": 1, "preview": "Needle again", "ranges": [[0, 6]]}),
                 json!({"path": "src/b.rs", "line": 1, "col": 4, "preview": "fn needle() {}", "ranges": [[3, 9]]}),
+                json!({"path": "src/c.rs", "line": 1, "col": 6, "preview": "// \u{1f980} needle", "ranges": [[5, 11]]}),
             ]
         );
-        assert_eq!(done, json!({"done": true, "total": 3}));
+        assert_eq!(done, json!({"done": true, "total": 4}));
         // The fixture's entries are this search's.
         for m in fixture("ev_search_matches.json")["matches"]
             .as_array()
@@ -384,7 +442,7 @@ mod tests {
         }
 
         let (all, _) = collect(cx, &search(&fx, json!({"query": "needle", "case": true})));
-        assert_eq!(all.len(), 2);
+        assert_eq!(all.len(), 3);
         let (all, _) = collect(
             cx,
             &search(&fx, json!({"query": "ne+dle\\(", "regex": true})),
@@ -444,6 +502,53 @@ mod tests {
     }
 
     #[gpui::test]
+    fn third_search_stops_the_oldest(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        for i in 0..1000 {
+            std::fs::write(fx.root.join(format!("f{i}.txt")), "needle\n").unwrap();
+        }
+        cx.update(|cx| {
+            cx.set_global(TestProbe {
+                slow: Duration::from_millis(100),
+                ..TestProbe::default()
+            })
+        });
+        // Three topics, one project: the same device's three searches.
+        let mut subs = Vec::new();
+        for tail in ["", "/", "/."] {
+            let topic = topics::search(&format!("{}{tail}", root(&fx)));
+            let rx = fx.client.subscribe(&topic, json!({"query": "needle"}));
+            snapshot(cx, &rx);
+            subs.push(rx);
+        }
+        // The first ends, saying why; the other two run on.
+        let end = loop {
+            let ev = event(cx, &subs[0]);
+            if ev["done"] == true {
+                break ev;
+            }
+        };
+        assert_eq!(end["error"], EVICTED);
+        cx.read(|cx| {
+            let runs = &cx.global::<TestProbe>().runs;
+            assert_eq!(runs.len(), 3);
+            assert!(runs[0].0.load(Ordering::SeqCst));
+            assert!(!runs[1].0.load(Ordering::SeqCst));
+            assert!(!runs[2].0.load(Ordering::SeqCst));
+        });
+        drop(subs);
+        until(cx, |cx| {
+            cx.read(|cx| {
+                cx.global::<TestProbe>()
+                    .runs
+                    .iter()
+                    .all(|r| r.1.load(Ordering::SeqCst))
+            })
+        });
+        fx.stop(cx);
+    }
+
+    #[gpui::test]
     fn match_cap(cx: &mut TestAppContext) {
         let fx = setup(cx);
         let body = "needle\n".repeat(100);
@@ -495,6 +600,9 @@ mod tests {
             &p.chars().skip(LEAD + 1).take(6).collect::<String>(),
             "needle"
         );
+        // A match in the indent keeps what it needs of it.
+        let (p, r, _) = preview("    x", std::slice::from_ref(&(2..5)));
+        assert_eq!((p.as_str(), r), ("  x", vec![[0, 3]]));
         // A long line is cut.
         let (p, r, _) = preview(&"é".repeat(400), std::slice::from_ref(&(0..2)));
         assert_eq!(p.chars().count(), PREVIEW_MAX);

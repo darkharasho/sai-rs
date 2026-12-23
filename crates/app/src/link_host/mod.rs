@@ -168,6 +168,7 @@ pub enum LinkCall {
         reply: mpsc::Sender<Result<Value, String>>,
     },
     Subscribe {
+        peer: Peer,
         topic: String,
         args: Value,
         sink: EventSink,
@@ -241,8 +242,8 @@ impl Host for AppHost {
         sink: EventSink,
     ) -> Result<SubGuard, String> {
         let (reply, rx) = mpsc::channel();
-        let _ = peer;
         let call = LinkCall::Subscribe {
+            peer: peer.clone(),
             topic: topic.to_string(),
             args,
             sink,
@@ -301,8 +302,8 @@ enum Topic {
     Term(String),
     /// A project's repository, by canonical project root (`git/<root>`).
     Git(PathBuf),
-    /// A project search (`search/<root>`), stopped by setting its flag.
-    Search(Arc<std::sync::atomic::AtomicBool>),
+    /// A project search (`search/<root>`).
+    Search(Arc<search::Ctl>),
 }
 
 struct Sub {
@@ -628,11 +629,12 @@ fn handle(st: &Shared, call: LinkCall, cx: &mut App) {
             reply,
         } => request(st, &peer, &op, args, reply, cx),
         LinkCall::Subscribe {
+            peer,
             topic,
             args,
             sink,
             reply,
-        } => subscribe(st, &topic, args, sink, reply, cx),
+        } => subscribe(st, &peer, &topic, args, sink, reply, cx),
         LinkCall::Unsubscribe(key) => unsubscribe(st, key, cx),
         LinkCall::Prompt(req, tx) => {
             let ui = st.borrow().ui.clone();
@@ -1576,6 +1578,7 @@ fn read_header(path: &Path) -> Option<log::Header> {
 
 fn subscribe(
     st: &Shared,
+    peer: &Peer,
     topic: &str,
     args: Value,
     sink: EventSink,
@@ -1647,7 +1650,7 @@ fn subscribe(
     } else if let Some(root) = topic.strip_prefix(topics::GIT_PREFIX) {
         git::subscribe(st, root, sink, reply, cx);
     } else if let Some(root) = topic.strip_prefix(topics::SEARCH_PREFIX) {
-        search::subscribe(st, root, &args, sink, reply, cx);
+        search::subscribe(st, peer, root, &args, sink, reply, cx);
     } else {
         let _ = reply.send(Err(format!("unknown topic: {topic}")));
     }
