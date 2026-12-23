@@ -436,6 +436,12 @@ fn slice_runs(runs: &[TextRun], range: Range<usize>) -> Vec<TextRun> {
     out
 }
 
+impl From<(SystemTime, u64)> for DiskStamp {
+    fn from((mtime, len): (SystemTime, u64)) -> Self {
+        DiskStamp { mtime, len }
+    }
+}
+
 pub(crate) fn disk_stamp(path: &Path) -> Option<DiskStamp> {
     let meta = std::fs::metadata(path).ok()?;
     Some(DiskStamp {
@@ -499,6 +505,11 @@ impl Editor {
     /// Set up everything that depends on the buffer's text, once it's in.
     /// `stamp` is the file as it was when read.
     fn loaded(&mut self, stamp: Option<DiskStamp>, cx: &mut Context<Self>) {
+        // A paired device was editing this file: open on its buffer.
+        let stamp = match self.take_held_buffer(cx) {
+            Some(disk) => disk,
+            None => stamp,
+        };
         let buffer = &self.buffer;
         self.syntax = buffer
             .path()
@@ -525,6 +536,25 @@ impl Editor {
         if let Some(line) = self.pending_goto.take() {
             self.goto_line(line, cx);
         }
+    }
+
+    /// Take the buffer a project keeps for this file because a paired
+    /// device edits it (see `project_model`), so both edit one buffer.
+    /// Returns the disk stamp that buffer was read or written at.
+    fn take_held_buffer(&mut self, cx: &mut Context<Self>) -> Option<Option<DiskStamp>> {
+        if self.buffer.is_dirty() {
+            return None;
+        }
+        let own = self.buffer.path()?.to_path_buf();
+        let canonical = dunce::canonicalize(&own).ok()?;
+        let held = crate::project_model::Projects::take_held_buffer(&canonical, cx)?;
+        self.buffer = held.buffer;
+        self.buffer.set_path(own);
+        self.conflict = held.conflict;
+        if self.buffer.is_dirty() {
+            self.status = Some("Unsaved edits from a paired device".into());
+        }
+        Some(held.disk)
     }
 
     fn empty(buffer: Buffer, bench: bool, cx: &mut Context<Self>) -> Self {
@@ -907,6 +937,80 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.replace(range, text, cx);
+    }
+
+    /// Undo as the keyboard does (tests outside this module).
+    #[cfg(test)]
+    pub(crate) fn undo_for_test(&mut self, cx: &mut Context<Self>) {
+        self.end_composition();
+        self.extra.clear();
+        if let Some((cur, infos)) = self.buffer.undo() {
+            for i in &infos {
+                self.note_edit(i);
+            }
+            self.set_cursor(cur, false, cx);
+        }
+    }
+
+    /// Apply edits a paired device made: char ranges, each against the
+    /// text as the edit before it left it. They are one undo step of their
+    /// own (desktop typing never merges into it, so undo here takes back a
+    /// device's edit only once everything typed after it is undone), and
+    /// the cursors stay where they were in the text. False, changing
+    /// nothing, while the text loads or is read-only.
+    pub(crate) fn apply_remote_edits(
+        &mut self,
+        edits: &[(Range<usize>, String)],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.loading || self.buffer.is_read_only() {
+            return false;
+        }
+        self.end_composition();
+        self.marked = None;
+        self.buffer.begin_batch();
+        for (range, text) in edits {
+            let n = text.chars().count();
+            let info = self
+                .buffer
+                .edit(range.clone(), text, self.cursor, self.cursor);
+            self.note_edit(&info);
+            self.cursor = save::shift(self.cursor, range, n);
+            self.anchor = save::shift(self.anchor, range, n);
+            for s in &mut self.extra {
+                s.cursor = save::shift(s.cursor, range, n);
+                s.anchor = save::shift(s.anchor, range, n);
+            }
+        }
+        self.buffer.end_batch();
+        cx.notify();
+        true
+    }
+
+    /// Save for a paired device, behind the same guard as Save here: a
+    /// file changed on disk since it was last read or written isn't
+    /// overwritten unless `force`. `Ok(false)`: it changed on disk.
+    pub(crate) fn save_for_link(
+        &mut self,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, String> {
+        if self.loading {
+            return Err("the file is still loading".into());
+        }
+        self.cfg = AppSettings::get(cx).editor.clone();
+        self.clean_up_for_save();
+        self.write_to_disk(false, force, cx);
+        if self.conflict {
+            Ok(false)
+        } else if self.buffer.is_dirty() {
+            Err(self
+                .status
+                .as_ref()
+                .map_or("couldn't save".into(), |s| s.to_string()))
+        } else {
+            Ok(true)
+        }
     }
 
     /// Every buffer edit (and undo/redo/reload step) comes through here, so

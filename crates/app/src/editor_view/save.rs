@@ -45,7 +45,7 @@ pub fn cleanup_edits(
 
 /// Where `pos` lands after `range` is replaced by `inserted` chars. A
 /// cursor right at a pure insertion stays before it.
-fn shift(pos: usize, range: &Range<usize>, inserted: usize) -> usize {
+pub(super) fn shift(pos: usize, range: &Range<usize>, inserted: usize) -> usize {
     if pos > range.end || (pos == range.end && !range.is_empty()) {
         pos - range.len() + inserted
     } else if pos > range.start {

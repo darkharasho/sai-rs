@@ -543,6 +543,7 @@ fn start_server(
                 features::CHAT_UNQUEUE,
                 features::ATTACHMENTS,
                 features::TERM,
+                features::BUFFER_EDIT,
             ]
             .map(String::from)
             .to_vec(),
@@ -582,9 +583,10 @@ fn release_all(st: &Shared, cx: &mut App) {
         let mut s = st.borrow_mut();
         s.model_subs.clear();
         s.projects_sub = None;
-        s.files = files::Files::default();
         (std::mem::take(&mut s.subs), std::mem::take(&mut s.work))
     };
+    files::release_all(st, cx);
+    st.borrow_mut().files = files::Files::default();
     term::release_all(st, cx);
     let mut held: Vec<(String, Held)> = work.into_iter().collect();
     held.extend(subs.into_values().filter_map(|sub| match sub.topic {
@@ -617,6 +619,7 @@ fn handle(st: &Shared, call: LinkCall, cx: &mut App) {
         LinkCall::PeersChanged => {
             release_orphans(st, cx);
             term::peers_changed(st, cx);
+            files::peers_changed(st, cx);
             let ui = st.borrow().ui.clone();
             ui.update(cx, |_, cx| cx.emit(LinkHostEvent::PeersChanged));
         }
@@ -1226,8 +1229,13 @@ fn request(st: &Shared, peer: &Peer, op: &str, args: Value, reply: Reply, cx: &m
                 chat_op(&st2, &op, &id, &args, model, cx)
             });
         }
-        ops::FS_LIST | ops::BUFFER_SPANS | ops::CANVAS_LIST | ops::CANVAS_TOGGLE => {
-            files::request(st, op, &args, reply, cx);
+        ops::FS_LIST
+        | ops::BUFFER_SPANS
+        | ops::BUFFER_EDIT
+        | ops::BUFFER_SAVE
+        | ops::CANVAS_LIST
+        | ops::CANVAS_TOGGLE => {
+            files::request(st, peer, op, &args, reply, cx);
         }
         ops::CHAT_UPLOAD | ops::CHAT_ATTACHMENT => attachments::request(op, args, reply, cx),
         ops::TERM_LIST
@@ -1666,6 +1674,10 @@ pub(super) mod tests {
         pub(super) attachments: PathBuf,
         pub(super) model: Entity<ProjectModel>,
         pub(super) client: Arc<LinkClient>,
+        /// The device's identity folder and its pairing with the desktop,
+        /// to connect again ([`Fx::reconnect`]).
+        dev: PathBuf,
+        desktop: Pairing,
     }
 
     pub(super) fn setup(cx: &mut TestAppContext) -> Fx {
@@ -1739,17 +1751,24 @@ pub(super) mod tests {
             may_open_workspaces: false,
             may_start_agent_chats: false,
         };
-        let client = Arc::new(LinkClient::connect(dev, desktop).unwrap());
+        let client = Arc::new(LinkClient::connect(dev.clone(), desktop.clone()).unwrap());
         Fx {
             _dir: dir,
             root,
             attachments,
             model,
             client,
+            dev,
+            desktop,
         }
     }
 
     impl Fx {
+        /// The same device, connected again.
+        pub(super) fn reconnect(&self) -> Arc<LinkClient> {
+            Arc::new(LinkClient::connect(self.dev.clone(), self.desktop.clone()).unwrap())
+        }
+
         pub(super) fn stop(self, cx: &mut TestAppContext) {
             self.client.close();
             cx.update(stop);

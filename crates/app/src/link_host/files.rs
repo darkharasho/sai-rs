@@ -1,6 +1,6 @@
 //! Files, buffers and canvases over link (docs/link-protocol.md sections
-//! 10-12): browse a project's folders, follow a file read-only with
-//! highlight spans, and read and tick canvases.
+//! 10-12): browse a project's folders, follow a file with highlight
+//! spans, edit and save it ([`edit`]), and read and tick canvases.
 //!
 //! Every path a device names is canonicalised off the UI thread and must
 //! lie inside an open project's root (`Projects`); anything else is
@@ -9,14 +9,15 @@
 //! A followed file is a [`Doc`], shared by every subscription to it. Its
 //! text comes from the desktop editor that has the file open, if one does
 //! (unsaved edits included; each change goes out as the one edit that
-//! covers it), else from the disk, looked at every [`POLL`] the way the
-//! editor and canvas tabs watch theirs (a change goes out as a whole
-//! replacement). Highlight spans are worked out off the UI thread, with
+//! covers it), else from the buffer a project keeps for devices' edits
+//! (see `project_model`), else from the disk, looked at every [`POLL`]
+//! the way the editor and canvas tabs watch theirs (a change goes out as
+//! a whole replacement). Highlight spans are worked out off the UI thread, with
 //! the parsed tree kept per version while the file is followed or was
 //! asked for spans in the last [`KEEP`].
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Mutex, mpsc},
@@ -25,7 +26,7 @@ use std::{
 
 use gpui::{App, Entity, Subscription, Task, WeakEntity};
 use ropey::Rope;
-use sai_link::{EventSink, proto::ops};
+use sai_link::{EventSink, Peer, proto::ops};
 use sai_syntax::Syntax;
 use serde_json::{Value, json};
 
@@ -57,6 +58,8 @@ type SubReply = mpsc::Sender<Result<u64, String>>;
 pub(super) struct Files {
     docs: HashMap<PathBuf, Doc>,
     canvases: HashMap<PathBuf, Canvas>,
+    /// Buffers kept for devices' unsaved edits, by (file, device key).
+    holds: HashMap<(PathBuf, [u8; 32]), edit::Hold>,
     /// The last version handed out: versions only go up, across files.
     version: u64,
 }
@@ -108,6 +111,13 @@ struct Doc {
     stamp: Option<Stamp>,
     /// The editor the text comes from.
     editor: Option<Attached>,
+    /// Else the version of the project's kept buffer it was taken at.
+    held: Option<u64>,
+    /// The edits that made each version since `floor`, oldest first, to
+    /// rebase device edits made against an older version.
+    history: VecDeque<(u64, Vec<edit::Span>)>,
+    /// The oldest version `history` reaches back to.
+    floor: u64,
     /// A sync is running; `dirty`: run another after it.
     syncing: bool,
     dirty: bool,
@@ -136,6 +146,48 @@ struct Canvas {
 /// What a sync found: the change, the new text and its disk stamp.
 type Found = (Delta, Text, Option<Stamp>);
 
+/// Where a doc's text comes from now.
+enum Source {
+    /// A desktop editor with the file open: its buffer version and text.
+    Editor(Entity<Editor>, u64, Rope),
+    /// The buffer a project keeps for devices' edits: version and text.
+    Held(u64, Rope),
+    Disk,
+}
+
+/// What a sync took its text from.
+enum Took {
+    Editor(Entity<Editor>, u64),
+    Held(u64),
+    Disk,
+}
+
+/// The source of canonical `path` (named `aliases` by editors) now:
+/// `prefer`, the editor it came from, if that is still open.
+fn source(
+    path: &Path,
+    aliases: &[PathBuf],
+    prefer: Option<&WeakEntity<Editor>>,
+    cx: &App,
+) -> Source {
+    let editor = prefer
+        .and_then(|w| w.upgrade())
+        .or_else(|| editor_view::open_editor_at(aliases, cx))
+        .and_then(|e| {
+            let (v, rope) = e.read(cx).text_snapshot()?;
+            Some((e, v, rope))
+        });
+    if let Some((e, v, rope)) = editor {
+        return Source::Editor(e, v, rope);
+    }
+    Projects::held_buffer_model(path, cx)
+        .and_then(|m| {
+            let h = m.read(cx).held_buffer(path)?;
+            Some(Source::Held(h.buffer.version(), h.buffer.rope().clone()))
+        })
+        .unwrap_or(Source::Disk)
+}
+
 /// What changed between two texts of a file.
 enum Delta {
     Same,
@@ -144,6 +196,10 @@ enum Delta {
     /// Too large either side: send a fresh snapshot.
     Snapshot,
 }
+
+mod edit;
+
+pub(super) use edit::{peers_changed, release_all};
 
 // ---- Paths ----
 
@@ -274,10 +330,19 @@ fn stamp_of(path: &Path) -> Option<Stamp> {
 
 // ---- Requests ----
 
-pub(super) fn request(st: &Shared, op: &str, args: &Value, reply: Reply, cx: &mut App) {
+pub(super) fn request(
+    st: &Shared,
+    peer: &Peer,
+    op: &str,
+    args: &Value,
+    reply: Reply,
+    cx: &mut App,
+) {
     let r = match op {
         ops::FS_LIST => fs_list(args, reply.clone(), cx),
         ops::BUFFER_SPANS => buffer_spans(st, args, reply.clone(), cx),
+        ops::BUFFER_EDIT => edit::buffer_edit(st, peer, args, reply.clone(), cx),
+        ops::BUFFER_SAVE => edit::buffer_save(st, peer, args, reply.clone(), cx),
         ops::CANVAS_LIST => canvas_list(args, reply.clone(), cx),
         ops::CANVAS_TOGGLE => canvas_toggle(st, args, reply.clone(), cx),
         _ => Err(format!("unknown op: {op}")),
@@ -385,7 +450,7 @@ pub(super) fn subscribe_buffer(
 }
 
 pub(super) fn buffer_unsubscribed(st: &Shared, path: &Path) {
-    if followed(st, path) {
+    if kept(st, path) {
         return;
     }
     let idle = st
@@ -405,6 +470,12 @@ fn followed(st: &Shared, path: &Path) -> bool {
         .subs
         .values()
         .any(|s| matches!(&s.topic, Topic::Buffer(p) if p == path))
+}
+
+/// A doc stays while followed or while a device holds unsaved edits of it
+/// (so their versions can still be rebased).
+fn kept(st: &Shared, path: &Path) -> bool {
+    followed(st, path) || st.borrow().files.holds.keys().any(|(p, _)| p == path)
 }
 
 fn buffer_sinks(st: &Shared, path: &Path) -> Vec<EventSink> {
@@ -449,27 +520,26 @@ fn open_doc(st: &Shared, target: PathBuf, cx: &mut App) -> Task<Result<PathBuf, 
         if cx.update(|_| st.borrow().files.docs.contains_key(&path)) {
             return Ok(path);
         }
-        // An open editor's text (unsaved edits too), else the file's.
-        let (aliases, editor) = cx.update(|cx| {
+        // An open editor's text (unsaved edits too), else the kept
+        // buffer's, else the file's.
+        let (aliases, src) = cx.update(|cx| {
             let aliases = aliases(&path, cx);
-            let editor = editor_view::open_editor_at(&aliases, cx).and_then(|e| {
-                let (v, rope) = e.read(cx).text_snapshot()?;
-                Some((e, v, rope))
-            });
-            (aliases, editor)
+            let src = source(&path, &aliases, None, cx);
+            (aliases, src)
         });
-        let (text, stamp, editor) = match editor {
-            Some((e, v, rope)) => (Text::from_rope(rope), None, Some((e, v))),
-            None => {
+        let (text, stamp, took) = match src {
+            Source::Editor(e, v, rope) => (Text::from_rope(rope), None, Took::Editor(e, v)),
+            Source::Held(v, rope) => (Text::from_rope(rope), None, Took::Held(v)),
+            Source::Disk => {
                 let p = path.clone();
                 let (text, stamp) = cx
                     .background_executor()
                     .spawn(async move { read_text(&p) })
                     .await?;
-                (text, stamp, None)
+                (text, stamp, Took::Disk)
             }
         };
-        cx.update(|cx| insert_doc(&st, &path, aliases, text, stamp, editor, cx));
+        cx.update(|cx| insert_doc(&st, &path, aliases, text, stamp, took, cx));
         Ok(path)
     })
 }
@@ -480,7 +550,7 @@ fn insert_doc(
     aliases: Vec<PathBuf>,
     text: Text,
     stamp: Option<Stamp>,
-    editor: Option<(Entity<Editor>, u64)>,
+    took: Took,
     cx: &mut App,
 ) {
     // Opened meanwhile by another request.
@@ -488,7 +558,11 @@ fn insert_doc(
         return;
     }
     let poll = poll_doc(st, path.to_path_buf(), cx);
-    let editor = editor.map(|(e, v)| attach(st, path, &e, v, cx));
+    let (editor, held) = match took {
+        Took::Editor(e, v) => (Some(attach(st, path, &e, v, cx)), None),
+        Took::Held(v) => (None, Some(v)),
+        Took::Disk => (None, None),
+    };
     let mut s = st.borrow_mut();
     let version = s.files.next_version();
     s.files.docs.insert(
@@ -500,6 +574,9 @@ fn insert_doc(
             version,
             stamp,
             editor,
+            held,
+            history: VecDeque::new(),
+            floor: version,
             syncing: false,
             dirty: false,
             spans_at: None,
@@ -595,11 +672,12 @@ fn poll_doc(st: &Shared, path: PathBuf, cx: &mut App) -> Task<()> {
                     None => return false,
                     Some(d) => d.spans_at.is_none_or(|t| t.elapsed() > KEEP),
                 };
-                if idle && !followed(&st, &path) {
+                if idle && !kept(&st, &path) {
                     let doc = st.borrow_mut().files.docs.remove(&path);
                     drop(doc);
                     return false;
                 }
+                edit::check_held_disk(&st, &path, cx);
                 sync(&st, &path, cx);
                 true
             });
@@ -612,9 +690,10 @@ fn poll_doc(st: &Shared, path: PathBuf, cx: &mut App) -> Task<()> {
 
 /// Bring a doc's text up to date with its source and tell its
 /// subscribers what changed. Syncs asked for while one runs fold into one
-/// more after it.
+/// more after it; one that finds the doc changed meanwhile (a device's
+/// edit) throws its result away and runs again.
 fn sync(st: &Shared, path: &Path, cx: &mut App) {
-    let (aliases, attached, old, stamp) = {
+    let (aliases, attached, held, old, stamp, base) = {
         let mut s = st.borrow_mut();
         let Some(d) = s.files.docs.get_mut(path) else {
             return;
@@ -625,62 +704,74 @@ fn sync(st: &Shared, path: &Path, cx: &mut App) {
         }
         d.syncing = true;
         let attached = d.editor.as_ref().map(|a| (a.editor.clone(), a.version));
-        (d.aliases.clone(), attached, d.text.clone(), d.stamp)
+        (
+            d.aliases.clone(),
+            attached,
+            d.held,
+            d.text.clone(),
+            d.stamp,
+            d.version,
+        )
     };
-    // The source now: the editor it came from, one opened since, or disk.
-    let editor = attached
-        .as_ref()
-        .and_then(|(w, _)| w.upgrade())
-        .or_else(|| editor_view::open_editor_at(&aliases, cx))
-        .and_then(|e| {
-            let (v, rope) = e.read(cx).text_snapshot()?;
-            Some((e, v, rope))
-        });
-    let from_editor = attached.is_some();
+    // The source now: the editor it came from, one opened since, the
+    // project's kept buffer, or disk.
+    let src = source(path, &aliases, attached.as_ref().map(|(w, _)| w), cx);
+    let from_buffer = attached.is_some() || held.is_some();
     // `Err`: the path no longer resolves to itself; stop following it.
-    let job: Task<Result<Option<Found>, ()>> = match &editor {
-        Some((e, v, rope)) => {
+    let (job, took): (Task<Result<Option<Found>, ()>>, Took) = match src {
+        Source::Editor(e, v, rope) => {
             let same = attached
                 .as_ref()
-                .is_some_and(|(w, av)| w.entity_id() == e.entity_id() && av == v);
-            if same {
+                .is_some_and(|(w, av)| w.entity_id() == e.entity_id() && *av == v);
+            let job = if same {
                 Task::ready(Ok(None))
             } else {
-                let rope = rope.clone();
                 cx.background_executor().spawn(async move {
                     let new = Text::from_rope(rope);
                     Ok(Some((delta(&old, &new, false), new, None)))
                 })
-            }
+            };
+            (job, Took::Editor(e, v))
         }
-        None => {
+        Source::Held(v, rope) => {
+            let job = if held == Some(v) {
+                Task::ready(Ok(None))
+            } else {
+                cx.background_executor().spawn(async move {
+                    let new = Text::from_rope(rope);
+                    Ok(Some((delta(&old, &new, false), new, None)))
+                })
+            };
+            (job, Took::Held(v))
+        }
+        Source::Disk => {
             let p = path.to_path_buf();
-            cx.background_executor().spawn(async move {
-                // Back from an editor, the text may hold unsaved edits
-                // that were thrown away: compare with the disk whatever
-                // its stamp says.
+            let job = cx.background_executor().spawn(async move {
+                // Back from an editor or a kept buffer, the text may hold
+                // unsaved edits that were thrown away: compare with the
+                // disk whatever its stamp says.
                 match still_there(&p) {
                     Some(false) => return Err(()),
                     None => return Ok(None),
                     Some(true) => {}
                 }
-                if !from_editor && stamp_of(&p) == stamp {
+                if !from_buffer && stamp_of(&p) == stamp {
                     return Ok(None);
                 }
                 let Ok((new, stamp)) = read_text(&p) else {
                     return Ok(None);
                 };
                 Ok(Some((delta(&old, &new, true), new, stamp)))
-            })
+            });
+            (job, Took::Disk)
         }
     };
     let st = st.clone();
     let path = path.to_path_buf();
-    let editor = editor.map(|(e, v, _)| (e, v));
     cx.spawn(async move |cx| {
         let found = job.await;
         cx.update(|cx| match found {
-            Ok(found) => finish_sync(&st, &path, found, editor, cx),
+            Ok(found) => finish_sync(&st, &path, base, found, took, cx),
             Err(()) => stop_doc(&st, &path),
         });
     })
@@ -701,72 +792,134 @@ fn stop_doc(st: &Shared, path: &Path) {
 fn finish_sync(
     st: &Shared,
     path: &Path,
+    base: u64,
     found: Option<Found>,
-    editor: Option<(Entity<Editor>, u64)>,
+    took: Took,
     cx: &mut App,
 ) {
+    let (attached_id, changed) = {
+        let mut s = st.borrow_mut();
+        let Some(d) = s.files.docs.get_mut(path) else {
+            return;
+        };
+        let changed = d.version != base;
+        if changed {
+            d.syncing = false;
+            d.dirty = false;
+        }
+        (d.editor.as_ref().map(|a| a.editor.entity_id()), changed)
+    };
+    // Found against a text that has changed since: look again.
+    if changed {
+        sync(st, path, cx);
+        return;
+    }
     // A new source editor is watched from now on.
-    let attached_id = st
-        .borrow()
-        .files
-        .docs
-        .get(path)
-        .and_then(|d| d.editor.as_ref().map(|a| a.editor.entity_id()));
-    let fresh = match &editor {
-        Some((e, v)) if attached_id != Some(e.entity_id()) => Some(attach(st, path, e, *v, cx)),
+    let fresh = match &took {
+        Took::Editor(e, v) if attached_id != Some(e.entity_id()) => {
+            Some(attach(st, path, e, *v, cx))
+        }
         _ => None,
     };
     let (send, again) = {
         let mut s = st.borrow_mut();
-        let files = &mut s.files;
-        let Some(d) = files.docs.get_mut(path) else {
+        let Some(d) = s.files.docs.get_mut(path) else {
             return;
         };
         d.syncing = false;
-        match (editor, fresh) {
-            (None, _) => d.editor = None,
-            (Some(_), Some(a)) => d.editor = Some(a),
-            (Some((_, v)), None) => {
+        let from_disk = matches!(took, Took::Disk);
+        match (took, fresh) {
+            (Took::Disk, _) => {
+                d.editor = None;
+                d.held = None;
+            }
+            (Took::Held(v), _) => {
+                d.editor = None;
+                d.held = Some(v);
+            }
+            (Took::Editor(..), Some(a)) => {
+                d.editor = Some(a);
+                d.held = None;
+            }
+            (Took::Editor(_, v), None) => {
                 if let Some(a) = d.editor.as_mut() {
                     a.version = v;
                 }
+                d.held = None;
             }
         }
         let mut send = None;
         if let Some((delta, text, stamp)) = found {
             d.stamp = stamp;
-            if !matches!(delta, Delta::Same) {
-                d.text = text;
-                let version = files.next_version();
-                let d = files.docs.get_mut(path).expect("still there");
-                d.version = version;
-                send = Some(match delta {
-                    Delta::Edit(start, end, text) => (
-                        false,
-                        json!({
-                            "version": version,
-                            "edits": [{ "range": [start, end], "text": text }],
-                        }),
-                    ),
-                    _ => (true, doc_snapshot(path, d)),
-                });
-            }
+            send = match delta {
+                Delta::Same => None,
+                // A whole replacement (from disk) can't be rebased past.
+                Delta::Edit(start, end, new) => {
+                    Some((text, Some(vec![(start, end, new)]), !from_disk))
+                }
+                Delta::Snapshot => Some((text, None, false)),
+            };
         }
-        let d = files.docs.get_mut(path).expect("still there");
         (send, std::mem::take(&mut d.dirty))
     };
-    if let Some((snapshot, data)) = send {
-        for sink in buffer_sinks(st, path) {
-            if snapshot {
-                sink.snapshot(data.clone());
-            } else {
-                sink.send(data.clone());
-            }
-        }
+    if let Some((text, edits, rebase)) = send {
+        publish(st, path, text, edits, rebase, None);
     }
     if again {
         sync(st, path, cx);
     }
+}
+
+/// Give a doc its new `text` and a new version, and tell its subscribers:
+/// `edits` (each `(start_byte, end_byte, text)` against the text as the
+/// edit before it left it) as an event, or a fresh snapshot without them
+/// or when the text is too large. `rebase`: device edits made before this
+/// version may be moved past these edits (else they conflict). `edit_id`:
+/// the device's tag for its edit, sent along. Returns the version.
+fn publish(
+    st: &Shared,
+    path: &Path,
+    text: Text,
+    edits: Option<Vec<(usize, usize, String)>>,
+    rebase: bool,
+    edit_id: Option<&str>,
+) -> Option<u64> {
+    let (version, data, snapshot) = {
+        let mut s = st.borrow_mut();
+        let files = &mut s.files;
+        let version = files.next_version();
+        let d = files.docs.get_mut(path)?;
+        d.text = text;
+        d.version = version;
+        let edits = edits.filter(|_| matches!(d.text, Text::Full(_)));
+        let spans = edits
+            .as_ref()
+            .filter(|_| rebase)
+            .map(|e| e.iter().map(|(s, e, t)| (*s, *e, t.len())).collect());
+        edit::record(d, version, spans);
+        match edits {
+            Some(edits) => {
+                let edits: Vec<Value> = edits
+                    .into_iter()
+                    .map(|(s, e, t)| json!({ "range": [s, e], "text": t }))
+                    .collect();
+                let mut data = json!({ "version": version, "edits": edits });
+                if let Some(id) = edit_id {
+                    data["edit_id"] = json!(id);
+                }
+                (version, data, false)
+            }
+            None => (version, doc_snapshot(path, d), true),
+        }
+    };
+    for sink in buffer_sinks(st, path) {
+        if snapshot {
+            sink.snapshot(data.clone());
+        } else {
+            sink.send(data.clone());
+        }
+    }
+    Some(version)
 }
 
 /// The change from `old` to `new`: the whole text (`whole`), else the one

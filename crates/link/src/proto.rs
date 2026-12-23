@@ -128,6 +128,8 @@ pub mod ops {
     pub const TERM_INPUT: &str = "term.input";
     pub const TERM_RESIZE: &str = "term.resize";
     pub const TERM_CLOSE: &str = "term.close";
+    pub const BUFFER_EDIT: &str = "buffer.edit";
+    pub const BUFFER_SAVE: &str = "buffer.save";
 }
 
 /// Subscription topics. `project/<root>`, `chat/<id>`,
@@ -179,6 +181,8 @@ pub mod features {
     pub const ATTACHMENTS: &str = "attachments";
     /// The desktop serves the `term.*` ops and `term/<id>` topics.
     pub const TERM: &str = "term";
+    /// The desktop serves `buffer.edit` and `buffer.save`.
+    pub const BUFFER_EDIT: &str = "buffer_edit";
 }
 
 #[cfg(test)]

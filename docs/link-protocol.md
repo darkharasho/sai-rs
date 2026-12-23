@@ -320,14 +320,16 @@ MUST be ignored (not an error). Fields marked optional may be absent or
   pairing; unknown values are shown as is. Desktops omit it.
 - `features` (absent means none): strings; this version defines `chat`,
   `workspaces`, `notify`, `files`, `buffer`, `canvas`, `chat_unqueue`,
-  `attachments` and `term`. A side hides what the other doesn't list and
-  ignores unknown names. `files`, `buffer`, `canvas`, `chat_unqueue`,
-  `attachments` and `term` were added later (phase 2a and after) without a
-  version bump: a desktop without them answers their ops and topics with
-  `unknown op` and `unknown topic`. `chat_unqueue` means the desktop serves
-  `chat.unqueue` (it comes with `chat`); `attachments` that it serves
-  `chat.upload` and `chat.attachment`; `term` that it serves the `term.*`
-  ops and `term/<id>` topics. Devices send no features.
+  `attachments`, `term` and `buffer_edit`. A side hides what the other
+  doesn't list and ignores unknown names. `files`, `buffer`, `canvas`,
+  `chat_unqueue`, `attachments`, `term` and `buffer_edit` were added later
+  (phase 2a and after) without a version bump: a desktop without them
+  answers their ops and topics with `unknown op` and `unknown topic`.
+  `chat_unqueue` means the desktop serves `chat.unqueue` (it comes with
+  `chat`); `attachments` that it serves `chat.upload` and
+  `chat.attachment`; `term` that it serves the `term.*` ops and
+  `term/<id>` topics; `buffer_edit` that it serves `buffer.edit` and
+  `buffer.save` (it comes with `buffer`). Devices send no features.
 
 Each side sends exactly one `hello`: the device first, then the desktop
 (sections 4.4 and 5).
@@ -439,6 +441,8 @@ absolute desktop paths. `args` is a JSON object.
 | `chat.page` | `{chat_id, before, limit}` | `{items, first_index}` |
 | `fs.list` | `{root, path}` | `{entries: [Entry]}` |
 | `buffer.spans` | `{root, path, from, to}` | `{version, lines}` |
+| `buffer.edit` | `{root, path, base_version, edits, edit_id?}` | `{version}` |
+| `buffer.save` | `{root, path, version, force?}` | `{saved: true, version}` or `{saved: false, conflict: "disk"}` |
 | `canvas.list` | `{root}` | `{canvases: [{name, modified}]}` |
 | `canvas.toggle` | `{root, name, line, checked, text?}` | `{}` |
 | `chat.upload` | `{name, kind, data}` | `{path, kind, name}` |
@@ -541,6 +545,68 @@ time the desktop looks at a followed file (see `buffer/<root>/<path>`).
   `too_large` file fails with `too large: ...`. The desktop works spans out
   off its UI thread and keeps the parse of a file while it is subscribed to
   or was asked for spans in the last minute. Needs feature `buffer`.
+- `buffer.edit {root, path, base_version, edits, edit_id?}`: edits the
+  file. `edits` is `[{range: [start_byte, end_byte], text}]` exactly as in
+  the buffer topic's events (applied in order, each against the text as
+  the one before it left it), made against the text of version
+  `base_version` (a version the device got from the topic or from an
+  earlier `buffer.edit`). At most 1000 edits and 2 MiB of text per request.
+  The desktop is the authority:
+  - If the text changed since `base_version` (the desktop typing, an agent,
+    another device), the edits are *rebased*: their ranges move past the
+    edits made since. An edit made since that ends where a device edit
+    starts counts as before it (two insertions at one place keep the one
+    the desktop has first), one that starts where it ends as after it.
+  - If a device edit overlaps an edit made since, or `base_version` is too
+    old for the desktop to rebase from (it remembers the last 256 versions
+    of a followed file; a whole-text change from disk, or a fresh
+    snapshot, can't be rebased past), nothing changes and the request
+    fails with exactly `conflict`. The device drops its unacknowledged
+    edits of that region and takes the text from the topic's next event
+    or snapshot (re-subscribing without `since` gets a fresh one).
+  - Ranges are checked after the rebase: outside the text, or not on a
+    UTF-8 character boundary, fails with `bad range: ...`.
+    `base_version` newer than the text fails with `unknown version: <n>`;
+    a `too_large` file fails with `too large: ...`; a file the desktop
+    shows read-only (not UTF-8, binary) fails with `read-only: ...`.
+
+  Returns `{version}`: the version the text has with the edits applied.
+  Every subscriber to `buffer/<root>/<path>`, the sender included, gets
+  them as a normal event of that version, with the edits as applied
+  (rebased) and `edit_id` if the device sent one (a string of at most 128
+  bytes, the device's own tag: the event can arrive before or after the
+  answer, so the device matches its own edits by `edit_id` or by
+  version). An empty `edits` returns the current version and sends
+  nothing.
+
+  Where the edits go: if a desktop editor has the file open, into its
+  buffer, live, unsaved, as one undo step of their own there (the
+  desktop's undo takes a device's edit back only once everything typed
+  after it is undone; the device keeps its own undo history). Otherwise
+  into a buffer the desktop keeps for the file, unsaved (the file on disk
+  doesn't change); a desktop editor opened on the file later shows that
+  buffer, device edits and all. The desktop keeps it while the device is
+  connected and for 10 minutes after it disconnects (the same time as
+  section 9's resume), until the device saves it, or until a desktop
+  editor takes it over; after that, unsaved device edits are dropped and
+  the text is the disk's again (subscribers get that as an event). While
+  kept, the file is watched like an open editor's: changed on disk with
+  no unsaved edits, the buffer reloads (an event); changed under unsaved
+  edits, the next save reports the conflict. Needs feature `buffer_edit`.
+- `buffer.save {root, path, version, force?}`: writes the file's text as
+  the desktop has it now: `version` (or newer; a newer text includes the
+  edits of `version`) to disk, with the desktop editor's guard: if the
+  file changed on disk since the desktop last read or wrote it, nothing is
+  written and it returns `{saved: false, conflict: "disk"}` (not an
+  error). The device shows the conflict and can save again with
+  `force: true` to overwrite, or re-subscribe for the text. On success it
+  returns `{saved: true, version}`, `version` being the version saved:
+  saving through an open desktop editor applies the editor's save
+  settings (trimming trailing whitespace, adding a final newline), which
+  reach subscribers as an event first. With no desktop editor open on
+  the file and no kept buffer (nothing unsaved anywhere) it returns
+  `{saved: true, version}` without writing. Other failures (no
+  permission) are errors with the reason. Needs feature `buffer_edit`.
 - `canvas.list {root}`: the canvases of the project at `root` (which MUST be
   a project root): the Markdown files in `<root>/.sai/canvas/`, regular
   files only (no symlinks), whose names are made of letters, digits, `-`
@@ -715,10 +781,12 @@ text. Unknown `kind`s MUST be ignored. Needs feature `notify`.
 
 ### `buffer/<root>/<path>`
 
-A file, read-only. Everything after `buffer/` is the file's absolute path:
+A file. Everything after `buffer/` is the file's absolute path:
 the project root, `/`, and the file's path inside the project (for example
 `buffer//home/u/code/app/src/main.rs`). The path rule of section 10
-applies; a folder or a missing file is refused. Needs feature `buffer`.
+applies; a folder or a missing file is refused. Needs feature `buffer`;
+with `buffer_edit` the device can edit and save it (`buffer.edit`,
+`buffer.save`).
 
 Snapshot `data`:
 
@@ -743,7 +811,9 @@ Snapshot `data`:
   for spans.
 
 Where the text comes from: if a desktop editor has the file open, its text
-as shown there, unsaved edits included; otherwise the file on disk.
+as shown there, unsaved edits included; otherwise the buffer the desktop
+keeps for devices' unsaved edits (see `buffer.edit`), if any; otherwise
+the file on disk.
 
 Event `data` (`snapshot:false`):
 
@@ -759,6 +829,8 @@ the text has `version`. Events are sent when the text changes:
 - edited in an open desktop editor (typing, undo, a reload, an agent's write
   the editor picked up): one edit covering what changed, sent as the edit
   happens;
+- a device's `buffer.edit`: its edits as applied, and its `edit_id` if it
+  sent one (`fixtures/v1/ev_buffer_device_edit.json`);
 - changed on disk with no editor open (an agent's write, a checkout): one
   edit replacing the whole text, `{"range":[0, <old length in bytes>], "text": <new text>}`.
   The desktop looks at the file about once a second.
@@ -1041,9 +1113,13 @@ question). For files, buffers and canvases: `res_fs_list`,
 `res_error_outside_attachments`. For terminals: `req_term_create`,
 `res_term_list`, `req_term_input`, `ev_term_snapshot` and `ev_term_rows`
 (an event on that snapshot), written as the desktop's code writes them
-(`term_fixtures_are_desktop_output` in `crates/app`). `hello_desktop_2b` is
-a current desktop's hello, with every feature (`hello_desktop_2a` the one
-before `term`). Each file is one
+(`term_fixtures_are_desktop_output` in `crates/app`). For buffer edits:
+`req_buffer_edit` (an edit of `ev_buffer_edits`' text, version 13),
+`res_buffer_edit`, `ev_buffer_device_edit` (the event it makes),
+`res_error_conflict`, `req_buffer_save`, `res_buffer_save` and
+`res_buffer_save_conflict`. `hello_desktop_2b` is a current desktop's
+hello, with every feature (`hello_desktop_2a` the one before `term` and
+`buffer_edit`). Each file is one
 application message. Decode it, re-encode it, and compare as JSON values.
 
 `fold/*.json` are not messages either: each is

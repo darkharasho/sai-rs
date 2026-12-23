@@ -1,0 +1,1 @@
+{"t":"req","id":30,"op":"buffer.edit","args":{"root":"/home/u/code/app","path":"src/main.rs","base_version":13,"edits":[{"range":[11,11],"text":"\n    init();"}],"edit_id":"p7"}}

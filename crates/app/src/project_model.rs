@@ -6,6 +6,13 @@
 //! A project also knows its terminals: the desktop's terminal tabs, and
 //! terminals a paired device made, which live here (held by a
 //! [`TermLease`]) with no tab showing them.
+//!
+//! Files are shared by path between desktop editors and devices: a file a
+//! device edits while no desktop editor has it open lives here as a
+//! [`HeldBuffer`] (held by a [`BufferLease`]), and a desktop editor opened
+//! on it later takes that same buffer, unsaved device edits and undo
+//! history included (`Projects::take_held_buffer`). While an editor has
+//! the file open, device edits go to the editor's buffer instead.
 
 use std::{
     cell::Cell,
@@ -18,6 +25,7 @@ use std::{
 
 use async_channel::Receiver;
 use gpui::{App, AppContext, Context, Entity, EntityId, EventEmitter, Global, Task, WeakEntity};
+use sai_buffer::Buffer;
 use sai_chat::{
     ApprovalMode, ChatEvent, Injected, ProviderKind, StartOptions, Transcript,
     log::{self, ChatLog, Header},
@@ -29,7 +37,9 @@ use crate::{
     app_settings::AppSettings,
     chat_core::{ChatCore, ChatLease, Handoff, approval_mode, notification_for, title_of},
     chat_view::ChatStatus,
-    chat_worktree, notifications,
+    chat_worktree,
+    editor_view::DiskStamp,
+    notifications,
     terminal_view::TerminalView,
 };
 
@@ -94,6 +104,9 @@ pub struct ProjectModel {
     canvas_ticks: Vec<(String, String, bool, bool)>,
     /// The project's terminals, oldest first.
     terminals: Vec<ProjectTerm>,
+    /// Files devices edit that no desktop editor has open, by canonical
+    /// path.
+    buffers: HashMap<PathBuf, HeldBuffer>,
     /// Starts sessions in place of the provider CLIs.
     #[cfg(test)]
     pub(crate) start_override: Option<StartFn>,
@@ -159,6 +172,7 @@ impl ProjectModel {
             chats_dir: log::chats_dir(),
             canvas_ticks: Vec::new(),
             terminals: Vec::new(),
+            buffers: HashMap::new(),
             #[cfg(test)]
             start_override: None,
         }
@@ -324,7 +338,7 @@ impl ProjectModel {
         match &self.terminals.iter().find(|t| t.id == id)?.kind {
             TermKind::Device { holds, .. } => {
                 holds.set(holds.get() + 1);
-                Some(TermLease(holds.clone()))
+                Some(Lease(holds.clone()))
             }
             TermKind::Desktop(_) => None,
         }
@@ -345,6 +359,56 @@ impl ProjectModel {
         self.terminals
             .retain(|t| t.id != id || matches!(t.kind, TermKind::Desktop(_)));
         self.terminals.len() != before
+    }
+
+    /// Keep `buffer` (the file at canonical `path`, as last read or written
+    /// when the disk looked like `disk`) for devices to edit, unless one
+    /// is kept already. Hold it with [`Self::buffer_lease`].
+    pub fn add_buffer(&mut self, path: PathBuf, buffer: Buffer, disk: Option<DiskStamp>) {
+        self.buffers.entry(path).or_insert_with(|| HeldBuffer {
+            buffer,
+            disk,
+            conflict: false,
+            holds: Rc::default(),
+        });
+    }
+
+    pub fn held_buffer(&self, path: &Path) -> Option<&HeldBuffer> {
+        self.buffers.get(path)
+    }
+
+    pub fn held_buffer_mut(&mut self, path: &Path) -> Option<&mut HeldBuffer> {
+        self.buffers.get_mut(path)
+    }
+
+    /// Hold a kept buffer: it stays while the lease lives. Drop it and
+    /// call [`Self::release_buffer`] when done.
+    pub fn buffer_lease(&self, path: &Path) -> Option<BufferLease> {
+        let holds = &self.buffers.get(path)?.holds;
+        holds.set(holds.get() + 1);
+        Some(Lease(holds.clone()))
+    }
+
+    /// `lease` holds the buffer kept for `path` now (not one an editor
+    /// took over since).
+    pub fn holds(&self, path: &Path, lease: &BufferLease) -> bool {
+        self.buffers
+            .get(path)
+            .is_some_and(|b| Rc::ptr_eq(&b.holds, &lease.0))
+    }
+
+    /// A holder let go of the buffer at `path`: once nothing holds it, it
+    /// is dropped, unsaved edits and all.
+    pub fn release_buffer(&mut self, path: &Path) {
+        if self.buffers.get(path).is_some_and(|b| b.holds.get() == 0) {
+            self.buffers.remove(path);
+        }
+    }
+
+    /// Hand the buffer at `path` over to a desktop editor opening it.
+    /// Leases on it hold nothing from then on.
+    pub fn take_buffer(&mut self, path: &Path) -> Option<HeldBuffer> {
+        self.buffers.remove(path)
     }
 
     /// Start a chat (nothing is written until its first message).
@@ -1051,10 +1115,27 @@ impl TermRef {
     }
 }
 
-/// A hold on a device's terminal (see [`ProjectModel::terminal_lease`]).
-pub struct TermLease(Rc<Cell<usize>>);
+/// A file a device edits with no desktop editor open on it.
+pub struct HeldBuffer {
+    pub buffer: Buffer,
+    /// The file on disk as last read or written (the editor's guard: a
+    /// different stamp means someone else changed it).
+    pub(crate) disk: Option<DiskStamp>,
+    /// The file changed on disk under unsaved edits: saving waits for an
+    /// explicit overwrite.
+    pub conflict: bool,
+    holds: Rc<Cell<usize>>,
+}
 
-impl Drop for TermLease {
+/// A hold on something a device keeps in a project: a terminal it made
+/// ([`ProjectModel::terminal_lease`]) or a file it edits
+/// ([`ProjectModel::buffer_lease`]).
+pub struct Lease(Rc<Cell<usize>>);
+
+pub type TermLease = Lease;
+pub type BufferLease = Lease;
+
+impl Drop for Lease {
     fn drop(&mut self) {
         self.0.set(self.0.get().saturating_sub(1));
     }
@@ -1190,6 +1271,33 @@ impl Projects {
         cx.try_global::<Projects>()
             .map(|p| p.0.values().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// The model keeping a buffer for the file at canonical `path`.
+    pub fn held_buffer_model(path: &Path, cx: &App) -> Option<Entity<ProjectModel>> {
+        Self::list(cx)
+            .into_iter()
+            .find(|m| m.read(cx).buffers.contains_key(path))
+    }
+
+    /// The model of the (deepest) open project `path` lies in.
+    pub fn model_for(path: &Path, cx: &App) -> Option<Entity<ProjectModel>> {
+        let p = cx.try_global::<Projects>()?;
+        p.0.iter()
+            .filter(|(root, _)| path.starts_with(root))
+            .max_by_key(|(root, _)| root.components().count())
+            .map(|(_, m)| m.clone())
+    }
+
+    /// Take the buffer a project keeps for canonical `path`, for a desktop
+    /// editor opening the file.
+    pub fn take_held_buffer(path: &Path, cx: &mut App) -> Option<HeldBuffer> {
+        let model = Self::held_buffer_model(path, cx)?;
+        model.update(cx, |m, cx| {
+            let b = m.take_buffer(path);
+            cx.notify();
+            b
+        })
     }
 
     /// Add a model made elsewhere (tests: one writing to a scratch dir).
