@@ -5,7 +5,6 @@ import 'dart:ui' as ui;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:sai_rs/chat/cards.dart' show ChatItemView;
 import 'package:sai_rs/chat/chat_screen.dart';
 import 'package:sai_rs/chat/transcript.dart';
 import 'package:sai_rs/chat/working.dart';
@@ -160,19 +159,17 @@ void main() {
       find.descendant(of: line, matching: find.text('Reading src/main.rs…')),
       findsOneWidget,
     );
-    // The last line of the transcript: nothing below it.
+    // Fixed between the transcript and the composer, not in the list.
     final transcript = tester.getRect(find.byKey(ChatKeys.transcript));
-    expect(tester.getRect(line).bottom, lessThanOrEqualTo(transcript.bottom));
-    final items = find.descendant(
-      of: find.byKey(ChatKeys.transcript),
-      matching: find.byType(ChatItemView),
+    expect(
+      find.descendant(of: find.byKey(ChatKeys.transcript), matching: line),
+      findsNothing,
     );
-    for (final e in items.evaluate()) {
-      expect(
-        tester.getRect(find.byWidget(e.widget)).bottom,
-        lessThanOrEqualTo(tester.getRect(line).top + 0.5),
-      );
-    }
+    expect(tester.getRect(line).top, greaterThanOrEqualTo(transcript.bottom));
+    expect(
+      tester.getRect(line).bottom,
+      lessThanOrEqualTo(tester.getRect(find.byKey(ChatKeys.composer)).top),
+    );
     // The next event moves it on.
     desk.topic.event(
       batch([
@@ -325,5 +322,28 @@ void main() {
         expect(t.data ?? '', isNot(contains(g)));
       }
     }
+  });
+
+  testWidgets('working_line_is_sticky_while_scrolled_up', (tester) async {
+    final desk = ChatDesk(
+      busySnap([
+        item('user', 'fix the build'),
+        for (var i = 0; i < 60; i++) item('notice', 'step $i'),
+        tool('t1', 'Read', {'file_path': 'src/main.rs'}),
+      ], elapsedMs: 3000),
+    );
+    await openChat(tester, desk);
+    final line = find.byKey(ChatKeys.working);
+    final before = tester.getRect(line);
+    await tester.drag(find.byKey(ChatKeys.transcript), const Offset(0, 600));
+    await tester.pumpAndSettle();
+    // Scrolled back: the newest items are off screen, the line isn't.
+    expect(find.text('— step 59'), findsNothing);
+    expect(line, findsOneWidget);
+    expect(tester.getRect(line), before);
+    expect(
+      find.descendant(of: line, matching: find.text('Reading src/main.rs…')),
+      findsOneWidget,
+    );
   });
 }

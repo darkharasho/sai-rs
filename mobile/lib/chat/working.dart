@@ -323,10 +323,16 @@ class _StatusRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = SaiTheme.of(context);
     final c = t.colors;
+    // A little air above the composer's hairline.
     return SizedBox(
-      height: t.type.row,
+      height: t.type.row + SaiSpace.xs,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: SaiSpace.m),
+        padding: const EdgeInsets.fromLTRB(
+          SaiSpace.m,
+          0,
+          SaiSpace.m,
+          SaiSpace.xs,
+        ),
         child: Row(
           children: [
             glyph,

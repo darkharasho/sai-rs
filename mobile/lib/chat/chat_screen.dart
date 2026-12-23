@@ -189,7 +189,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final short = isShortWindow(MediaQuery.sizeOf(context));
     // After the last item, top to bottom: queued messages (the short
     // layout; the others keep them over the composer), what was just sent,
-    // "Reconnecting…" (short), then the working line.
+    // "Reconnecting…" (short).
     final tail = <Widget>[
       if (short)
         for (final (i, q) in chat.queued.indexed)
@@ -220,26 +220,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             'Reconnecting…',
             style: t.caption.copyWith(color: c.yellow),
           ),
-        ),
-      if (chat.busy && chat.turnStart != null)
-        Padding(
-          key: const ValueKey('working'),
-          padding: const EdgeInsets.only(top: SaiSpace.xs),
-          child: WorkingLine(
-            key: ChatKeys.working,
-            started: chat.turnStart!,
-            status: turnStatus(
-              items,
-              firstIndex: chat.firstIndex,
-              chatId: widget.chat.chatId,
-            ),
-          ),
-        )
-      else if (!chat.busy && chat.lastTurn != null)
-        Padding(
-          key: const ValueKey('worked'),
-          padding: const EdgeInsets.only(top: SaiSpace.xs),
-          child: WorkedLine(key: ChatKeys.worked, took: chat.lastTurn!),
         ),
     ];
     // A list shorter than the screen can't be scrolled to its top: page
@@ -323,6 +303,21 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
               ],
             ),
           Expanded(child: body),
+          // The status line, fixed above the composer as on the desktop:
+          // seen however far back the transcript is scrolled. Only its own
+          // clock rebuilds per spinner step.
+          if (chat.loaded && chat.busy && chat.turnStart != null)
+            WorkingLine(
+              key: ChatKeys.working,
+              started: chat.turnStart!,
+              status: turnStatus(
+                items,
+                firstIndex: chat.firstIndex,
+                chatId: widget.chat.chatId,
+              ),
+            )
+          else if (chat.loaded && !chat.busy && chat.lastTurn != null)
+            WorkedLine(key: ChatKeys.worked, took: chat.lastTurn!),
           _Composer(
             draftKey: '${widget.chat.machineId}|${widget.chat.chatId}',
             short: short,
