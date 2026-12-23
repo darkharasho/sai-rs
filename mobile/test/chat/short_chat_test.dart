@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sai_rs/chat/chat_data.dart' show isEchoOf;
 import 'package:sai_rs/chat/chat_screen.dart';
 import 'package:sai_rs/chat/working.dart';
 import 'package:sai_rs/kit/kit.dart';
@@ -757,5 +758,64 @@ void main() {
       overlapping(tester, const Rect.fromLTWH(0, 0, 466, duoTop)),
       isEmpty,
     );
+  });
+
+  testWidgets('outbox_needs_the_exact_text_or_canvas_ticks', (tester) async {
+    final desk = ChatDesk(snap([item('user', 'go'), item('assistant', 'ok')]));
+    await openShort(tester, desk);
+    await sendText(tester, 'fix');
+    await tester.pumpAndSettle();
+    // A longer message that only starts with it isn't it.
+    desk.topic.event(
+      batch([
+        {'kind': 'user', 'text': 'fix the build please'},
+      ]),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(
+        of: find.byKey(ChatKeys.transcript),
+        matching: find.text('YOU'),
+      ),
+      findsNWidgets(3),
+    );
+    desk.topic.event(
+      batch([
+        {'kind': 'user', 'text': 'fix'},
+      ]),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('YOU'), findsNWidgets(3));
+    expect(isEchoOf('fix$tick', 'fix'), isTrue);
+    expect(isEchoOf('fix the build', 'fix'), isFalse);
+    expect(isEchoOf('fix\n\nmore', 'fix'), isFalse);
+  });
+
+  testWidgets('retyped_identical_text_keeps_the_failed_row', (tester) async {
+    var calls = 0;
+    final desk = ChatDesk(
+      snap([item('user', 'go'), item('assistant', 'ok')]),
+      setup: (link) => link.on('chat.send', (_) {
+        if (++calls == 1) {
+          throw const LinkError(LinkErrorKind.failed, 'nope');
+        }
+        return {'queued': false};
+      }),
+    );
+    await openShort(tester, desk);
+    await sendText(tester, 'hello');
+    await tester.pumpAndSettle();
+    expect(find.text('not sent · retry'), findsOneWidget);
+    // Typed again; that one gets there.
+    await sendText(tester, 'hello');
+    await tester.pumpAndSettle();
+    desk.topic.event(
+      batch([
+        {'kind': 'user', 'text': 'hello'},
+      ]),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('not sent · retry'), findsOneWidget);
+    expect(find.text('sending…'), findsNothing);
   });
 }

@@ -79,6 +79,12 @@ class Outgoing {
       );
 }
 
+/// [shown] (a user item or queue entry from the computer) is [sent] as the
+/// computer passed it on: the same text, or with the canvas updates it
+/// appends (`with_canvas_ticks`, crates/app/src/project_model.rs).
+bool isEchoOf(String shown, String sent) =>
+    shown == sent || shown.startsWith('$sent\n\n[Canvas update] ');
+
 /// What the chat screen shows. [items] is a copy, made for each change.
 @immutable
 class ChatState {
@@ -472,9 +478,11 @@ class ChatController extends Notifier<ChatState> {
   }
 
   /// [outbox] after what the computer now shows, whatever each row's state
-  /// (a failed send may have got there after all). Oldest row first, each
-  /// row takes one match, which starts with its text (the computer may
-  /// append canvas updates):
+  /// (a failed send may have got there after all). Each row takes one
+  /// match of its text, exactly or with the canvas updates the computer
+  /// appends ([isEchoOf]); rows on their way or delivered go first, oldest
+  /// first, then failed ones, so a retyped message isn't taken for a
+  /// failed one:
   ///
   /// - a user item at or after the row's [Outgoing.after] index: done,
   ///   dropped;
@@ -491,46 +499,48 @@ class ChatController extends Notifier<ChatState> {
     if (outbox.isEmpty) return outbox;
     final usedItems = <int>{};
     final usedQueued = <int>{};
-    final out = <Outgoing>[];
+    // Per row: null dropped, else what it becomes.
+    final next = List<Outgoing?>.of(outbox);
     var changed = false;
-    for (final o in outbox) {
-      var sent = false;
+    void settle(int r) {
+      final o = outbox[r];
       for (var i = math.max(0, o.after - firstIndex); i < items.length; i++) {
         final it = items[i];
         if (it is UserItem &&
             !usedItems.contains(i) &&
-            it.text.startsWith(o.text)) {
+            isEchoOf(it.text, o.text)) {
           usedItems.add(i);
-          sent = true;
-          break;
+          next[r] = null;
+          changed = true;
+          return;
         }
       }
-      if (sent) {
-        changed = true;
-        continue;
-      }
-      var inQueue = false;
       for (var q = 0; q < queued.length; q++) {
-        if (!usedQueued.contains(q) && queued[q].startsWith(o.text)) {
+        if (!usedQueued.contains(q) && isEchoOf(queued[q], o.text)) {
           usedQueued.add(q);
-          inQueue = true;
-          break;
+          if (o.state != OutgoingState.queued) {
+            next[r] = o.copyWith(
+              state: OutgoingState.queued,
+              error: () => null,
+            );
+            changed = true;
+          }
+          return;
         }
       }
-      if (inQueue) {
-        if (o.state != OutgoingState.queued) changed = true;
-        out.add(
-          o.state == OutgoingState.queued
-              ? o
-              : o.copyWith(state: OutgoingState.queued, error: () => null),
-        );
-      } else if (o.state == OutgoingState.queued) {
+      if (o.state == OutgoingState.queued) {
+        next[r] = null;
         changed = true;
-      } else {
-        out.add(o);
       }
     }
-    return changed ? out : outbox;
+
+    for (var r = 0; r < outbox.length; r++) {
+      if (outbox[r].state != OutgoingState.failed) settle(r);
+    }
+    for (var r = 0; r < outbox.length; r++) {
+      if (outbox[r].state == OutgoingState.failed) settle(r);
+    }
+    return changed ? [for (final o in next) ?o] : outbox;
   }
 
   /// The ids of [ids] whose card is still open (an answer on its way
