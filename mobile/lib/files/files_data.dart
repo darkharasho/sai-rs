@@ -544,6 +544,11 @@ class BufferController extends Notifier<BufferState> {
   /// Bumped per send: an answer for an older send is ignored.
   int _sends = 0;
 
+  /// Conflicts answered with a rebase since the phone's last edit got
+  /// in: a second one in a row gives up (an undo step), so a computer
+  /// that keeps refusing can't keep the phone sending.
+  int _rebased = 0;
+
   /// A Reload (`buffer.revert`) answered with this version: once the
   /// text reaches it, the text from before goes on the undo stack.
   (int, String)? _reverted;
@@ -799,7 +804,8 @@ class BufferController extends Notifier<BufferState> {
       return false;
     }
     // Once sent and unanswered, the first batch may or may not be in:
-    // the reading that explains the fresh text with less change wins.
+    // the reading that explains the fresh text with less change wins
+    // (counted in characters), and "in" on a tie.
     final readings = <(BufferText, int)>[(server, 0)];
     final first = _pending.first;
     if (first.sent) {
@@ -813,7 +819,7 @@ class BufferController extends Notifier<BufferState> {
       final known = base.text;
       final r = known == fresh ? const <BufferEdit>[] : diffEdits(known, fresh);
       final c = editCost(r);
-      if (cost < 0 || c < cost) {
+      if (cost < 0 || c < cost || (c == cost && n > 0)) {
         remote = r;
         skip = n;
         cost = c;
@@ -963,6 +969,7 @@ class BufferController extends Notifier<BufferState> {
       if (first.sent && id is String && id == first.id) {
         // The phone's own edit, in.
         _pending.removeAt(0);
+        _rebased = 0;
         if (!server.apply(edits)) return _refused('bad range');
         if (!sameEdits(edits, first.edits)) {
           // The computer placed it otherwise (next to its own typing):
@@ -1108,7 +1115,12 @@ class BufferController extends Notifier<BufferState> {
   /// moved past what changed there once the fresh text is in, unless they
   /// overlap it.
   void _refused(String why, {bool rebase = false}) {
-    if (rebase && why == 'conflict' && _server != null && _pending.isNotEmpty) {
+    if (rebase &&
+        why == 'conflict' &&
+        _rebased < 1 &&
+        _server != null &&
+        _pending.isNotEmpty) {
+      _rebased++;
       _gen++;
       _sends++;
       for (final b in _pending) {

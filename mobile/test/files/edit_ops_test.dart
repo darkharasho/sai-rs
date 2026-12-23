@@ -139,6 +139,10 @@ void main() {
     final tr = transformEdits(edits, [BufferEdit(at, at, 'X')])!;
     expect(applyAll(to, tr.local), to.replaceFirst('line 200', 'Xline 200'));
     expect(diffEdits(from, from), isEmpty);
+    // Within a changed line, just the characters that differ.
+    final one = diffEdits('${'a' * 50}\nb\n', '${'a' * 20}X${'a' * 30}\nb\n');
+    expect(one, hasLength(1));
+    expect([one.single.start, one.single.end, one.single.text], [20, 20, 'X']);
     expect(applyAll('', diffEdits('', 'a\nb')), 'a\nb');
     expect(applyAll('a\nb', diffEdits('a\nb', '')), '');
   });

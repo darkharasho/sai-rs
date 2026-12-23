@@ -354,19 +354,19 @@ void main() {
         (_) => throw const LinkError(LinkErrorKind.failed, 'conflict'),
       ),
     );
-    final ime = await openEditing(tester, desk, 'a.rs', col: 3);
+    final ime = await openEditing(tester, desk, 'a.rs', col: 1);
     final topic = desk.link.topic(bufferTopic('a.rs'));
     // The computer changed the same place meanwhile.
-    topic.snapshotOnSubscribe(bufferSnap('abd\n', version: v0 + 5));
+    topic.snapshotOnSubscribe(bufferSnap('xyz\n', version: v0 + 5));
     await ime.type('!');
-    expect(bufferOf(tester, 'a.rs').text!.text, 'abc!\n');
+    expect(bufferOf(tester, 'a.rs').text!.text, 'a!bc\n');
     await tester.pump(const Duration(milliseconds: 200));
     await tester.pumpAndSettle();
     expect(desk.link.sent('buffer.edit'), hasLength(1));
     // Subscribed again: the computer's text, with a note.
     expect(topic.subscribes, hasLength(2));
     var s = bufferOf(tester, 'a.rs');
-    expect(s.text!.text, 'abd\n');
+    expect(s.text!.text, 'xyz\n');
     expect(s.version, v0 + 5);
     expect(find.byKey(FilesKeys.note), findsOneWidget);
     // Undo brings the phone's text back, sent as an edit of the new text.
@@ -381,20 +381,44 @@ void main() {
     });
     await tester.tap(find.byKey(FilesKeys.key('undo')));
     await tester.pump();
-    expect(bufferOf(tester, 'a.rs').text!.text, 'abc!\n');
+    expect(bufferOf(tester, 'a.rs').text!.text, 'a!bc\n');
     await tester.pump(const Duration(milliseconds: 200));
     await tester.pumpAndSettle();
     final a = desk.link.sent('buffer.edit').last.args! as Map;
     expect(a['base_version'], v0 + 5);
     s = bufferOf(tester, 'a.rs');
-    expect(s.text!.text, 'abc!\n');
+    expect(s.text!.text, 'a!bc\n');
     expect(s.version, v0 + 6);
     // And redo takes the computer's text again.
     await tester.tap(find.byKey(FilesKeys.key('redo')));
     await tester.pump();
-    expect(bufferOf(tester, 'a.rs').text!.text, 'abd\n');
+    expect(bufferOf(tester, 'a.rs').text!.text, 'xyz\n');
     await tester.pump(const Duration(milliseconds: 200));
     await tester.pumpAndSettle();
+  });
+
+  testWidgets('conflict_twice_gives_up_to_undo', (tester) async {
+    final desk = deskWith(
+      'a.rs',
+      'abc\n',
+      setup: (link) => link.on(
+        'buffer.edit',
+        (_) => throw const LinkError(LinkErrorKind.failed, 'conflict'),
+      ),
+    );
+    final ime = await openEditing(tester, desk, 'a.rs', col: 3);
+    final topic = desk.link.topic(bufferTopic('a.rs'));
+    // Next to the phone's edit, not over it: rebased once, then the
+    // computer refuses again and the phone stops trying.
+    topic.snapshotOnSubscribe(bufferSnap('abd\n', version: v0 + 5));
+    await ime.type('!');
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pumpAndSettle();
+    expect(desk.link.sent('buffer.edit'), hasLength(2));
+    final s = bufferOf(tester, 'a.rs');
+    expect(s.text!.text, 'abd\n');
+    expect(s.canUndo, isTrue);
+    expect(find.byKey(FilesKeys.note), findsOneWidget);
   });
 
   testWidgets('edits_out_survive_a_dropped_subscription', (tester) async {
@@ -528,6 +552,45 @@ void main() {
     expect(
       (desk.link.sent('buffer.edit').last.args! as Map)['base_version'],
       v0 + 3,
+    );
+  });
+
+  testWidgets('lost_echo_then_desktop_types_same_line_keeps_both', (
+    tester,
+  ) async {
+    // A long line: line-wise, "not in" would explain the fresh text with
+    // one byte less change than "in".
+    final long = 'a' * 200;
+    final text = '$long\nend\n';
+    final server = EditServer('a.rs')
+      ..manual = true
+      ..gate = Completer<void>();
+    final desk = deskWith('a.rs', text, server: server);
+    final ime = await openEditing(tester, desk, 'a.rs', col: 10);
+    await ime.type('x');
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(desk.link.sent('buffer.edit'), hasLength(1));
+    // The edit got in but its echo was lost with the link; then the
+    // computer typed on the same line.
+    final mine = text.replaceRange(10, 10, 'x');
+    final theirs = mine.replaceRange(150, 150, 'yz');
+    final topic = desk.link.topic(bufferTopic('a.rs'));
+    topic.snapshotOnSubscribe(bufferSnap(theirs, version: v0 + 2));
+    topic.lose();
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
+    final s = bufferOf(tester, 'a.rs');
+    expect(s.text!.text, theirs);
+    expect(s.note, isNull);
+    expect(s.version, v0 + 2);
+    // Not sent again (it's in), and undo takes back only the phone's x.
+    expect(desk.link.sent('buffer.edit'), hasLength(1));
+    ctrlOf(tester, 'a.rs').undo();
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pumpAndSettle();
+    expect(
+      bufferOf(tester, 'a.rs').text!.text,
+      theirs.replaceRange(10, 11, ''),
     );
   });
 

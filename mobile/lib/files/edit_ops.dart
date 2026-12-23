@@ -128,6 +128,7 @@ int editCost(List<BufferEdit> edits) =>
 /// The edits turning [from] into [to], a line at a time (each against
 /// the text as the one before it left it, first to last), so changes far
 /// apart stay apart: an edit made between them doesn't overlap either.
+/// Each run of changed lines is trimmed to the characters that differ.
 /// One edit covering everything (as [diffEdit]) when they differ in too
 /// many places to work out cheaply. Empty when they're equal.
 List<BufferEdit> diffEdits(String from, String to) {
@@ -156,11 +157,17 @@ List<BufferEdit> diffEdits(String from, String to) {
   final out = <BufferEdit>[];
   var moved = 0;
   for (final (x0, x1, y0, y1) in hunks) {
-    final start = at[p + x0] + moved;
-    final end = at[p + x1] + moved;
-    final text = b.sublist(p + y0, p + y1).join();
-    out.add(BufferEdit(start, end, text));
-    moved += utf8Length(text) - (end - start);
+    // Within the changed lines, only what differs: an edit next to
+    // another on the same line stays apart from it.
+    final e = diffEdit(
+      a.sublist(p + x0, p + x1).join(),
+      b.sublist(p + y0, p + y1).join(),
+    );
+    if (e == null) continue;
+    final base = at[p + x0] + moved;
+    final edit = BufferEdit(base + e.start, base + e.end, e.text);
+    out.add(edit);
+    moved += editDelta(edit);
   }
   return out;
 }
