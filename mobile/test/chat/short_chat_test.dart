@@ -546,4 +546,216 @@ void main() {
       );
     }
   });
+
+  Future<void> sendText(WidgetTester tester, String text) async {
+    await tester.enterText(find.byKey(ChatKeys.composer), text);
+    await tester.tap(find.byKey(ChatKeys.send));
+    await tester.pump();
+  }
+
+  Finder inTranscript(String text) => find.descendant(
+    of: find.byKey(ChatKeys.transcript),
+    matching: find.textContaining(text, findRichText: true),
+  );
+
+  const tick = '\n\n[Canvas update] plan: checked "add the use"';
+
+  testWidgets('outbox_clears_on_a_ticked_echo', (tester) async {
+    // The computer appends canvas updates to what it sends on.
+    final desk = ChatDesk(snap([item('user', 'go'), item('assistant', 'ok')]));
+    await openShort(tester, desk);
+    await sendText(tester, 'hello');
+    await tester.pumpAndSettle();
+    desk.topic.event(
+      batch([
+        {'kind': 'user', 'text': 'hello$tick'},
+      ]),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('sending…'), findsNothing);
+    expect(inTranscript('hello'), findsOneWidget);
+    // And in the queue, while working.
+    desk.topic.event(batch([], queued: []));
+    await sendText(tester, 'then fmt');
+    await tester.pumpAndSettle();
+    desk.topic.event(batch([], queued: ['then fmt$tick']));
+    await tester.pumpAndSettle();
+    expect(find.text('YOU · QUEUED'), findsOneWidget);
+    expect(inTranscript('then fmt'), findsOneWidget);
+  });
+
+  testWidgets('outbox_reconciles_with_a_snapshot_mid_send', (tester) async {
+    final hold = Completer<Object?>();
+    final desk = ChatDesk(
+      snap([item('user', 'go'), item('assistant', 'ok')]),
+      setup: (link) => link.on('chat.send', (_) => hold.future),
+    );
+    await openShort(tester, desk);
+    await sendText(tester, 'hello');
+    expect(find.text('sending…'), findsOneWidget);
+    // The link drops; the next snapshot already has the message.
+    desk.topic.snapshotOnSubscribe(
+      snap([
+        item('user', 'go'),
+        item('assistant', 'ok'),
+        item('user', 'hello$tick'),
+      ]),
+    );
+    desk.topic.lose();
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
+    expect(find.text('sending…'), findsNothing);
+    expect(inTranscript('hello'), findsOneWidget);
+    hold.complete({'queued': false});
+    await tester.pumpAndSettle();
+    expect(inTranscript('hello'), findsOneWidget);
+  });
+
+  testWidgets('failed_then_echoed_is_not_sent_twice', (tester) async {
+    final desk = ChatDesk(
+      snap([item('user', 'go'), item('assistant', 'ok')]),
+      setup: (link) => link.on(
+        'chat.send',
+        (_) => throw const LinkError(LinkErrorKind.offline, 'timed out'),
+      ),
+    );
+    await openShort(tester, desk);
+    await sendText(tester, 'hello');
+    await tester.pumpAndSettle();
+    expect(find.text('not sent · retry'), findsOneWidget);
+    // An unrelated event leaves it failed.
+    desk.topic.event(
+      batch([
+        {'kind': 'notice', 'text': 'rate limited'},
+      ]),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('not sent · retry'), findsOneWidget);
+    // It got there after all: no retry left to tap.
+    desk.topic.event(
+      batch([
+        {'kind': 'user', 'text': 'hello'},
+      ]),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('not sent · retry'), findsNothing);
+    expect(inTranscript('hello'), findsOneWidget);
+    expect(desk.link.sent('chat.send').length, 1);
+  });
+
+  testWidgets('failed_band_is_one_retry_target', (tester) async {
+    var fail = true;
+    final desk = ChatDesk(
+      snap([item('user', 'go'), item('assistant', 'ok')]),
+      setup: (link) => link.on('chat.send', (_) {
+        if (fail) throw const LinkError(LinkErrorKind.failed, 'nope');
+        return {'queued': false};
+      }),
+    );
+    await openShort(tester, desk);
+    await sendText(tester, 'hello');
+    await tester.pumpAndSettle();
+    final target = find.byKey(ChatKeys.retry(0));
+    expect(tester.getSize(target).height, greaterThanOrEqualTo(44));
+    // × is its own target: it discards.
+    fail = false;
+    await tester.tapAt(tester.getRect(target).center);
+    await tester.pumpAndSettle();
+    expect(desk.link.sent('chat.send').length, 2);
+  });
+
+  testWidgets('queued_message_starting_next_turn_restarts_clock', (
+    tester,
+  ) async {
+    final desk = ChatDesk(
+      busySnap([
+        item('user', 'fix the build'),
+        item('assistant', 'Fixed.'),
+      ], elapsedMs: 60000),
+    );
+    await openShort(tester, desk);
+    expect(find.textContaining('(1m 0s'), findsOneWidget);
+    // The desktop ends the turn and sends the queue's next in one batch.
+    desk.topic.event(
+      batch([
+        {'kind': 'turn_done'},
+        {'kind': 'user', 'text': 'then run clippy'},
+      ]),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(ChatKeys.working), findsOneWidget);
+    expect(find.byKey(ChatKeys.worked), findsNothing);
+    expect(find.textContaining('(0s'), findsOneWidget);
+    // A bare turn_done still ends it.
+    desk.topic.event(
+      batch([
+        {'kind': 'turn_done'},
+      ]),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(ChatKeys.worked), findsOneWidget);
+  });
+
+  testWidgets('identical_queued_texts_clear_one_row_each', (tester) async {
+    var calls = 0;
+    final desk = ChatDesk(
+      busySnap([item('user', 'go')], elapsedMs: 1000),
+      setup: (link) => link.on('chat.queue', (_) {
+        // The third send fails.
+        if (++calls == 3) {
+          throw const LinkError(LinkErrorKind.failed, 'nope');
+        }
+        return <String, Object?>{};
+      }),
+    );
+    await openShort(tester, desk);
+    for (var i = 0; i < 3; i++) {
+      await sendText(tester, 'again');
+      await tester.pumpAndSettle();
+    }
+    expect(find.text('not sent · retry'), findsOneWidget);
+    // One queued so far: one row cleared.
+    desk.topic.event(batch([], queued: ['again']));
+    await tester.pumpAndSettle();
+    expect(find.text('YOU · QUEUED'), findsOneWidget);
+    // 'go' and the two rows still out.
+    expect(find.text('YOU'), findsNWidgets(3));
+    // Both that got there: two cleared; the failure stays.
+    desk.topic.event(batch([], queued: ['again', 'again']));
+    await tester.pumpAndSettle();
+    expect(find.text('YOU · QUEUED'), findsNWidgets(2));
+    expect(find.text('not sent · retry'), findsOneWidget);
+  });
+
+  testWidgets('keyboard_up_composer_sits_on_the_keyboard', (tester) async {
+    useScreen(tester, duo);
+    tester.view.padding = const FakeViewPadding(top: duoTop * 3);
+    tester.view.viewPadding = const FakeViewPadding(
+      top: duoTop * 3,
+      bottom: duoBottom * 3,
+    );
+    tester.view.viewInsets = const FakeViewPadding(bottom: 300 * 3);
+    addTearDown(tester.view.resetPadding);
+    addTearDown(tester.view.resetViewPadding);
+    addTearDown(tester.view.resetViewInsets);
+    final desk = busyDesk();
+    await tester.pumpWidget(shellApp(desk.api));
+    await tester.pumpAndSettle();
+    container(tester).read(shellProvider.notifier).openChat('d1', root, 'c1');
+    await tester.pumpAndSettle();
+    const kbTop = 678.0 - 300;
+    final field = tester.getRect(find.byKey(ChatKeys.composer));
+    final send = tester.getRect(find.byKey(ChatKeys.send));
+    expect(field.bottom, lessThanOrEqualTo(kbTop));
+    expect(field.bottom, greaterThan(kbTop - 16));
+    expect(send.bottom, lessThanOrEqualTo(kbTop));
+    expect(
+      overlapping(tester, const Rect.fromLTWH(0, kbTop, 466, 300)),
+      isEmpty,
+    );
+    expect(
+      overlapping(tester, const Rect.fromLTWH(0, 0, 466, duoTop)),
+      isEmpty,
+    );
+  });
 }

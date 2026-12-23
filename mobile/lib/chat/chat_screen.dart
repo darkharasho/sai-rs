@@ -200,12 +200,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             onRemove: canUnqueue ? () => unawaited(ctl.unqueue(i)) : null,
           ),
       for (final o in chat.outbox)
-        _OutgoingItem(
-          key: ValueKey('out-${o.id}'),
-          outgoing: o,
-          onRetry: () => ctl.retry(o.id),
-          onDiscard: () => ctl.discard(o.id),
-        ),
+        if (o.state != OutgoingState.queued)
+          _OutgoingItem(
+            key: ValueKey('out-${o.id}'),
+            outgoing: o,
+            onRetry: () => ctl.retry(o.id),
+            onDiscard: () => ctl.discard(o.id),
+          ),
       if (short && chat.reconnecting)
         Padding(
           key: const ValueKey('reconnecting'),
@@ -755,6 +756,9 @@ class _PendingBand extends StatelessWidget {
     this.status,
     this.trailing,
     this.note,
+    this.onTap,
+    this.tapKey,
+    this.tapLabel,
   });
 
   final String label;
@@ -763,10 +767,29 @@ class _PendingBand extends StatelessWidget {
   final Widget? trailing;
   final Widget? note;
 
+  /// The whole band but [trailing] is one target (retry a failed send).
+  final VoidCallback? onTap;
+  final Key? tapKey;
+  final String? tapLabel;
+
   @override
   Widget build(BuildContext context) {
     final t = SaiTheme.of(context);
     final c = t.colors;
+    final body = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Flexible(child: SaiLabel(label, color: c.muted)),
+            if (status != null) ...[const SizedBox(width: SaiSpace.s), status!],
+          ],
+        ),
+        const SizedBox(height: SaiSpace.xxs),
+        SaiMarkdown(text.trim(), color: c.muted),
+        ?note,
+      ],
+    );
     return Padding(
       padding: const EdgeInsets.only(top: SaiSpace.s),
       child: DecoratedBox(
@@ -784,23 +807,19 @@ class _PendingBand extends StatelessWidget {
           child: Row(
             children: [
               Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Row(
-                      children: [
-                        Flexible(child: SaiLabel(label, color: c.muted)),
-                        if (status != null) ...[
-                          const SizedBox(width: SaiSpace.s),
-                          status!,
-                        ],
-                      ],
-                    ),
-                    const SizedBox(height: SaiSpace.xxs),
-                    SaiMarkdown(text.trim(), color: c.muted),
-                    ?note,
-                  ],
-                ),
+                child: onTap == null
+                    ? body
+                    : SaiPressable(
+                        key: tapKey,
+                        onTap: onTap,
+                        label: tapLabel,
+                        builder: (context, pressed) => ColoredBox(
+                          color: pressed
+                              ? c.highlight
+                              : const Color(0x00000000),
+                          child: body,
+                        ),
+                      ),
               ),
               ?trailing,
             ],
@@ -863,19 +882,16 @@ class _OutgoingItem extends StatelessWidget {
           'sending…',
           style: t.caption.copyWith(color: c.faint),
         ),
-        OutgoingState.sent => null,
-        OutgoingState.failed => SaiPressable(
-          key: ChatKeys.retry(o.id),
-          onTap: onRetry,
-          // On the label line: as tall as a tight row, not a full target.
-          minHeight: t.type.row,
-          label: 'Not sent. Send it again',
-          builder: (context, pressed) => Text(
-            'not sent · retry',
-            style: t.caption.copyWith(color: pressed ? c.fg : c.red),
-          ),
+        OutgoingState.sent || OutgoingState.queued => null,
+        OutgoingState.failed => Text(
+          'not sent · retry',
+          style: t.caption.copyWith(color: c.red),
         ),
       },
+      // A failed band is one big retry target; × stays apart.
+      onTap: failed ? onRetry : null,
+      tapKey: failed ? ChatKeys.retry(o.id) : null,
+      tapLabel: failed ? 'Not sent. Send it again' : null,
       note: failed && o.error != null
           ? Text(o.error!, style: t.caption.copyWith(color: c.faint))
           : null,

@@ -520,31 +520,50 @@ extension on ApprovalCard {
     final c = t.colors;
     final detail = approval.detail.trim();
     final summary = detail.split('\n').first;
-    final more = detail.length > summary.length;
-    final text = SaiPressable(
-      onTap: detail.isEmpty
-          ? null
-          : () => controller.toggle('approval:${approval.id}'),
-      button: false,
-      label: more ? (open ? 'Hide the detail' : 'Show the detail') : null,
-      builder: (context, pressed) => Align(
-        alignment: Alignment.centerLeft,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            SaiLabel(approval.title, color: pending ? c.accent : c.muted),
-            if (!open && summary.isNotEmpty)
-              Text(
-                summary,
-                maxLines: 1,
-                softWrap: false,
-                overflow: TextOverflow.ellipsis,
-                style: t.body.copyWith(color: pressed ? c.fg : c.body),
-              ),
-          ],
-        ),
-      ),
+    final text = LayoutBuilder(
+      builder: (context, box) {
+        // Something to open: more lines, or a first line cut short.
+        final style = t.body;
+        var cut = false;
+        if (summary.isNotEmpty) {
+          final p = TextPainter(
+            text: TextSpan(text: summary, style: style),
+            maxLines: 1,
+            textDirection: TextDirection.ltr,
+            textScaler: MediaQuery.textScalerOf(context),
+          )..layout(maxWidth: box.maxWidth);
+          cut = p.didExceedMaxLines;
+          p.dispose();
+        }
+        final more = cut || detail.length > summary.length;
+        return SaiPressable(
+          onTap: more || open
+              ? () => controller.toggle('approval:${approval.id}')
+              : null,
+          button: false,
+          label: more || open
+              ? (open ? 'Hide the detail' : 'Show the detail')
+              : null,
+          builder: (context, pressed) => Align(
+            alignment: Alignment.centerLeft,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SaiLabel(approval.title, color: pending ? c.accent : c.muted),
+                if (!open && summary.isNotEmpty)
+                  Text(
+                    summary,
+                    maxLines: 1,
+                    softWrap: false,
+                    overflow: TextOverflow.ellipsis,
+                    style: style.copyWith(color: pressed ? c.fg : c.body),
+                  ),
+              ],
+            ),
+          ),
+        );
+      },
     );
     return DecoratedBox(
       decoration: BoxDecoration(
