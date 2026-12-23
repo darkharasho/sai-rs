@@ -205,7 +205,8 @@ class ToolItem extends Item {
     String output = '',
     this.status = ToolStatus.running,
   }) : _output = output,
-       _bytes = utf8Length(output);
+       _bytes = utf8Length(output),
+       _newlines = _countNewlines(output);
 
   final String id;
   String name;
@@ -218,10 +219,33 @@ class ToolItem extends Item {
   /// [output]'s length in UTF-8 bytes (the cap counts bytes, as Rust does).
   int _bytes;
 
+  /// `\n`s in [output], kept as it grows so a collapsed card can show
+  /// its line count without splitting it.
+  int _newlines;
+
   String get output => _output;
   set output(String s) {
     _output = s;
     _bytes = utf8Length(s);
+    _newlines = _countNewlines(s);
+  }
+
+  void _append(String text) {
+    _output += text;
+    _bytes += utf8Length(text);
+    _newlines += _countNewlines(text);
+  }
+
+  /// Lines of output (a final newline doesn't start one).
+  int get lineCount =>
+      _output.isEmpty ? 0 : _newlines + (_output.endsWith('\n') ? 0 : 1);
+
+  static int _countNewlines(String s) {
+    var n = 0;
+    for (var i = 0; i < s.length; i++) {
+      if (s.codeUnitAt(i) == 0x0A) n++;
+    }
+    return n;
   }
 
   @override
@@ -356,19 +380,38 @@ class Transcript {
   Transcript();
 
   /// A device's copy from a snapshot's [items]. The snapshot carries no
-  /// flags, so they are worked out: [working] stands for `busy`, open
-  /// cards are counted, and a chat that isn't working has its last block
-  /// closed (the turn that wrote it is over).
-  Transcript.fromSnapshot(List<Item> items, {required bool working})
-    : busy = working {
+  /// flags, so they are worked out: [busy] (a turn is running; older
+  /// desktops don't send it, then [working] stands for it), open cards
+  /// are counted, and a chat with no turn running has its last block
+  /// closed (the turn that wrote it is over). Working with no turn means
+  /// background work; its list isn't sent, so a placeholder keeps the
+  /// chat working until the next `background_tasks`.
+  Transcript.fromSnapshot(List<Item> items, {required bool working, bool? busy})
+    : busy = busy ?? working {
     this.items.addAll(items);
-    _blockClosed = !working;
+    if (working && !this.busy) background = const [<String, Object?>{}];
+    _blockClosed = !this.busy;
     for (final i in items) {
       if ((i is ApprovalItem && i.state == ApprovalState.pending) ||
           (i is QuestionItem && i.pending)) {
         _pending++;
       }
     }
+  }
+
+  /// A deep copy (items too): what folding on another isolate hands back.
+  Transcript copy() {
+    final t = Transcript()
+      ..items.addAll(Item.listFrom([for (final i in items) i.toJson()]))
+      ..busy = busy
+      ..background = List.of(background)
+      ..exited = exited
+      ..injected.addAll(injected);
+    t
+      .._injectGrace = _injectGrace
+      .._blockClosed = _blockClosed
+      .._pending = _pending;
+    return t;
   }
 
   /// Fold [events] (decoded `ChatEvent` JSON) into an empty chat.
@@ -517,8 +560,7 @@ class Transcript {
         }
       case 'tool_output_delta' when id is String && text is String:
         if (_tool(id) case final t?) {
-          t._output += text;
-          t._bytes += utf8Length(text);
+          t._append(text);
           _keepTail(t);
         }
       case 'tool_end' when id is String:
@@ -672,17 +714,20 @@ class ChatSnapshot {
     required this.firstIndex,
     required this.working,
     required this.queued,
+    this.busy,
   });
 
   /// Null if [j] isn't a snapshot.
   static ChatSnapshot? from(Object? j) {
     if (j is! Map || j['items'] is! List) return null;
     final f = j['first_index'];
+    final b = j['busy'];
     return ChatSnapshot(
       header: ChatHeader.from(j['header']),
       items: Item.listFrom(j['items']),
       firstIndex: f is int ? f : 0,
       working: j['working'] == true,
+      busy: b is bool ? b : null,
       queued: _strings(j['queued']),
     );
   }
@@ -691,6 +736,9 @@ class ChatSnapshot {
   final List<Item> items;
   final int firstIndex;
   final bool working;
+
+  /// A turn is running (null from desktops that don't say).
+  final bool? busy;
   final List<String> queued;
 }
 

@@ -173,7 +173,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final provider = providerLabel(chat.header?.provider ?? '');
     // A list shorter than the screen can't be scrolled to its top: page
     // back now.
-    if (chat.loaded && chat.firstIndex > 0 && !chat.paging) {
+    if (chat.loaded &&
+        chat.firstIndex > 0 &&
+        !chat.paging &&
+        !chat.pagingStopped) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted &&
             _scroll.hasClients &&
@@ -203,7 +206,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             itemCount: items.length + 1,
             itemBuilder: (context, i) {
               if (i == items.length) {
-                return _Top(paging: chat.paging, first: chat.firstIndex == 0);
+                return _Top(
+                  paging: chat.paging,
+                  first: chat.firstIndex == 0,
+                  stopped: chat.pagingStopped,
+                  onRetry: ctl.retryPaging,
+                );
               }
               final ix = items.length - 1 - i;
               return ChatItemView(
@@ -297,14 +305,35 @@ class _Note extends StatelessWidget {
 
 /// Above the oldest item: loading older ones, or the start of the chat.
 class _Top extends StatelessWidget {
-  const _Top({required this.paging, required this.first});
+  const _Top({
+    required this.paging,
+    required this.first,
+    required this.stopped,
+    required this.onRetry,
+  });
 
   final bool paging;
   final bool first;
 
+  /// Paging stopped (an empty page or a failure): tap to try again.
+  final bool stopped;
+  final VoidCallback onRetry;
+
   @override
   Widget build(BuildContext context) {
     final c = SaiTheme.of(context).colors;
+    if (stopped && !first) {
+      return Center(
+        child: SaiPressable(
+          key: ChatKeys.pageRetry,
+          onTap: onRetry,
+          builder: (context, pressed) => Padding(
+            padding: const EdgeInsets.symmetric(horizontal: SaiSpace.m),
+            child: SaiLabel('load earlier', color: pressed ? c.fg : c.accent),
+          ),
+        ),
+      );
+    }
     return Padding(
       padding: const EdgeInsets.all(SaiSpace.m),
       child: Center(

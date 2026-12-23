@@ -41,6 +41,7 @@ class ChatState {
     this.offline = false,
     this.gone = false,
     this.paging = false,
+    this.pagingStopped = false,
     this.sending = false,
     this.sendError,
     this.expanded = const {},
@@ -72,6 +73,9 @@ class ChatState {
 
   /// Older items are being fetched.
   final bool paging;
+
+  /// Paging stopped after an empty page or a failure.
+  final bool pagingStopped;
 
   /// A message is on its way.
   final bool sending;
@@ -107,6 +111,7 @@ class ChatState {
     bool? offline,
     bool? gone,
     bool? paging,
+    bool? pagingStopped,
     bool? sending,
     String? Function()? sendError,
     Set<String>? expanded,
@@ -125,6 +130,7 @@ class ChatState {
     offline: offline ?? this.offline,
     gone: gone ?? this.gone,
     paging: paging ?? this.paging,
+    pagingStopped: pagingStopped ?? this.pagingStopped,
     sending: sending ?? this.sending,
     sendError: sendError != null ? sendError() : this.sendError,
     expanded: expanded ?? this.expanded,
@@ -166,10 +172,16 @@ class ChatController extends Notifier<ChatState> {
   /// dropped.
   int _gen = 0;
 
-  /// Link events wait here while a big batch folds off the UI isolate, so
-  /// everything applies in order.
-  final _pending = <LinkEvent>[];
+  /// Everything that changes the transcript (link events, pages) waits
+  /// here while a big batch folds off the UI isolate, so it all applies in
+  /// order to the transcript that fold hands back.
+  final _steps = <FutureOr<void> Function()>[];
   bool _pumping = false;
+
+  /// Paging stopped: an empty page, or a failure (until the next snapshot
+  /// or [retryPaging]).
+  Timer? _pageTimer;
+  Duration _pageBackoff = Duration.zero;
 
   /// The transcript's scroll offset from the newest item (0 = at the
   /// bottom), kept for when the layout rebuilds the screen.
@@ -181,6 +193,7 @@ class ChatController extends Notifier<ChatState> {
   ChatState build() {
     ref.onDispose(() {
       _retry?.cancel();
+      _pageTimer?.cancel();
       unawaited(_sub?.cancel());
       _sub = null;
     });
@@ -225,8 +238,7 @@ class ChatController extends Notifier<ChatState> {
         return;
       }
       delivered = true;
-      _pending.add(e);
-      unawaited(_pump());
+      _enqueue(() => _linkEvent(e));
     }, onError: (Object e) => debugPrint('sai chat: $_topic: $e'));
     _sub = sub;
   }
@@ -249,33 +261,42 @@ class ChatController extends Notifier<ChatState> {
     });
   }
 
+  void _enqueue(FutureOr<void> Function() step) {
+    _steps.add(step);
+    unawaited(_pump());
+  }
+
   Future<void> _pump() async {
     if (_pumping) return;
     _pumping = true;
     try {
-      while (_pending.isNotEmpty && ref.mounted) {
-        final e = _pending.removeAt(0);
-        switch (e) {
-          case LinkEvent_Snapshot(:final field0):
-            _snapshot(_decode(field0));
-          case LinkEvent_Event(:final field0):
-            final b = ChatBatch.from(_decode(field0));
-            if (b == null) break;
-            if (b.events.length > Transcript.isolateBatch) {
-              final gen = _gen;
-              final t = await _transcript.applyBatch(b.events);
-              if (!ref.mounted || gen != _gen) continue;
-              _transcript = t;
-            } else {
-              _transcript.applyAll(b.events);
-            }
-            _publish(queued: b.queued);
-          default:
-            break;
-        }
+      while (_steps.isNotEmpty && ref.mounted) {
+        final r = _steps.removeAt(0)();
+        if (r is Future) await r;
       }
     } finally {
       _pumping = false;
+    }
+  }
+
+  Future<void> _linkEvent(LinkEvent e) async {
+    switch (e) {
+      case LinkEvent_Snapshot(:final field0):
+        _snapshot(_decode(field0));
+      case LinkEvent_Event(:final field0):
+        final b = ChatBatch.from(_decode(field0));
+        if (b == null) return;
+        if (b.events.length > Transcript.isolateBatch) {
+          final gen = _gen;
+          final t = await ref.read(batchFolderProvider)(_transcript, b.events);
+          if (!ref.mounted || gen != _gen) return;
+          _transcript = t;
+        } else {
+          _transcript.applyAll(b.events);
+        }
+        _publish(queued: b.queued);
+      default:
+        break;
     }
   }
 
@@ -283,7 +304,13 @@ class ChatController extends Notifier<ChatState> {
     final s = ChatSnapshot.from(j);
     if (s == null) return;
     _gen++;
-    _transcript = Transcript.fromSnapshot(s.items, working: s.working);
+    _transcript = Transcript.fromSnapshot(
+      s.items,
+      working: s.working,
+      busy: s.busy,
+    );
+    _pageTimer?.cancel();
+    _pageBackoff = Duration.zero;
     state = state.copyWith(
       header: s.header,
       items: List.unmodifiable(_transcript.items),
@@ -294,6 +321,7 @@ class ChatController extends Notifier<ChatState> {
       lost: false,
       gone: false,
       paging: false,
+      pagingStopped: false,
       answering: _stillOpen(state.answering),
     );
   }
@@ -471,35 +499,86 @@ class ChatController extends Notifier<ChatState> {
     state = state.copyWith(expanded: e);
   }
 
-  /// Fetch the items before the first one shown.
+  /// Fetch the items before the first one shown. Stops after an empty
+  /// page or a failure, until the next snapshot or [retryPaging].
   Future<void> pageBack() async {
     final before = state.firstIndex;
-    if (!state.loaded || state.paging || before <= 0) return;
+    if (!state.loaded || state.paging || state.pagingStopped || before <= 0) {
+      return;
+    }
     final gen = _gen;
     state = state.copyWith(paging: true);
     try {
       final r = await _call('chat.page', {'before': before, 'limit': pageSize});
       if (!ref.mounted || gen != _gen) return;
-      final m = r is Map ? r : const {};
-      final f = m['first_index'];
-      final first = f is int ? f : before;
-      var older = Item.listFrom(m['items']);
-      // Only what comes before the first item shown.
-      if (first + older.length > before) {
-        older = older.sublist(0, (before - first).clamp(0, older.length));
-      }
-      _transcript.items.insertAll(0, older);
-      state = state.copyWith(
-        items: List.unmodifiable(_transcript.items),
-        firstIndex: older.isEmpty ? before : first,
-        paging: false,
-      );
+      // In line with the link's events: a fold in flight hands back the
+      // transcript the page goes into.
+      _enqueue(() => _insertPage(gen, before, r));
     } catch (e) {
       debugPrint('sai chat: page: $e');
-      if (ref.mounted && gen == _gen) state = state.copyWith(paging: false);
+      if (!ref.mounted || gen != _gen) return;
+      _pageBackoff = _pageBackoff == Duration.zero
+          ? pageRetryFirst
+          : _pageBackoff * 2 > pageRetryMax
+          ? pageRetryMax
+          : _pageBackoff * 2;
+      state = state.copyWith(paging: false, pagingStopped: true);
     }
   }
+
+  /// First wait before paging again after a failure; it doubles up to
+  /// [pageRetryMax].
+  static const pageRetryFirst = Duration(seconds: 2);
+  static const pageRetryMax = Duration(seconds: 30);
+
+  void _insertPage(int gen, int before, Object? r) {
+    if (gen != _gen || before != state.firstIndex) {
+      state = state.copyWith(paging: false);
+      return;
+    }
+    final m = r is Map ? r : const {};
+    final f = m['first_index'];
+    final first = f is int ? f : before;
+    var older = Item.listFrom(m['items']);
+    // Only what comes before the first item shown.
+    if (first + older.length > before) {
+      older = older.sublist(0, (before - first).clamp(0, older.length));
+    }
+    _pageBackoff = Duration.zero;
+    _transcript.items.insertAll(0, older);
+    state = state.copyWith(
+      items: List.unmodifiable(_transcript.items),
+      firstIndex: older.isEmpty ? before : first,
+      paging: false,
+      // Nothing came back: don't ask again until told to.
+      pagingStopped: older.isEmpty,
+    );
+  }
+
+  /// Page again after it stopped: now, or once the backoff after a
+  /// failure is over.
+  void retryPaging() {
+    if (!state.pagingStopped) return;
+    _pageTimer?.cancel();
+    _pageTimer = Timer(_pageBackoff, () {
+      if (!ref.mounted) return;
+      state = state.copyWith(pagingStopped: false);
+      unawaited(pageBack());
+    });
+  }
 }
+
+/// Folds a big batch off the UI isolate; tests swap it to hold a fold in
+/// flight.
+typedef BatchFolder = Future<Transcript> Function(
+  Transcript t,
+  List<Object?> events,
+);
+
+final batchFolderProvider = Provider<BatchFolder>(
+  (ref) =>
+      (t, events) => t.applyBatch(events),
+);
 
 final chatProvider = NotifierProvider.autoDispose
     .family<ChatController, ChatState, ChatKey>(ChatController.new);
@@ -547,6 +626,7 @@ class NewChatState {
     this.mode = 'ask',
     this.sending = false,
     this.error,
+    this.created,
   });
 
   final String provider;
@@ -554,16 +634,22 @@ class NewChatState {
   final bool sending;
   final String? error;
 
+  /// The chat `chat.new` made whose first send failed: a retry sends to
+  /// it instead of making another.
+  final String? created;
+
   NewChatState copyWith({
     String? provider,
     String? mode,
     bool? sending,
     String? Function()? error,
+    String? Function()? created,
   }) => NewChatState(
     provider: provider ?? this.provider,
     mode: mode ?? this.mode,
     sending: sending ?? this.sending,
     error: error != null ? error() : this.error,
+    created: created != null ? created() : this.created,
   );
 }
 
@@ -577,8 +663,16 @@ class NewChat extends Notifier<NewChatState> {
   @override
   NewChatState build() => const NewChatState();
 
-  void setProvider(String p) => state = state.copyWith(provider: p);
-  void setMode(String m) => state = state.copyWith(mode: m);
+  // Another agent or mode needs another chat: the one made for the old
+  // choice is left (the computer drops it, never sent to).
+  void setProvider(String p) => state = state.copyWith(
+    provider: p,
+    created: p == state.provider ? null : () => null,
+  );
+  void setMode(String m) => state = state.copyWith(
+    mode: m,
+    created: m == state.mode ? null : () => null,
+  );
 
   /// Start the chat with [text]. True once it is sent; the shell then
   /// shows the chat.
@@ -592,19 +686,24 @@ class NewChat extends Notifier<NewChatState> {
       return false;
     }
     state = state.copyWith(sending: true, error: () => null);
+    String? id = state.created;
     try {
-      final r = await link.call('chat.new', {
-        'project': key.project,
-        'provider': state.provider,
-        'approval_mode': state.mode,
-      });
-      final id = r is Map ? r['chat_id'] : null;
-      if (id is! String) {
-        throw const LinkError(LinkErrorKind.failed, 'no chat id');
+      if (id == null) {
+        final r = await link.call('chat.new', {
+          'project': key.project,
+          'provider': state.provider,
+          'approval_mode': state.mode,
+        });
+        final made = r is Map ? r['chat_id'] : null;
+        if (made is! String) {
+          throw const LinkError(LinkErrorKind.failed, 'no chat id');
+        }
+        id = made;
+        if (ref.mounted) state = state.copyWith(created: () => made);
       }
       await link.call('chat.send', {'chat_id': id, 'text': text});
       if (!ref.mounted) return true;
-      state = state.copyWith(sending: false);
+      state = state.copyWith(sending: false, created: () => null);
       final shell = ref.read(shellProvider);
       if (shell.newChat &&
           shell.machineId == key.machineId &&
@@ -614,7 +713,13 @@ class NewChat extends Notifier<NewChatState> {
       return true;
     } catch (e) {
       if (ref.mounted) {
-        state = state.copyWith(sending: false, error: () => errorText(e));
+        // A chat whose first send failed may be gone: then start over.
+        final gone = e is LinkError && e.message.contains('unknown chat');
+        state = state.copyWith(
+          sending: false,
+          error: () => errorText(e),
+          created: gone ? () => null : null,
+        );
       }
       return false;
     }

@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../kit/kit.dart';
 import '../theme/sai_theme.dart';
@@ -18,6 +19,7 @@ abstract final class ChatKeys {
   static const composer = ValueKey('chat-composer');
   static const send = ValueKey('chat-send');
   static const stop = ValueKey('chat-stop');
+  static const pageRetry = ValueKey('chat-page-retry');
   static ValueKey<String> unqueue(int i) => ValueKey('chat-unqueue-$i');
   static ValueKey<String> tool(String id) => ValueKey('chat-tool-$id');
   static ValueKey<String> questionReply(String id) =>
@@ -98,10 +100,12 @@ class ChatItemView extends StatelessWidget {
         open: chat.expanded.contains('think:$index'),
         onTap: () => controller.toggle('think:$index'),
       ),
+      // Keyed by position: a provider may reuse a tool id.
       final ToolItem tool => ToolCard(
         tool: tool,
-        open: chat.expanded.contains('tool:${tool.id}'),
-        full: chat.expanded.contains('out:${tool.id}'),
+        index: index,
+        open: chat.expanded.contains('tool:$index'),
+        full: chat.expanded.contains('out:$index'),
         controller: controller,
       ),
       final ApprovalItem a => ApprovalCard(
@@ -286,12 +290,16 @@ class ToolCard extends StatelessWidget {
   const ToolCard({
     super.key,
     required this.tool,
+    required this.index,
     required this.open,
     required this.full,
     required this.controller,
   });
 
   final ToolItem tool;
+
+  /// The item's index in the whole chat.
+  final int index;
   final bool open;
 
   /// All of the output, not just its end.
@@ -308,16 +316,24 @@ class ToolCard extends StatelessWidget {
       ToolStatus.failed => c.red,
     };
     final summary = toolSummary(tool.name, tool.input);
-    final out = tool.output.trimRight();
-    final lines = out.isEmpty ? const <String>[] : out.split('\n');
-    final more = full ? 0 : lines.length - toolOutputLines;
-    final shown = more > 0 ? lines.sublist(more).join('\n') : out;
+    // Collapsed, only the count (kept on the item as output streams in);
+    // the output is split only while the card is open.
+    final count = tool.lineCount;
+    var out = '';
+    var more = 0;
+    var shown = '';
+    if (open) {
+      out = tool.output.trimRight();
+      final lines = out.isEmpty ? const <String>[] : out.split('\n');
+      more = full ? 0 : lines.length - toolOutputLines;
+      shown = more > 0 ? lines.sublist(more).join('\n') : out;
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _Line(
           key: ChatKeys.tool(tool.id),
-          onTap: () => controller.toggle('tool:${tool.id}'),
+          onTap: () => controller.toggle('tool:$index'),
           children: [
             Text('● ', style: t.body.copyWith(color: color)),
             Text(
@@ -334,11 +350,8 @@ class ToolCard extends StatelessWidget {
                 style: t.body.copyWith(color: c.muted),
               ),
             ),
-            if (!open && lines.length > 1)
-              Text(
-                '${lines.length} lines',
-                style: t.caption.copyWith(color: c.faint),
-              ),
+            if (!open && count > 1)
+              Text('$count lines', style: t.caption.copyWith(color: c.faint)),
           ],
         ),
         if (open) ...[
@@ -365,7 +378,7 @@ class ToolCard extends StatelessWidget {
                   ),
                   if (more > 0)
                     _Line(
-                      onTap: () => controller.toggle('out:${tool.id}'),
+                      onTap: () => controller.toggle('out:$index'),
                       children: [
                         Text(
                           '… +$more lines',
@@ -484,7 +497,7 @@ class ApprovalCard extends StatelessWidget {
   }
 }
 
-class QuestionCard extends StatefulWidget {
+class QuestionCard extends ConsumerStatefulWidget {
   const QuestionCard({
     super.key,
     required this.question,
@@ -497,11 +510,26 @@ class QuestionCard extends StatefulWidget {
   final ChatController controller;
 
   @override
-  State<QuestionCard> createState() => _QuestionCardState();
+  ConsumerState<QuestionCard> createState() => _QuestionCardState();
 }
 
-class _QuestionCardState extends State<QuestionCard> {
-  final _reply = TextEditingController();
+class _QuestionCardState extends ConsumerState<QuestionCard> {
+  late final TextEditingController _reply;
+
+  /// The typed reply lives in [draftsProvider], so a layout change that
+  /// rebuilds the card keeps it.
+  String get _draftKey {
+    final k = widget.controller.key;
+    return 'q:${k.machineId}|${k.chatId}|${widget.question.id}';
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    final drafts = ref.read(draftsProvider);
+    _reply = TextEditingController(text: drafts[_draftKey] ?? '');
+    _reply.addListener(() => drafts[_draftKey] = _reply.text);
+  }
 
   @override
   void dispose() {

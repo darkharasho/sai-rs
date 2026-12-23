@@ -1,7 +1,13 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_riverpod/misc.dart' show Override;
+import 'package:sai_rs/chat/chat_data.dart';
 import 'package:sai_rs/chat/chat_screen.dart';
+import 'package:sai_rs/chat/transcript.dart';
+import 'package:sai_rs/layout/views.dart';
 import 'package:sai_rs/layout/shell_state.dart';
 import 'package:sai_rs/link/link_api.dart';
 
@@ -72,9 +78,13 @@ ProviderContainer container(WidgetTester tester) =>
     ProviderScope.containerOf(tester.element(find.byKey(ShellKeys.root)));
 
 /// The app on a phone, with chat `c1` open.
-Future<void> openChat(WidgetTester tester, ChatDesk desk) async {
+Future<void> openChat(
+  WidgetTester tester,
+  ChatDesk desk, {
+  List<Override> overrides = const [],
+}) async {
   usePhone(tester);
-  await tester.pumpWidget(shellApp(desk.api));
+  await tester.pumpWidget(shellApp(desk.api, overrides: overrides));
   await tester.pumpAndSettle();
   container(tester).read(shellProvider.notifier).openChat('d1', root, 'c1');
   await tester.pumpAndSettle();
@@ -515,5 +525,212 @@ void main() {
     expect(s.newChat, isFalse);
     // An open chat has no pickers.
     expect(find.text('CODEX'), findsNothing);
+  });
+
+  /// Flings the transcript towards its oldest items, [n] times.
+  Future<void> toTop(WidgetTester tester, [int n = 3]) async {
+    for (var i = 0; i < n; i++) {
+      await tester.fling(
+        find.byKey(ChatKeys.transcript),
+        const Offset(0, 3000),
+        5000,
+      );
+      await tester.pumpAndSettle();
+    }
+  }
+
+  ChatState chatState(WidgetTester tester) =>
+      container(tester).read(chatProvider(const ChatKey('d1', 'c1')));
+
+  testWidgets('page_during_isolate_fold_is_kept', (tester) async {
+    // A big batch's fold is held "on the isolate" until the test lets go;
+    // like compute, it hands back a folded copy.
+    final gate = Completer<void>();
+    var folds = 0;
+    Future<Transcript> held(Transcript t, List<Object?> events) async {
+      folds++;
+      final copy = t.copy();
+      await gate.future;
+      return copy..applyAll(events);
+    }
+
+    final desk = ChatDesk(
+      snap(
+        [for (var i = 100; i < 140; i++) item('notice', 'recent $i')],
+        firstIndex: 100,
+        working: true,
+      ),
+      setup: (link) => link.on('chat.page', (args) {
+        final before = (args! as Map)['before'] as int;
+        return {
+          'items': [
+            for (var i = before - 40; i < before; i++)
+              item('notice', 'older $i'),
+          ],
+          'first_index': before - 40,
+        };
+      }),
+    );
+    await openChat(
+      tester,
+      desk,
+      overrides: [batchFolderProvider.overrideWithValue(held)],
+    );
+    desk.topic.event(
+      batch([
+        for (var i = 0; i < Transcript.isolateBatch + 50; i++)
+          {'kind': 'text_delta', 'text': 'x'},
+      ]),
+    );
+    await tester.pump();
+    expect(folds, 1);
+    // A page lands while the fold is in flight.
+    await toTop(tester, 1);
+    expect(desk.link.sent('chat.page'), hasLength(1));
+    gate.complete();
+    await tester.pumpAndSettle();
+    final s = chatState(tester);
+    expect(s.firstIndex, 60);
+    expect(s.items, hasLength(40 + 40 + 1));
+    expect((s.items.first as NoticeItem).text, 'older 60');
+    expect((s.items[40] as NoticeItem).text, 'recent 100');
+    expect(
+      (s.items.last as AssistantItem).text,
+      'x' * (Transcript.isolateBatch + 50),
+    );
+  });
+
+  testWidgets('paging_stops_after_empty_page_or_failure', (tester) async {
+    var fail = true;
+    final desk = ChatDesk(
+      snap([
+        for (var i = 100; i < 140; i++) item('notice', 'recent $i'),
+      ], firstIndex: 100),
+      setup: (link) => link.on('chat.page', (args) {
+        if (fail) throw const LinkError(LinkErrorKind.failed, 'busy');
+        return {'items': <Object?>[], 'first_index': 100};
+      }),
+    );
+    await openChat(tester, desk);
+    await toTop(tester, 4);
+    // A failure stops it: no loop of requests.
+    expect(desk.link.sent('chat.page'), hasLength(1));
+    expect(find.byKey(ChatKeys.pageRetry), findsOneWidget);
+    // A retry waits out the backoff.
+    fail = false;
+    await tester.tap(find.byKey(ChatKeys.pageRetry));
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(desk.link.sent('chat.page'), hasLength(1));
+    await tester.pump(ChatController.pageRetryFirst);
+    await tester.pumpAndSettle();
+    expect(desk.link.sent('chat.page'), hasLength(2));
+    // An empty page stops it too.
+    await toTop(tester, 4);
+    expect(desk.link.sent('chat.page'), hasLength(2));
+    // A fresh snapshot starts over.
+    desk.topic.snapshot(
+      snap([
+        for (var i = 100; i < 140; i++) item('notice', 'recent $i'),
+      ], firstIndex: 100),
+    );
+    await tester.pumpAndSettle();
+    await toTop(tester, 2);
+    expect(desk.link.sent('chat.page'), hasLength(3));
+  });
+
+  testWidgets('question_reply_survives_rebuild', (tester) async {
+    final desk = ChatDesk(
+      snap([
+        item('question', {
+          'id': 'q1',
+          'questions': [
+            {
+              'question': 'Why?',
+              'header': '',
+              'options': [],
+              'multiSelect': false,
+            },
+          ],
+          'answers': null,
+          'reply': null,
+        }),
+      ], working: true),
+    );
+    await openChat(tester, desk);
+    await tester.tap(find.text('TYPE A REPLY'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(ChatKeys.questionReply('q1')),
+      'half typed',
+    );
+    // Another view and back: the chat screen is built again.
+    final shell = container(tester).read(shellProvider.notifier);
+    shell.setView(SaiView.files);
+    await tester.pumpAndSettle();
+    expect(find.byKey(ChatKeys.questionReply('q1')), findsNothing);
+    shell.setView(SaiView.chat);
+    await tester.pumpAndSettle();
+    if (find.byKey(ChatKeys.questionReply('q1')).evaluate().isEmpty) {
+      await tester.tap(find.text('TYPE A REPLY'));
+      await tester.pumpAndSettle();
+    }
+    expect(find.text('half typed'), findsOneWidget);
+  });
+
+  testWidgets('new_chat_retry_sends_to_the_same_chat', (tester) async {
+    var sends = 0;
+    final desk = ChatDesk(
+      snap([]),
+      setup: (link) {
+        var made = 0;
+        link.on('chat.new', (_) => {'chat_id': 'c${9 + made++}'});
+        link.on('chat.send', (_) {
+          if (sends++ == 0) {
+            throw const LinkError(LinkErrorKind.failed, 'agent busy');
+          }
+          return {'queued': false};
+        });
+        link.topic('chat/c9').snapshotOnSubscribe(snap([], id: 'c9'));
+      },
+    );
+    usePhone(tester);
+    await tester.pumpWidget(shellApp(desk.api));
+    await tester.pumpAndSettle();
+    final shell = container(tester).read(shellProvider.notifier);
+    shell.openProject('d1', root);
+    shell.newChat();
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(ChatKeys.composer), 'hello');
+    await tester.tap(find.byKey(ChatKeys.send));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('agent busy'), findsOneWidget);
+    await tester.tap(find.byKey(ChatKeys.send));
+    await tester.pumpAndSettle();
+    expect(desk.link.sent('chat.new'), hasLength(1));
+    expect(
+      [for (final r in desk.link.sent('chat.send')) r.args],
+      [
+        {'chat_id': 'c9', 'text': 'hello'},
+        {'chat_id': 'c9', 'text': 'hello'},
+      ],
+    );
+    expect(container(tester).read(shellProvider).chatId, 'c9');
+  });
+
+  testWidgets('reused_tool_ids_open_separately', (tester) async {
+    Map<String, Object?> tool(String cmd) => item('tool', {
+      'id': 't1',
+      'name': 'Bash',
+      'input': {'command': cmd},
+      'output': 'out of $cmd\nsecond line',
+      'status': 'done',
+    });
+    final desk = ChatDesk(snap([tool('first'), tool('second')]));
+    await openChat(tester, desk);
+    // Newest first in the tree: .last is the older card.
+    await tester.tap(find.byKey(ChatKeys.tool('t1')).last);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('out of first'), findsOneWidget);
+    expect(find.textContaining('out of second'), findsNothing);
   });
 }

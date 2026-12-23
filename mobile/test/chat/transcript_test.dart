@@ -115,4 +115,45 @@ void main() {
     expect(itemsJson(t), itemsJson(sync));
     expect(t.working, sync.working);
   });
+
+  test('snapshot_busy_lets_background_work_end', () {
+    final items = [UserItem('go')];
+    // Background work only: once it is over the chat isn't working.
+    final t = Transcript.fromSnapshot(items, working: true, busy: false);
+    expect(t.working, isTrue);
+    t.apply({'kind': 'background_tasks', 'tasks': <Object?>[]});
+    expect(t.working, isFalse);
+    // A turn running: background_tasks doesn't end it.
+    final r = Transcript.fromSnapshot(items, working: true, busy: true);
+    r.apply({'kind': 'background_tasks', 'tasks': <Object?>[]});
+    expect(r.working, isTrue);
+    // An older desktop (no busy): working stands for it.
+    final o = Transcript.fromSnapshot(items, working: true);
+    expect(o.busy, isTrue);
+    // The fixture says busy.
+    final snap = ChatSnapshot.from(
+      readJson(File('${fixtures.path}/chat_snapshot.json'))['data'],
+    )!;
+    expect(snap.busy, isTrue);
+  });
+
+  test('tool_line_count_follows_the_output', () {
+    final t = Transcript.fold([
+      {'kind': 'tool_start', 'id': 't', 'name': 'Bash', 'input': {}},
+      {'kind': 'tool_output_delta', 'id': 't', 'text': 'a\nb'},
+      {'kind': 'tool_output_delta', 'id': 't', 'text': '\nc\n'},
+    ]);
+    final tool = t.items.single as ToolItem;
+    expect(tool.lineCount, 3);
+    t.apply({'kind': 'tool_end', 'id': 't', 'output': 'x', 'is_error': false});
+    expect(tool.lineCount, 1);
+    // Past the cap, the kept tail is counted again.
+    final big = Transcript.fold([
+      {'kind': 'tool_start', 'id': 't', 'name': 'Bash', 'input': {}},
+      for (var i = 0; i < 3000; i++)
+        {'kind': 'tool_output_delta', 'id': 't', 'text': '${'y' * 99}\n'},
+    ]);
+    final bt = big.items.single as ToolItem;
+    expect(bt.lineCount, bt.output.trimRight().split('\n').length);
+  });
 }
