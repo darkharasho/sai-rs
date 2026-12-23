@@ -19,7 +19,7 @@
 
 use std::{
     cell::Cell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
@@ -374,6 +374,7 @@ impl ProjectModel {
             disk,
             conflict: false,
             origin: None,
+            editors: HashSet::new(),
             holds: Rc::default(),
         });
     }
@@ -1182,6 +1183,9 @@ pub struct HeldBuffer {
     pub conflict: bool,
     /// The paired device that last edited it, by name.
     pub origin: Option<String>,
+    /// The paired devices (public keys) with edits in it since it was
+    /// last saved or reloaded: a device may throw away only its own.
+    pub editors: HashSet<[u8; 32]>,
     holds: Rc<Cell<usize>>,
 }
 

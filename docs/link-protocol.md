@@ -645,7 +645,8 @@ time the desktop looks at a followed file (see `buffer/<root>/<path>`).
   desktop keeps for devices' edits (see `buffer.edit`) reloads and is let
   go, since nothing is unsaved any more, and the text is the disk's. If
   that kept buffer holds unsaved edits another device made (edited since
-  the last save, by a device other than the caller), nothing changes and
+  the last save or reload by a device other than the caller, connected or
+  not), nothing changes and
   it fails with exactly `Another device has unsaved edits here`. With
   nothing unsaved anywhere the disk is read again. Subscribers get the
   new text as one edit replacing the whole text (it can't be rebased

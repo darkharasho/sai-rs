@@ -75,8 +75,6 @@ pub(super) struct Hold {
     device: String,
     /// Lets go once the device has been gone for [`PARK_TTL`].
     expiry: Option<Task<()>>,
-    /// The device edited the kept buffer since it was last saved.
-    edited: bool,
 }
 
 /// Note the edits that made `version` (`None`: it can't be rebased past,
@@ -303,7 +301,6 @@ fn hold(st: &Shared, peer: &Peer, path: &Path, model: &Entity<ProjectModel>, cx:
             lease,
             device: peer.name.clone(),
             expiry: None,
-            edited: false,
         },
     );
     drop(old);
@@ -460,6 +457,7 @@ fn apply(
                     return None;
                 }
                 h.origin = Some(peer.name.clone());
+                h.editors.insert(peer.public);
                 h.buffer.begin_batch();
                 for (range, text) in &chars {
                     h.buffer.edit(range.clone(), text, range.start, range.start);
@@ -478,15 +476,6 @@ fn apply(
             (Some(_), None) => {}
             (None, _) => d.held = Some(v),
         }
-    }
-    if model.is_some()
-        && let Some(h) = st
-            .borrow_mut()
-            .files
-            .holds
-            .get_mut(&(path.to_path_buf(), peer.public))
-    {
-        h.edited = true;
     }
     let version = publish(st, path, Text::from_rope(new), Some(rebased), true, edit_id)
         .ok_or("couldn't open that file")?;
@@ -564,20 +553,17 @@ fn save(
                 .map_err(|e| format!("couldn't save {}: {e}", path.display()))?;
             h.disk = disk_stamp(path);
             h.conflict = false;
+            h.editors.clear();
             Ok(true)
         })?;
         // Clean now: nothing left to hold for this device, and nothing to
         // keep if nobody else holds it.
         if saved {
-            let held = {
-                let mut s = st.borrow_mut();
-                for ((p, _), h) in s.files.holds.iter_mut() {
-                    if p == path {
-                        h.edited = false;
-                    }
-                }
-                s.files.holds.remove(&(path.to_path_buf(), who))
-            };
+            let held = st
+                .borrow_mut()
+                .files
+                .holds
+                .remove(&(path.to_path_buf(), who));
             drop(held);
             m.update(cx, |m, _| m.release_buffer(path));
         }
@@ -688,17 +674,13 @@ fn revert(
         rope
     } else {
         if let Some(m) = Projects::held_buffer_model(path, cx) {
-            let dirty = m
+            // Unsaved edits of another device's (held or not any more):
+            // theirs to throw away, not this one's.
+            let others = m
                 .read(cx)
                 .held_buffer(path)
-                .is_some_and(|h| h.buffer.is_dirty());
-            let others = st
-                .borrow()
-                .files
-                .holds
-                .iter()
-                .any(|((p, k), h)| p == path && *k != who && h.edited);
-            if dirty && others {
+                .is_some_and(|h| h.buffer.is_dirty() && h.editors.iter().any(|k| *k != who));
+            if others {
                 return Err(OTHERS_UNSAVED.into());
             }
             m.update(cx, |m, _| {
@@ -706,6 +688,7 @@ fn revert(
                     h.buffer.reload_from(loaded);
                     h.disk = stamp.map(Into::into);
                     h.conflict = false;
+                    h.editors.clear();
                 }
             });
             // Clean now: nobody needs to hold it, and it isn't kept.
@@ -2186,6 +2169,59 @@ mod tests {
         let r = call(cx, &fx, "buffer.revert", revert_args(&fx, "notes.txt", v1)).unwrap();
         assert!(r["version"].as_u64().unwrap() > v1);
         assert_eq!(held(cx), None);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
+        other.close();
+        fx.stop(cx);
+    }
+
+    #[gpui::test]
+    fn revert_refuses_edits_left_by_a_device_gone(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        settings(&fx, cx);
+        let file = fx.root.join("notes.txt");
+        write(&file, "one\n");
+        let other = fx.pair_another("iPad", cx);
+        let rx = fx.client.subscribe(&topic(&fx, "notes.txt"), Value::Null);
+        let v0 = Follower::from(&snapshot(cx, &rx)).version;
+        let r = call(
+            cx,
+            &fx,
+            "buffer.edit",
+            edit_args(
+                &fx,
+                "notes.txt",
+                v0,
+                json!([{"range": [3, 3], "text": " two"}]),
+            ),
+        )
+        .unwrap();
+        let v1 = r["version"].as_u64().unwrap();
+        // The phone goes for good: its hold ends, its edit stays kept.
+        drop(rx);
+        fx.client.close();
+        until(cx, |cx| cx.update(|cx| peers(cx).len() == 1));
+        std::thread::sleep(Duration::from_millis(100));
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(PARK_TTL + Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(fx.model.read_with(cx, |m, _| m.buffer_holds(&file)), 0);
+        // Another device can't throw it away.
+        let (_rx2, v) = snapshot_version(cx, &other, &fx);
+        assert!(v >= v1);
+        let e = call_on(
+            cx,
+            &other,
+            "buffer.revert",
+            revert_args(&fx, "notes.txt", v),
+        )
+        .unwrap_err();
+        assert_eq!(e, "Another device has unsaved edits here");
+        let kept = fx.model.read_with(cx, |m, _| {
+            m.held_buffer(&file)
+                .map(|h| (h.buffer.rope().to_string(), h.origin.clone()))
+        });
+        assert_eq!(kept, Some(("one two\n".into(), Some("Pixel 9".into()))));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
         other.close();
         fx.stop(cx);
