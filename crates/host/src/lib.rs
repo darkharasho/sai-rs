@@ -237,6 +237,46 @@ impl Tree {
         let _ = child.kill();
     }
 
+    /// Stop the child and its group gently: SIGTERM to the group (so git,
+    /// say, removes its lock files and its hooks end too), then SIGKILL
+    /// to what's left after `grace`. Once the child exits the rest of its
+    /// group is killed at once ([`Tree::try_wait`]). Windows has no
+    /// gentle stop: the Job (or the child) is terminated.
+    pub fn stop(&self, grace: Duration) {
+        if self.try_wait().is_some() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            {
+                let exited = self.exited.lock().unwrap_or_else(|e| e.into_inner());
+                if exited.is_some() {
+                    return;
+                }
+                let child = self.lock();
+                // Not reaped yet, so its pid (and group id) is still ours.
+                // SAFETY: kill(2)/killpg(2) on our unreaped child.
+                unsafe {
+                    if self.group {
+                        libc::killpg(child.id() as libc::pid_t, libc::SIGTERM);
+                    } else {
+                        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+                    }
+                }
+            }
+            let end = std::time::Instant::now() + grace;
+            while std::time::Instant::now() < end {
+                if self.try_wait().is_some() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = grace;
+        self.kill();
+    }
+
     /// Kill the group led by `pid` (the child's id). Callers hold the
     /// child lock.
     fn kill_group(&self, pid: u32) {

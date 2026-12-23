@@ -59,7 +59,13 @@ pub(crate) fn git(dir: &Path) -> Command {
 }
 
 fn git_env(dir: &Path, extra: &[(&str, &str)]) -> Command {
-    let mut env = vec![("GIT_TERMINAL_PROMPT", "0"), ("GIT_OPTIONAL_LOCKS", "0")];
+    // Literal pathspecs: a path is a file name, never a glob or `:(top)`
+    // magic that could reach outside the folder it is given in.
+    let mut env = vec![
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_OPTIONAL_LOCKS", "0"),
+        ("GIT_LITERAL_PATHSPECS", "1"),
+    ];
     env.extend_from_slice(extra);
     let mut c = sai_host::command("git", &env);
     c.current_dir(dir).stdin(Stdio::null());
@@ -214,9 +220,17 @@ pub fn commit(root: &Path, message: &str) -> io::Result<String> {
 /// How long a push or pull may take before it's stopped.
 pub const NETWORK_TIMEOUT: Duration = Duration::from_secs(180);
 
+/// How long a stopped command gets to clean up (git removes its lock
+/// files on SIGTERM) before it and its group are killed.
+pub const STOP_GRACE: Duration = Duration::from_secs(2);
+
 /// Run `cmd` to completion with `stdin` fed in, like `Command::output`,
-/// but kill it when `cancel` is set or after `timeout`. Those come back
-/// as `Interrupted` and `TimedOut` errors.
+/// but stop it when `cancel` is set or after `timeout`. Those come back
+/// as `Interrupted` and `TimedOut` errors. The command runs in a process
+/// group of its own (a Job on Windows), and stopping it stops the group
+/// (hooks, ssh, credential helpers it started): SIGTERM, then SIGKILL
+/// after [`STOP_GRACE`]. Whatever it leaves running once it exits is
+/// killed too.
 pub fn output_limited(
     mut cmd: Command,
     stdin: Option<Vec<u8>>,
@@ -230,8 +244,9 @@ pub fn output_limited(
     })
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
-    let mut child = cmd.spawn()?;
-    let feed = child.stdin.take().zip(stdin).map(|(mut pipe, bytes)| {
+    let tree = sai_host::Tree::spawn(&mut cmd, true)?;
+    let (pin, pout, perr) = tree.with_child(|c| (c.stdin.take(), c.stdout.take(), c.stderr.take()));
+    let feed = pin.zip(stdin).map(|(mut pipe, bytes)| {
         std::thread::spawn(move || {
             let _ = pipe.write_all(&bytes);
         })
@@ -245,11 +260,11 @@ pub fn output_limited(
             buf
         })
     };
-    let out = drain(child.stdout.take().map(|p| Box::new(p) as _));
-    let err = drain(child.stderr.take().map(|p| Box::new(p) as _));
+    let out = drain(pout.map(|p| Box::new(p) as _));
+    let err = drain(perr.map(|p| Box::new(p) as _));
     let start = Instant::now();
     let status = loop {
-        if let Some(status) = child.try_wait()? {
+        if let Some(status) = tree.try_wait() {
             break status;
         }
         let stop = if cancel.load(Ordering::Relaxed) {
@@ -263,8 +278,7 @@ pub fn output_limited(
             None
         };
         if let Some(e) = stop {
-            sai_host::terminate(&mut child);
-            let _ = child.wait();
+            tree.stop(STOP_GRACE);
             return Err(e);
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -814,6 +828,62 @@ mod tests {
         assert_eq!(b.summary, "Fix the thing");
         assert!(!b.uncommitted);
         assert!(super::parse_blame("0000000000000000000000000000000000000000 1 1 1\nauthor External file (--contents)\n").unwrap().uncommitted);
+    }
+
+    /// A stopped command's children (a hook, ssh) stop with it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stopping_ends_the_whole_group() {
+        let dir = std::env::temp_dir().join(format!("sai-git-group-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pidfile = dir.join("pid");
+        let mut sh = Command::new("sh");
+        sh.arg("-c")
+            .arg("sleep 30 & echo $! > \"$1\"; wait")
+            .arg("sh")
+            .arg(&pidfile);
+        let never = AtomicBool::new(false);
+        let e = output_limited(sh, None, Duration::from_millis(300), &never).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        let pid = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .to_string();
+        let gone = || {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .map(|s| s.split(' ').nth(2) == Some("Z"))
+                .unwrap_or(true)
+        };
+        let end = Instant::now() + Duration::from_secs(5);
+        while !gone() {
+            assert!(Instant::now() < end, "child {pid} outlived its group");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn literal_pathspecs() {
+        let dir = std::env::temp_dir().join(format!("sai-git-literal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok = |args: &[&str]| assert!(run(&dir, args).unwrap().status.success(), "{args:?}");
+        ok(&["init", "-q"]);
+        std::fs::write(dir.join("a[1].txt"), "x").unwrap();
+        std::fs::write(dir.join("a1.txt"), "y").unwrap();
+        stage(&dir, &["a[1].txt"]).unwrap();
+        let s = status(&dir).unwrap();
+        let staged: Vec<&str> = s
+            .files
+            .iter()
+            .filter(|f| f.staged.is_some())
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(staged, vec!["a[1].txt"]);
+        // Magic is just a (missing) file name.
+        assert!(stage(&dir, &[":/a1.txt"]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
