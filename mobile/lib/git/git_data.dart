@@ -196,9 +196,12 @@ class GitController extends Notifier<GitState> {
 
   static const resubscribeAfter = Duration(seconds: 2);
 
-  /// Pull and push wait for the network; the computer stops git after
-  /// 120 seconds.
+  /// The computer stops a changing op (hooks, the network) after 120
+  /// seconds and says so: wait a little longer than that.
   static const longOp = Duration(seconds: 130);
+
+  /// The same for `git.diff` and `git.branches` (30 seconds there).
+  static const readOp = Duration(seconds: 35);
 
   LinkHandle? _link;
   StreamSubscription<LinkEvent>? _sub;
@@ -295,7 +298,7 @@ class GitController extends Notifier<GitState> {
     GitOp op,
     String name,
     Map<String, Object?> args, {
-    Duration timeout = const Duration(seconds: 30),
+    Duration timeout = longOp,
   }) async {
     if (state.running != null) return null;
     final link = _link;
@@ -346,20 +349,22 @@ class GitController extends Notifier<GitState> {
     if (message.trim().isEmpty) return false;
     final r = await _run(GitOp.commit, 'git.commit', {'message': message});
     if (r == null) return false;
-    ref.read(gitDraftProvider(key).notifier).set('');
+    // Only what was committed goes: words typed meanwhile stay.
+    final draft = ref.read(gitDraftProvider(key).notifier);
+    if (ref.read(gitDraftProvider(key)) == message) draft.set('');
     if (ref.mounted) state = state.copyWith(output: () => _output(r));
     return true;
   }
 
   Future<void> pull() async {
-    final r = await _run(GitOp.pull, 'git.pull', const {}, timeout: longOp);
+    final r = await _run(GitOp.pull, 'git.pull', const {});
     if (r != null && ref.mounted) {
       state = state.copyWith(output: () => _output(r));
     }
   }
 
   Future<void> push() async {
-    final r = await _run(GitOp.push, 'git.push', const {}, timeout: longOp);
+    final r = await _run(GitOp.push, 'git.push', const {});
     if (r != null && ref.mounted) {
       state = state.copyWith(output: () => _output(r) ?? 'Pushed');
     }
@@ -372,7 +377,7 @@ class GitController extends Notifier<GitState> {
     if (link == null) {
       throw const LinkError(LinkErrorKind.offline, 'not connected');
     }
-    final r = await link.call('git.branches', {'root': key.project});
+    final r = await link.call('git.branches', {'root': key.project}, readOp);
     if (r is! Map) return (null, const <String>[]);
     return (
       r['current'] is String ? r['current'] as String : null,
@@ -564,6 +569,7 @@ class DiffController extends Notifier<DiffState> {
           'path': key.path,
           'staged': key.staged,
         }),
+        timeout: GitController.readOp,
       );
       final d = text.length < _offloadOver
           ? _decodeDiff(text)

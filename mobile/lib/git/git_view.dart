@@ -27,6 +27,7 @@ abstract final class GitKeys {
   static const message = ValueKey('git-message');
   static const commit = ValueKey('git-commit');
   static const diff = ValueKey('git-diff');
+  static const back = ValueKey('git-back');
   static const confirmSwitch = ValueKey('git-confirm-switch');
   static ValueKey<String> group(GitGroup g) => ValueKey('git-group-${g.name}');
   static ValueKey<String> row(GitGroup g, String path) =>
@@ -58,7 +59,7 @@ Widget _note(BuildContext context, String text, {Color? color}) {
 
 /// An uppercase link in a header.
 class _Link extends StatelessWidget {
-  const _Link(this.label, {required this.onTap});
+  const _Link(this.label, {super.key, required this.onTap});
 
   final String label;
   final VoidCallback onTap;
@@ -66,10 +67,20 @@ class _Link extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = SaiTheme.of(context).colors;
+    // A full touch target around the word.
     return SaiPressable(
       onTap: onTap,
-      builder: (context, pressed) =>
-          SaiLabel(label, color: pressed ? c.fg : c.accent),
+      label: label,
+      builder: (context, pressed) => ConstrainedBox(
+        constraints: const BoxConstraints(
+          minWidth: SaiKit.minTouch,
+          minHeight: SaiKit.minTouch,
+        ),
+        child: Center(
+          widthFactor: 1,
+          child: SaiLabel(label, color: pressed ? c.fg : c.accent),
+        ),
+      ),
     );
   }
 }
@@ -210,8 +221,10 @@ class _GitStatusViewState extends ConsumerState<GitStatusView> {
   }
 
   Future<void> _commit() async {
-    final ok = await _git.commit(_message.text);
-    if (ok && mounted) _message.clear();
+    final text = _message.text;
+    final ok = await _git.commit(text);
+    // Words typed while it ran stay.
+    if (ok && mounted && _message.text == text) _message.clear();
   }
 
   Future<void> _branches(GitStatus status) async {
@@ -351,60 +364,72 @@ class _GitStatusViewState extends ConsumerState<GitStatusView> {
     );
   }
 
-  Widget _group(BuildContext context, GitGroup g, List<GitFile> files) {
+  Widget _header(BuildContext context, GitGroup g, int count) {
+    final c = SaiTheme.of(context).colors;
+    return Container(
+      key: GitKeys.group(g),
+      color: c.surface,
+      padding: const EdgeInsets.fromLTRB(
+        SaiSpace.m,
+        SaiSpace.s,
+        SaiSpace.m,
+        SaiSpace.xs,
+      ),
+      child: SaiLabel('${g.label} $count', color: c.muted),
+    );
+  }
+
+  Widget _row(
+    BuildContext context,
+    GitGroup g,
+    GitFile f, {
+    required ShellPlace place,
+    required bool idle,
+  }) {
     final t = SaiTheme.of(context);
     final c = t.colors;
     final shell = ref.read(shellProvider.notifier);
-    final place = ref.watch(shellPlaceProvider);
-    final idle = ref.watch(
-      gitProvider(widget.project).select((s) => s.running == null),
-    );
-    return Column(
-      key: GitKeys.group(g),
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Container(
-          color: c.surface,
-          padding: const EdgeInsets.fromLTRB(
-            SaiSpace.m,
-            SaiSpace.s,
-            SaiSpace.m,
-            SaiSpace.xs,
-          ),
-          child: SaiLabel('${g.label} ${files.length}', color: c.muted),
+    return SaiRow(
+      key: GitKeys.row(g, f.path),
+      title: f.path,
+      selected:
+          place.gitPath == f.path && place.gitStaged == (g == GitGroup.staged),
+      leading: SizedBox(
+        width: 12,
+        child: Text(
+          f.markIn(g),
+          style: t.body.copyWith(color: _markColor(c, f, g)),
         ),
-        for (final f in files)
-          SaiRow(
-            key: GitKeys.row(g, f.path),
-            title: f.path,
-            selected:
-                place.gitPath == f.path &&
-                place.gitStaged == (g == GitGroup.staged),
-            leading: SizedBox(
-              width: 12,
-              child: Text(
-                f.markIn(g),
-                style: t.body.copyWith(color: _markColor(c, f, g)),
-              ),
-            ),
-            trailing: _IconButton(
-              key: GitKeys.toggle(g, f.path),
-              icon: g == GitGroup.staged ? SaiIcons.unstage : SaiIcons.stage,
-              label: g == GitGroup.staged
-                  ? 'Unstage ${f.path}'
-                  : 'Stage ${f.path}',
-              onTap: idle
-                  ? () => unawaited(
-                      g == GitGroup.staged
-                          ? _git.unstage([f.path])
-                          : _git.stage([f.path]),
-                    )
-                  : null,
-            ),
-            onTap: () => shell.openDiff(f.path, staged: g == GitGroup.staged),
-          ),
-      ],
+      ),
+      trailing: _IconButton(
+        key: GitKeys.toggle(g, f.path),
+        icon: g == GitGroup.staged ? SaiIcons.unstage : SaiIcons.stage,
+        label: g == GitGroup.staged ? 'Unstage ${f.path}' : 'Stage ${f.path}',
+        onTap: idle
+            ? () => unawaited(
+                g == GitGroup.staged
+                    ? _git.unstage([f.path])
+                    : _git.stage([f.path]),
+              )
+            : null,
+      ),
+      onTap: () => shell.openDiff(f.path, staged: g == GitGroup.staged),
     );
+  }
+
+  List<Widget Function(BuildContext)> _groupRows(
+    GitGroup g,
+    GitStatus st,
+    ShellPlace place,
+    bool idle,
+  ) {
+    final files = st.inGroup(g).toList();
+    if (files.isEmpty) return const [];
+    return [
+      (context) => _header(context, g, files.length),
+      for (final f in files)
+        (context) => _row(context, g, f, place: place, idle: idle),
+    ];
   }
 
   static Color _markColor(SaiColors c, GitFile f, GitGroup g) {
@@ -438,23 +463,25 @@ class _GitStatusViewState extends ConsumerState<GitStatusView> {
                 maxLines: 4,
                 minLines: 1,
                 textCapitalization: TextCapitalization.sentences,
-                onChanged: (v) {
-                  ref.read(gitDraftProvider(widget.project).notifier).set(v);
-                  setState(() {});
-                },
+                onChanged: (v) =>
+                    ref.read(gitDraftProvider(widget.project).notifier).set(v),
               ),
             ),
             const SizedBox(width: SaiSpace.s),
-            SaiButton(
-              key: GitKeys.commit,
-              label: 'commit',
-              onPressed:
-                  s.running == null &&
-                      _message.text.trim().isNotEmpty &&
-                      st != null &&
-                      st.hasStaged
-                  ? () => unawaited(_commit())
-                  : null,
+            // Only the button follows the typing, not the list above.
+            ValueListenableBuilder<TextEditingValue>(
+              valueListenable: _message,
+              builder: (context, value, _) => SaiButton(
+                key: GitKeys.commit,
+                label: 'commit',
+                onPressed:
+                    s.running == null &&
+                        value.text.trim().isNotEmpty &&
+                        st != null &&
+                        st.hasStaged
+                    ? () => unawaited(_commit())
+                    : null,
+              ),
             ),
           ],
         ),
@@ -468,32 +495,33 @@ class _GitStatusViewState extends ConsumerState<GitStatusView> {
     final s = ref.watch(gitProvider(widget.project));
     final st = s.status;
     final banner = _banner(context, s);
-    final List<Widget> body;
+    // One builder per list row, built as they scroll into view.
+    final List<Widget Function(BuildContext)> rows;
     if (st == null) {
-      body = [
+      rows = [
         if (s.error != null)
-          _note(
+          (context) => _note(
             context,
             s.error!,
             color: isUpdateNote(s.error) ? c.muted : c.red,
           )
         else
-          _note(context, 'Loading…', color: c.faint),
+          (context) => _note(context, 'Loading…', color: c.faint),
       ];
     } else if (!st.repo) {
-      body = [_note(context, "This project isn't in a git repository.")];
-    } else if (st.error != null) {
-      body = [_note(context, st.error!, color: c.red)];
-    } else {
-      final groups = [
-        for (final g in GitGroup.values) (g, st.inGroup(g).toList()),
+      rows = [
+        (context) => _note(context, "This project isn't in a git repository."),
       ];
-      body = [
-        if (st.files.isEmpty) _note(context, 'No changes.'),
-        for (final (g, files) in groups)
-          if (files.isNotEmpty) _group(context, g, files),
+    } else if (st.error != null) {
+      rows = [(context) => _note(context, st.error!, color: c.red)];
+    } else {
+      final place = ref.watch(shellPlaceProvider);
+      final idle = s.running == null;
+      rows = [
+        if (st.files.isEmpty) (context) => _note(context, 'No changes.'),
+        for (final g in GitGroup.values) ..._groupRows(g, st, place, idle),
         if (st.truncated)
-          _note(
+          (context) => _note(
             context,
             'More files changed than are listed here.',
             color: c.faint,
@@ -511,7 +539,11 @@ class _GitStatusViewState extends ConsumerState<GitStatusView> {
           if (s.lost && s.error == null)
             _note(context, 'Reconnecting…', color: c.yellow),
           Expanded(
-            child: ListView(padding: EdgeInsets.zero, children: body),
+            child: ListView.builder(
+              padding: EdgeInsets.zero,
+              itemCount: rows.length,
+              itemBuilder: (context, i) => rows[i](context),
+            ),
           ),
           if (repo) _commitBox(context, s),
         ],
@@ -683,7 +715,7 @@ class GitDiffScreen extends ConsumerWidget {
           child: PaneRow(
             children: [
               if (_compact(context)) ...[
-                _Link('git', onTap: shell.closeDiff),
+                _Link('git', key: GitKeys.back, onTap: shell.closeDiff),
                 const SizedBox(width: SaiSpace.s),
               ],
               Expanded(
@@ -733,6 +765,8 @@ class _DiffList extends StatelessWidget {
     final tp = TextPainter(
       text: TextSpan(text: '0' * digits, style: numStyle),
       textDirection: TextDirection.ltr,
+      // As the numbers are drawn: larger text gets a wider column.
+      textScaler: MediaQuery.textScalerOf(context),
     )..layout();
     final numW = tp.width + SaiSpace.xs;
     tp.dispose();

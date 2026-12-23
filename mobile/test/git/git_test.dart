@@ -353,4 +353,82 @@ void main() {
     expect(commit.bottom, lessThanOrEqualTo(678.0 - 300 + 0.01));
     expect(commit.right, lessThanOrEqualTo(407.01));
   });
+
+  testWidgets('slow_commit_hook_not_cut_short', (tester) async {
+    final desk = GitDesk(
+      status: statusOf(),
+      setup: (link) {
+        link.honourTimeouts = true;
+        link.on('git.commit', (_) async {
+          // A pre-commit hook that runs for 100 seconds.
+          await Future<void>.delayed(const Duration(seconds: 100));
+          return fixtureData('res_git_commit');
+        });
+      },
+    );
+    await openGit(tester, desk);
+    await tester.enterText(find.byKey(GitKeys.message), 'Fix the parser');
+    await tester.pump();
+    await tester.tap(find.byKey(GitKeys.commit));
+    await tester.pump();
+    // Typed while it runs: kept after the commit.
+    await tester.enterText(find.byKey(GitKeys.message), 'Next one');
+    await tester.pump(const Duration(seconds: 60));
+    expect(find.text('Committing…'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 41));
+    await tester.pumpAndSettle();
+    expect(find.text('[main 3f2a1c9] Fix the parser'), findsOneWidget);
+    expect(find.text("The computer didn't answer in time."), findsNothing);
+    final field = tester.widget<EditableText>(
+      find.descendant(
+        of: find.byKey(GitKeys.message),
+        matching: find.byType(EditableText),
+      ),
+    );
+    expect(field.controller.text, 'Next one');
+    // Changing ops wait past the computer's 120 s; reads past its 30 s.
+    expect(desk.link.sent('git.commit').single.timeout, GitController.longOp);
+    expect(GitController.longOp.inSeconds, greaterThan(120));
+    await tester.tap(find.byKey(GitKeys.toggle(GitGroup.changes, 'a.txt')));
+    await tester.pumpAndSettle();
+    expect(desk.link.sent('git.stage').single.timeout, GitController.longOp);
+    await tester.tap(find.byKey(GitKeys.row(GitGroup.changes, 'a.txt')));
+    await tester.pumpAndSettle();
+    expect(desk.link.sent('git.diff').single.timeout, GitController.readOp);
+    expect(GitController.readOp.inSeconds, greaterThan(30));
+    // The back link is a full touch target.
+    final back = tester.getRect(find.byKey(GitKeys.back));
+    expect(back.width, greaterThanOrEqualTo(44));
+    expect(back.height, greaterThanOrEqualTo(44));
+    await tester.tap(find.byKey(GitKeys.back));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(GitKeys.branch));
+    await tester.pumpAndSettle();
+    expect(desk.link.sent('git.branches').single.timeout, GitController.readOp);
+  });
+
+  testWidgets('git_status_resubscribes_with_fresh_snapshot', (tester) async {
+    final desk = GitDesk(status: statusOf());
+    await openGit(tester, desk);
+    final topic = desk.link.topic('git/$root');
+    expect(rowsIn(tester, GitGroup.changes), hasLength(5));
+    topic.snapshotOnSubscribe({
+      'repo': true,
+      'branch': 'main',
+      'upstream': null,
+      'ahead': 0,
+      'behind': 0,
+      'files': [
+        {'path': 'only.txt', 'staged': null, 'unstaged': 'modified'},
+      ],
+    });
+    topic.lose();
+    await tester.pump();
+    await tester.pump(GitController.resubscribeAfter);
+    await tester.pumpAndSettle();
+    expect(topic.subscribes, hasLength(2));
+    // Replaced, not added to.
+    expect(rowsIn(tester, GitGroup.changes), ['only.txt']);
+    expect(rowsIn(tester, GitGroup.staged), isEmpty);
+  });
 }

@@ -973,7 +973,7 @@ class _EditorViewState extends ConsumerState<EditorView> with TextInputClient {
     final box = _box.currentContext?.findRenderObject();
     if (text == null || box is! RenderBox || !box.hasSize) return;
     final m = EditorMetrics(SaiTheme.of(context), text.lineCount);
-    final line = r.line.clamp(0, text.lineCount - 1);
+    final int line = r.line.clamp(0, math.max(0, text.lineCount - 1));
     final src = text.line(line);
     final a = charToUtf16(src, r.col);
     final b = charToUtf16(src, r.col + r.length);
@@ -983,11 +983,16 @@ class _EditorViewState extends ConsumerState<EditorView> with TextInputClient {
     if (_v.hasClients) {
       _v.jumpTo(y.clamp(0.0, _v.position.maxScrollExtent));
     }
-    final x = m.textLeft + a * m.cell;
-    if (_h.hasClients && x > box.size.width - m.cell * 4) {
-      _h.jumpTo(
-        (x - box.size.width / 3).clamp(0.0, _h.position.maxScrollExtent),
-      );
+    final painter = _painter;
+    if (_h.hasClients && painter != null) {
+      // Where the match starts and ends in the text, as the painter lays
+      // it out (wide and astral characters included).
+      final xa = painter.caretAt((line, a)).dx + _h.offset - m.textLeft;
+      final xb = painter.caretAt((line, b)).dx + _h.offset - m.textLeft;
+      final w = box.size.width - m.textLeft - m.cell * 2;
+      if (w > 0 && (xa < _h.offset || xb > _h.offset + w)) {
+        _h.jumpTo((xa - w / 3).clamp(0.0, _h.position.maxScrollExtent));
+      }
     }
     _hideMenu();
     // While typing, the keyboard's window follows the new selection.
@@ -1278,6 +1283,14 @@ class _EditorViewState extends ConsumerState<EditorView> with TextInputClient {
     final t = SaiTheme.of(context);
     final c = t.colors;
     final s = ref.watch(bufferProvider(widget.file));
+    if ((!s.loaded && s.error != null) || s.tooLarge) {
+      // Nothing to reveal in: a waiting search result goes.
+      if (ref.watch(fileRevealProvider)?.file == widget.file) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) ref.read(fileRevealProvider.notifier).clear();
+        });
+      }
+    }
     if (!s.loaded) {
       return s.error != null
           ? _message(t, s.error!, color: c.red)

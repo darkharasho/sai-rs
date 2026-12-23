@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../layout/shell_state.dart';
 import 'files_data.dart';
 
 /// A place in a file to bring into view once it is open (a search
@@ -34,7 +35,19 @@ class FileReveal {
 /// The place waiting to be revealed, if any.
 class FileRevealNotifier extends Notifier<FileReveal?> {
   @override
-  FileReveal? build() => null;
+  FileReveal? build() {
+    // Leaving the file (another file, project or computer) drops it.
+    ref.listen(shellProvider, (_, s) {
+      final r = state;
+      if (r == null) return;
+      if (s.file != r.file.path ||
+          s.project != r.file.root ||
+          s.machineId != r.file.machineId) {
+        state = null;
+      }
+    });
+    return null;
+  }
 
   void request(FileReveal r) => state = r;
 

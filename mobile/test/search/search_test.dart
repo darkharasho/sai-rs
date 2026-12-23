@@ -105,18 +105,20 @@ void main() {
     expect(highlighted(tester, 'src/c.rs', 1), ['needle']);
     expect(highlighted(tester, 'a.txt', 1), ['needle']);
     expect(find.text('Searching… 3 lines in 3 files'), findsOneWidget);
+    final running = t.unsubscribes;
     t.event(fixtureData('ev_search_done'));
     await tester.pump();
     await tester.pump();
     expect(find.text('3 lines in 3 files'), findsOneWidget);
+    // Finished: the computer is told to forget it.
+    expect(t.unsubscribes, running + 1);
+    expect(t.isLive, isFalse);
 
     // A new query stops the old search and starts a new one.
     t.subscribes.clear();
-    final before = t.unsubscribes;
     await tester.enterText(find.byKey(SearchKeys.field), 'Needle');
     await tester.pump(SearchController.settle);
     await tester.pump();
-    expect(t.unsubscribes, greaterThanOrEqualTo(before));
     expect(t.subscribes.single, {
       'query': 'Needle',
       'case': false,
@@ -207,5 +209,105 @@ void main() {
       expect(r.right, lessThanOrEqualTo(407.01), reason: '$k');
       expect(r.height, greaterThanOrEqualTo(44), reason: '$k');
     }
+  });
+
+  testWidgets('search_snapshot_replaces_results', (tester) async {
+    final desk = GitDesk();
+    await openSearch(tester, desk);
+    await tester.enterText(find.byKey(SearchKeys.field), 'needle');
+    await tester.pump(SearchController.settle);
+    await tester.pump();
+    final t = desk.link.topic(topic);
+    t.snapshot({'matches': <Object?>[]});
+    t.event(fixtureData('ev_search_matches'));
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(SearchKeys.file('a.txt')), findsOneWidget);
+    // The computer starts the search over on the same subscription.
+    t.snapshot({'matches': <Object?>[]});
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(SearchKeys.file('a.txt')), findsNothing);
+    t.event(fixtureData('ev_search_matches'));
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(SearchKeys.match('a.txt', 1)), findsOneWidget);
+    expect(find.text('Searching… 3 lines in 3 files'), findsOneWidget);
+
+    // Lost mid-search on a live link: subscribed again, results anew.
+    t.snapshotOnSubscribe({'matches': <Object?>[]});
+    t.lose();
+    await tester.pump();
+    await tester.pump(SearchController.resubscribeAfter);
+    await tester.pump();
+    expect(t.subscribes, hasLength(2));
+    t.event(fixtureData('ev_search_matches'));
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(SearchKeys.match('a.txt', 1)), findsOneWidget);
+    expect(find.text('Searching… 3 lines in 3 files'), findsOneWidget);
+  });
+
+  testWidgets('reveal_dropped_when_it_cannot_land', (tester) async {
+    final desk = GitDesk(
+      setup: (link) => link
+          .topic('buffer/$root/big.bin')
+          .snapshotOnSubscribe(fixture('ev_buffer_too_large')['data']),
+    );
+    await openSearch(tester, desk);
+    final c = container(tester);
+    // Too large to show: the request goes.
+    c
+        .read(fileRevealProvider.notifier)
+        .request(const FileReveal(FileKey('d1', root, 'big.bin'), 3));
+    c.read(shellProvider.notifier).openFile('big.bin');
+    await tester.pumpAndSettle();
+    expect(c.read(fileRevealProvider), isNull);
+    // Leaving for another file drops one still waiting.
+    c
+        .read(fileRevealProvider.notifier)
+        .request(const FileReveal(FileKey('d1', root, 'other.rs'), 3));
+    expect(c.read(fileRevealProvider), isNotNull);
+    c.read(shellProvider.notifier).openFile('elsewhere.rs');
+    await tester.pump();
+    expect(c.read(fileRevealProvider), isNull);
+  });
+
+  testWidgets('reveal_scrolls_back_left', (tester) async {
+    final long = '${'x' * 300} needle\nneedle at the start\n';
+    final desk = GitDesk(
+      setup: (link) => link.topic('buffer/$root/long.txt').snapshotOnSubscribe({
+        'path': '$root/long.txt',
+        'version': 1,
+        'lines': 3,
+        'language': 'Text',
+        'text': long,
+      }),
+    );
+    await openSearch(tester, desk);
+    final c = container(tester);
+    const key = FileKey('d1', root, 'long.txt');
+    c
+        .read(fileRevealProvider.notifier)
+        .request(const FileReveal(key, 0, col: 301, length: 6));
+    c.read(shellProvider.notifier).openFile('long.txt');
+    await tester.pumpAndSettle();
+    ScrollPosition hPos() => tester
+        .state<ScrollableState>(
+          find
+              .descendant(
+                of: find.byKey(FilesKeys.editorScroll),
+                matching: find.byType(Scrollable),
+              )
+              .last,
+        )
+        .position;
+    expect(hPos().pixels, greaterThan(1000));
+    c
+        .read(fileRevealProvider.notifier)
+        .request(const FileReveal(key, 1, length: 6));
+    await tester.pumpAndSettle();
+    expect(hPos().pixels, 0);
+    expect(c.read(bufferProvider(key)).selection?.start, (1, 0));
   });
 }

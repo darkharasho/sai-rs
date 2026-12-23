@@ -292,7 +292,7 @@ class SearchController extends Notifier<SearchState> {
             });
           case LinkEvent_Snapshot(:final field0):
             delivered = true;
-            _apply(field0);
+            _apply(field0, snapshot: true);
           case LinkEvent_Event(:final field0):
             delivered = true;
             _apply(field0);
@@ -307,7 +307,7 @@ class SearchController extends Notifier<SearchState> {
     _sub = sub;
   }
 
-  void _apply(String text) {
+  void _apply(String text, {bool snapshot = false}) {
     Object? j;
     try {
       j = jsonDecode(text);
@@ -315,6 +315,12 @@ class SearchController extends Notifier<SearchState> {
       return;
     }
     if (j is! Map) return;
+    if (snapshot) {
+      // The search (re)starts on the computer: what came before goes, or
+      // a resumed search would list its matches twice.
+      _files.clear();
+      state = SearchState(query: state.query, running: true);
+    }
     final s = state;
     if (j['done'] == true) {
       // Nothing comes after it: let the computer forget the search.

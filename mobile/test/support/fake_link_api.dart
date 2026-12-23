@@ -211,10 +211,13 @@ class FakePairAttempt implements PairAttemptHandle {
 
 /// One recorded request: [args] is the decoded JSON (null when empty).
 class FakeRequest {
-  FakeRequest(this.op, this.args);
+  FakeRequest(this.op, this.args, [this.timeout]);
 
   final String op;
   final Object? args;
+
+  /// The timeout the caller gave.
+  final Duration? timeout;
 
   @override
   String toString() => 'FakeRequest($op, $args)';
@@ -261,6 +264,10 @@ class FakeLink implements LinkHandle {
 
   bool closed = false;
   int closeCalls = 0;
+
+  /// Fail requests whose handler takes longer than their timeout (on the
+  /// test's clock).
+  bool honourTimeouts = false;
   int retries = 0;
 
   /// Answer [op] with [handler]'s value (JSON-encoded), or its thrown
@@ -293,13 +300,33 @@ class FakeLink implements LinkHandle {
   }) async {
     if (closed) throw closedError;
     final args = argsJson.isEmpty ? null : jsonDecode(argsJson);
-    requests.add(FakeRequest(op, args));
+    requests.add(FakeRequest(op, args, timeout));
     if (!isConnected) {
       throw const LinkError(LinkErrorKind.offline, 'not connected');
     }
     final h = _handlers[op];
     if (h == null) throw LinkError(LinkErrorKind.failed, 'unknown op $op');
-    return jsonEncode(await h(args));
+    if (!honourTimeouts) return jsonEncode(await h(args));
+    // As the real link: no answer within [timeout] fails the request.
+    final out = Completer<Object?>();
+    final timer = Timer(timeout, () {
+      if (!out.isCompleted) {
+        out.completeError(const LinkError(LinkErrorKind.timeout, 'timed out'));
+      }
+    });
+    Future.value(h(args)).then(
+      (v) {
+        if (!out.isCompleted) out.complete(v);
+      },
+      onError: (Object e) {
+        if (!out.isCompleted) out.completeError(e);
+      },
+    );
+    try {
+      return jsonEncode(await out.future);
+    } finally {
+      timer.cancel();
+    }
   }
 
   @override
