@@ -7,6 +7,8 @@ library;
 
 import 'dart:async';
 
+import 'dart:ui' show ViewPadding;
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -54,25 +56,45 @@ class NativeScreen {
   int get hashCode => Object.hash(statusBar, safeArea);
 }
 
-/// Asks iOS for the screen at start and whenever the window's metrics
-/// change (rotation, a resize). Elsewhere it stays empty.
+/// The platform asks iOS for the screen ([NativeScreenNotifier]).
+bool get nativeScreenAvailable =>
+    !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
+
+/// Asks iOS for the screen at start, after the first frame, when the app
+/// comes back to the front, and when the window's size or safe area
+/// changes (rotation, a resize; not the keyboard). Elsewhere it stays
+/// empty.
 class NativeScreenNotifier extends Notifier<NativeScreen>
     with WidgetsBindingObserver {
   static const channel = MethodChannel('sai/screen');
 
+  /// The window's size and view padding at the last fetch: a metrics
+  /// change that leaves both alone (the keyboard moving) needs none.
+  (Size, ViewPadding)? _seen;
+
   @override
   NativeScreen build() {
-    if (kIsWeb || defaultTargetPlatform != TargetPlatform.iOS) {
-      return const NativeScreen();
-    }
+    if (!nativeScreenAvailable) return const NativeScreen();
     final binding = WidgetsBinding.instance;
     binding.addObserver(this);
     ref.onDispose(() => binding.removeObserver(this));
     scheduleMicrotask(_fetch);
+    // The window may only have its final geometry once a frame is up.
+    binding.addPostFrameCallback((_) {
+      if (ref.mounted) unawaited(_fetch());
+    });
     return const NativeScreen();
   }
 
+  (Size, ViewPadding)? _metrics() {
+    final views = WidgetsBinding.instance.platformDispatcher.views;
+    if (views.isEmpty) return null;
+    final v = views.first;
+    return (v.physicalSize, v.viewPadding);
+  }
+
   Future<void> _fetch() async {
+    _seen = _metrics();
     try {
       final r = await channel.invokeMethod<Object?>('get');
       if (ref.mounted) state = NativeScreen.from(r);
@@ -84,7 +106,27 @@ class NativeScreenNotifier extends Notifier<NativeScreen>
   }
 
   @override
-  void didChangeMetrics() => unawaited(_fetch());
+  void didChangeMetrics() {
+    final now = _metrics();
+    if (now != null &&
+        _seen != null &&
+        now.$1 == _seen!.$1 &&
+        _same(now.$2, _seen!.$2)) {
+      return;
+    }
+    unawaited(_fetch());
+  }
+
+  static bool _same(ViewPadding a, ViewPadding b) =>
+      a.left == b.left &&
+      a.top == b.top &&
+      a.right == b.right &&
+      a.bottom == b.bottom;
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) unawaited(_fetch());
+  }
 }
 
 final nativeScreenProvider =
@@ -101,6 +143,7 @@ class SideColumn {
     required this.width,
     required this.top,
     required this.bottom,
+    this.anchorLow = false,
   });
 
   /// On the right edge (else the left).
@@ -116,13 +159,23 @@ class SideColumn {
   /// The inset below the rail (the home indicator).
   final double bottom;
 
+  /// Where the status bar ends isn't known yet (iOS hasn't said): the
+  /// rail's menu and clock sit low, just above its tabs, rather than at
+  /// [top], which may be beside the camera.
+  final bool anchorLow;
+
   /// A column is a side inset clearly wider than the other side's (a
   /// phone in landscape has two alike and gets none). Its top is the
   /// status bar's bottom when the status bar sits in it, else the top
   /// inset.
-  static SideColumn? of(MediaQueryData mq, NativeScreen screen) {
-    final l = mq.viewPadding.left;
-    final r = mq.viewPadding.right;
+  static SideColumn? of(
+    Size size,
+    EdgeInsets viewPadding,
+    NativeScreen screen, {
+    bool native = false,
+  }) {
+    final l = viewPadding.left;
+    final r = viewPadding.right;
     const least = 24.0;
     const margin = 16.0;
     final bool right;
@@ -134,8 +187,8 @@ class SideColumn {
       return null;
     }
     final width = right ? r : l;
-    final w = mq.size.width;
-    var top = mq.viewPadding.top;
+    final w = size.width;
+    var top = viewPadding.top;
     final bar = screen.statusBar;
     if (bar != null && !bar.isEmpty) {
       final inColumn = right ? bar.right > w - width : bar.left < width;
@@ -145,7 +198,8 @@ class SideColumn {
       right: right,
       width: width,
       top: top,
-      bottom: mq.viewPadding.bottom,
+      bottom: viewPadding.bottom,
+      anchorLow: native && bar == null,
     );
   }
 }

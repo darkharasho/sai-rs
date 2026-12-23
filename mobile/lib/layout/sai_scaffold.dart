@@ -29,38 +29,54 @@ import 'views.dart';
 class SaiScaffold extends ConsumerWidget {
   const SaiScaffold({super.key});
 
+  /// Builds so far, for tests (it must not rebuild per keyboard frame).
+  @visibleForTesting
+  static int builds = 0;
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    assert(() {
+      builds++;
+      return true;
+    }());
     final shell = ref.read(shellProvider.notifier);
-    final mq = MediaQuery.of(context);
-    final layout = layoutFor(mq.size.width);
+    // Only the aspects it uses: not padding or insets, which the keyboard
+    // changes every frame.
+    final size = MediaQuery.sizeOf(context);
+    final layout = layoutFor(size.width);
     final hinge = Hinge.of(context);
-    final column = SideColumn.of(mq, ref.watch(nativeScreenProvider));
+    final column = SideColumn.of(
+      size,
+      MediaQuery.viewPaddingOf(context),
+      ref.watch(nativeScreenProvider),
+      native: nativeScreenAvailable,
+    );
     final rail = column != null;
-    Widget body = switch (layout) {
+    final Widget layoutBody = switch (layout) {
       SaiLayout.compact => _Compact(rail: rail),
       SaiLayout.medium => _Medium(hinge: hinge, rail: rail),
-      SaiLayout.expanded => _Expanded(hinge: hinge),
+      SaiLayout.expanded => _Expanded(hinge: hinge, rail: rail),
     };
-    if (column != null) {
-      // The column is the rail's: the layout runs up to it, with no inset
-      // left on that side.
-      body = Row(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (!column.right) _Rail(column: column),
-          Expanded(
-            child: MediaQuery.removePadding(
-              context: context,
-              removeLeft: !column.right,
-              removeRight: column.right,
-              child: body,
-            ),
+    // Always a Row, the layout keyed, so a rail coming or going keeps the
+    // layout's state (scroll positions). The column is the rail's: the
+    // layout runs up to it, with no inset left on that side.
+    final body = Row(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (column != null && !column.right)
+          _Rail(key: const ValueKey('rail-left'), column: column),
+        Expanded(
+          key: const ValueKey('shell-layout'),
+          child: RemoveSidePadding(
+            left: column != null && !column.right,
+            right: column != null && column.right,
+            child: layoutBody,
           ),
-          if (column.right) _Rail(column: column),
-        ],
-      );
-    }
+        ),
+        if (column != null && column.right)
+          _Rail(key: const ValueKey('rail-right'), column: column),
+      ],
+    );
     return KeyedSubtree(
       key: ShellKeys.root,
       child: ShellShortcuts(
@@ -73,23 +89,54 @@ class SaiScaffold extends ConsumerWidget {
   }
 }
 
-/// Opens the compact drawer from outside it (the rail's menu).
-class DrawerRequest extends Notifier<int> {
-  @override
-  int build() => 0;
+/// [child] with padding taken off some sides. It reads the whole media
+/// query itself, so a padding change rebuilds only this, not its parent.
+class RemoveSidePadding extends StatelessWidget {
+  const RemoveSidePadding({
+    super.key,
+    required this.child,
+    this.left = false,
+    this.right = false,
+    this.bottom = false,
+  });
 
-  void open() => state++;
+  final Widget child;
+  final bool left;
+  final bool right;
+  final bool bottom;
+
+  @override
+  Widget build(BuildContext context) => !left && !right && !bottom
+      ? child
+      : MediaQuery.removePadding(
+          context: context,
+          removeLeft: left,
+          removeRight: right,
+          removeBottom: bottom,
+          child: child,
+        );
 }
 
-final drawerRequestProvider = NotifierProvider<DrawerRequest, int>(
-  DrawerRequest.new,
-);
+/// What the rail asks of the compact drawer.
+enum DrawerCommand { toggle, close }
+
+/// Commands for the compact drawer from outside it (the rail): each one
+/// a new value, so the same command twice is seen twice.
+class DrawerRequest extends Notifier<(int, DrawerCommand)?> {
+  @override
+  (int, DrawerCommand)? build() => null;
+
+  void send(DrawerCommand c) => state = ((state?.$1 ?? 0) + 1, c);
+}
+
+final drawerRequestProvider =
+    NotifierProvider<DrawerRequest, (int, DrawerCommand)?>(DrawerRequest.new);
 
 /// [SideRail] for the current place: the menu opens the compact drawer
 /// (or the switcher in wider layouts), the clock shows the open chat's
 /// running turn.
 class _Rail extends ConsumerWidget {
-  const _Rail({required this.column});
+  const _Rail({super.key, required this.column});
 
   final SideColumn column;
 
@@ -99,12 +146,17 @@ class _Rail extends ConsumerWidget {
     final shell = ref.read(shellProvider.notifier);
     final compact =
         layoutFor(MediaQuery.sizeOf(context).width) == SaiLayout.compact;
+    final drawer = ref.read(drawerRequestProvider.notifier);
     return SideRail(
       column: column,
       active: place.state.view,
-      onView: shell.setView,
+      // A tab closes an open drawer: the view switches in front.
+      onView: (v) {
+        if (compact) drawer.send(DrawerCommand.close);
+        shell.setView(v);
+      },
       onMenu: compact
-          ? ref.read(drawerRequestProvider.notifier).open
+          ? () => drawer.send(DrawerCommand.toggle)
           : () => unawaited(showSwitcher(context)),
       clock: _TurnClock(place: place, vertical: true),
     );
@@ -385,7 +437,16 @@ class _CompactState extends ConsumerState<_Compact>
   @override
   void initState() {
     super.initState();
-    ref.listenManual(drawerRequestProvider, (_, _) => _open());
+    ref.listenManual(drawerRequestProvider, (_, r) {
+      switch (r?.$2) {
+        case DrawerCommand.toggle:
+          _drawer.value > 0 ? _close() : _open();
+        case DrawerCommand.close:
+          if (_drawer.value > 0) _close();
+        case null:
+          break;
+      }
+    });
     // Back closes an open drawer: rebuild the PopScope when it opens or
     // shuts.
     _drawer.addStatusListener((_) {
@@ -505,9 +566,8 @@ class _CompactState extends ConsumerState<_Compact>
         (s.chatId != null || (s.newChat && s.project != null));
     final Widget body;
     if (strip) {
-      body = MediaQuery.removePadding(
-        context: context,
-        removeBottom: true,
+      body = RemoveSidePadding(
+        bottom: true,
         child: SafeArea(top: false, bottom: false, child: _body(place, slots)),
       );
     } else {
@@ -888,9 +948,12 @@ class _ContentTitle extends StatelessWidget {
 // Expanded
 
 class _Expanded extends ConsumerWidget {
-  const _Expanded({this.hinge});
+  const _Expanded({this.hinge, this.rail = false});
 
   final Hinge? hinge;
+
+  /// The side rail has the views: no centre tabs.
+  final bool rail;
 
   static const sidebarWidth = 280.0;
   static const chatWidth = 380.0;
@@ -943,13 +1006,15 @@ class _Expanded extends ConsumerWidget {
       key: ShellKeys.centre,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        ViewBar(
-          key: ShellKeys.centreTabs,
-          views: centreViews,
-          active: centre,
-          onView: shell.setView,
-        ),
-        const Hairline(),
+        if (!rail) ...[
+          ViewBar(
+            key: ShellKeys.centreTabs,
+            views: centreViews,
+            active: centre,
+            onView: shell.setView,
+          ),
+          const Hairline(),
+        ],
         Expanded(child: centreSlot.content(context, place)),
       ],
     );

@@ -1,8 +1,10 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sai_rs/chat/chat_screen.dart';
 import 'package:sai_rs/chat/working.dart';
 import 'package:sai_rs/inbox/machines_screen.dart';
+import 'package:sai_rs/layout/sai_scaffold.dart';
 import 'package:sai_rs/layout/screen.dart';
 import 'package:sai_rs/layout/shell_state.dart';
 import 'package:sai_rs/layout/views.dart';
@@ -175,5 +177,101 @@ void main() {
     expect(text, contains('R59'));
     expect(text, contains('B21'));
     expect(text, contains('status bar 407,0 59×230'));
+  });
+
+  testWidgets('keyboard_frames_do_not_rebuild_the_scaffold', (tester) async {
+    await openDuoRight(tester);
+    final before = SaiScaffold.builds;
+    for (var h = 50.0; h <= 300; h += 50) {
+      tester.view.viewInsets = FakeViewPadding(bottom: h * 3);
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    tester.view.resetViewInsets();
+    await tester.pump();
+    expect(SaiScaffold.builds, before);
+  });
+
+  testWidgets('rail_menu_toggles_the_drawer_and_tabs_close_it', (tester) async {
+    await openDuoRight(tester);
+    await tester.tap(find.byKey(ShellKeys.menu));
+    await tester.pumpAndSettle();
+    expect(find.byKey(ShellKeys.drawer), findsOneWidget);
+    await tester.tap(find.byKey(ShellKeys.menu));
+    await tester.pumpAndSettle();
+    expect(find.byKey(ShellKeys.drawer), findsNothing);
+    // Open again; a tab switches the view in front of a closed drawer.
+    await tester.tap(find.byKey(ShellKeys.menu));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(ShellKeys.railTab(SaiView.files)));
+    await tester.pumpAndSettle();
+    expect(find.byKey(ShellKeys.drawer), findsNothing);
+    expect(container(tester).read(shellProvider).view, SaiView.files);
+  });
+
+  testWidgets('rail_anchors_low_until_the_status_bar_is_known', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    // iOS hasn't answered (or can't): no frame.
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      NativeScreenNotifier.channel,
+      (call) async => <String, Object?>{},
+    );
+    try {
+      await openChatOn(tester, busyDesk(), duo, insets: duoRight);
+      final menu = tester.getRect(find.byKey(ShellKeys.menu));
+      final views = tester.getRect(find.byKey(ShellKeys.railViews));
+      // Low, with the tabs: well away from the top of the column.
+      expect(menu.top, greaterThan(678 / 2));
+      expect(views.top - menu.bottom, lessThan(80));
+    } finally {
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        NativeScreenNotifier.channel,
+        null,
+      );
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+
+  testWidgets('native_screen_refetches_after_first_frame_and_on_resume', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    var calls = 0;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      NativeScreenNotifier.channel,
+      (call) async {
+        calls++;
+        return {
+          'statusBarFrame': [407.0, 0.0, 59.0, 230.0],
+          'safeAreaInsets': [0.0, 0.0, 21.0, 59.0],
+        };
+      },
+    );
+    try {
+      await openChatOn(tester, busyDesk(), duo, insets: duoRight);
+      // At start and once the first frame is up.
+      expect(calls, greaterThanOrEqualTo(2));
+      // Known now: the menu sits below the status bar, at the top.
+      final menu = tester.getRect(find.byKey(ShellKeys.menu));
+      expect(menu.top, greaterThanOrEqualTo(230));
+      expect(menu.top, lessThan(300));
+      // The keyboard moving doesn't ask again.
+      final before = calls;
+      tester.view.viewInsets = const FakeViewPadding(bottom: 600);
+      await tester.pump();
+      tester.view.resetViewInsets();
+      await tester.pump();
+      expect(calls, before);
+      // Back to the front: asked again.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(calls, before + 1);
+    } finally {
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        NativeScreenNotifier.channel,
+        null,
+      );
+      debugDefaultTargetPlatformOverride = null;
+    }
   });
 }

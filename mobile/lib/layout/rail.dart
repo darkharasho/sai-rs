@@ -98,6 +98,9 @@ class SideRail extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
+                  // Where the status bar ends isn't known: keep the menu
+                  // and clock low, with the tabs, away from the camera.
+                  if (column.anchorLow) const Spacer(),
                   SaiPressable(
                     key: ShellKeys.menu,
                     label: 'Open projects, chats and files',
@@ -123,7 +126,7 @@ class SideRail extends StatelessWidget {
                     ),
                   ),
                   ?clock,
-                  const Spacer(),
+                  if (!column.anchorLow) const Spacer(),
                   Column(
                     key: ShellKeys.railViews,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
