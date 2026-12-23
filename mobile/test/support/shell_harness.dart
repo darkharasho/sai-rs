@@ -1,14 +1,18 @@
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:sai_rs/app.dart';
+import 'package:sai_rs/layout/sections.dart' show UiPrefs;
 
 import 'fake_link_api.dart';
 import 'link_harness.dart';
 
 /// The whole app as main.dart builds it (connection manager, home gate,
 /// shell), over [api].
-Widget shellApp(FakeLinkApi api, {List<Override> overrides = const []}) =>
-    linkApp(const SaiHome(), api: api, overrides: overrides);
+Widget shellApp(
+  FakeLinkApi api, {
+  List<Override> overrides = const [],
+  UiPrefs? prefs,
+}) => linkApp(const SaiHome(), api: api, overrides: overrides, prefs: prefs);
 
 /// A chat as the `workspaces` topic lists it.
 Map<String, Object?> chatJson(

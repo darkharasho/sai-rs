@@ -169,6 +169,8 @@ abstract final class ShellKeys {
   static ValueKey<String> railTab(SaiView v) =>
       ValueKey('shell-rail-${v.name}');
   static const drawer = ValueKey('shell-drawer');
+  static ValueKey<String> section(String name) =>
+      ValueKey('shell-section-$name');
   static const listPane = ValueKey('shell-list-pane');
   static const contentPane = ValueKey('shell-content-pane');
   static const sidebar = ValueKey('shell-sidebar');
