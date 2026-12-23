@@ -114,6 +114,9 @@ pub struct Run {
     pub text: String,
     /// Columns this run covers (wide chars count 2).
     pub cols: usize,
+    /// Its characters are wide (two columns each); a run never mixes wide
+    /// and narrow ones, so `cols` is its characters times 1 or 2.
+    pub wide: bool,
     pub fg: u32,
     /// `None` = default background.
     pub bg: Option<u32>,
@@ -139,6 +142,8 @@ pub struct Terminal {
     term: Arc<FairMutex<Term<Listener>>>,
     sender: EventLoopSender,
     size: Size,
+    /// Most lines of history the terminal keeps.
+    history_max: usize,
     pub events: async_channel::Receiver<TermEvent>,
     wake_pending: Arc<AtomicBool>,
     /// Scrollback search: the query, its compiled form, and the last match.
@@ -270,11 +275,9 @@ impl Terminal {
             cell_height: 16,
         };
         let pty = tty::new(&options, window, 0)?;
-        let term = Arc::new(FairMutex::new(Term::new(
-            Config::default(),
-            &size,
-            listener.clone(),
-        )));
+        let config = Config::default();
+        let history_max = config.scrolling_history;
+        let term = Arc::new(FairMutex::new(Term::new(config, &size, listener.clone())));
         let event_loop = EventLoop::new(term.clone(), listener, pty, true, false)?;
         let sender = event_loop.channel();
         *pty_slot.lock().unwrap() = Some(sender.clone());
@@ -286,6 +289,7 @@ impl Terminal {
             events: rx,
             wake_pending,
             search: Mutex::new(None),
+            history_max,
         })
     }
 
@@ -498,21 +502,25 @@ impl Terminal {
             mode: content.mode,
         }
     }
-    /// Lines of history kept above the screen.
-    pub fn history_size(&self) -> usize {
-        self.term.lock().grid().history_size()
-    }
-
     /// The screen as the program drew it (at the bottom, whatever the
-    /// view is scrolled to), and the last `history` lines above it, taken
-    /// together: for mirroring the terminal elsewhere (sai link).
-    pub fn mirror(&self, p: &Palette, history: usize) -> Mirror {
+    /// view is scrolled to), for mirroring the terminal elsewhere (sai
+    /// link), and with `since` (what the last mirror said) the lines that
+    /// went into history since then, all under one lock:
+    /// - history grew (same screen): its newest lines, as many as it grew
+    ///   by, at most `max_new`;
+    /// - history is full and the same size: its last `tail` lines, for the
+    ///   caller to find what scrolled by matching;
+    /// - otherwise (no growth, the other screen, history cleared): none.
+    pub fn mirror(&self, p: &Palette, since: Option<Since>, max_new: usize, tail: usize) -> Mirror {
         let term = self.term.lock();
         let grid = term.grid();
         let colors = term.colors();
         let cols = self.size.cols.min(grid.columns());
         let rows_n = grid.screen_lines();
         let history_size = grid.history_size();
+        let mode = *term.mode();
+        let alt_screen = mode.contains(TermMode::ALT_SCREEN);
+        let history_full = history_size >= self.history_max;
         let line_runs = |line: i32| {
             let mut runs = Vec::new();
             let row = &grid[Line(line)];
@@ -521,10 +529,25 @@ impl Terminal {
             }
             runs
         };
-        let n = history.min(history_size) as i32;
-        let history = (-n..0).map(line_runs).collect();
+        let last = |n: usize| -> Vec<Vec<Run>> {
+            let n = n.min(history_size) as i32;
+            (-n..0).map(line_runs).collect()
+        };
+        let scrolled = match since {
+            Some(s) if s.alt_screen == alt_screen && history_size > s.history_size => {
+                Scrolled::New(last((history_size - s.history_size).min(max_new)))
+            }
+            Some(s)
+                if s.alt_screen == alt_screen
+                    && history_size == s.history_size
+                    && history_full
+                    && history_size > 0 =>
+            {
+                Scrolled::Tail(last(tail))
+            }
+            _ => Scrolled::None,
+        };
         let rows = (0..rows_n as i32).map(line_runs).collect();
-        let mode = *term.mode();
         let point = grid.cursor.point;
         let cursor = (mode.contains(TermMode::SHOW_CURSOR)
             && point.line.0 >= 0
@@ -540,10 +563,32 @@ impl Terminal {
                 display_offset: 0,
                 mode,
             },
-            history,
-            history_size,
+            scrolled,
+            since: Since {
+                history_size,
+                alt_screen,
+            },
         }
     }
+}
+
+/// Where a [`Terminal::mirror`] left off: pass it to the next one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Since {
+    /// Lines of history (the active screen's: the alternate one has none).
+    pub history_size: usize,
+    pub alt_screen: bool,
+}
+
+/// Lines that went into history between two mirrors, oldest first.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Scrolled {
+    None,
+    /// Exactly these (fewer if more than `max_new` did).
+    New(Vec<Vec<Run>>),
+    /// History is full, so its size says nothing: its last lines, just
+    /// above the screen, among which the ones that scrolled are the last.
+    Tail(Vec<Vec<Run>>),
 }
 
 /// What [`Terminal::mirror`] returns.
@@ -551,11 +596,8 @@ impl Terminal {
 pub struct Mirror {
     /// The screen at the bottom: no selection, `display_offset` 0.
     pub screen: Snapshot,
-    /// The last lines of history, oldest first, just above the screen.
-    pub history: Vec<Vec<Run>>,
-    /// All the lines of history there are (the active screen's: the
-    /// alternate screen has none).
-    pub history_size: usize,
+    pub scrolled: Scrolled,
+    pub since: Since,
 }
 
 /// Add one cell to a line's runs, joining it to the last run when they
@@ -598,7 +640,8 @@ fn push_cell(
                 && r.bg == bg
                 && r.bold == bold
                 && r.italic == italic
-                && r.underline == underline =>
+                && r.underline == underline
+                && r.wide == (width == 2) =>
         {
             r.text.push(ch);
             if let Some(z) = cell.zerowidth() {
@@ -614,6 +657,7 @@ fn push_cell(
             line.push(Run {
                 text,
                 cols: width,
+                wide: width == 2,
                 fg,
                 bg,
                 bold,
@@ -1023,51 +1067,129 @@ mod tests {
         }
     }
 
-    /// The mirror shows the bottom whatever the view is scrolled to, with
-    /// the history just above it; placeholder colours stay as they are.
-    #[cfg(unix)]
-    #[test]
-    fn mirror_is_the_bottom_with_history() {
-        let t = Terminal::spawn(std::env::temp_dir(), Some("/bin/sh".into()), 40, 10, &[]).unwrap();
-        t.write(b"seq 1 30; echo sai-done\r".to_vec());
-        let p = Palette {
+    fn mirror_palette() -> Palette {
+        Palette {
             ansi: std::array::from_fn(|i| 0x100_0000 | i as u32),
             fg: 0x100_0100,
             bg: 0x100_0101,
             cursor: 0,
-        };
-        let text = |r: &Vec<Run>| r.iter().map(|x| x.text.as_str()).collect::<String>();
+        }
+    }
+
+    fn line_text(r: &[Run]) -> String {
+        r.iter().map(|x| x.text.as_str()).collect::<String>()
+    }
+
+    /// Mirror until `done`, or fail after 5 s.
+    fn mirror_until(t: &Terminal, since: Option<Since>, done: impl Fn(&Mirror) -> bool) -> Mirror {
         let deadline = Instant::now() + Duration::from_secs(5);
-        let m = loop {
-            let m = t.mirror(&p, 50);
-            if m.screen
+        loop {
+            let m = t.mirror(&mirror_palette(), since, 1000, 50);
+            if done(&m) {
+                return m;
+            }
+            assert!(Instant::now() < deadline, "no output: {:?}", m.screen.rows);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The mirror shows the bottom whatever the view is scrolled to, with
+    /// exactly the lines that went into history since the last one;
+    /// placeholder colours stay as they are.
+    #[cfg(unix)]
+    #[test]
+    fn mirror_is_the_bottom_with_new_history() {
+        let t = Terminal::spawn(std::env::temp_dir(), Some("/bin/sh".into()), 40, 10, &[]).unwrap();
+        let start = mirror_until(&t, None, |m| {
+            m.screen
                 .rows
                 .iter()
-                .any(|r| text(r).starts_with("sai-done"))
-            {
-                break m;
-            }
-            assert!(Instant::now() < deadline, "no output");
-            std::thread::sleep(Duration::from_millis(50));
-        };
+                .any(|r| !line_text(r).trim().is_empty())
+        });
+        t.write(b"seq 1 30; echo sai-done\r".to_vec());
+        let m = mirror_until(&t, Some(start.since), |m| {
+            m.screen
+                .rows
+                .iter()
+                .any(|r| line_text(r).starts_with("sai-done"))
+        });
         assert_eq!(m.screen.rows.len(), 10);
-        assert_eq!(m.history.len(), m.history_size.min(50));
-        assert!(m.history_size >= 20, "{}", m.history_size);
-        let all: Vec<String> = m.history.iter().chain(&m.screen.rows).map(text).collect();
+        let Scrolled::New(new) = &m.scrolled else {
+            panic!("{:?}", m.scrolled)
+        };
+        assert_eq!(new.len(), m.since.history_size - start.since.history_size);
+        let all: Vec<String> = new
+            .iter()
+            .chain(&m.screen.rows)
+            .map(|r| line_text(r))
+            .collect();
         let at = |s: &str| all.iter().position(|l| l.trim_end() == s).unwrap();
         assert_eq!(at("2"), at("1") + 1, "{all:?}");
         assert_eq!(at("30"), at("1") + 29);
+        let p = mirror_palette();
         assert!(
             m.screen.rows[0]
                 .iter()
                 .all(|r| r.fg == p.fg && r.bg.is_none())
         );
-        // Scrolling the view back doesn't move the mirror.
+        // Nothing new since: nothing scrolled. Scrolling the view back
+        // doesn't move the mirror.
         t.scroll(5);
-        let again = t.mirror(&p, 0);
+        let again = t.mirror(&p, Some(m.since), 1000, 50);
         assert_eq!(again.screen.rows, m.screen.rows);
-        assert!(again.history.is_empty());
+        assert_eq!(again.scrolled, Scrolled::None);
         assert_eq!(dim(p.fg), p.fg);
+
+        // Redrawing in place (history not full, same size) scrolls nothing.
+        t.write(b"sleep 0.5; printf '\\033[1;1HXX'\r".to_vec());
+        std::thread::sleep(Duration::from_millis(250));
+        let before = t.mirror(&p, None, 0, 0).since;
+        let m = mirror_until(&t, Some(before), |m| {
+            line_text(&m.screen.rows[0]).starts_with("XX")
+        });
+        assert_eq!(m.since, before);
+        assert_eq!(m.scrolled, Scrolled::None);
+    }
+
+    /// Runs never mix wide and narrow characters, so each run's columns
+    /// are its characters (combining marks aside) times 1 or 2.
+    #[cfg(unix)]
+    #[test]
+    fn runs_are_uniformly_wide_or_narrow() {
+        let t = Terminal::spawn(std::env::temp_dir(), Some("/bin/sh".into()), 40, 10, &[]).unwrap();
+        t.write(
+            "printf 'a\\346\\227\\245\\346\\234\\254e\\314\\201x\\n'\r"
+                .as_bytes()
+                .to_vec(),
+        );
+        let m = mirror_until(&t, None, |m| {
+            m.screen
+                .rows
+                .iter()
+                .any(|r| line_text(r).starts_with("a日本"))
+        });
+        let row = m
+            .screen
+            .rows
+            .iter()
+            .find(|r| line_text(r).starts_with("a日本"))
+            .unwrap();
+        assert_eq!(row[0].text, "a");
+        assert_eq!(
+            (row[1].text.as_str(), row[1].cols, row[1].wide),
+            ("日本", 4, true)
+        );
+        assert!(row[2].text.starts_with("e\u{301}x"), "{row:?}");
+        assert!(!row[2].wide);
+        for r in row {
+            let chars = r
+                .text
+                .chars()
+                .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
+                .count();
+            assert_eq!(r.cols, chars * if r.wide { 2 } else { 1 }, "{r:?}");
+        }
+        assert_eq!(row.iter().map(|r| r.cols).sum::<usize>(), 40);
     }
 
     #[test]

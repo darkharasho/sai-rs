@@ -632,7 +632,7 @@ type into it but not resize or close it. All need feature `term`.
   program's title, `Terminal` without one; ` (exited)` after the shell
   exited).
 - `term.create {root, cwd?, cols, rows}`: starts a terminal of `cols`
-  (2 to 1000) by `rows` (2 to 500) cells in the project at `root`. `cwd`
+  (2 to 400) by `rows` (2 to 200) cells in the project at `root`. `cwd`
   (optional) is a folder inside it, relative to `root` or absolute (the
   path rule applies); the default is `root`. Returns `{id}`; subscribe to
   `term/<id>` to see it.
@@ -644,7 +644,7 @@ type into it but not resize or close it. All need feature `term`.
   as `term.create`). Subscribers get a fresh snapshot. A desktop terminal
   fails with an error text containing `desktop`.
 - `term.close {id}`: ends a device's terminal and its shell. Subscribers
-  get a last event `{"exited":true}`. A desktop terminal fails with an
+  get a last event `{"closed":true}`. A desktop terminal fails with an
   error text containing `desktop`.
 
 Unknown terminals fail with `unknown terminal`.
@@ -804,21 +804,26 @@ A terminal's screen (`id` from `term.list` or `term.create`). Needs
 feature `term`. Snapshot `data`:
 
 ```json
-{"id":"t3","cols":8,"rows":2,"title":"Terminal","cursor":[1,0],"lines":[[{"text":"$ ls","fg":2,"bold":true},{"text":"    "}],[{"text":"a.txt","fg":"#5fafff"},{"text":"   "}]],"owner":"device"}
+{"id":"t3","cols":8,"rows":2,"title":"Terminal","cursor":[1,0],"lines":[[{"text":"$ ls","cols":4,"fg":2,"bold":true},{"text":"    ","cols":4}],[{"text":"a.txt","cols":5,"fg":"#5fafff"},{"text":"   ","cols":3}]],"owner":"device"}
 ```
 
 - `cols`, `rows`: its size in cells. `lines` holds `rows` lines, top to
-  bottom, each a list of `Run`s covering the line's cells (section 12).
-  The screen is the bottom of the terminal, whatever the desktop's view
-  of it is scrolled to.
+  bottom, each a list of `Run`s covering the line's cells (section 12):
+  their `cols` add up to the line's `cols`. The screen is the bottom of
+  the terminal, whatever the desktop's view of it is scrolled to.
 - `cursor`: `[row, column]`, 0-based, or `null` while the program hides it.
+  The column is a cell column (a wide character before it counts 2), not
+  a character index.
+- No history comes with the snapshot: a device that attaches (or
+  re-subscribes without `since`) starts with an empty scrollback, which
+  fills from `scroll` events from then on.
 - `title`: as in `term.list`. `owner`: `desktop` or `device`.
 - `exited` (optional): `true` once the shell exited (the screen stays).
 
 Event `data` (`snapshot:false`):
 
 ```json
-{"rows":{"0":[{"text":"a.txt","fg":"#5fafff"},{"text":"   "}],"1":[{"text":"$ ","fg":2,"bold":true},{"text":" ","inverse":true},{"text":"     "}]},"cursor":[1,2],"title":"sh","scroll":[[{"text":"$ ls","fg":2,"bold":true},{"text":"    "}]]}
+{"rows":{"0":[{"text":"a.txt","cols":5,"fg":"#5fafff"},{"text":"   ","cols":3}],"1":[{"text":"$ ","cols":2,"fg":2,"bold":true},{"text":"日本","cols":4},{"text":"é","cols":1},{"text":" ","cols":1,"inverse":true}]},"cursor":[1,7],"title":"sh","scroll":[[{"text":"$ ls","cols":4,"fg":2,"bold":true},{"text":"    ","cols":4}]]}
 ```
 
 - `scroll` (optional): lines that scrolled off the top into the
@@ -830,8 +835,12 @@ Event `data` (`snapshot:false`):
   strings); lines not listed are unchanged. Always present, maybe empty.
 - `cursor`: always present, as in the snapshot.
 - `title` (optional): the new title, when it changed.
-- `exited` (optional): `true` when the shell exited, or (alone) when the
-  terminal closed; nothing more comes after a close.
+- `exited` (optional): `true` when the shell exited (the terminal and its
+  screen stay until it is closed).
+
+When the terminal closes (`term.close`, its creator stayed away, or the
+desktop tab was closed) the last event is `{"closed":true}` alone; nothing
+more comes, and the device SHOULD unsubscribe.
 
 The desktop sends at most one event per terminal every 33 ms, whatever the
 output: a burst of output becomes one event per 33 ms with what changed.
@@ -846,10 +855,15 @@ program's screen (alternate screen) scrolls nothing into history.
 A stretch of a terminal line with one look:
 
 ```json
-{"text":"error","fg":1,"bg":"#303030","bold":true,"italic":true,"underline":true,"inverse":true}
+{"text":"error","cols":5,"fg":1,"bg":"#303030","bold":true,"italic":true,"underline":true,"inverse":true}
 ```
 
-`text` is what the cells show (a wide character takes two cells). `fg`
+`text` is what the cells show. `cols` (always present) is how many cells
+the run covers. A run is uniform: either every character in it is narrow
+(one cell each) or every one is wide (two cells each, CJK and the like),
+so `cols` is its character count, or twice it; combining marks (they
+follow their base character in `text`) take no cell of their own. A
+device lays runs out by `cols`, not by measuring `text`. `fg`
 and `bg` are a colour: an integer 0-15 is that ANSI colour (8-15 the
 bright ones) in the device's terminal theme; a string `#rrggbb` is that
 colour (256-colour and true-colour output). Absent means the theme's

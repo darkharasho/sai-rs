@@ -257,6 +257,7 @@ impl ProjectModel {
     /// paired devices can attach to it. It stays listed while the tab
     /// lives. Returns its id.
     pub fn add_desktop_terminal(&mut self, view: WeakEntity<TerminalView>) -> String {
+        self.prune_terminals();
         let id = next_term_id();
         self.terminals.push(ProjectTerm {
             id: id.clone(),
@@ -278,6 +279,7 @@ impl ProjectModel {
     ) -> std::io::Result<String> {
         let term = Terminal::spawn(cwd, shell, cols, rows, &[])?;
         let entity = cx.new(|cx| DeviceTerminal::new(term, cx));
+        self.prune_terminals();
         let id = next_term_id();
         self.terminals.push(ProjectTerm {
             id: id.clone(),
@@ -287,6 +289,20 @@ impl ProjectModel {
             },
         });
         Ok(id)
+    }
+
+    /// Forget desktop tabs that were closed.
+    pub fn prune_terminals(&mut self) {
+        self.terminals.retain(|t| match &t.kind {
+            TermKind::Desktop(v) => v.upgrade().is_some(),
+            TermKind::Device { .. } => true,
+        });
+    }
+
+    /// Terminals kept, closed tabs not yet pruned included.
+    #[cfg(test)]
+    pub fn terminal_slots(&self) -> usize {
+        self.terminals.len()
     }
 
     /// The live terminals, oldest first.

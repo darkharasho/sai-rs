@@ -29,7 +29,7 @@ use std::{
 use base64::Engine as _;
 use gpui::{App, Entity, Subscription, Task};
 use sai_link::{EventSink, PARK_TTL, Peer, proto::ops};
-use sai_terminal::{Palette, Run, TermMode};
+use sai_terminal::{Palette, Run, Scrolled, Since};
 use serde_json::{Map, Value, json};
 
 use super::{Reply, Shared, Topic, files, peers, register, str_arg};
@@ -45,8 +45,8 @@ const MATCH_WINDOW: usize = 256;
 const ANCHOR: usize = 4;
 /// Most bytes one `term.input` takes (after base64).
 const INPUT_MAX: usize = 1 << 20;
-const COLS: std::ops::RangeInclusive<u64> = 2..=1000;
-const ROWS: std::ops::RangeInclusive<u64> = 2..=500;
+const COLS: std::ops::RangeInclusive<u64> = 2..=400;
+const ROWS: std::ops::RangeInclusive<u64> = 2..=200;
 
 /// Colours above `0xffffff` stand for ANSI index `n` (`SYM | n`) and the
 /// default foreground and background: the device fills them in from its
@@ -111,9 +111,8 @@ struct Base {
     rows: Vec<Vec<Run>>,
     cursor: Option<(usize, usize)>,
     title: String,
-    /// Lines of history, and whether the alternate screen shows.
-    history: usize,
-    alt: bool,
+    /// Where the last mirror left off (history size, which screen).
+    since: Since,
     exited: bool,
     desktop: bool,
 }
@@ -209,6 +208,7 @@ fn list(args: &Value, reply: Reply, cx: &mut App) -> Result<(), String> {
         let r = match check.await {
             Ok(root) => cx.update(|cx| {
                 let model = model_at(&root, cx).ok_or("no such project")?;
+                model.update(cx, |m, _| m.prune_terminals());
                 let list: Vec<Value> = model
                     .read(cx)
                     .terminals(cx)
@@ -418,6 +418,11 @@ pub(super) fn subscribe(st: &Shared, id: &str, sink: EventSink, reply: SubReply,
     };
     if st.borrow().terms.watches.contains_key(id) {
         // Bring the others up to date: the snapshot is what they have.
+        // That counts as their event for this frame.
+        let now = cx.background_executor().now();
+        if let Some(w) = st.borrow_mut().terms.watches.get_mut(id) {
+            w.last = Some(now);
+        }
         flush(st, id, cx);
     } else {
         let Some((base, _)) = frame(&term, None, cx) else {
@@ -581,7 +586,8 @@ fn flush(st: &Shared, id: &str, cx: &mut App) {
     }
 }
 
-/// Terminal `id` closed: one last event, then nothing.
+/// Terminal `id` closed (or its desktop tab did): one last event, then
+/// nothing.
 fn gone(st: &Shared, id: &str) {
     let was = st
         .borrow_mut()
@@ -591,7 +597,7 @@ fn gone(st: &Shared, id: &str) {
         .map(|w| std::mem::replace(&mut w.gone, true));
     if was == Some(false) {
         for sink in sinks(st, id) {
-            sink.send(json!({ "exited": true }));
+            sink.send(json!({ "closed": true }));
         }
     }
 }
@@ -603,54 +609,46 @@ fn frame(term: &TermRef, prev: Option<&Base>, cx: &App) -> Option<(Base, Vec<Vec
     let exited = term.exited(cx);
     let desktop = term.is_desktop();
     term.with(cx, |t| {
-        let alt = t.mode().contains(TermMode::ALT_SCREEN);
-        let h = t.history_size();
-        let want = match prev {
-            Some(b) if b.alt == alt && h > b.history => (h - b.history).min(SCROLL_MAX),
-            Some(b) if b.alt == alt && h == b.history => h.min(MATCH_WINDOW),
-            _ => 0,
-        };
-        let m = t.mirror(&PALETTE, want);
+        // One lock: the screen and what went into history since `prev`.
+        let m = t.mirror(&PALETTE, prev.map(|b| b.since), SCROLL_MAX, MATCH_WINDOW);
         let base = Base {
             cols: m.screen.cols,
             rows: m.screen.rows,
             cursor: m.screen.cursor,
             title,
-            history: m.history_size,
-            alt,
+            since: m.since,
             exited,
             desktop,
         };
-        let k = prev.map_or(0, |p| scrolled(p, &base, &m.history));
-        let scroll = m.history[m.history.len() - k..].to_vec();
+        let scroll = match (m.scrolled, prev) {
+            (Scrolled::New(lines), _) => lines,
+            (Scrolled::Tail(mut tail), Some(prev)) => {
+                let k = found(&prev.rows, &base.rows, &tail);
+                tail.split_off(tail.len() - k)
+            }
+            _ => Vec::new(),
+        };
         (base, scroll)
     })
 }
 
-/// How many of the last lines of `history` scrolled off since `prev`.
-/// While history grows that is how much it grew. Once it is full (it no
-/// longer grows) the old screen's top rows are looked for in it; not
-/// finding them (or them being blank) counts as none.
-fn scrolled(prev: &Base, now: &Base, history: &[Vec<Run>]) -> usize {
-    if prev.alt != now.alt || now.history < prev.history || now.history == 0 {
-        return 0;
-    }
-    if now.history > prev.history {
-        return (now.history - prev.history).min(history.len());
-    }
-    let n = ANCHOR.min(prev.rows.len());
-    let anchor = &prev.rows[..n];
+/// With history full (its size says nothing), how many of the last lines
+/// of `tail` scrolled off since the screen was `prev`: where the old
+/// screen's top rows are found now. Not found (or blank) counts as none,
+/// so lines can be missed but never sent twice.
+fn found(prev: &[Vec<Run>], now: &[Vec<Run>], tail: &[Vec<Run>]) -> usize {
+    let anchor = &prev[..ANCHOR.min(prev.len())];
     let blank = |r: &Vec<Run>| r.iter().all(|x| x.text.trim().is_empty() && x.bg.is_none());
     if anchor.iter().all(blank) {
         return 0;
     }
-    (0..=history.len())
+    (0..=tail.len())
         .find(|&k| {
             anchor.iter().enumerate().all(|(i, want)| {
                 let line = if i < k {
-                    history.get(history.len() - k + i)
+                    tail.get(tail.len() - k + i)
                 } else {
-                    now.rows.get(i - k)
+                    now.get(i - k)
                 };
                 line == Some(want)
             })
@@ -716,7 +714,7 @@ fn runs(line: &[Run]) -> Value {
 /// A run as link sends it: colours as ANSI indices or `#rrggbb`, absent
 /// for the default; reverse video on default colours as `inverse`.
 fn run(r: &Run) -> Value {
-    let mut v = json!({ "text": r.text });
+    let mut v = json!({ "text": r.text, "cols": r.cols });
     let inverse = r.fg == BG || r.bg == Some(FG);
     let (fg, bg) = if inverse {
         (r.bg, Some(r.fg))
@@ -790,6 +788,7 @@ mod tests {
         scrollback: Vec<String>,
         events: Vec<Value>,
         exited: bool,
+        closed: bool,
     }
 
     fn text(runs: &Value) -> String {
@@ -820,6 +819,7 @@ mod tests {
                 }
             }
             self.exited |= ev["exited"] == true;
+            self.closed |= ev["closed"] == true;
             self.events.push(ev.clone());
         }
 
@@ -889,6 +889,16 @@ mod tests {
             json!({"id": "nope", "data": b64("x")}),
         );
         assert!(e.unwrap_err().contains("unknown terminal"));
+        // Sizes past 400 × 200 cells are refused.
+        for (cols, rows) in [(401, 24), (80, 201), (1, 24)] {
+            let e = call(
+                cx,
+                &fx,
+                "term.create",
+                json!({"root": fx.root, "cols": cols, "rows": rows}),
+            );
+            assert!(e.is_err(), "{cols}x{rows}");
+        }
         // A cwd outside the project is refused.
         let e = call(
             cx,
@@ -996,9 +1006,11 @@ mod tests {
         screen.until(cx, &rx, |s| s.lines.iter().any(|l| l == "sai-desk-42"));
         // Gone with its tab.
         drop(view);
-        cx.run_until_parked();
+        cx.update(|_| {}); // Released at the end of an update.
+        screen.until(cx, &rx, |s| s.closed);
         let list = call(cx, &fx, "term.list", json!({"root": fx.root})).unwrap();
         assert_eq!(list, json!([]));
+        assert_eq!(fx.model.read_with(cx, |m, _| m.terminal_slots()), 0);
         fx.stop(cx);
     }
 
@@ -1033,7 +1045,8 @@ mod tests {
             call(cx, &fx, "term.close", json!({"id": id})),
             Ok(json!({}))
         );
-        screen.until(cx, &rx, |s| s.exited);
+        screen.until(cx, &rx, |s| s.closed);
+        assert_eq!(screen.events.last(), Some(&json!({"closed": true})));
         let list = call(cx, &fx, "term.list", json!({"root": fx.root})).unwrap();
         assert_eq!(list, json!([]));
         assert!(
@@ -1080,7 +1093,11 @@ mod tests {
     fn run_of(text: &str, fg: u32, bg: Option<u32>) -> Run {
         Run {
             text: text.into(),
-            cols: text.chars().count(),
+            cols: text
+                .chars()
+                .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
+                .count(),
+            wide: false,
             fg,
             bg,
             bold: false,
@@ -1091,23 +1108,39 @@ mod tests {
 
     #[test]
     fn runs_carry_ansi_indices_hex_and_defaults() {
-        assert_eq!(run(&run_of("a", FG, None)), json!({"text": "a"}));
+        assert_eq!(run(&run_of("a", FG, None)), json!({"text": "a", "cols": 1}));
         assert_eq!(
             run(&run_of("b", SYM | 1, Some(0x12ab34))),
-            json!({"text": "b", "fg": 1, "bg": "#12ab34"})
+            json!({"text": "b", "cols": 1, "fg": 1, "bg": "#12ab34"})
         );
         // Reverse video on the defaults.
         assert_eq!(
             run(&run_of("c", BG, Some(FG))),
-            json!({"text": "c", "inverse": true})
+            json!({"text": "c", "cols": 1, "inverse": true})
         );
         assert_eq!(
             run(&run_of("d", BG, Some(SYM | 2))),
-            json!({"text": "d", "fg": 2, "inverse": true})
+            json!({"text": "d", "cols": 1, "fg": 2, "inverse": true})
         );
         let mut bold = run_of("e", SYM | 9, None);
         bold.bold = true;
-        assert_eq!(run(&bold), json!({"text": "e", "fg": 9, "bold": true}));
+        assert_eq!(
+            run(&bold),
+            json!({"text": "e", "cols": 1, "fg": 9, "bold": true})
+        );
+        // Cell widths: wide characters take two; combining marks none.
+        assert_eq!(run(&wide_of("日本")), json!({"text": "日本", "cols": 4}));
+        assert_eq!(
+            run(&run_of("e\u{301}x", FG, None)),
+            json!({"text": "e\u{301}x", "cols": 2})
+        );
+    }
+
+    fn wide_of(text: &str) -> Run {
+        let mut r = run_of(text, FG, None);
+        r.cols *= 2;
+        r.wide = true;
+        r
     }
 
     fn line(s: &str) -> Vec<Run> {
@@ -1120,8 +1153,10 @@ mod tests {
             rows: rows.iter().map(|r| line(r)).collect(),
             cursor: None,
             title: String::new(),
-            history,
-            alt: false,
+            since: Since {
+                history_size: history,
+                alt_screen: false,
+            },
             exited: false,
             desktop: false,
         }
@@ -1159,11 +1194,12 @@ mod tests {
             file,
             vec![
                 styled("$ ", SYM | 2, None, true),
+                wide_of("日本"),
+                run_of("e\u{301}", FG, None),
                 run_of(" ", BG, Some(FG)),
-                run_of("     ", FG, None),
             ],
         ];
-        now.cursor = Some((1, 2));
+        now.cursor = Some((1, 7));
         now.title = "sh".into();
         assert_eq!(
             diff(&prev, &now, &[prompt]),
@@ -1171,29 +1207,21 @@ mod tests {
         );
     }
 
+    /// With history full, what scrolled is found by the old top rows.
     #[test]
-    fn scrolled_lines_are_counted_or_found() {
-        let hist = |ls: &[&str]| ls.iter().map(|l| line(l)).collect::<Vec<_>>();
-        // Growing history: by how much it grew.
-        let prev = base(&["a", "b", "c"], 5);
-        let now = base(&["c", "d", "e"], 7);
-        assert_eq!(scrolled(&prev, &now, &hist(&["a", "b"])), 2);
-        // Full history: the old top rows found in it.
-        let prev = base(&["a", "b", "c", "d", "e"], 100);
-        let now = base(&["c", "d", "e", "f", "g"], 100);
-        assert_eq!(scrolled(&prev, &now, &hist(&["x", "a", "b"])), 2);
-        let now = base(&["g", "h", "i", "j", "k"], 100);
+    fn full_history_scroll_is_found_by_matching() {
+        let rows = |ls: &[&str]| ls.iter().map(|l| line(l)).collect::<Vec<_>>();
+        let prev = rows(&["a", "b", "c", "d", "e"]);
+        let now = rows(&["c", "d", "e", "f", "g"]);
+        assert_eq!(found(&prev, &now, &rows(&["x", "a", "b"])), 2);
+        let now = rows(&["g", "h", "i", "j", "k"]);
         assert_eq!(
-            scrolled(&prev, &now, &hist(&["a", "b", "c", "d", "e", "f"])),
+            found(&prev, &now, &rows(&["a", "b", "c", "d", "e", "f"])),
             6
         );
-        // Nothing moved, or not found: none.
-        assert_eq!(scrolled(&prev, &prev, &hist(&["x"])), 0);
-        assert_eq!(scrolled(&prev, &now, &hist(&["x", "y"])), 0);
-        // Switching screens or clearing history: none.
-        let mut alt = base(&["q"], 0);
-        alt.alt = true;
-        assert_eq!(scrolled(&prev, &alt, &[]), 0);
-        assert_eq!(scrolled(&prev, &base(&["a"], 3), &hist(&["z"])), 0);
+        // Nothing moved, not found, or a blank top: none.
+        assert_eq!(found(&prev, &prev, &rows(&["x"])), 0);
+        assert_eq!(found(&prev, &now, &rows(&["x", "y"])), 0);
+        assert_eq!(found(&rows(&["", ""]), &now, &rows(&["", ""])), 0);
     }
 }
