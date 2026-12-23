@@ -643,7 +643,10 @@ time the desktop looks at a followed file (see `buffer/<root>/<path>`).
   undo step there (its unsaved edits, the desktop's own included, come
   back with undo; the editor is clean afterwards); else the buffer the
   desktop keeps for devices' edits (see `buffer.edit`) reloads and is let
-  go, since nothing is unsaved any more, and the text is the disk's. With
+  go, since nothing is unsaved any more, and the text is the disk's. If
+  that kept buffer holds unsaved edits another device made (edited since
+  the last save, by a device other than the caller), nothing changes and
+  it fails with exactly `Another device has unsaved edits here`. With
   nothing unsaved anywhere the disk is read again. Subscribers get the
   new text as one edit replacing the whole text (it can't be rebased
   past). Returns `{version}`: the version of the new text (`version`

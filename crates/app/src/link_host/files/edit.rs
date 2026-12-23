@@ -65,6 +65,7 @@ const EDITS_MAX: usize = 1000;
 const EDIT_ID_MAX: usize = 128;
 const CONFLICT: &str = "conflict";
 const TOO_LARGE: &str = "too large: the file is over 2 MiB";
+const OTHERS_UNSAVED: &str = "Another device has unsaved edits here";
 
 /// A device's hold on the buffer a project keeps for its unsaved edits.
 pub(super) struct Hold {
@@ -74,6 +75,8 @@ pub(super) struct Hold {
     device: String,
     /// Lets go once the device has been gone for [`PARK_TTL`].
     expiry: Option<Task<()>>,
+    /// The device edited the kept buffer since it was last saved.
+    edited: bool,
 }
 
 /// Note the edits that made `version` (`None`: it can't be rebased past,
@@ -300,6 +303,7 @@ fn hold(st: &Shared, peer: &Peer, path: &Path, model: &Entity<ProjectModel>, cx:
             lease,
             device: peer.name.clone(),
             expiry: None,
+            edited: false,
         },
     );
     drop(old);
@@ -475,6 +479,15 @@ fn apply(
             (None, _) => d.held = Some(v),
         }
     }
+    if model.is_some()
+        && let Some(h) = st
+            .borrow_mut()
+            .files
+            .holds
+            .get_mut(&(path.to_path_buf(), peer.public))
+    {
+        h.edited = true;
+    }
     let version = publish(st, path, Text::from_rope(new), Some(rebased), true, edit_id)
         .ok_or("couldn't open that file")?;
     Ok(json!({ "version": version }))
@@ -556,11 +569,15 @@ fn save(
         // Clean now: nothing left to hold for this device, and nothing to
         // keep if nobody else holds it.
         if saved {
-            let held = st
-                .borrow_mut()
-                .files
-                .holds
-                .remove(&(path.to_path_buf(), who));
+            let held = {
+                let mut s = st.borrow_mut();
+                for ((p, _), h) in s.files.holds.iter_mut() {
+                    if p == path {
+                        h.edited = false;
+                    }
+                }
+                s.files.holds.remove(&(path.to_path_buf(), who))
+            };
             drop(held);
             m.update(cx, |m, _| m.release_buffer(path));
         }
@@ -585,6 +602,7 @@ fn save(
 
 pub(super) fn buffer_revert(
     st: &Shared,
+    peer: &Peer,
     args: &Value,
     reply: Reply,
     cx: &mut App,
@@ -594,6 +612,7 @@ pub(super) fn buffer_revert(
         .and_then(Value::as_u64)
         .ok_or("missing or bad argument: version")?;
     let open = open_doc(st, target_arg(args)?, cx);
+    let who = peer.public;
     let st = st.clone();
     cx.spawn(async move |cx| {
         let r = async {
@@ -606,7 +625,7 @@ pub(super) fn buffer_revert(
                 .spawn(async move { (Buffer::read(&p), read_text(&p)) })
                 .await;
             let loaded = loaded.map_err(|e| format!("couldn't read {}: {e}", path.display()))?;
-            cx.update(|cx| revert(&st, &path, version, loaded, disk?, cx))
+            cx.update(|cx| revert(&st, who, &path, version, loaded, disk?, cx))
         }
         .await;
         let _ = reply.send(r);
@@ -618,9 +637,11 @@ pub(super) fn buffer_revert(
 /// Throw away the unsaved edits of the file's text at `version` and take
 /// the disk's (`loaded`, just read): in the desktop editor that has it
 /// open, as one undoable step; else the kept buffer reloads and is let go.
-/// Subscribers get the disk's text as a whole replacement.
+/// Subscribers get the disk's text as a whole replacement. Refused when
+/// the kept buffer has unsaved edits of a device other than `who`'s.
 fn revert(
     st: &Shared,
+    who: [u8; 32],
     path: &Path,
     version: u64,
     loaded: sai_buffer::Loaded,
@@ -648,15 +669,13 @@ fn revert(
     };
     let stamp = loaded.stamp();
     let new = if let Some(e) = editor {
-        let (v, rope) = e
-            .update(cx, |e, cx| {
-                if e.revert_for_link(loaded, cx) {
-                    e.text_snapshot()
-                } else {
-                    None
-                }
-            })
-            .ok_or("the file is still loading on the computer")?;
+        let (v, rope) = e.update(cx, |e, cx| {
+            if !e.revert_for_link(loaded, cx) {
+                return Err("the file is still loading on the computer");
+            }
+            e.text_snapshot()
+                .ok_or("couldn't read the reloaded file on the computer")
+        })?;
         if let Some(a) = st
             .borrow_mut()
             .files
@@ -669,6 +688,19 @@ fn revert(
         rope
     } else {
         if let Some(m) = Projects::held_buffer_model(path, cx) {
+            let dirty = m
+                .read(cx)
+                .held_buffer(path)
+                .is_some_and(|h| h.buffer.is_dirty());
+            let others = st
+                .borrow()
+                .files
+                .holds
+                .iter()
+                .any(|((p, k), h)| p == path && *k != who && h.edited);
+            if dirty && others {
+                return Err(OTHERS_UNSAVED.into());
+            }
             m.update(cx, |m, _| {
                 if let Some(h) = m.held_buffer_mut(path) {
                     h.buffer.reload_from(loaded);
@@ -2108,6 +2140,54 @@ mod tests {
         .unwrap();
         f.reach(cx, &rx, r["version"].as_u64().unwrap());
         assert_eq!(f.text, "an wrote this\n");
+        fx.stop(cx);
+    }
+
+    #[gpui::test]
+    fn revert_refuses_another_devices_unsaved_edits(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        settings(&fx, cx);
+        let file = fx.root.join("notes.txt");
+        write(&file, "one\n");
+        let rx = fx.client.subscribe(&topic(&fx, "notes.txt"), Value::Null);
+        let mut f = Follower::from(&snapshot(cx, &rx));
+        let v0 = f.version;
+        let r = call(
+            cx,
+            &fx,
+            "buffer.edit",
+            edit_args(
+                &fx,
+                "notes.txt",
+                v0,
+                json!([{"range": [3, 3], "text": " two"}]),
+            ),
+        )
+        .unwrap();
+        let v1 = r["version"].as_u64().unwrap();
+        f.reach(cx, &rx, v1);
+        // Another device's Reload would drop them: refused, kept.
+        let other = fx.pair_another("iPad", cx);
+        let e = call_on(
+            cx,
+            &other,
+            "buffer.revert",
+            revert_args(&fx, "notes.txt", v1),
+        )
+        .unwrap_err();
+        assert_eq!(e, "Another device has unsaved edits here");
+        let held = |cx: &mut TestAppContext| {
+            fx.model.read_with(cx, |m, _| {
+                m.held_buffer(&file).map(|h| h.buffer.rope().to_string())
+            })
+        };
+        assert_eq!(held(cx).as_deref(), Some("one two\n"));
+        // The device that made them may throw them away.
+        let r = call(cx, &fx, "buffer.revert", revert_args(&fx, "notes.txt", v1)).unwrap();
+        assert!(r["version"].as_u64().unwrap() > v1);
+        assert_eq!(held(cx), None);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
+        other.close();
         fx.stop(cx);
     }
 
