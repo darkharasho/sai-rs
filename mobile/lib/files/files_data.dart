@@ -136,7 +136,15 @@ class FileTree extends Notifier<TreeState> {
     }
   }
 
+  /// Listings asked per folder: only the latest one's answer is kept.
+  final _asked = <String, int>{};
+
+  /// Scroll offset of the tree, kept across layout rebuilds.
+  double scrollOffset = 0;
+
   Future<void> load(String path) async {
+    final n = _asked[path] = (_asked[path] ?? 0) + 1;
+    bool latest() => ref.mounted && _asked[path] == n;
     final link = _linkOf(ref, key.machineId);
     final old = state.folder(path);
     if (link == null) {
@@ -157,10 +165,13 @@ class FileTree extends Notifier<TreeState> {
         if (list is List)
           for (final e in list) ?FsEntry.from(e),
       ];
-      if (ref.mounted) _set(path, FolderState(entries: entries));
+      if (latest()) _set(path, FolderState(entries: entries));
     } catch (e) {
-      if (ref.mounted) {
-        _set(path, FolderState(entries: old.entries, error: errorText(e)));
+      if (latest()) {
+        _set(
+          path,
+          FolderState(entries: state.folder(path).entries, error: errorText(e)),
+        );
       }
     }
   }
@@ -627,10 +638,20 @@ class BufferController extends Notifier<BufferState> {
         'to': to,
       });
     } catch (e) {
-      // Spans are a nicety: plain text stays. Don't ask again for this
-      // version.
       debugPrint('sai files: spans ${key.path} $from..$to: $e');
-      if (ref.mounted && state.version == version) _fresh.add(c);
+      if (!ref.mounted || state.version != version) return;
+      if (e is LinkError && e.kind == LinkErrorKind.failed) {
+        // The computer answered with an error (too large, …): plain
+        // text stays; don't ask again for this version.
+        _fresh.add(c);
+      } else {
+        // The request never got its answer (timeout, link dropped):
+        // ask again in a moment.
+        _spanTimer?.cancel();
+        _spanTimer = Timer(resubscribeAfter, () {
+          if (ref.mounted) _askVisible();
+        });
+      }
       return;
     } finally {
       if (ref.mounted && state.version == version) _asking.remove(c);
@@ -740,6 +761,9 @@ class CanvasList extends Notifier<CanvasListState> {
   CanvasList(this.key);
 
   final ProjectKey key;
+
+  /// Scroll offset of the list, kept across layout rebuilds.
+  double scrollOffset = 0;
 
   @override
   CanvasListState build() {

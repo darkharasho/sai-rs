@@ -2,7 +2,9 @@ import 'package:flutter/widgets.dart';
 
 import '../theme/sai_theme.dart';
 import '../theme/tokens.g.dart';
-import 'kit.dart';
+import 'label.dart';
+import 'pressable.dart';
+import 'sizes.dart';
 
 /// The menu over selected (read-only) text: COPY, SELECT ALL… in a
 /// hairline box by the selection. For [SelectableRegion]'s

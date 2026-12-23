@@ -17,6 +17,7 @@ abstract final class FilesKeys {
   static const tree = ValueKey('files-tree');
   static const canvasList = ValueKey('canvas-list');
   static const canvas = ValueKey('canvas-view');
+  static const selectionMenu = ValueKey('files-selection-menu');
 }
 
 /// The editor's measures for one theme and line count.
@@ -98,15 +99,12 @@ class LineCache {
     return tp;
   }
 
-  TextPainter number(SaiThemeData t, int n, bool current) {
+  TextPainter number(SaiThemeData t, int n) {
     _check(t);
-    final key = current ? -n : n;
-    return _numbers[key] ??= TextPainter(
+    return _numbers[n] ??= TextPainter(
       text: TextSpan(
         text: '$n',
-        style: t.body.copyWith(
-          color: current ? t.colors.muted : t.colors.faint,
-        ),
+        style: t.body.copyWith(color: t.colors.faint),
       ),
       textDirection: TextDirection.ltr,
     )..layout();
@@ -122,7 +120,7 @@ class LineCache {
       return true;
     });
     _numbers.removeWhere((n, p) {
-      if (!far(n.abs() - 1)) return false;
+      if (!far(n - 1)) return false;
       p.dispose();
       return true;
     });
@@ -307,7 +305,7 @@ class EditorPainter extends CustomPainter {
       tp.paint(canvas, Offset(dx, y + (lh - tp.height) / 2));
       canvas.restore();
 
-      final n = cache.number(theme, i + 1, false);
+      final n = cache.number(theme, i + 1);
       n.paint(canvas, Offset(m.gutter - 10 - n.width, y + (lh - n.height) / 2));
     }
     // The gutter's hairline.
@@ -480,7 +478,16 @@ class _EditorViewState extends ConsumerState<EditorView> {
     ),
   );
 
-  Widget _menuOverlay(BuildContext context) {
+  /// The menu follows the scroll: rebuilt whenever either axis moves.
+  Widget _menuOverlay(BuildContext context) => ListenableBuilder(
+    listenable: Listenable.merge([_v, _h]),
+    builder: (context, _) => _menuAt(context),
+  );
+
+  /// Above the selection, or below it when there's no room above (the
+  /// layout delegate decides), never over it. Hidden while the selection
+  /// is scrolled out of view.
+  Widget _menuAt(BuildContext context) {
     final s = ref.read(bufferProvider(widget.file));
     final box = _box.currentContext?.findRenderObject();
     final sel = s.selection;
@@ -489,13 +496,25 @@ class _EditorViewState extends ConsumerState<EditorView> {
     }
     final lh = SaiTheme.of(context).type.bodyLine;
     final y0 = _v.hasClients ? _v.offset : 0.0;
-    final top = (sel.start.$1 * lh - y0).clamp(0.0, box.size.height);
-    final bottom = ((sel.end.$1 + 1) * lh - y0).clamp(0.0, box.size.height);
+    final top = sel.start.$1 * lh - y0;
+    final bottom = (sel.end.$1 + 1) * lh - y0;
+    if (bottom <= 0 || top >= box.size.height) {
+      return const SizedBox.shrink();
+    }
     final x = box.size.width / 2;
+    const gap = SaiSpace.xs;
+    // Room above means inside the editor: over the file's header or the
+    // top bar counts as no room, and the menu goes below the selection.
+    final above = top - gap - SaiKit.minTouch >= 0;
     return SaiSelectionMenu(
+      key: FilesKeys.selectionMenu,
       anchors: TextSelectionToolbarAnchors(
-        primaryAnchor: box.localToGlobal(Offset(x, top)),
-        secondaryAnchor: box.localToGlobal(Offset(x, bottom)),
+        primaryAnchor: above
+            ? box.localToGlobal(Offset(x, top - gap))
+            : Offset(box.localToGlobal(Offset(x, 0)).dx, 0),
+        secondaryAnchor: box.localToGlobal(
+          Offset(x, math.min(box.size.height, bottom) + gap),
+        ),
       ),
       items: [
         ContextMenuButtonItem(

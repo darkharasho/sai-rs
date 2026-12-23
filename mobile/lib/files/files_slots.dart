@@ -183,13 +183,25 @@ class FileTreeView extends ConsumerStatefulWidget {
 class _FileTreeViewState extends ConsumerState<FileTreeView> {
   ProjectKey get _key =>
       ProjectKey(widget.place.machineId!, widget.place.project!);
+  late final ScrollController _scroll;
 
   @override
   void initState() {
     super.initState();
+    final tree = ref.read(fileTreeProvider(_key).notifier);
+    _scroll = ScrollController(initialScrollOffset: tree.scrollOffset)
+      ..addListener(() {
+        if (_scroll.hasClients) tree.scrollOffset = _scroll.offset;
+      });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) ref.read(fileTreeProvider(_key).notifier).ensureRoot();
     });
+  }
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
   }
 
   @override
@@ -204,6 +216,7 @@ class _FileTreeViewState extends ConsumerState<FileTreeView> {
     final current = widget.place.file;
     return ListView.builder(
       key: FilesKeys.tree,
+      controller: _scroll,
       padding: EdgeInsets.zero,
       itemCount: rows.length,
       itemBuilder: (context, i) {
@@ -336,15 +349,27 @@ class CanvasListView extends ConsumerStatefulWidget {
 class _CanvasListViewState extends ConsumerState<CanvasListView> {
   ProjectKey get _key =>
       ProjectKey(widget.place.machineId!, widget.place.project!);
+  late final ScrollController _scroll;
 
   @override
   void initState() {
     super.initState();
+    final list = ref.read(canvasListProvider(_key).notifier);
+    _scroll = ScrollController(initialScrollOffset: list.scrollOffset)
+      ..addListener(() {
+        if (_scroll.hasClients) list.scrollOffset = _scroll.offset;
+      });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
         unawaited(ref.read(canvasListProvider(_key).notifier).refresh());
       }
     });
+  }
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
   }
 
   @override
@@ -355,6 +380,7 @@ class _CanvasListViewState extends ConsumerState<CanvasListView> {
     final list = s.canvases;
     return ListView(
       key: FilesKeys.canvasList,
+      controller: _scroll,
       padding: EdgeInsets.zero,
       children: [
         if (s.error != null) _note(context, s.error!, color: c.red),
