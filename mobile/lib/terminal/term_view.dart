@@ -311,13 +311,37 @@ class TerminalPainter extends CustomPainter {
   static double _offset(ScrollController c) =>
       c.hasClients && c.positions.length == 1 ? c.offset : 0;
 
+  /// The last paint's cursor box (local to the grid), for tests.
+  static Rect? debugCursor;
+
+  /// Where a view [height] tall that follows the output starts: at the
+  /// newest lines, or higher if the cursor's row would be above them (a
+  /// tall screen under the keyboard), so the cursor stays in view.
+  static double followTop(TermScreen s, double lh, double height) {
+    final bottom = math.max(0.0, s.totalLines * lh - height);
+    final cur = s.cursor;
+    if (cur == null) return bottom;
+    final y = (s.scrollback.length + cur.$1) * lh;
+    return y < bottom ? math.max(0.0, y + lh - height) : bottom;
+  }
+
   /// Where the view starts, in pixels from the top of the scrollback.
   double top(double height) {
-    final bottom = math.max(
-      0.0,
-      screen.totalLines * metrics.lineHeight - height,
-    );
-    return follow() ? bottom : math.min(_offset(vertical), bottom);
+    final lh = metrics.lineHeight;
+    if (follow()) return followTop(screen, lh, height);
+    final bottom = math.max(0.0, screen.totalLines * lh - height);
+    return math.min(_offset(vertical), bottom);
+  }
+
+  /// Cells the character at the cursor takes: two on a wide one.
+  int _cursorCells((int, int) cur) {
+    if (cur.$1 >= screen.lines.length) return 1;
+    var col = 0;
+    for (final r in screen.lines[cur.$1]) {
+      if (cur.$2 < col + r.cols) return r.wide ? 2 : 1;
+      col += r.cols;
+    }
+    return 1;
   }
 
   @override
@@ -342,9 +366,10 @@ class TerminalPainter extends CustomPainter {
       final rect = Rect.fromLTWH(
         TermMetrics.pad + cur.$2 * metrics.cell - x0,
         i * lh - y0,
-        metrics.cell,
+        metrics.cell * _cursorCells(cur),
         lh,
       );
+      debugCursor = rect;
       if (focused) {
         canvas.drawRect(
           rect,
@@ -426,6 +451,7 @@ class TerminalViewState extends ConsumerState<TerminalView>
   int _dropped = 0;
   Size? _box;
   TermMetrics? _m;
+  bool _keyboardUp = false;
 
   /// The last size asked for, and for which view size.
   (Size, (int, int))? _asked;
@@ -451,7 +477,7 @@ class TerminalViewState extends ConsumerState<TerminalView>
     c.screen.addListener(_screenChanged);
     c.toBottom.addListener(_toBottom);
     _dropped = c.screen.dropped;
-    _extent.value = (c.screen.totalLines, c.screen.cols);
+    _extent.value = (c.screen.totalLines, c.screen.widest);
     ref.listenManual(termProvider(widget.term), (prev, s) {
       // Typing stops when the shell exits or the terminal goes.
       if (!_canType) _closeInput();
@@ -493,24 +519,35 @@ class TerminalViewState extends ConsumerState<TerminalView>
     if (!_follow && gone > 0 && _v.hasClients) {
       _v.jumpTo(math.max(0, _v.offset - gone * lh));
     }
-    final next = (s.totalLines, s.cols);
+    final next = (s.totalLines, s.widest);
     if (next != _extent.value) {
       _extent.value = next;
       if (_follow) _jumpBottomAfterLayout();
     }
   }
 
+  /// Where following the output puts the scroll view.
+  double _followTarget() {
+    final p = _v.position;
+    final t = TerminalPainter.followTop(
+      _ctrl.screen,
+      _m?.lineHeight ?? 16,
+      p.viewportDimension,
+    );
+    return t.clamp(p.minScrollExtent, p.maxScrollExtent);
+  }
+
   void _jumpBottomAfterLayout() {
     SchedulerBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_follow || !_v.hasClients) return;
-      final max = _v.position.maxScrollExtent;
-      if (_v.offset != max) _v.jumpTo(max);
+      final t = _followTarget();
+      if (_v.offset != t) _v.jumpTo(t);
     });
   }
 
   void _toBottom() {
     _follow = true;
-    if (_v.hasClients) _v.jumpTo(_v.position.maxScrollExtent);
+    if (_v.hasClients) _v.jumpTo(_followTarget());
     _jumpBottomAfterLayout();
   }
 
@@ -520,18 +557,19 @@ class TerminalViewState extends ConsumerState<TerminalView>
         (n is ScrollUpdateNotification && n.dragDetails != null) ||
         n is UserScrollNotification ||
         (n is ScrollEndNotification);
-    if (user) {
+    if (user && _v.hasClients) {
       final lh = _m?.lineHeight ?? 16;
-      _follow = n.metrics.pixels >= n.metrics.maxScrollExtent - lh / 2;
+      _follow = (n.metrics.pixels - _followTarget()).abs() <= lh / 2;
     }
     return false;
   }
 
-  /// Fit a device's terminal to the view (after rotating, or the keyboard
-  /// coming or going).
+  /// Fit a device's terminal to the view after a real change of size
+  /// (rotating, a split), and keep the cursor in view.
   void _layout(Size size) {
     if (_box == size) return;
     _box = size;
+    if (_follow) _jumpBottomAfterLayout();
     SchedulerBinding.instance.addPostFrameCallback((_) {
       if (mounted && _box == size) _fitTo(size);
     });
@@ -544,7 +582,12 @@ class TerminalViewState extends ConsumerState<TerminalView>
     if (!s.loaded || s.desktop || s.closed || s.exited || s.error != null) {
       return;
     }
-    final want = m.fit(size);
+    final fitted = m.fit(size);
+    // The keyboard coming or going isn't a resize: with it up the rows
+    // stay and the view scrolls to keep the cursor's row above the key
+    // row (a resize would cost the computer a snapshot, and the history
+    // that scrolled meanwhile).
+    final want = _keyboardUp ? (fitted.$1, s.rows) : fitted;
     // Asked once per view size: a computer that settles on another size
     // isn't asked again until the view changes.
     if (_asked == (size, want)) return;
@@ -658,7 +701,9 @@ class TerminalViewState extends ConsumerState<TerminalView>
     final bytes = hardwareKeyBytes(
       e,
       ctrl: hw.isControlPressed || ctrl.value,
-      alt: hw.isAltPressed || alt.value,
+      alt: alt.value,
+      option: hw.isAltPressed,
+      shift: hw.isShiftPressed,
       meta: hw.isMetaPressed,
     );
     if (bytes == null) return KeyEventResult.ignored;
@@ -684,16 +729,29 @@ class TerminalViewState extends ConsumerState<TerminalView>
     final base = termInputBase;
     final text = value.text;
     if (text == base) {
-      _value = value;
+      // Only the caret moved (the space-bar trackpad): put it back at the
+      // end, so the next key lands where it's expected.
+      _reset();
       return;
     }
-    var same = 0;
+    // What changed between the same start and the same end: the caret
+    // may have been moved before the edit.
+    var head = 0;
     final n = math.min(base.length, text.length);
-    while (same < n && base.codeUnitAt(same) == text.codeUnitAt(same)) {
-      same++;
+    while (head < n && base.codeUnitAt(head) == text.codeUnitAt(head)) {
+      head++;
     }
-    final deleted = base.length - same;
-    final added = text.substring(same).replaceAll('\n', '\r');
+    var tail = 0;
+    while (tail < n - head &&
+        base.codeUnitAt(base.length - 1 - tail) ==
+            text.codeUnitAt(text.length - 1 - tail)) {
+      tail++;
+    }
+    final deleted = base.length - head - tail;
+    final added = text
+        .substring(head, text.length - tail)
+        .replaceAll('\u200b', '')
+        .replaceAll('\n', '\r');
     final out = StringBuffer();
     for (var i = 0; i < deleted; i++) {
       out.write('\x7f');
@@ -757,7 +815,9 @@ class TerminalViewState extends ConsumerState<TerminalView>
     final t = SaiTheme.of(context);
     final c = t.colors;
     final m = _m = TermMetrics(t);
-    final status = ref.watch(termProvider(widget.term));
+    _keyboardUp = MediaQuery.viewInsetsOf(context).bottom > 0;
+    // Rebuilt when the status changes (typing allowed or not).
+    ref.watch(termProvider(widget.term));
     final screen = _ctrl.screen;
     final painter = TerminalPainter(
       screen: screen,
@@ -801,14 +861,13 @@ class TerminalViewState extends ConsumerState<TerminalView>
                           child: ValueListenableBuilder<(int, int)>(
                             valueListenable: _extent,
                             builder: (context, e, _) {
-                              // A desktop's terminal is as wide as its
-                              // cells (panned); a device's fits the view.
-                              final w = status.desktop
-                                  ? math.max(
-                                      size.width,
-                                      2 * TermMetrics.pad + e.$2 * m.cell,
-                                    )
-                                  : size.width;
+                              // As wide as the widest line (a desktop's
+                              // terminal, or history from before a
+                              // resize): wider than the view pans.
+                              final w = math.max(
+                                size.width,
+                                2 * TermMetrics.pad + e.$2 * m.cell,
+                              );
                               return SizedBox(
                                 width: w,
                                 height: math.max(
@@ -847,9 +906,6 @@ class TermKeyRow extends StatelessWidget {
   final ValueListenable<bool> ctrl;
   final ValueListenable<bool> alt;
   final bool enabled;
-
-  /// The narrowest a key gets: the system keyboard's letter keys.
-  static const minKey = 32.0;
 
   @override
   Widget build(BuildContext context) {
@@ -919,7 +975,9 @@ class TermKeyRow extends StatelessWidget {
         child: LayoutBuilder(
           builder: (context, box) {
             final n = termKeyNames.length;
-            final w = (box.maxWidth / n).clamp(minKey, SaiKit.minTouch);
+            // Full touch targets; the row scrolls sideways where they
+            // don't all fit.
+            const w = SaiKit.minTouch;
             final keys = [
               for (final name in termKeyNames)
                 SizedBox(width: w, height: SaiKit.minTouch, child: key(name)),

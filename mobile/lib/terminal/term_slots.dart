@@ -44,10 +44,22 @@ class _Link extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = SaiTheme.of(context).colors;
+    // A full touch target around the word.
     return SaiPressable(
       onTap: onTap,
-      builder: (context, pressed) =>
-          SaiLabel(label, color: pressed ? c.fg : c.accent),
+      builder: (context, pressed) => ConstrainedBox(
+        constraints: const BoxConstraints(
+          minWidth: SaiKit.minTouch,
+          minHeight: SaiKit.minTouch,
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: SaiSpace.xs),
+          child: Center(
+            widthFactor: 1,
+            child: SaiLabel(label, color: pressed ? c.fg : c.accent),
+          ),
+        ),
+      ),
     );
   }
 }
@@ -472,12 +484,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
       } else if (s.error != null) {
         banner = s.error;
         bannerColor = c.red;
+      } else if (s.note != null) {
+        // Before "Reconnecting…": it says what happened to the typing.
+        banner = s.note;
+        bannerColor = s.reconnecting ? c.yellow : c.red;
       } else if (s.reconnecting) {
         banner = 'Reconnecting…';
         bannerColor = c.yellow;
-      } else if (s.note != null) {
-        banner = s.note;
-        bannerColor = c.red;
       } else if (_startError != null) {
         banner = _startError;
         bannerColor = c.red;

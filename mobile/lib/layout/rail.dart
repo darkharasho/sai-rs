@@ -19,7 +19,12 @@ class SideRail extends StatelessWidget {
     required this.onView,
     required this.onMenu,
     this.clock,
+    this.views = SaiView.numbered,
   });
+
+  /// The tabs, top to bottom: chat, files, canvas, and terminal when the
+  /// computer serves it.
+  final List<SaiView> views;
 
   final SideColumn column;
   final SaiView? active;
@@ -32,9 +37,17 @@ class SideRail extends StatelessWidget {
   /// Labels for the tabs, longest first: the first set that fits the
   /// column is used.
   static const labelSets = [
-    ['chat', 'files', 'canvas'],
-    ['chat', 'file', 'cnvs'],
-    ['c', 'f', 'v'],
+    ['chat', 'files', 'canvas', 'term'],
+    ['chat', 'file', 'cnvs', 'term'],
+    ['c', 'f', 'v', 't'],
+  ];
+
+  /// Where each view's label is in a set of [labelSets].
+  static const labelOrder = [
+    SaiView.chat,
+    SaiView.files,
+    SaiView.canvas,
+    SaiView.terminal,
   ];
 
   /// The labels that fit [width] in [style].
@@ -119,10 +132,10 @@ class SideRail extends StatelessWidget {
                     key: ShellKeys.railViews,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      for (final (i, v) in SaiView.numbered.indexed)
+                      for (final v in views)
                         _Tab(
                           key: ShellKeys.railTab(v),
-                          label: labels[i],
+                          label: labels[labelOrder.indexOf(v)],
                           title: v.title,
                           on: v == active,
                           onTap: () => onView(v),

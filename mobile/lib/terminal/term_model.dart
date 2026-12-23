@@ -231,6 +231,14 @@ class TermScreen extends ChangeNotifier {
   /// Lines added to the scrollback so far.
   int added = 0;
 
+  /// The widest line seen, in cells: older lines from before a resize
+  /// may be wider than the screen (the view pans to them).
+  int widest = 0;
+
+  /// What goes between the history from before a reconnect and the
+  /// screen after it.
+  static const separator = '── reconnected ──';
+
   int get totalLines => scrollback.length + lines.length;
 
   /// Line [i] of scrollback then screen.
@@ -243,11 +251,18 @@ class TermScreen extends ChangeNotifier {
 
   /// Apply [f]. A snapshot replaces the screen; the scrollback seen so far
   /// stays (the protocol sends no history, and what was seen is still
-  /// what scrolled by).
-  void apply(TermFrame f) {
+  /// what scrolled by). [resumed]: the snapshot came after a reconnect,
+  /// so lines may be missing; a faint separator marks the gap.
+  void apply(TermFrame f, {bool resumed = false}) {
     switch (f) {
       case TermSnapshot():
+        if (resumed && loaded && scrollback.isNotEmpty) {
+          _push([
+            const [TermRun(separator, separator.length, fg: 8)],
+          ]);
+        }
         cols = f.cols;
+        if (f.cols > widest) widest = f.cols;
         rows = f.rows;
         lines = List.generate(
           f.rows,
@@ -278,6 +293,13 @@ class TermScreen extends ChangeNotifier {
   }
 
   void _push(List<TermLine> more) {
+    for (final l in more) {
+      var w = 0;
+      for (final r in l) {
+        w += r.cols;
+      }
+      if (w > widest) widest = w;
+    }
     scrollback.addAll(more);
     added += more.length;
     final over = scrollback.length - maxScrollback;

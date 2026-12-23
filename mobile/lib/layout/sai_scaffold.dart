@@ -153,6 +153,10 @@ class _Rail extends ConsumerWidget {
     return SideRail(
       column: column,
       active: place.state.view,
+      views: [
+        ...SaiView.numbered,
+        if (SaiView.terminal.availableOn(place.machine)) SaiView.terminal,
+      ],
       // A tab closes an open drawer: the view switches in front.
       onView: (v) {
         if (compact) drawer.send(DrawerCommand.close);

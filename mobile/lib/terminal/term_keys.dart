@@ -45,7 +45,7 @@ String? _ctrlOf(String ch) {
     r'\' || '4' => '\x1c',
     ']' || '5' => '\x1d',
     '^' || '6' => '\x1e',
-    '_' || '-' || '7' => '\x1f',
+    '_' || '-' || '/' || '7' => '\x1f',
     '?' || '8' => '\x7f',
     _ => null,
   };
@@ -70,15 +70,23 @@ String _arrow(String f, {bool ctrl = false, bool alt = false}) {
 
 /// The bytes for a hardware key that doesn't type text (arrows, escape,
 /// enter, backspace, ctrl and alt combinations), or null to let it type.
+///
+/// [alt] is the key row's sticky alt (always meta: ESC first); [option]
+/// is the keyboard's own Option/Alt key. Option that makes a character of
+/// its own (`@` `|` `~` `[` `{` on German and French layouts, `ç`) types
+/// that character; otherwise it is meta too.
 String? hardwareKeyBytes(
   KeyEvent e, {
   required bool ctrl,
   required bool alt,
   required bool meta,
+  bool option = false,
+  bool shift = false,
 }) {
   if (e is KeyUpEvent) return null;
   if (meta) return null;
   final k = e.logicalKey;
+  if (k == LogicalKeyboardKey.tab && shift && !ctrl) return '$_esc[Z';
   final arrow = {
     LogicalKeyboardKey.arrowUp: 'A',
     LogicalKeyboardKey.arrowDown: 'B',
@@ -98,15 +106,25 @@ String? hardwareKeyBytes(
     LogicalKeyboardKey.pageDown: '$_esc[6~',
     LogicalKeyboardKey.delete: '$_esc[3~',
   }[k];
-  if (simple != null) return alt ? '$_esc$simple' : simple;
-  if (ctrl || alt) {
-    // The key's own label: with ctrl or option held, `character` is
-    // already changed (a control code, or `ç` for option-c).
-    final label = k.keyLabel;
-    final ch = label.length == 1 ? label : (e.character ?? '');
-    if (ch.length == 1) {
-      return withMods(ch.toLowerCase(), ctrl: ctrl, alt: alt);
+  if (simple != null) return alt || option ? '$_esc$simple' : simple;
+  if (!ctrl && !alt && !option) return null;
+  // The key's own character: with ctrl or option held, `character` is
+  // already changed (a control code, or `@` for option-l on a German
+  // layout).
+  final label = k == LogicalKeyboardKey.space ? ' ' : k.keyLabel;
+  final plain = label.length == 1
+      ? (shift ? label.toUpperCase() : label.toLowerCase())
+      : (e.character ?? '');
+  if (plain.length != 1) return null;
+  if (option && !ctrl) {
+    final made = e.character;
+    if (made != null &&
+        made.isNotEmpty &&
+        made.toLowerCase() != plain.toLowerCase() &&
+        made.runes.length == 1 &&
+        made.codeUnitAt(0) >= 0x20) {
+      return withMods(made, alt: alt);
     }
   }
-  return null;
+  return withMods(plain, ctrl: ctrl, alt: alt || option);
 }

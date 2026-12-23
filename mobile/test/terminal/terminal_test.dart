@@ -190,6 +190,9 @@ Future<void> ime(WidgetTester tester, String text) async {
 }
 
 Future<void> tapKey(WidgetTester tester, String name) async {
+  // The row scrolls sideways where its keys don't all fit.
+  await tester.ensureVisible(find.byKey(TermKeys.key(name)));
+  await tester.pump();
   await tester.tap(find.byKey(TermKeys.key(name)));
   await tester.pump();
 }
@@ -500,17 +503,47 @@ void main() {
     final desk = TermDesk();
     await openTerm(tester, desk, 't3');
     final topic = desk.link.topic('term/t3');
+    final screen = container(tester)
+        .read(termProvider(const TermKey('d1', 't3')).notifier)
+        .screen;
+    final rows = screen.rows;
+    topic.event({
+      'rows': <String, Object?>{},
+      'cursor': [0, 2],
+      'scroll': [
+        lineOf(40, [run('seen before')]),
+      ],
+    });
+    await tester.pumpAndSettle();
     expect(find.byKey(TermKeys.banner), findsNothing);
     topic.lose();
     await tester.pump();
     await tester.pump();
     expect(find.text('Reconnecting…'), findsOneWidget);
-    topic.snapshotOnSubscribe(snap('t3', 40, 12, title: 'back'));
+    topic.snapshotOnSubscribe(
+      snap(
+        't3',
+        40,
+        rows,
+        title: 'back',
+        lines: [
+          for (var i = 0; i < rows; i++) lineOf(40, [run('new $i')]),
+        ],
+      ),
+    );
     await tester.pump(TermController.resubscribeAfter);
     await tester.pumpAndSettle();
     expect(topic.subscribes, hasLength(2));
     expect(find.text('Reconnecting…'), findsNothing);
     expect(find.text('back'), findsOneWidget);
+    // The screen is the snapshot's; the history seen stays, with a faint
+    // line where lines may be missing.
+    expect(screen.lines.first.first.text, 'new 0');
+    expect(screen.scrollback.map((l) => l.first.text), [
+      'seen before',
+      TermScreen.separator,
+    ]);
+    expect(screen.scrollback.last.first.fg, 8);
   });
 
   testWidgets('terminal_entry_follows_the_feature', (tester) async {
@@ -582,7 +615,8 @@ void main() {
       desk,
       overrides: [nativeScreenProvider.overrideWith(_DuoScreen.new)],
     );
-    // Short layout with the rail: TERMINAL is in the drawer.
+    // Short layout with the rail: TERMINAL is in the drawer, and on the
+    // rail since the computer serves it.
     await tester.tap(find.byKey(ShellKeys.menu));
     await tester.pumpAndSettle();
     await tester.tap(
@@ -593,28 +627,180 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(find.byKey(ShellKeys.drawer), findsNothing);
+    final tab = find.byKey(ShellKeys.railTab(SaiView.terminal));
+    expect(tab, findsOneWidget);
+    expect(tester.getRect(tab).top, greaterThanOrEqualTo(230));
+    expect(tester.getRect(tab).bottom, lessThanOrEqualTo(678 - 21));
     await tester.tap(find.byKey(TermKeys.row('t3')));
     await tester.pumpAndSettle();
+    final resizes = desk.link.sent('term.resize').length;
+    final status = container(tester)
+        .read(termProvider(const TermKey('d1', 't3')));
     await tester.tap(find.byKey(TermKeys.grid));
     await tester.pump();
     tester.view.viewInsets = const FakeViewPadding(bottom: 300 * 3);
+    await tester.pumpAndSettle();
+    // The cursor goes to the last row, now under the keyboard's line.
+    desk.link.topic('term/t3').event({
+      'rows': <String, Object?>{},
+      'cursor': [status.rows - 1, 3],
+    });
     await tester.pumpAndSettle();
     const kbTop = 678.0 - 300;
     final row = tester.getRect(find.byKey(TermKeys.keyRow));
     expect(row.bottom, lessThanOrEqualTo(kbTop));
     expect(row.bottom, greaterThan(kbTop - 8));
     expect(row.right, lessThanOrEqualTo(407.01));
+    // Full 44 pt keys; the row scrolls sideways for the rest.
     for (final name in termKeyNames) {
-      final k = tester.getRect(find.byKey(TermKeys.key(name)));
-      expect(k.height, greaterThanOrEqualTo(44), reason: name);
-      expect(k.width, greaterThanOrEqualTo(32), reason: name);
-      expect(k.right, lessThanOrEqualTo(407.01), reason: name);
+      final k = find.byKey(TermKeys.key(name));
+      expect(k, findsOneWidget, reason: name);
+      final r = tester.getRect(k);
+      expect(r.height, greaterThanOrEqualTo(44), reason: name);
+      expect(r.width, greaterThanOrEqualTo(44), reason: name);
     }
+    expect(tester.getRect(find.byKey(TermKeys.key('esc'))).left, row.left);
     final grid = tester.getRect(find.byKey(TermKeys.grid));
     expect(grid.bottom, lessThanOrEqualTo(row.top));
     expect(grid.right, lessThanOrEqualTo(407.01));
-    // The terminal shrank to the room left above the keyboard.
-    final resize = desk.link.sent('term.resize').last.args! as Map;
-    expect(metricsOf(tester).fit(grid.size), (resize['cols'], resize['rows']));
+    // The keyboard isn't a resize: the rows stay, and the view scrolls
+    // so the cursor's row is above the key row.
+    expect(desk.link.sent('term.resize'), hasLength(resizes));
+    final cur = TerminalPainter.debugCursor!.shift(grid.topLeft);
+    expect(cur.top, greaterThanOrEqualTo(grid.top));
+    expect(cur.bottom, lessThanOrEqualTo(row.top));
+    // Down again: still no resize.
+    tester.view.viewInsets = FakeViewPadding.zero;
+    await tester.pumpAndSettle();
+    expect(desk.link.sent('term.resize'), hasLength(resizes));
+  });
+
+  testWidgets('caret_move_resets_input', (tester) async {
+    final desk = TermDesk();
+    await openTerm(tester, desk, 't3');
+    await tester.tap(find.byKey(TermKeys.grid));
+    await tester.pump();
+    // The space-bar trackpad moves the caret to the start.
+    tester.testTextInput.updateEditingValue(
+      const TextEditingValue(
+        text: termInputBase,
+        selection: TextSelection.collapsed(offset: 0),
+      ),
+    );
+    await tester.pump();
+    expect(
+      tester.testTextInput.editingState!['selectionBase'],
+      termInputBase.length,
+    );
+    // A key typed with the caret moved mid-way still types just itself.
+    tester.testTextInput.updateEditingValue(
+      const TextEditingValue(
+        text: '\u200ba\u200b',
+        selection: TextSelection.collapsed(offset: 2),
+      ),
+    );
+    await tester.pump();
+    await ime(tester, 'b');
+    await tester.pumpAndSettle();
+    expect(desk.typed(), 'ab');
+  });
+
+  testWidgets('offline_typing_is_refused_not_queued', (tester) async {
+    final desk = TermDesk();
+    await openTerm(tester, desk, 't3');
+    await tester.tap(find.byKey(TermKeys.grid));
+    await tester.pump();
+    desk.link.connected = false;
+    await ime(tester, 'x');
+    await tester.pumpAndSettle();
+    expect(desk.link.sent('term.input'), isEmpty);
+    expect(find.text("Not connected: that wasn't sent."), findsOneWidget);
+    desk.link.connected = true;
+    await ime(tester, 'y');
+    await tester.pumpAndSettle();
+    expect(desk.typed(), 'y');
+  });
+
+  testWidgets('hardware_option_shift_tab_and_ctrl_slash', (tester) async {
+    final desk = TermDesk();
+    await openTerm(tester, desk, 't3');
+    await tester.tap(find.byKey(TermKeys.grid));
+    await tester.pump();
+    // Option-l on a German layout makes `@`: typed as is.
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyL, character: '@');
+    // Option-b that makes nothing of its own is meta: ESC b; with shift,
+    // ESC B.
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyB, character: 'b');
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyB, character: 'B');
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+    // Shift-tab.
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    // Ctrl-/ and ctrl-space.
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.slash);
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pumpAndSettle();
+    expect(desk.typed(), '@\x1bb\x1bB\x1b[Z\x1f\x00');
+  });
+
+  testWidgets('cursor_covers_a_wide_character', (tester) async {
+    final desk = TermDesk(
+      setup: (link) => link
+          .topic('term/t3')
+          .snapshotOnSubscribe(
+            snap(
+              't3',
+              20,
+              3,
+              cursor: [0, 2],
+              owner: 'desktop',
+              lines: [
+                lineOf(20, [run(r'$ '), run('日本', wide: true)]),
+                lineOf(20),
+                lineOf(20),
+              ],
+            ),
+          ),
+    );
+    await openTerm(tester, desk, 't3');
+    final m = metricsOf(tester);
+    expect(TerminalPainter.debugCursor!.width, closeTo(2 * m.cell, 0.01));
+  });
+
+  testWidgets('big_events_decode_off_the_ui_isolate_in_order', (tester) async {
+    final desk = TermDesk();
+    await openTerm(tester, desk, 't3');
+    final topic = desk.link.topic('term/t3');
+    List<Object?> text(String s) => lineOf(40, [run(s)]);
+    // Over 64 KiB of JSON: decoded on a helper isolate.
+    final big = {
+      'rows': {'0': text('A')},
+      'cursor': [0, 1],
+      'scroll': [for (var i = 0; i < 900; i++) text('big $i ${'x' * 30}')],
+    };
+    expect(jsonEncode(big).length, greaterThan(TermController.offloadOver));
+    topic.event(big);
+    // Small ones behind it wait for it.
+    topic.event({
+      'rows': {'0': text('B')},
+      'cursor': [0, 1],
+      'scroll': [text('small')],
+    });
+    await tester.pump();
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 500)),
+    );
+    await tester.pumpAndSettle();
+    final screen = container(tester)
+        .read(termProvider(const TermKey('d1', 't3')).notifier)
+        .screen;
+    expect(screen.scrollback, hasLength(901));
+    expect(screen.scrollback.first.first.text, startsWith('big 0 '));
+    expect(screen.scrollback.last.first.text, 'small');
+    expect(screen.lines.first.first.text, 'B');
   });
 }

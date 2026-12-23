@@ -302,6 +302,7 @@ class TermController extends Notifier<TermStatus> {
   Future<void> _chain = Future.value();
   int _decoding = 0;
   final _pending = <int>[];
+  bool _resumed = false;
   bool _sending = false;
   (int, int)? _asked;
 
@@ -333,14 +334,18 @@ class TermController extends Notifier<TermStatus> {
   void _sync(MachineConnection? m) {
     final offline = !_online(m);
     if (offline != state.offline) state = state.copyWith(offline: offline);
+    if (offline) _pending.clear();
     final l = m?.link;
     if (identical(l, _link)) return;
     _retry?.cancel();
     unawaited(_sub?.cancel());
     _sub = null;
+    // A new link: what was typed for the old one isn't sent minutes
+    // later, and the next snapshot comes after a gap.
+    _pending.clear();
+    if (screen.loaded) _resumed = true;
     _link = l;
     if (l != null && !_stopped) _listen(l);
-    if (l != null) unawaited(_pump());
   }
 
   void _listen(LinkHandle link) {
@@ -371,7 +376,9 @@ class TermController extends Notifier<TermStatus> {
 
   void _lost(LinkHandle link, bool delivered) {
     _sub = null;
+    _pending.clear();
     if (state.closed) return;
+    if (screen.loaded) _resumed = true;
     if (!delivered && link.isConnected && !link.isRefused) {
       state = state.copyWith(
         error: () => "This terminal isn't on the computer any more.",
@@ -431,7 +438,8 @@ class TermController extends Notifier<TermStatus> {
       case TermSnapshot():
         // The resize asked for (if any) has landed.
         _asked = null;
-        screen.apply(f);
+        screen.apply(f, resumed: _resumed);
+        _resumed = false;
       case TermUpdate():
         screen.apply(f);
     }
@@ -440,6 +448,8 @@ class TermController extends Notifier<TermStatus> {
       loaded: true,
       lost: false,
       error: () => null,
+      // A fresh screen (back from a reconnect): passing notes are stale.
+      note: f is TermSnapshot ? () => null : null,
       title: s.title,
       desktop: s.desktop,
       exited: s.exited,
@@ -460,6 +470,13 @@ class TermController extends Notifier<TermStatus> {
   /// into the terminal, in order. The view goes back to the bottom.
   void send(String text) {
     if (text.isEmpty || state.closed || state.error != null) return;
+    final link = _link;
+    if (state.offline || state.lost || link == null || !link.isConnected) {
+      // Typing into a terminal that can't hear it: refused, not queued
+      // (it would land minutes later, wherever the shell is by then).
+      state = state.copyWith(note: () => 'Not connected: that wasn\'t sent.');
+      return;
+    }
     _pending.addAll(utf8.encode(text));
     toBottom.value++;
     unawaited(_pump());
@@ -487,7 +504,9 @@ class TermController extends Notifier<TermStatus> {
           }
         } catch (e) {
           if (!ref.mounted) return;
-          state = state.copyWith(note: () => "Didn't type: ${errorText(e)}");
+          state = state.copyWith(
+            note: () => "Not sent to the terminal: ${errorText(e)}",
+          );
         }
         if (!ref.mounted) return;
       }
