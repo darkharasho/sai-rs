@@ -271,8 +271,14 @@ class ChatController extends Notifier<ChatState> {
     _pumping = true;
     try {
       while (_steps.isNotEmpty && ref.mounted) {
-        final r = _steps.removeAt(0)();
-        if (r is Future) await r;
+        // One failing step (a malformed batch, say) must not stall the
+        // ones behind it.
+        try {
+          final r = _steps.removeAt(0)();
+          if (r is Future) await r;
+        } catch (e, s) {
+          debugPrint('sai chat: ${key.chatId}: step failed: $e\n$s');
+        }
       }
     } finally {
       _pumping = false;

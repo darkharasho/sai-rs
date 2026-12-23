@@ -615,6 +615,38 @@ void main() {
     );
   });
 
+  testWidgets('a_failing_step_does_not_stall_later_ones', (tester) async {
+    // The isolate fold of a big batch throws; the events after it still
+    // land.
+    Future<Transcript> broken(Transcript t, List<Object?> events) async =>
+        throw StateError('isolate died');
+    final desk = ChatDesk(snap([item('user', 'go')], working: true));
+    await openChat(
+      tester,
+      desk,
+      overrides: [batchFolderProvider.overrideWithValue(broken)],
+    );
+    desk.topic.event(
+      batch([
+        for (var i = 0; i < Transcript.isolateBatch + 1; i++)
+          {'kind': 'text_delta', 'text': 'x'},
+      ]),
+    );
+    await tester.pump();
+    desk.topic.event(
+      batch(
+        [
+          {'kind': 'text_delta', 'text': 'still here'},
+        ],
+        queued: ['next'],
+      ),
+    );
+    await tester.pumpAndSettle();
+    final s = chatState(tester);
+    expect((s.items.last as AssistantItem).text, 'still here');
+    expect(s.queued, ['next']);
+  });
+
   testWidgets('paging_stops_after_empty_page_or_failure', (tester) async {
     var fail = true;
     final desk = ChatDesk(
