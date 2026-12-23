@@ -10,13 +10,15 @@
 //!
 //! A followed repository is looked at every [`POLL`], as the git panel
 //! does, and after every op a device runs there; a fresh snapshot goes
-//! out when the status changed. Ops run off the UI thread; those that
-//! change the repository run one at a time per project and stop after
-//! [`LONG`] with "git didn't finish". Errors
-//! carry git's own message cut to its first useful line ([`summary`]).
+//! out when the status changed. Ops run off the UI thread and stop after
+//! [`SHORT`] (reading) or [`LONG`] (changing the repository) with "git
+//! didn't finish"; a changing op while another runs in the same project
+//! fails with "git is busy". Paths are literal (no pathspec magic).
+//! Errors carry git's own message cut to its first useful line
+//! ([`summary`]).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
     path::{Component, Path, PathBuf},
     rc::Rc,
@@ -32,30 +34,58 @@ use serde_json::{Value, json};
 use super::{Reply, Shared, Topic, files, register, str_arg};
 use crate::git_panel::{POLL, summary};
 
-/// How long one git command may run before it's stopped.
+/// How long one git command that changes the repository may run before
+/// it's stopped.
 const LONG: Duration = Duration::from_secs(120);
+/// The same for reading ones (`git.diff`, `git.branches`).
+const SHORT: Duration = Duration::from_secs(30);
+const BUSY: &str = "git is busy";
 const DIDNT_FINISH: &str = "git didn't finish";
 const OUTSIDE: &str = "outside project";
 /// Most files a status snapshot lists.
 const FILES_MAX: usize = 2000;
 /// Most diff lines one `git.diff` returns.
 const DIFF_LINES_MAX: usize = 5000;
+/// Longest diff line, in chars.
+const LINE_MAX: usize = 2000;
 /// Most paths one `git.stage` or `git.unstage` takes.
 const PATHS_MAX: usize = 1000;
 /// Longest commit message, in bytes.
 const MESSAGE_MAX: usize = 64 * 1024;
 
 type SubReply = mpsc::Sender<Result<u64, String>>;
-type Locks = Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>;
+type Busy = Arc<Mutex<HashSet<PathBuf>>>;
 
 /// Repositories devices follow or work in.
 #[derive(Default)]
 pub(super) struct Gits {
     /// Followed projects, by canonical root.
     watches: HashMap<PathBuf, Watch>,
-    /// One op at a time per project root (two would race on git's
-    /// index lock).
-    locks: Locks,
+    /// Project roots with an op that changes the repository running:
+    /// one at a time (two would race on git's index lock).
+    busy: Busy,
+}
+
+/// A project root's turn to change its repository, given back on drop.
+struct Turn {
+    busy: Busy,
+    root: PathBuf,
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let mut b = self.busy.lock().unwrap_or_else(|p| p.into_inner());
+        b.remove(&self.root);
+    }
+}
+
+/// `root`'s turn, unless an op is running there already.
+fn claim(busy: &Busy, root: &Path) -> Option<Turn> {
+    let mut b = busy.lock().unwrap_or_else(|p| p.into_inner());
+    b.insert(root.to_path_buf()).then(|| Turn {
+        busy: busy.clone(),
+        root: root.to_path_buf(),
+    })
 }
 
 /// A followed repository: the status its subscribers have.
@@ -105,21 +135,37 @@ fn failed(e: io::Error) -> String {
     }
 }
 
-/// Run `git args` in `root`, stopped after `limit`. Its stdout, or the
-/// first useful line of its stderr.
-fn git(root: &Path, args: &[&str], limit: Duration) -> Result<String, String> {
+/// Run `git args` in `root` with `stdin` fed in, stopped after `limit`.
+fn run_git(
+    root: &Path,
+    args: &[&str],
+    stdin: Option<Vec<u8>>,
+    limit: Duration,
+) -> Result<std::process::Output, String> {
     let mut cmd = sai_git::command(root);
     cmd.args(args);
-    let out = sai_git::output_limited(cmd, None, limit, &AtomicBool::new(false)).map_err(failed)?;
-    if out.status.success() {
-        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
-    }
+    sai_git::output_limited(cmd, stdin, limit, &AtomicBool::new(false)).map_err(failed)
+}
+
+/// What a failed git run says: the first useful line of its stderr.
+fn complaint(out: &std::process::Output) -> String {
     let err = String::from_utf8_lossy(&out.stderr);
-    Err(if err.trim().is_empty() {
+    if err.trim().is_empty() {
         format!("git exited with {}", out.status)
     } else {
         summary(&err)
-    })
+    }
+}
+
+/// Run `git args` in `root`, stopped after `limit`. Its stdout, or the
+/// first useful line of its stderr.
+fn git(root: &Path, args: &[&str], limit: Duration) -> Result<String, String> {
+    let out = run_git(root, args, None, limit)?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(complaint(&out))
+    }
 }
 
 fn first_line(out: &str) -> String {
@@ -185,6 +231,11 @@ fn rel_path(root: &Path, p: &str) -> Result<String, String> {
     if p.is_empty() || p.contains('\0') {
         return Err("missing or bad argument: paths".into());
     }
+    // Pathspec magic (`:(top)`, `:/`) is off (literal pathspecs), but a
+    // path like that is never a project file a device means.
+    if p.starts_with(':') {
+        return Err(OUTSIDE.into());
+    }
     let rel = Path::new(p);
     if !rel
         .components()
@@ -223,15 +274,43 @@ fn paths_arg(root: &Path, args: &Value) -> Result<Vec<String>, String> {
         .collect()
 }
 
-fn diff(root: &Path, path: &str, staged: bool) -> Result<Value, String> {
+fn diff(root: &Path, path: &str, staged: bool, limit: Duration) -> Result<Value, String> {
     let path = rel_path(root, path)?;
+    if path == "." || root.join(&path).is_dir() {
+        return Err(format!("not a file: {path}"));
+    }
     let untracked = !staged
-        && sai_git::command(root)
-            .args(["ls-files", "--others", "--exclude-standard", "--", &path])
-            .output()
-            .is_ok_and(|o| o.status.success() && !o.stdout.trim_ascii().is_empty());
-    let text =
-        sai_git::diff_text(root, &path, staged, untracked).map_err(|e| summary(&e.to_string()))?;
+        && git(
+            root,
+            &["ls-files", "--others", "--exclude-standard", "--", &path],
+            limit,
+        )
+        .is_ok_and(|o| !o.trim().is_empty());
+    let out = if untracked {
+        // Exits 1 when the files differ: the normal case.
+        let out = run_git(
+            root,
+            &["diff", "--no-color", "--no-index", "--", "/dev/null", &path],
+            None,
+            limit,
+        )?;
+        if !matches!(out.status.code(), Some(0 | 1)) {
+            return Err(complaint(&out));
+        }
+        out
+    } else {
+        let mut args = vec!["diff", "--no-color", "--no-ext-diff", "-U3"];
+        if staged {
+            args.push("--cached");
+        }
+        args.extend(["--", &path]);
+        let out = run_git(root, &args, None, limit)?;
+        if !out.status.success() {
+            return Err(complaint(&out));
+        }
+        out
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
     let mut left = DIFF_LINES_MAX;
     let mut truncated = false;
     let hunks: Vec<Value> = sai_git::parse_diff(&text)
@@ -249,6 +328,12 @@ fn diff(root: &Path, path: &str, staged: bool) -> Result<Value, String> {
                 .iter()
                 .take(left)
                 .map(|l| {
+                    let text: String = if l.text.chars().nth(LINE_MAX).is_some() {
+                        truncated = true;
+                        l.text.chars().take(LINE_MAX).collect()
+                    } else {
+                        l.text.clone()
+                    };
                     json!({
                         "kind": match l.kind {
                             LineKind::Context => "context",
@@ -257,7 +342,7 @@ fn diff(root: &Path, path: &str, staged: bool) -> Result<Value, String> {
                         },
                         "old": l.old_no,
                         "new": l.new_no,
-                        "text": l.text,
+                        "text": text,
                     })
                 })
                 .collect();
@@ -277,6 +362,28 @@ fn diff(root: &Path, path: &str, staged: bool) -> Result<Value, String> {
 
 fn hunks_empty(v: &Value) -> bool {
     v["hunks"].as_array().is_none_or(Vec::is_empty)
+}
+
+fn branches(root: &Path, limit: Duration) -> Result<Value, String> {
+    let out = git(
+        root,
+        &[
+            "branch",
+            "--format=%(refname:short)",
+            "--sort=-committerdate",
+        ],
+        limit,
+    )?;
+    let branches: Vec<&str> = out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    // Fails on a detached HEAD: no current branch.
+    let current = git(root, &["symbolic-ref", "--short", "-q", "HEAD"], limit)
+        .ok()
+        .map(|b| b.trim().to_string());
+    Ok(json!({ "current": current, "branches": branches }))
 }
 
 fn unstage(root: &Path, paths: &[String], limit: Duration) -> Result<(), String> {
@@ -328,7 +435,7 @@ fn dispatch(st: &Shared, op: &str, args: &Value, reply: Reply, cx: &mut App) -> 
                 Some(_) => return Err("missing or bad argument: staged".into()),
             };
             run(st, args, reply, cx, false, move |root, _| {
-                diff(root, &path, staged)
+                diff(root, &path, staged, SHORT)
             })
         }
         ops::GIT_STAGE | ops::GIT_UNSTAGE => {
@@ -349,19 +456,27 @@ fn dispatch(st: &Shared, op: &str, args: &Value, reply: Reply, cx: &mut App) -> 
         ops::GIT_COMMIT => {
             let message = message_arg(args)?;
             run(st, args, reply, cx, true, move |root, limit| {
-                let out = git(root, &["commit", "-m", &message], limit)?;
+                // On stdin: the message as is, whatever it starts with.
+                let out = run_git(
+                    root,
+                    &["commit", "-F", "-"],
+                    Some(message.into_bytes()),
+                    limit,
+                )?;
+                if !out.status.success() {
+                    return Err(complaint(&out));
+                }
+                let out = String::from_utf8_lossy(&out.stdout);
                 Ok(json!({ "output": first_line(&out) }))
             })
         }
-        ops::GIT_BRANCHES => run(st, args, reply, cx, false, |root, _| {
-            let branches = sai_git::branches(root).map_err(|e| summary(&e.to_string()))?;
-            let current = sai_git::status(root).ok().and_then(|s| s.branch);
-            Ok(json!({ "current": current, "branches": branches }))
-        }),
+        ops::GIT_BRANCHES => run(st, args, reply, cx, false, |root, _| branches(root, SHORT)),
         ops::GIT_SWITCH => {
             let branch = branch_arg(args)?;
             run(st, args, reply, cx, true, move |root, limit| {
-                git(root, &["switch", &branch], limit)?;
+                // Only local branches: no tracking branch made from a
+                // remote's name by surprise.
+                git(root, &["switch", "--no-guess", &branch], limit)?;
                 Ok(json!({}))
             })
         }
@@ -383,8 +498,8 @@ fn dispatch(st: &Shared, op: &str, args: &Value, reply: Reply, cx: &mut App) -> 
 }
 
 /// Check `args.root` and run `op` in it off the UI thread, then answer.
-/// `writes`: it changes the repository, so it waits its turn and the
-/// followers get the new status.
+/// `writes`: it changes the repository, so it fails with [`BUSY`] while
+/// another such op runs there, and the followers get the new status.
 fn run(
     st: &Shared,
     args: &Value,
@@ -396,17 +511,18 @@ fn run(
     let root = PathBuf::from(str_arg(args, "root")?);
     let roots = files::roots(cx);
     let limit = limit(cx);
-    let locks = st.borrow().gits.locks.clone();
+    let busy = st.borrow().gits.busy.clone();
     let task = cx.background_executor().spawn(async move {
         let root = files::project_of(&roots, &root)?;
-        let lock = writes.then(|| {
-            let mut l = locks.lock().unwrap_or_else(|p| p.into_inner());
-            l.entry(root.clone()).or_default().clone()
-        });
-        let _turn = lock
-            .as_ref()
-            .map(|l| l.lock().unwrap_or_else(|p| p.into_inner()));
+        // A second op while one runs fails at once instead of tying up a
+        // thread waiting.
+        let turn = if writes {
+            Some(claim(&busy, &root).ok_or(BUSY)?)
+        } else {
+            None
+        };
         let r = op(&root, limit);
+        drop(turn);
         Ok::<_, String>((root, r))
     });
     let weak = Rc::downgrade(st);
@@ -599,7 +715,10 @@ mod tests {
     /// Make the project a repository with `a.txt` committed on `main`,
     /// untouched by the user's own git config (signing, hooks).
     fn repo(fx: &Fx) {
-        let d = &fx.root;
+        repo_at(&fx.root);
+    }
+
+    fn repo_at(d: &Path) {
         sh_git(d, &["init", "-q", "-b", "main"]);
         for (k, v) in [
             ("user.name", "t"),
@@ -740,6 +859,31 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(e, "outside project");
+
+        // Files only.
+        std::fs::create_dir_all(fx.root.join("sub")).unwrap();
+        std::fs::write(fx.root.join("sub/s.txt"), "s\n").unwrap();
+        for dir in [".", "sub"] {
+            let e = call(
+                cx,
+                &fx,
+                ops::GIT_DIFF,
+                json!({"root": root(&fx), "path": dir}),
+            );
+            assert_eq!(e, Err(format!("not a file: {dir}")));
+        }
+        // A very long line is cut, and says so.
+        std::fs::write(fx.root.join("long.txt"), "x".repeat(3000) + "\n").unwrap();
+        let d = call(
+            cx,
+            &fx,
+            ops::GIT_DIFF,
+            json!({"root": root(&fx), "path": "long.txt"}),
+        )
+        .unwrap();
+        let text = d["hunks"][0]["lines"][0]["text"].as_str().unwrap();
+        assert_eq!(text.chars().count(), LINE_MAX);
+        assert_eq!(d["truncated"], true);
         fx.stop(cx);
     }
 
@@ -788,6 +932,29 @@ mod tests {
         assert_eq!(
             sh_git(&fx.root, &["log", "-1", "--format=%s"]).trim(),
             "edit a"
+        );
+        // The message goes in as is: a leading dash, several lines.
+        std::fs::write(fx.root.join("a.txt"), "three\n").unwrap();
+        call(
+            cx,
+            &fx,
+            ops::GIT_STAGE,
+            json!({"root": root(&fx), "paths": ["a.txt"]}),
+        )
+        .unwrap();
+        snapshot(cx, &rx);
+        let message = "-n dash first\n\nbody line";
+        call(
+            cx,
+            &fx,
+            ops::GIT_COMMIT,
+            json!({"root": root(&fx), "message": message}),
+        )
+        .unwrap();
+        snapshot(cx, &rx);
+        assert_eq!(
+            sh_git(&fx.root, &["log", "-1", "--format=%B"]).trim(),
+            message
         );
 
         let e = call(
@@ -847,6 +1014,25 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains("nope") && !e.contains('\n'), "{e}");
+        // A name only a remote has makes no tracking branch.
+        let other = fx.root.with_file_name("other");
+        sh_git(
+            fx.root.parent().unwrap(),
+            &["clone", "-q", &root(&fx), "other"],
+        );
+        sh_git(&other, &["branch", "remote-only"]);
+        sh_git(
+            &fx.root,
+            &["remote", "add", "origin", &other.to_string_lossy()],
+        );
+        sh_git(&fx.root, &["fetch", "-q", "origin"]);
+        let e = call(
+            cx,
+            &fx,
+            ops::GIT_SWITCH,
+            json!({"root": root(&fx), "branch": "remote-only"}),
+        );
+        assert!(e.is_err(), "{e:?}");
         let e = call(
             cx,
             &fx,
@@ -869,7 +1055,7 @@ mod tests {
         fx.stop(cx);
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[gpui::test]
     fn long_op_stops_with_didnt_finish(cx: &mut TestAppContext) {
         use std::os::unix::fs::PermissionsExt;
@@ -877,7 +1063,8 @@ mod tests {
         repo(&fx);
         let hook = fx.root.join(".git/hooks/pre-commit");
         std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        std::fs::write(&hook, "#!/bin/sh\nsleep 5\n").unwrap();
+        // The hook starts a child of its own: it must not outlive the stop.
+        std::fs::write(&hook, "#!/bin/sh\nsleep 30 &\necho $! > hookpid\nwait\n").unwrap();
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(fx.root.join("a.txt"), "two\n").unwrap();
         sh_git(&fx.root, &["add", "a.txt"]);
@@ -892,6 +1079,28 @@ mod tests {
         .unwrap_err();
         assert_eq!(e, "git didn't finish");
         assert!(start.elapsed() < Duration::from_secs(4));
+        // Stopped gently, with its group: no lock left, no hook child.
+        assert!(!fx.root.join(".git/index.lock").exists());
+        let pid = std::fs::read_to_string(fx.root.join("hookpid")).unwrap();
+        let pid = pid.trim();
+        let alive = || {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .is_ok_and(|s| s.split(' ').nth(2) != Some("Z"))
+        };
+        let end = Instant::now() + Duration::from_secs(3);
+        while alive() {
+            assert!(Instant::now() < end, "hook child {pid} outlived git");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        cx.update(|cx| cx.set_global(TestTimeout(LONG)));
+        std::fs::write(fx.root.join("b.txt"), "b\n").unwrap();
+        call(
+            cx,
+            &fx,
+            ops::GIT_STAGE,
+            json!({"root": root(&fx), "paths": ["b.txt"]}),
+        )
+        .unwrap();
         fx.stop(cx);
     }
 
@@ -915,10 +1124,76 @@ mod tests {
         std::fs::write(d.join("src/b.rs"), "b\n").unwrap();
         assert_eq!(status(d), fixture("ev_git_snapshot.json"));
         assert_eq!(
-            diff(d, "a.txt", false).unwrap(),
+            diff(d, "a.txt", false, SHORT).unwrap(),
             fixture("res_git_diff.json")
         );
         fx.stop(cx);
+    }
+
+    /// Pathspec magic can't reach the repository outside the project.
+    #[gpui::test]
+    fn pathspec_magic_stays_inside(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        // The repository is the project root's parent folder.
+        let top = fx.root.parent().unwrap().to_path_buf();
+        std::fs::write(
+            top.join(".gitignore"),
+            "/*\n!/app/\n!/a.txt\n!/secret.txt\n",
+        )
+        .unwrap();
+        repo_at(&top);
+        std::fs::write(top.join("secret.txt"), "s\n").unwrap();
+        std::fs::write(fx.root.join("a[1].txt"), "x\n").unwrap();
+        std::fs::write(fx.root.join("a1.txt"), "y\n").unwrap();
+        let rx = fx.client.subscribe(&topics::git(&root(&fx)), Value::Null);
+        let snap = snapshot(cx, &rx);
+        let paths: Vec<&str> = snap["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, vec!["a1.txt", "a[1].txt"], "{snap}");
+        for bad in [":(top)secret.txt", ":/x", ":/secret.txt"] {
+            for op in [ops::GIT_STAGE, ops::GIT_UNSTAGE] {
+                let e = call(cx, &fx, op, json!({"root": root(&fx), "paths": [bad]}));
+                assert_eq!(e, Err("outside project".into()), "{op} {bad}");
+            }
+            let e = call(
+                cx,
+                &fx,
+                ops::GIT_DIFF,
+                json!({"root": root(&fx), "path": bad}),
+            );
+            assert_eq!(e, Err("outside project".into()), "{bad}");
+        }
+        // A file name with glob characters is just that file.
+        call(
+            cx,
+            &fx,
+            ops::GIT_STAGE,
+            json!({"root": root(&fx), "paths": ["a[1].txt"]}),
+        )
+        .unwrap();
+        let snap = snapshot(cx, &rx);
+        assert_eq!(file(&snap, "a[1].txt")["staged"], "added");
+        assert_eq!(file(&snap, "a1.txt")["staged"], Value::Null);
+        assert!(
+            !sh_git(&top, &["diff", "--cached", "--name-only"]).contains("secret"),
+            "secret staged"
+        );
+        fx.stop(cx);
+    }
+
+    #[test]
+    fn one_change_at_a_time() {
+        let busy = Busy::default();
+        let root = Path::new("/p");
+        let turn = claim(&busy, root).unwrap();
+        assert!(claim(&busy, root).is_none());
+        assert!(claim(&busy, Path::new("/q")).is_some());
+        drop(turn);
+        assert!(claim(&busy, root).is_some());
     }
 
     #[gpui::test]

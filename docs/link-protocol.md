@@ -747,13 +747,17 @@ hooks. Git never prompts: anything that would ask (a password, an SSH
 passphrase or host key) fails instead. `path` and `paths` are relative to
 `root`, with `/` between parts, and the path rule applies to the folder
 each one is in (git acts on a symlink itself, so a link pointing outside
-is fine; `..` or an absolute path fails with `outside project`); a path
-need not exist (a deleted file). Ops that change the repository (all but
-`git.diff` and `git.branches`) run one at a time per project; afterwards
-followers of `git/<root>` get the new status (after the `res`). One that
-runs longer than 120 seconds is stopped and fails with `git didn't
-finish`. A failing
-git command fails the op with git's own message cut to one line: its
+is fine; `..`, an absolute path or a path starting with `:` fails with
+`outside project`); a path need not exist (a deleted file). Paths are
+literal file names: `*`, `?`, `[` and `:(…)` have no pathspec meaning.
+Ops that change the repository (all but `git.diff` and `git.branches`)
+run one at a time per project: one sent while another runs there fails
+at once with `git is busy` (the device may retry). Afterwards followers
+of `git/<root>` get the new status (after the `res`). An op that runs
+longer than 120 seconds (30 seconds for `git.diff` and `git.branches`)
+is stopped, with everything it started (hooks, ssh), and fails with `git
+didn't finish`. A failing git command fails the op with git's own
+message cut to one line: its
 `fatal: ` or `error: ` line without that prefix, else its first line (for
 example `No configured push destination.`). All need feature `git`.
 
@@ -766,7 +770,9 @@ example `No configured push destination.`). All need feature `git`.
   line number on each side (`null` on the side it isn't on), `text`
   without the leading marker or line ending. No changes is `hunks: []`. A
   binary file has `hunks: []` and `binary: true`. At most 5000 lines come
-  back; past that the rest are left out and `truncated` is `true`.
+  back, each `text` at most 2000 chars; past either limit the rest is
+  left out and `truncated` is `true`. `path` must be a file (`.` or a
+  folder fails with `not a file: <path>`).
 - `git.stage {root, paths}`: `git add` those paths (1 to 1000): new,
   changed and deleted files alike. A folder takes everything under it;
   `.` is the whole project.
@@ -774,18 +780,20 @@ example `No configured push destination.`). All need feature `git`.
   keeping the working tree (`git restore --staged`; before the first
   commit, `git rm --cached`).
 - `git.commit {root, message}`: commit what is staged, with `message` (not
-  blank, at most 65536 bytes) as is. `output` is the first line git
-  printed (`[main 3f2a1c9] Fix the parser`). Nothing staged fails with
-  git's message.
+  blank, at most 65536 bytes) as is (git only trims leading and trailing blank lines and trailing
+  spaces). `output` is
+  the first line git printed (`[main 3f2a1c9] Fix the parser`), possibly
+  empty. Nothing staged fails with git's message.
 - `git.branches {root}`: the local branches, most recently committed
   first; `current` is the checked-out one, `null` on a detached `HEAD`.
 - `git.switch {root, branch}`: check out local branch `branch` (`git
-  switch`; a name only a remote has makes a tracking branch, as git does).
-  Git refuses when local changes would be lost, and the op fails with its
-  message. A name starting with `-` fails as a bad argument.
+  switch --no-guess`: a name only a remote has fails; no tracking branch
+  is made). Git refuses when local changes would be lost, and the op fails
+  with its message. A name starting with `-` fails as a bad argument.
 - `git.pull {root}`: `git pull --ff-only`. `git.push {root}`: `git push`;
   a branch with no upstream is pushed to `origin` and set to track it.
-  `output` is the first line git printed, or `Pushed`.
+  `output` is the first line git printed on its standard output (push
+  says `Pushed` when git printed nothing there); it may be empty.
 
 Unknown chat or project, and bad args, return `ok:false` with an error text.
 
@@ -1276,7 +1284,8 @@ question). For files, buffers and canvases: `res_fs_list`,
 snapshot) and `res_git_diff` (written as the desktop's code writes them,
 `git_fixtures_are_desktop_output` in `crates/app`), `req_git_diff`,
 `req_git_stage`, `req_git_commit`, `res_git_commit`, `res_git_branches`,
-`res_error_git` (a git failure) and `res_error_git_timeout`. For search:
+`res_error_git` (a git failure), `res_error_git_timeout` and
+`res_error_git_busy`. For search:
 `sub_search` (a `sub` with `args`), `ev_search_matches`, `ev_search_done`
 and `ev_search_error` (checked against the desktop's output in
 `crates/app`'s search tests).
