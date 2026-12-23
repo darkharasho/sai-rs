@@ -130,11 +130,19 @@ pub mod ops {
     pub const TERM_CLOSE: &str = "term.close";
     pub const BUFFER_EDIT: &str = "buffer.edit";
     pub const BUFFER_SAVE: &str = "buffer.save";
+    pub const GIT_DIFF: &str = "git.diff";
+    pub const GIT_STAGE: &str = "git.stage";
+    pub const GIT_UNSTAGE: &str = "git.unstage";
+    pub const GIT_COMMIT: &str = "git.commit";
+    pub const GIT_BRANCHES: &str = "git.branches";
+    pub const GIT_SWITCH: &str = "git.switch";
+    pub const GIT_PULL: &str = "git.pull";
+    pub const GIT_PUSH: &str = "git.push";
 }
 
 /// Subscription topics. `project/<root>`, `chat/<id>`,
-/// `buffer/<root>/<path>`, `canvas/<root>/<name>` and `term/<id>` are
-/// prefixes.
+/// `buffer/<root>/<path>`, `canvas/<root>/<name>`, `term/<id>` and
+/// `git/<root>` are prefixes.
 pub mod topics {
     pub const WORKSPACES: &str = "workspaces";
     pub const NOTIFY: &str = "notify";
@@ -143,6 +151,7 @@ pub mod topics {
     pub const BUFFER_PREFIX: &str = "buffer/";
     pub const CANVAS_PREFIX: &str = "canvas/";
     pub const TERM_PREFIX: &str = "term/";
+    pub const GIT_PREFIX: &str = "git/";
 
     pub fn project(root: &str) -> String {
         format!("{PROJECT_PREFIX}{root}")
@@ -165,6 +174,10 @@ pub mod topics {
     pub fn term(id: &str) -> String {
         format!("{TERM_PREFIX}{id}")
     }
+
+    pub fn git(root: &str) -> String {
+        format!("{GIT_PREFIX}{root}")
+    }
 }
 
 /// Names for `Hello.features`.
@@ -183,6 +196,8 @@ pub mod features {
     pub const TERM: &str = "term";
     /// The desktop serves `buffer.edit` and `buffer.save`.
     pub const BUFFER_EDIT: &str = "buffer_edit";
+    /// The desktop serves the `git.*` ops and `git/<root>` topics.
+    pub const GIT: &str = "git";
 }
 
 #[cfg(test)]

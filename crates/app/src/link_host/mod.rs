@@ -35,6 +35,7 @@ use serde_json::{Value, json};
 
 mod attachments;
 mod files;
+mod git;
 mod term;
 
 use crate::{
@@ -167,6 +168,7 @@ pub enum LinkCall {
     },
     Subscribe {
         topic: String,
+        args: Value,
         sink: EventSink,
         reply: mpsc::Sender<Result<u64, String>>,
     },
@@ -238,9 +240,10 @@ impl Host for AppHost {
         sink: EventSink,
     ) -> Result<SubGuard, String> {
         let (reply, rx) = mpsc::channel();
-        let _ = (peer, args); // No topic takes args in protocol v1.
+        let _ = peer;
         let call = LinkCall::Subscribe {
             topic: topic.to_string(),
+            args,
             sink,
             reply,
         };
@@ -295,6 +298,8 @@ enum Topic {
     Canvas(PathBuf),
     /// A terminal, by id (`term/<id>`).
     Term(String),
+    /// A project's repository, by canonical project root (`git/<root>`).
+    Git(PathBuf),
 }
 
 struct Sub {
@@ -319,6 +324,8 @@ struct State {
     files: files::Files,
     /// Terminals devices made or follow.
     terms: term::Terms,
+    /// Repositories devices follow or work in.
+    gits: git::Gits,
 }
 
 type Shared = Rc<RefCell<State>>;
@@ -544,6 +551,7 @@ fn start_server(
                 features::ATTACHMENTS,
                 features::TERM,
                 features::BUFFER_EDIT,
+                features::GIT,
             ]
             .map(String::from)
             .to_vec(),
@@ -564,6 +572,7 @@ fn start_server(
         dirty: false,
         files: files::Files::default(),
         terms: term::Terms::default(),
+        gits: git::Gits::default(),
     }));
     watch_projects(&st, cx);
     cx.spawn(async move |cx| {
@@ -588,6 +597,7 @@ fn release_all(st: &Shared, cx: &mut App) {
     files::release_all(st, cx);
     st.borrow_mut().files = files::Files::default();
     term::release_all(st, cx);
+    st.borrow_mut().gits = git::Gits::default();
     let mut held: Vec<(String, Held)> = work.into_iter().collect();
     held.extend(subs.into_values().filter_map(|sub| match sub.topic {
         Topic::Chat { id, held } => Some((id, held)),
@@ -608,7 +618,12 @@ fn handle(st: &Shared, call: LinkCall, cx: &mut App) {
             args,
             reply,
         } => request(st, &peer, &op, args, reply, cx),
-        LinkCall::Subscribe { topic, sink, reply } => subscribe(st, &topic, sink, reply, cx),
+        LinkCall::Subscribe {
+            topic,
+            args,
+            sink,
+            reply,
+        } => subscribe(st, &topic, args, sink, reply, cx),
         LinkCall::Unsubscribe(key) => unsubscribe(st, key, cx),
         LinkCall::Prompt(req, tx) => {
             let ui = st.borrow().ui.clone();
@@ -1245,6 +1260,14 @@ fn request(st: &Shared, peer: &Peer, op: &str, args: Value, reply: Reply, cx: &m
         | ops::TERM_CLOSE => {
             term::request(st, peer, op, &args, reply, cx);
         }
+        ops::GIT_DIFF
+        | ops::GIT_STAGE
+        | ops::GIT_UNSTAGE
+        | ops::GIT_COMMIT
+        | ops::GIT_BRANCHES
+        | ops::GIT_SWITCH
+        | ops::GIT_PULL
+        | ops::GIT_PUSH => git::request(st, op, &args, reply, cx),
         _ => {
             let _ = reply.send(Err(format!("unknown op: {op}")));
         }
@@ -1545,6 +1568,7 @@ fn read_header(path: &Path) -> Option<log::Header> {
 fn subscribe(
     st: &Shared,
     topic: &str,
+    _args: Value,
     sink: EventSink,
     reply: mpsc::Sender<Result<u64, String>>,
     cx: &mut App,
@@ -1611,6 +1635,8 @@ fn subscribe(
         files::subscribe_canvas(st, rest, sink, reply, cx);
     } else if let Some(id) = topic.strip_prefix(topics::TERM_PREFIX) {
         term::subscribe(st, id, sink, reply, cx);
+    } else if let Some(root) = topic.strip_prefix(topics::GIT_PREFIX) {
+        git::subscribe(st, root, sink, reply, cx);
     } else {
         let _ = reply.send(Err(format!("unknown topic: {topic}")));
     }
@@ -1648,6 +1674,7 @@ fn unsubscribe(st: &Shared, key: u64, cx: &mut App) {
         Some(Topic::Buffer(path)) => files::buffer_unsubscribed(st, &path),
         Some(Topic::Canvas(path)) => files::canvas_unsubscribed(st, &path),
         Some(Topic::Term(id)) => term::unsubscribed(st, &id),
+        Some(Topic::Git(root)) => git::unsubscribed(st, &root),
         _ => {}
     }
 }
@@ -2539,6 +2566,7 @@ pub(super) mod tests {
                 dirty: false,
                 files: files::Files::default(),
                 terms: term::Terms::default(),
+                gits: git::Gits::default(),
             }))
         });
         let gone = Peer {

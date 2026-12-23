@@ -320,16 +320,18 @@ MUST be ignored (not an error). Fields marked optional may be absent or
   pairing; unknown values are shown as is. Desktops omit it.
 - `features` (absent means none): strings; this version defines `chat`,
   `workspaces`, `notify`, `files`, `buffer`, `canvas`, `chat_unqueue`,
-  `attachments`, `term` and `buffer_edit`. A side hides what the other
-  doesn't list and ignores unknown names. `files`, `buffer`, `canvas`,
-  `chat_unqueue`, `attachments`, `term` and `buffer_edit` were added later
+  `attachments`, `term`, `buffer_edit` and `git`. A side hides what the
+  other doesn't list and ignores unknown names. `files`, `buffer`,
+  `canvas`, `chat_unqueue`, `attachments`, `term`, `buffer_edit` and `git`
+  were added later
   (phase 2a and after) without a version bump: a desktop without them
   answers their ops and topics with `unknown op` and `unknown topic`.
   `chat_unqueue` means the desktop serves `chat.unqueue` (it comes with
   `chat`); `attachments` that it serves `chat.upload` and
   `chat.attachment`; `term` that it serves the `term.*` ops and
   `term/<id>` topics; `buffer_edit` that it serves `buffer.edit` and
-  `buffer.save` (it comes with `buffer`). Devices send no features.
+  `buffer.save` (it comes with `buffer`); `git` that it serves the
+  `git.*` ops and `git/<root>` topics. Devices send no features.
 
 Each side sends exactly one `hello`: the device first, then the desktop
 (sections 4.4 and 5).
@@ -452,6 +454,14 @@ absolute desktop paths. `args` is a JSON object.
 | `term.input` | `{id, data}` | `{}` |
 | `term.resize` | `{id, cols, rows}` | `{}` |
 | `term.close` | `{id}` | `{}` |
+| `git.diff` | `{root, path, staged?}` | `{hunks, binary?, truncated?}` |
+| `git.stage` | `{root, paths}` | `{}` |
+| `git.unstage` | `{root, paths}` | `{}` |
+| `git.commit` | `{root, message}` | `{output}` |
+| `git.branches` | `{root}` | `{current, branches}` |
+| `git.switch` | `{root, branch}` | `{}` |
+| `git.pull` | `{root}` | `{output}` |
+| `git.push` | `{root}` | `{output}` |
 
 - `workspaces.list`: the projects the desktop has open or recent. See
   `Workspace` below. Needs feature `workspaces`.
@@ -728,6 +738,54 @@ type into it but not resize or close it. All need feature `term`.
 
 Unknown terminals fail with `unknown terminal`.
 
+**Git.** These act on the git repository that holds the open project at
+`root` (the path rule above; `root` itself must be the project's root, so
+another folder fails with `no such project: <root>` or `outside project`),
+through the desktop's own `git` with the user's config, credentials and
+hooks. Git never prompts: anything that would ask (a password, an SSH
+passphrase or host key) fails instead. `path` and `paths` are relative to
+`root`, with `/` between parts, and the path rule applies to the folder
+each one is in (git acts on a symlink itself, so a link pointing outside
+is fine; `..` or an absolute path fails with `outside project`); a path
+need not exist (a deleted file). Ops that change the repository (all but
+`git.diff` and `git.branches`) run one at a time per project; afterwards
+followers of `git/<root>` get the new status (after the `res`). One that
+runs longer than 120 seconds is stopped and fails with `git didn't
+finish`. A failing
+git command fails the op with git's own message cut to one line: its
+`fatal: ` or `error: ` line without that prefix, else its first line (for
+example `No configured push destination.`). All need feature `git`.
+
+- `git.diff {root, path, staged?}`: the changes to one file: with
+  `staged` `true`, the index against `HEAD`; else (the default) the
+  working tree against the index, and an untracked file against nothing
+  (all `added`). `hunks` is a list of `{header, lines}`: `header` is the
+  `@@ -a,b +c,d @@ ...` line, and each line is `{kind, old, new, text}`,
+  `kind` being `context`, `added` or `removed`, `old`/`new` its 1-based
+  line number on each side (`null` on the side it isn't on), `text`
+  without the leading marker or line ending. No changes is `hunks: []`. A
+  binary file has `hunks: []` and `binary: true`. At most 5000 lines come
+  back; past that the rest are left out and `truncated` is `true`.
+- `git.stage {root, paths}`: `git add` those paths (1 to 1000): new,
+  changed and deleted files alike. A folder takes everything under it;
+  `.` is the whole project.
+- `git.unstage {root, paths}`: take those paths out of the index again,
+  keeping the working tree (`git restore --staged`; before the first
+  commit, `git rm --cached`).
+- `git.commit {root, message}`: commit what is staged, with `message` (not
+  blank, at most 65536 bytes) as is. `output` is the first line git
+  printed (`[main 3f2a1c9] Fix the parser`). Nothing staged fails with
+  git's message.
+- `git.branches {root}`: the local branches, most recently committed
+  first; `current` is the checked-out one, `null` on a detached `HEAD`.
+- `git.switch {root, branch}`: check out local branch `branch` (`git
+  switch`; a name only a remote has makes a tracking branch, as git does).
+  Git refuses when local changes would be lost, and the op fails with its
+  message. A name starting with `-` fails as a bad argument.
+- `git.pull {root}`: `git pull --ff-only`. `git.push {root}`: `git push`;
+  a branch with no upstream is pushed to `origin` and set to track it.
+  `output` is the first line git printed, or `Pushed`.
+
 Unknown chat or project, and bad args, return `ok:false` with an error text.
 
 ## 11. Topics
@@ -935,6 +993,37 @@ When the size changes (`term.resize`, or a desktop terminal's pane) it
 sends a fresh snapshot instead. Switching to or from a full-screen
 program's screen (alternate screen) scrolls nothing into history.
 
+### `git/<root>`
+
+The status of the repository that holds the open project at `root` (the
+path rule of section 10; `root` must be a project's root). Needs feature
+`git`. Snapshot `data`:
+
+```json
+{"repo":true,"branch":"main","upstream":"origin/main","ahead":1,"behind":0,"files":[{"path":"a.txt","staged":null,"unstaged":"modified"},{"path":"src/b.rs","staged":null,"unstaged":"untracked"}]}
+```
+
+- `repo`: `false` when the project isn't in a git repository; nothing else
+  comes then.
+- `branch`: the checked-out branch, `null` on a detached `HEAD`.
+  `upstream`: the branch it tracks (`origin/main`), or `null`. `ahead`,
+  `behind`: commits it is ahead of and behind its upstream (0 without one).
+- `files`: every changed, staged, untracked or conflicted file inside the
+  project (files of the repository outside the project root are left out),
+  in git's order, with `path` relative to `root`. `staged` is the change in
+  the index and `unstaged` the one in the working tree, each one of
+  `modified`, `added`, `deleted`, `renamed` (a rename or copy; `path` is
+  the new name), `typechange`, `untracked` (`unstaged` only) or
+  `conflicted` (`unstaged` only), or `null` for none. Unknown values MUST
+  be shown as changed. At most 2000 files; with more, `truncated` is
+  `true`.
+- `error` (instead of the fields after `repo`): git couldn't read the
+  status; its message, cut to one line.
+
+There are no incremental events: the desktop looks at the repository every
+3 seconds while anyone follows it, and right after each `git.*` op there,
+and sends a fresh snapshot when the status changed. `args` unused.
+
 ## 12. Data shapes
 
 ### `Run`
@@ -1132,9 +1221,13 @@ question). For files, buffers and canvases: `res_fs_list`,
 `req_buffer_edit` (an edit of `ev_buffer_edits`' text, version 13),
 `res_buffer_edit`, `ev_buffer_device_edit` (the event it makes),
 `res_error_conflict`, `req_buffer_save`, `res_buffer_save` and
-`res_buffer_save_conflict`. `hello_desktop_2b` is a current desktop's
-hello, with every feature (`hello_desktop_2a` the one before `term` and
-`buffer_edit`). Each file is one
+`res_buffer_save_conflict`. For git: `ev_git_snapshot` (a `git/<root>`
+snapshot) and `res_git_diff` (written as the desktop's code writes them,
+`git_fixtures_are_desktop_output` in `crates/app`), `req_git_diff`,
+`req_git_stage`, `req_git_commit`, `res_git_commit`, `res_git_branches`,
+`res_error_git` (a git failure) and `res_error_git_timeout`.
+`hello_desktop_2b` is a current desktop's hello, with every feature
+(`hello_desktop_2a` the one before `term`, `buffer_edit` and `git`). Each file is one
 application message. Decode it, re-encode it, and compare as JSON values.
 
 `fold/*.json` are not messages either: each is

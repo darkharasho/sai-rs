@@ -294,20 +294,33 @@ fn network(root: &Path) -> Command {
     }
 }
 
-fn run_network(root: &Path, args: &[&str], cancel: &AtomicBool) -> io::Result<Output> {
+fn run_network(
+    root: &Path,
+    args: &[&str],
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> io::Result<Output> {
     let mut cmd = network(root);
     cmd.args(args);
-    output_limited(cmd, None, NETWORK_TIMEOUT, cancel)
+    output_limited(cmd, None, timeout, cancel)
 }
 
 pub fn push(root: &Path, cancel: &AtomicBool) -> io::Result<String> {
-    let out = run_network(root, &["push"], cancel)?;
+    push_within(root, NETWORK_TIMEOUT, cancel)
+}
+
+/// [`push`], stopped after `timeout` (a `TimedOut` error).
+pub fn push_within(root: &Path, timeout: Duration, cancel: &AtomicBool) -> io::Result<String> {
+    let start = Instant::now();
+    let out = run_network(root, &["push"], timeout, cancel)?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         if err.contains("has no upstream branch") {
+            let left = timeout.saturating_sub(start.elapsed());
             return checked(run_network(
                 root,
                 &["push", "-u", "origin", "HEAD"],
+                left,
                 cancel,
             )?);
         }
@@ -443,7 +456,12 @@ pub fn switch(root: &Path, branch: &str) -> io::Result<String> {
 }
 
 pub fn pull(root: &Path, cancel: &AtomicBool) -> io::Result<String> {
-    checked(run_network(root, &["pull", "--ff-only"], cancel)?)
+    pull_within(root, NETWORK_TIMEOUT, cancel)
+}
+
+/// [`pull`], stopped after `timeout` (a `TimedOut` error).
+pub fn pull_within(root: &Path, timeout: Duration, cancel: &AtomicBool) -> io::Result<String> {
+    checked(run_network(root, &["pull", "--ff-only"], timeout, cancel)?)
 }
 
 /// Unified diff for one file: staged (index vs HEAD) or working tree vs index.

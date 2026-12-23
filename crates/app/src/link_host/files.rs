@@ -278,7 +278,7 @@ pub(super) fn inside(roots: &[PathBuf], target: &Path) -> Result<(PathBuf, PathB
 /// Where a path that doesn't resolve would be: its deepest existing
 /// ancestor, canonical (symlinks followed), then the rest. `.` and `..`
 /// are taken lexically first.
-fn resolve_missing(target: &Path) -> PathBuf {
+pub(super) fn resolve_missing(target: &Path) -> PathBuf {
     use std::path::Component;
     let mut norm = PathBuf::new();
     for c in target.components() {

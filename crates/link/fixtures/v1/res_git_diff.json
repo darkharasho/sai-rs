@@ -1,0 +1,1 @@
+{"t":"res","id":40,"ok":true,"data":{"hunks":[{"header":"@@ -1,3 +1,3 @@","lines":[{"kind":"context","old":1,"new":1,"text":"one"},{"kind":"removed","old":2,"new":null,"text":"two"},{"kind":"added","old":null,"new":2,"text":"2"},{"kind":"context","old":3,"new":3,"text":"three"}]}]}}

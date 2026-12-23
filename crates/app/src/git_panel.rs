@@ -96,9 +96,13 @@ fn change_color(t: &Theme, c: &Change) -> gpui::Rgba {
     }
 }
 
+/// How often a shown panel (and a device following `git/<root>` over
+/// link) looks at the repository again.
+pub(crate) const POLL: Duration = Duration::from_secs(3);
+
 /// The line of git's stderr worth showing: its `fatal:` or `error:` line,
 /// else the first line.
-fn summary(err: &str) -> String {
+pub(crate) fn summary(err: &str) -> String {
     let lines = || err.lines().map(str::trim).filter(|l| !l.is_empty());
     lines()
         .find_map(|l| {
@@ -136,7 +140,7 @@ impl GitPanel {
         })];
         let poll = cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_secs(3)).await;
+                cx.background_executor().timer(POLL).await;
                 let go = this.update(cx, |this, _| this.visible && this.busy.is_none());
                 match go {
                     Ok(true) => {
