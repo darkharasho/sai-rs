@@ -825,8 +825,9 @@ example `No configured push destination.`). All need feature `git`.
 push routes (relay/README.md, "Push routes"). The phone registers with the
 relay, asks it for one send secret per paired desktop, makes a fresh
 AES-256 key for that desktop and hands both over with `push.enable`. The
-desktop keeps them with the pairing (owner-only, beside its identity key)
-and forgets them when the pairing is revoked. All need feature `push`.
+desktop keeps them with the pairing, beside its identity key (owner-only
+on Unix; on Windows the file inherits the user profile folder's ACL), and
+forgets them when the pairing is revoked. All need feature `push`.
 
 - `push.enable {push_id, send_secret, key}`: from now on, notify this
   device through the relay. `push_id` is its relay registration (22
@@ -858,7 +859,8 @@ relay and APNs see only the kind; the alert is generic, and the app opens
 `sealed` (the notification's `s`) to show the chat a tap leads to.
 Delivery is best effort: at most 10 pushes per device a minute, no
 retries; a relay answer of `401` or `404` (its JSON `{error}`) drops that
-device's values, and `503` or no answer pauses pushing for a while.
+device's values; `503` pauses all pushing for a while, and `429` or no
+answer pauses pushing to that device.
 
 Unknown chat or project, and bad args, return `ok:false` with an error text.
 

@@ -4,7 +4,8 @@
 //! A phone that wants notifications sends `push.enable` with its relay
 //! `push_id`, a `send_secret` the relay gave it for this desktop and a
 //! fresh AES-256 key. They are kept per pairing in `<link>/push.json`
-//! (owner-only, like the identity key). When a chat needs the user (a
+//! (owner-only on Unix, like the identity key; on Windows the file gets
+//! the user profile folder's permissions). When a chat needs the user (a
 //! [`ProjectEvent::Notify`](crate::project_model::ProjectEvent)) and that
 //! phone has no live link, or told us with `push.state` that the app is
 //! in the background, the note is sealed with the phone's key and posted
@@ -47,8 +48,8 @@ const RATE_WINDOW: Duration = Duration::from_secs(60);
 const QUEUE: usize = 32;
 /// No pushes for this long after the relay says APNs isn't set up (503).
 const PAUSE_UNAVAILABLE: Duration = Duration::from_secs(10 * 60);
-/// No pushes for this long after the relay couldn't be reached or said
-/// "too many" (429).
+/// No pushes to a phone for this long after the relay couldn't be reached
+/// or said "too many" (429) for it.
 const PAUSE_UNREACHABLE: Duration = Duration::from_secs(60);
 /// The relay's limit on `sealed` (standard base64).
 const SEALED_MAX: usize = 3500;
@@ -89,11 +90,15 @@ fn load_book(dir: &Path) -> Book {
         .unwrap_or_default()
 }
 
-/// Write the book owner-only, through a temp file and a rename.
+/// Write the book through a temp file and a rename: owner-only (0600) on
+/// Unix; on Windows it inherits the folder's ACL (the user's profile).
 fn save_book(dir: &Path, book: &Book) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let path = book_path(dir);
-    let tmp = dir.join(format!(".push.json.{}.tmp", std::process::id()));
+    // Unique per write: two writers never share a temp file.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".push.json.{}.{n}.tmp", std::process::id()));
     let bytes = serde_json::to_vec_pretty(book).map_err(io::Error::other)?;
     let r = (|| {
         let mut opts = std::fs::OpenOptions::new();
@@ -115,14 +120,21 @@ fn save_book(dir: &Path, book: &Book) -> io::Result<()> {
     r
 }
 
-/// Forget `public`'s push settings in the book in `dir` (link is off).
+/// Forget `public`'s push settings in the book in `dir` (link is off),
+/// on a thread of its own: the read and fsync'd write stay off the UI
+/// thread.
 pub(super) fn forget_in(dir: &Path, public: &[u8; 32]) {
-    let mut book = load_book(dir);
-    if book.remove(&STANDARD.encode(public)).is_some()
-        && let Err(e) = save_book(dir, &book)
-    {
-        eprintln!("sai-rs: push: couldn't save push.json: {e}");
-    }
+    let (dir, phone) = (dir.to_path_buf(), STANDARD.encode(public));
+    let _ = std::thread::Builder::new()
+        .name("link-push-save".into())
+        .spawn(move || {
+            let mut book = load_book(&dir);
+            if book.remove(&phone).is_some()
+                && let Err(e) = save_book(&dir, &book)
+            {
+                eprintln!("sai-rs: push: couldn't save push.json: {e}");
+            }
+        });
 }
 
 /// Seal `plain` for a phone: standard base64 of `nonce(12) ‖ ciphertext
@@ -234,8 +246,11 @@ struct State {
     foreground: HashMap<u64, bool>,
     /// When each phone's recent pushes went, for the rate limit.
     recent: HashMap<String, VecDeque<Instant>>,
-    /// No posts before this (the relay is unavailable or unreachable).
+    /// No posts at all before this (APNs isn't set up on the relay).
     paused_until: Option<Instant>,
+    /// No posts to a phone before this (the relay was unreachable, or
+    /// said "too many", for it).
+    phone_paused: HashMap<String, Instant>,
     /// The last failure logged, so each is logged once.
     logged: Option<String>,
 }
@@ -247,6 +262,9 @@ struct Inner {
     machine: OnceLock<String>,
     base: Mutex<String>,
     state: Mutex<State>,
+    /// Held while `push.json` is written, so writes go one at a time and
+    /// the last one writes the latest book.
+    saving: Mutex<()>,
     jobs: Mutex<Option<mpsc::SyncSender<Job>>>,
 }
 
@@ -289,10 +307,34 @@ impl Push {
                 foreground: HashMap::new(),
                 recent: HashMap::new(),
                 paused_until: None,
+                phone_paused: HashMap::new(),
                 logged: None,
             }),
+            saving: Mutex::new(()),
             jobs: Mutex::new(None),
         }))
+    }
+
+    /// Write the book as it is now (never under the state lock).
+    fn persist(&self) -> io::Result<()> {
+        let _one = lock(&self.0.saving);
+        let book = lock(&self.0.state).book.clone();
+        save_book(&self.0.dir, &book)
+    }
+
+    /// [`Self::persist`] on a thread of its own (from the UI thread).
+    fn persist_later(&self) {
+        let me = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("link-push-save".into())
+            .spawn(move || {
+                if let Err(e) = me.persist() {
+                    eprintln!("sai-rs: push: couldn't save push.json: {e}");
+                }
+            });
+        if let Err(e) = spawned {
+            eprintln!("sai-rs: push: couldn't save push.json: {e}");
+        }
     }
 
     /// This desktop's id (`DesktopId`), which notes carry.
@@ -350,35 +392,37 @@ impl Push {
             key: key.into(),
         };
         let phone = STANDARD.encode(peer.public);
-        let mut st = lock(&self.0.state);
-        if st.book.get(&phone) == Some(&entry) {
-            return Ok(());
+        {
+            let mut st = lock(&self.0.state);
+            if st.book.get(&phone) == Some(&entry) {
+                return Ok(());
+            }
+            st.phone_paused.remove(&phone);
+            st.book.insert(phone, entry);
         }
-        let mut next = st.book.clone();
-        next.insert(phone, entry);
-        save_book(&self.0.dir, &next).map_err(|e| format!("couldn't save push settings: {e}"))?;
-        st.book = next;
-        Ok(())
+        // On the link thread that asked, outside the lock.
+        self.persist()
+            .map_err(|e| format!("couldn't save push settings: {e}"))
     }
 
     /// Forget `public`'s push settings (`push.disable`, or the pairing was
     /// revoked).
+    /// The write happens on a thread of its own.
     pub(super) fn forget(&self, public: &[u8; 32]) {
-        self.forget_if(&STANDARD.encode(public), |_| true);
+        if self.drop_entry(&STANDARD.encode(public), |_| true) {
+            self.persist_later();
+        }
     }
 
-    /// Drop `phone`'s entry if `still(entry)`.
-    fn forget_if(&self, phone: &str, still: impl FnOnce(&Entry) -> bool) {
+    /// Drop `phone`'s entry if `still(entry)`, in memory; true if it went.
+    fn drop_entry(&self, phone: &str, still: impl FnOnce(&Entry) -> bool) -> bool {
         let mut st = lock(&self.0.state);
         if !st.book.get(phone).is_some_and(still) {
-            return;
+            return false;
         }
-        let mut next = st.book.clone();
-        next.remove(phone);
-        match save_book(&self.0.dir, &next) {
-            Ok(()) => st.book = next,
-            Err(e) => eprintln!("sai-rs: push: couldn't save push.json: {e}"),
-        }
+        st.book.remove(phone);
+        st.phone_paused.remove(phone);
+        true
     }
 
     /// Whether a phone with push settings gets this note: it is still
@@ -394,10 +438,12 @@ impl Push {
             if st.paused_until.is_some_and(|t| now < t) {
                 return;
             }
+            st.phone_paused.retain(|_, t| now < *t);
             let State {
                 book,
                 foreground,
                 recent,
+                phone_paused,
                 ..
             } = &mut *st;
             let mut jobs = Vec::new();
@@ -412,7 +458,7 @@ impl Push {
                     .iter()
                     .filter(|p| p.public[..] == public[..])
                     .any(|p| foreground.get(&p.conn).copied().unwrap_or(true));
-                if in_front {
+                if in_front || phone_paused.contains_key(phone) {
                     continue;
                 }
                 let sent = recent.entry(phone.clone()).or_default();
@@ -476,18 +522,26 @@ impl Push {
 
     /// Post one job and act on the answer (worker thread).
     fn run(&self, agent: &ureq::Agent, job: Job) {
-        if lock(&self.0.state)
-            .paused_until
-            .is_some_and(|t| Instant::now() < t)
         {
-            return;
+            let st = lock(&self.0.state);
+            let now = Instant::now();
+            if st.paused_until.is_some_and(|t| now < t)
+                || st.phone_paused.get(&job.phone).is_some_and(|t| now < *t)
+            {
+                return;
+            }
         }
         let outcome = self.post(agent, &job);
         let now = Instant::now();
         let note = match &outcome {
             Outcome::Sent => None,
             Outcome::Gone => {
-                self.forget_if(&job.phone, |e| *e == job.entry);
+                // Already on the worker thread: write here.
+                if self.drop_entry(&job.phone, |e| *e == job.entry)
+                    && let Err(e) = self.persist()
+                {
+                    eprintln!("sai-rs: push: couldn't save push.json: {e}");
+                }
                 Some("the relay no longer knows a phone; its notifications are off until it enables them again".to_string())
             }
             Outcome::Unavailable => {
@@ -495,11 +549,15 @@ impl Push {
                 Some("the relay can't send notifications now (APNs unavailable)".to_string())
             }
             Outcome::Limited => {
-                lock(&self.0.state).paused_until = Some(now + PAUSE_UNREACHABLE);
+                lock(&self.0.state)
+                    .phone_paused
+                    .insert(job.phone.clone(), now + PAUSE_UNREACHABLE);
                 Some("the relay says too many notifications".to_string())
             }
             Outcome::Unreachable => {
-                lock(&self.0.state).paused_until = Some(now + PAUSE_UNREACHABLE);
+                lock(&self.0.state)
+                    .phone_paused
+                    .insert(job.phone.clone(), now + PAUSE_UNREACHABLE);
                 Some("couldn't reach the relay".to_string())
             }
             Outcome::Dropped(code) => Some(format!("the relay refused a notification ({code})")),
@@ -602,6 +660,8 @@ mod tests {
         url: String,
         got: Arc<Mutex<Vec<Got>>>,
         answer: Arc<Mutex<(u16, String)>>,
+        /// Answers for one `pushId`, before `answer`.
+        by_id: Arc<Mutex<HashMap<String, (u16, String)>>>,
     }
 
     impl Relay {
@@ -610,7 +670,8 @@ mod tests {
             let url = format!("http://{}", l.local_addr().unwrap());
             let got = Arc::new(Mutex::new(Vec::new()));
             let answer = Arc::new(Mutex::new((202, r#"{"ok":true}"#.to_string())));
-            let (g, a) = (got.clone(), answer.clone());
+            let by_id = Arc::new(Mutex::new(HashMap::<String, (u16, String)>::new()));
+            let (g, a, b) = (got.clone(), answer.clone(), by_id.clone());
             std::thread::spawn(move || {
                 for s in l.incoming() {
                     let Ok(mut s) = s else { break };
@@ -632,12 +693,15 @@ mod tests {
                     let mut body = vec![0; len];
                     r.read_exact(&mut body).unwrap();
                     let raw = String::from_utf8(body).unwrap();
-                    let (code, text) = a.lock().unwrap().clone();
-                    g.lock().unwrap().push(Got {
-                        path,
-                        body: serde_json::from_str(&raw).unwrap(),
-                        raw,
-                    });
+                    let body: Value = serde_json::from_str(&raw).unwrap();
+                    let id = body["pushId"].as_str().unwrap_or_default().to_string();
+                    let (code, text) = b
+                        .lock()
+                        .unwrap()
+                        .get(&id)
+                        .cloned()
+                        .unwrap_or_else(|| a.lock().unwrap().clone());
+                    g.lock().unwrap().push(Got { path, body, raw });
                     let _ = write!(
                         s,
                         "HTTP/1.1 {code} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
@@ -645,7 +709,12 @@ mod tests {
                     );
                 }
             });
-            Relay { url, got, answer }
+            Relay {
+                url,
+                got,
+                answer,
+                by_id,
+            }
         }
 
         fn got(&self) -> Vec<Got> {
@@ -654,6 +723,13 @@ mod tests {
 
         fn answer(&self, code: u16, body: &str) {
             *self.answer.lock().unwrap() = (code, body.to_string());
+        }
+
+        fn answer_for(&self, push_id: &str, code: u16, body: &str) {
+            self.by_id
+                .lock()
+                .unwrap()
+                .insert(push_id.into(), (code, body.to_string()));
         }
     }
 
@@ -758,9 +834,14 @@ mod tests {
         let book = std::fs::read_to_string(fx.desk.join("push.json")).unwrap();
         assert!(book.contains(PUSH_ID), "{book}");
         cx.update(|cx| revoke(cx, &first).unwrap());
-        // The secret went with the pairing, on disk too.
+        // The secret went with the pairing, on disk too (written off the
+        // UI thread).
+        until(cx, |_| {
+            !std::fs::read_to_string(fx.desk.join("push.json"))
+                .unwrap()
+                .contains(PUSH_ID)
+        });
         let book = std::fs::read_to_string(fx.desk.join("push.json")).unwrap();
-        assert!(!book.contains(PUSH_ID), "{book}");
         assert!(book.contains(other_id), "{book}");
         emit(&fx, notifications::Kind::NeedsYou, "after revoke", cx);
         let got = got_n(cx, &relay, 1);
@@ -775,8 +856,42 @@ mod tests {
             let other_pub = PairingStore::load(&fx.desk).unwrap().list()[0].public;
             revoke(cx, &other_pub).unwrap();
         });
-        let book = std::fs::read_to_string(fx.desk.join("push.json")).unwrap();
-        assert!(!book.contains(other_id), "{book}");
+        until(cx, |_| {
+            !std::fs::read_to_string(fx.desk.join("push.json"))
+                .unwrap()
+                .contains(other_id)
+        });
+    }
+
+    #[gpui::test]
+    fn one_phones_429_doesnt_stop_another(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let relay = Relay::start();
+        use_relay(cx, &relay);
+        relay.answer_for(PUSH_ID, 429, r#"{"error":"rate_limited"}"#);
+        call(cx, &fx, "push.enable", enable_args(PUSH_ID)).unwrap();
+        call(cx, &fx, "push.state", json!({"foreground": false})).unwrap();
+        let other = fx.pair_another("iPad", cx);
+        let other_id = "BQIDBAUGBwgJCgsMDQ4PEA";
+        req(cx, &other, "push.enable", enable_args(other_id)).unwrap();
+        req(cx, &other, "push.state", json!({"foreground": false})).unwrap();
+        emit(&fx, notifications::Kind::Done, "x", cx);
+        got_n(cx, &relay, 2);
+        // The limited phone is paused; the other one isn't.
+        until(cx, |cx| {
+            cx.update(|cx| {
+                !lock(&cx.global::<PushGlobal>().0.0.state)
+                    .phone_paused
+                    .is_empty()
+            })
+        });
+        emit(&fx, notifications::Kind::Done, "y", cx);
+        let got = got_n(cx, &relay, 3);
+        assert_eq!(got[2].body["pushId"], other_id);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(relay.got().len(), 3);
+        other.close();
+        fx.stop(cx);
     }
 
     #[gpui::test]
