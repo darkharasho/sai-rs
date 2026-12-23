@@ -1,11 +1,11 @@
 import 'dart:async';
-import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../chat/chat_data.dart' show ProjectKey, errorText, isUpdateNote;
 import '../kit/kit.dart';
+import '../layout/above_keyboard.dart';
 import '../layout/breakpoints.dart';
 import '../layout/shell_state.dart';
 import '../layout/views.dart';
@@ -60,41 +60,6 @@ class _Link extends StatelessWidget {
           ),
         ),
       ),
-    );
-  }
-}
-
-/// Pads its child up by however much of it the keyboard covers, so the
-/// key row rides on the keyboard whatever sits below the slot.
-class _AboveKeyboard extends StatefulWidget {
-  const _AboveKeyboard({required this.child});
-
-  final Widget child;
-
-  @override
-  State<_AboveKeyboard> createState() => _AboveKeyboardState();
-}
-
-class _AboveKeyboardState extends State<_AboveKeyboard> {
-  double _pad = 0;
-
-  void _measure() {
-    if (!mounted) return;
-    final box = context.findRenderObject();
-    if (box is! RenderBox || !box.hasSize) return;
-    final mq = MediaQuery.of(context);
-    final bottom = box.localToGlobal(Offset(0, box.size.height)).dy;
-    final pad = math.max(0.0, bottom - (mq.size.height - mq.viewInsets.bottom));
-    if ((pad - _pad).abs() > 0.5) setState(() => _pad = pad);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    MediaQuery.viewInsetsOf(context);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _measure());
-    return Padding(
-      padding: EdgeInsets.only(bottom: _pad),
-      child: widget.child,
     );
   }
 }
@@ -498,7 +463,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
     }
     final canType =
         s != null && s.loaded && !s.closed && !s.exited && s.error == null;
-    return _AboveKeyboard(
+    return AboveKeyboard(
       child: Column(
         key: TermKeys.screen,
         crossAxisAlignment: CrossAxisAlignment.stretch,
