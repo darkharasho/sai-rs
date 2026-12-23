@@ -9,6 +9,7 @@ environment:
 
 dependencies:
   bonsoir: ^7.1.6
+  clock: ^1.1.2
   cupertino_ui: ^1.1.8
   device_info_plus: ^13.3.0
   flutter:

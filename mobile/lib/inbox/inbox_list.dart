@@ -268,7 +268,14 @@ class _ProjectHeader extends StatelessWidget {
             padding: const EdgeInsets.symmetric(horizontal: SaiSpace.m),
             child: Row(
               children: [
-                SaiLabel(workspace.name, color: selected ? c.accent : c.muted),
+                // A long name truncates too, before the root.
+                Flexible(
+                  flex: 2,
+                  child: SaiLabel(
+                    workspace.name,
+                    color: selected ? c.accent : c.muted,
+                  ),
+                ),
                 const SizedBox(width: SaiSpace.s),
                 Expanded(
                   child: Text(

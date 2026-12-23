@@ -715,6 +715,7 @@ class ChatSnapshot {
     required this.working,
     required this.queued,
     this.busy,
+    this.turnElapsedMs,
   });
 
   /// Null if [j] isn't a snapshot.
@@ -722,12 +723,14 @@ class ChatSnapshot {
     if (j is! Map || j['items'] is! List) return null;
     final f = j['first_index'];
     final b = j['busy'];
+    final e = j['turn_elapsed_ms'];
     return ChatSnapshot(
       header: ChatHeader.from(j['header']),
       items: Item.listFrom(j['items']),
       firstIndex: f is int ? f : 0,
       working: j['working'] == true,
       busy: b is bool ? b : null,
+      turnElapsedMs: e is int && e >= 0 ? e : null,
       queued: _strings(j['queued']),
     );
   }
@@ -739,6 +742,10 @@ class ChatSnapshot {
 
   /// A turn is running (null from desktops that don't say).
   final bool? busy;
+
+  /// How long the running turn has taken, by the desktop's clock (null
+  /// when idle, or from desktops that don't say).
+  final int? turnElapsedMs;
   final List<String> queued;
 }
 

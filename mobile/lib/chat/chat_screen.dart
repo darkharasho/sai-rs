@@ -9,13 +9,16 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../kit/kit.dart';
+import '../layout/breakpoints.dart';
 import '../layout/views.dart';
 import '../link/connections.dart';
 import '../theme/sai_theme.dart';
 import '../theme/tokens.g.dart';
 import 'cards.dart';
 import 'chat_data.dart';
+import 'markdown.dart';
 import 'transcript.dart';
+import 'working.dart';
 
 export 'cards.dart' show ChatKeys;
 
@@ -92,9 +95,10 @@ class _AboveKeyboardState extends State<_AboveKeyboard> {
   }
 }
 
-/// A row under the pane header: the agent and the chat's state.
+/// A row under the pane header: the agent and the chat's state (not in
+/// the short layout).
 class _StatusRow extends StatelessWidget {
-  const _StatusRow({required this.children});
+  const _StatusRow({required this.children, super.key});
 
   final List<Widget> children;
 
@@ -182,6 +186,61 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             false);
     final items = chat.items;
     final provider = providerLabel(chat.header?.provider ?? '');
+    final short = isShortLayout(MediaQuery.sizeOf(context));
+    // After the last item, top to bottom: queued messages (the short
+    // layout; the others keep them over the composer), what was just sent,
+    // "Reconnecting…" (short), then the working line.
+    final tail = <Widget>[
+      if (short)
+        for (final (i, q) in chat.queued.indexed)
+          _QueuedItem(
+            key: ValueKey('queued-$i'),
+            text: q,
+            removeKey: ChatKeys.unqueue(i),
+            onRemove: canUnqueue ? () => unawaited(ctl.unqueue(i)) : null,
+          ),
+      for (final o in chat.outbox)
+        _OutgoingItem(
+          key: ValueKey('out-${o.id}'),
+          outgoing: o,
+          onRetry: () => ctl.retry(o.id),
+          onDiscard: () => ctl.discard(o.id),
+        ),
+      if (short && chat.reconnecting)
+        Padding(
+          key: const ValueKey('reconnecting'),
+          padding: const EdgeInsets.fromLTRB(
+            SaiSpace.m,
+            SaiSpace.s,
+            SaiSpace.m,
+            0,
+          ),
+          child: Text(
+            'Reconnecting…',
+            style: t.caption.copyWith(color: c.yellow),
+          ),
+        ),
+      if (chat.busy && chat.turnStart != null)
+        Padding(
+          key: const ValueKey('working'),
+          padding: const EdgeInsets.only(top: SaiSpace.xs),
+          child: WorkingLine(
+            key: ChatKeys.working,
+            started: chat.turnStart!,
+            status: turnStatus(
+              items,
+              firstIndex: chat.firstIndex,
+              chatId: widget.chat.chatId,
+            ),
+          ),
+        )
+      else if (!chat.busy && chat.lastTurn != null)
+        Padding(
+          key: const ValueKey('worked'),
+          padding: const EdgeInsets.only(top: SaiSpace.xs),
+          child: WorkedLine(key: ChatKeys.worked, took: chat.lastTurn!),
+        ),
+    ];
     // A list shorter than the screen can't be scrolled to its top: page
     // back now.
     if (chat.loaded &&
@@ -213,9 +272,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             key: ChatKeys.transcript,
             controller: _scroll,
             reverse: true,
-            padding: const EdgeInsets.only(bottom: SaiSpace.m),
-            itemCount: items.length + 1,
+            padding: EdgeInsets.only(bottom: short ? SaiSpace.s : SaiSpace.m),
+            itemCount: tail.length + items.length + 1,
             itemBuilder: (context, i) {
+              if (i < tail.length) return tail[tail.length - 1 - i];
+              i -= tail.length;
               if (i == items.length) {
                 return _Top(
                   paging: chat.paging,
@@ -232,6 +293,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                 chat: chat,
                 controller: ctl,
                 speaker: _speaks(items, ix) ? provider : null,
+                dense: short,
               );
             },
           ),
@@ -242,28 +304,30 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _StatusRow(
-            children: [
-              SaiLabel(provider, color: c.accent),
-              const Spacer(),
-              if (chat.reconnecting)
-                Text(
-                  'Reconnecting…',
-                  style: t.caption.copyWith(color: c.yellow),
-                )
-              else if (chat.working)
-                SaiLabel('working', color: c.accent)
-              else if (chat.loaded)
-                SaiLabel('idle', color: c.faint),
-            ],
-          ),
+          if (!short)
+            _StatusRow(
+              key: ChatKeys.statusRow,
+              children: [
+                SaiLabel(provider, color: c.accent),
+                const Spacer(),
+                if (chat.reconnecting)
+                  Text(
+                    'Reconnecting…',
+                    style: t.caption.copyWith(color: c.yellow),
+                  )
+                else if (chat.working)
+                  SaiLabel('working', color: c.accent)
+                else if (chat.loaded)
+                  SaiLabel('idle', color: c.faint),
+              ],
+            ),
           Expanded(child: body),
           _Composer(
             draftKey: '${widget.chat.machineId}|${widget.chat.chatId}',
+            short: short,
             working: chat.working,
-            sending: chat.sending,
             error: chat.sendError,
-            queued: chat.queued,
+            queued: short ? const [] : chat.queued,
             onSend: ctl.send,
             onStop: chat.working ? ctl.interrupt : null,
             onUnqueue: canUnqueue ? ctl.unqueue : null,
@@ -362,24 +426,31 @@ class _Top extends StatelessWidget {
 }
 
 /// The message box: queued messages above it, then the field with STOP
-/// (while working) and SEND (QUEUE while working).
+/// (while working) and SEND (QUEUE while working). [short]: one row, the
+/// field and square icon buttons (■ stop, ↑ send), queued messages in the
+/// transcript instead.
 class _Composer extends ConsumerStatefulWidget {
   const _Composer({
     required this.draftKey,
     required this.working,
-    required this.sending,
     required this.queued,
     required this.onSend,
+    this.short = false,
+    this.sending = false,
     this.onStop,
     this.onUnqueue,
     this.onFocus,
     this.error,
     this.enabled = true,
     this.header,
+    this.leading = const [],
   });
 
   final String draftKey;
+  final bool short;
   final bool working;
+
+  /// A new chat is being started: no second send meanwhile.
   final bool sending;
   final List<String> queued;
   final String? error;
@@ -393,6 +464,9 @@ class _Composer extends ConsumerStatefulWidget {
 
   /// Above the field (the new chat's pickers).
   final Widget? header;
+
+  /// Before the field, in the short layout (the new chat's agent chip).
+  final List<Widget> leading;
 
   @override
   ConsumerState<_Composer> createState() => _ComposerState();
@@ -433,13 +507,105 @@ class _ComposerState extends ConsumerState<_Composer> {
   Widget build(BuildContext context) {
     final t = SaiTheme.of(context);
     final c = t.colors;
+    final short = widget.short;
+    final canSend = widget.enabled && !widget.sending;
+    final field = Expanded(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: short ? 120 : 160),
+        child: SaiTextField(
+          key: ChatKeys.composer,
+          controller: _text,
+          focusNode: _focus,
+          placeholder: widget.working ? 'Queue a message' : 'Message',
+          maxLines: null,
+          textCapitalization: TextCapitalization.sentences,
+        ),
+      ),
+    );
+    final stop = widget.onStop;
+    final row = Row(
+      crossAxisAlignment: CrossAxisAlignment.end,
+      children: short
+          ? [
+              for (final w in widget.leading) ...[
+                w,
+                const SizedBox(width: SaiSpace.xs),
+              ],
+              field,
+              if (stop != null) ...[
+                const SizedBox(width: SaiSpace.xs),
+                _IconButton(
+                  key: ChatKeys.stop,
+                  label: 'Stop',
+                  tone: SaiTone.danger,
+                  onPressed: () => unawaited(stop()),
+                  child: SizedBox.square(
+                    dimension: 10,
+                    child: ColoredBox(color: c.red),
+                  ),
+                ),
+              ],
+              const SizedBox(width: SaiSpace.xs),
+              _IconButton(
+                key: ChatKeys.send,
+                label: widget.working ? 'Queue' : 'Send',
+                onPressed: canSend ? () => unawaited(_send()) : null,
+                child: Text(
+                  '↑',
+                  style: t.body.copyWith(
+                    color: canSend ? c.accentInk : c.faint,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+            ]
+          : [
+              field,
+              if (stop != null) ...[
+                const SizedBox(width: SaiSpace.xs),
+                KeyedSubtree(
+                  key: ChatKeys.stop,
+                  child: SaiButton(
+                    label: 'Stop',
+                    tone: SaiTone.danger,
+                    onPressed: () => unawaited(stop()),
+                  ),
+                ),
+              ],
+              const SizedBox(width: SaiSpace.xs),
+              KeyedSubtree(
+                key: ChatKeys.send,
+                child: SaiButton(
+                  label: widget.working ? 'Queue' : 'Send',
+                  haptic: true,
+                  onPressed: canSend ? () => unawaited(_send()) : null,
+                ),
+              ),
+            ],
+    );
+    // Below the composer: the home indicator (short layout; elsewhere the
+    // strip or a safe area has taken it). The surface runs under it, the
+    // controls don't.
+    final bottom = MediaQuery.paddingOf(context).bottom;
     return DecoratedBox(
       decoration: BoxDecoration(
         color: c.surface,
         border: Border(top: BorderSide(color: c.line)),
       ),
       child: Padding(
-        padding: const EdgeInsets.all(SaiSpace.s),
+        padding: short
+            ? EdgeInsets.fromLTRB(
+                SaiSpace.m,
+                SaiSpace.s,
+                SaiSpace.m,
+                SaiSpace.s + bottom,
+              )
+            : EdgeInsets.fromLTRB(
+                SaiSpace.s,
+                SaiSpace.s,
+                SaiSpace.s,
+                SaiSpace.s + bottom,
+              ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -458,49 +624,55 @@ class _ComposerState extends ConsumerState<_Composer> {
                 padding: const EdgeInsets.only(bottom: SaiSpace.xs),
                 child: Text(e, style: t.caption.copyWith(color: c.red)),
               ),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                Expanded(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxHeight: 160),
-                    child: SaiTextField(
-                      key: ChatKeys.composer,
-                      controller: _text,
-                      focusNode: _focus,
-                      placeholder: widget.working
-                          ? 'Queue a message'
-                          : 'Message',
-                      maxLines: null,
-                      textCapitalization: TextCapitalization.sentences,
-                    ),
-                  ),
-                ),
-                if (widget.onStop case final stop?) ...[
-                  const SizedBox(width: SaiSpace.xs),
-                  KeyedSubtree(
-                    key: ChatKeys.stop,
-                    child: SaiButton(
-                      label: 'Stop',
-                      tone: SaiTone.danger,
-                      onPressed: () => unawaited(stop()),
-                    ),
-                  ),
-                ],
-                const SizedBox(width: SaiSpace.xs),
-                KeyedSubtree(
-                  key: ChatKeys.send,
-                  child: SaiButton(
-                    label: widget.working ? 'Queue' : 'Send',
-                    haptic: true,
-                    onPressed: widget.enabled && !widget.sending
-                        ? () => unawaited(_send())
-                        : null,
-                  ),
-                ),
-              ],
-            ),
+            row,
           ],
+        ),
+      ),
+    );
+  }
+}
+
+/// A square, touch-target-sized button with a drawn icon: the short
+/// composer's stop (red outline) and send (amber).
+class _IconButton extends StatelessWidget {
+  const _IconButton({
+    super.key,
+    required this.label,
+    required this.onPressed,
+    required this.child,
+    this.tone = SaiTone.primary,
+  });
+
+  final String label;
+  final VoidCallback? onPressed;
+  final Widget child;
+  final SaiTone tone;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = SaiTheme.of(context).colors;
+    final enabled = onPressed != null;
+    final (Color? fill, Color border) = !enabled
+        ? (null, c.line)
+        : switch (tone) {
+            SaiTone.danger => (null, c.red),
+            _ => (c.accent, c.accent),
+          };
+    return SaiPressable(
+      onTap: onPressed,
+      haptic: true,
+      label: label,
+      builder: (context, pressed) => DecoratedBox(
+        decoration: BoxDecoration(
+          color: pressed
+              ? (fill == null ? c.highlight : Color.lerp(fill, c.fg, 0.15))
+              : fill,
+          border: Border.all(color: border),
+          borderRadius: BorderRadius.circular(SaiSpace.radius),
+        ),
+        child: SizedBox.square(
+          dimension: SaiKit.minTouch,
+          child: Center(child: child),
         ),
       ),
     );
@@ -538,24 +710,188 @@ class _QueuedRow extends StatelessWidget {
           ),
           // Hidden when the computer can't take it back (older sai-rs).
           if (onRemove != null)
-            SaiPressable(
-              key: removeKey,
-              onTap: onRemove,
-              label: 'Remove from the queue',
-              builder: (context, pressed) => SizedBox(
-                width: SaiKit.minTouch,
-                child: Center(
-                  child: Text(
-                    '×',
-                    style: t.body.copyWith(color: pressed ? c.fg : c.faint),
-                  ),
-                ),
-              ),
-            )
+            _RemoveX(removeKey: removeKey, onRemove: onRemove!)
           else
             const SizedBox(height: SaiKit.minTouch),
         ],
       ),
+    );
+  }
+}
+
+/// The × that takes a queued message back.
+class _RemoveX extends StatelessWidget {
+  const _RemoveX({
+    required this.removeKey,
+    required this.onRemove,
+    this.label = 'Remove from the queue',
+  });
+
+  final Key removeKey;
+  final VoidCallback onRemove;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = SaiTheme.of(context);
+    final c = t.colors;
+    return SaiPressable(
+      key: removeKey,
+      onTap: onRemove,
+      label: label,
+      builder: (context, pressed) => SizedBox(
+        width: SaiKit.minTouch,
+        child: Center(
+          child: Text(
+            '×',
+            style: t.body.copyWith(color: pressed ? c.fg : c.faint),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// A message on the user's band in the transcript, with a status on its
+/// label line: a queued one (short layout) or one just sent.
+class _PendingBand extends StatelessWidget {
+  const _PendingBand({
+    required this.label,
+    required this.text,
+    this.status,
+    this.trailing,
+    this.note,
+  });
+
+  final String label;
+  final String text;
+  final Widget? status;
+  final Widget? trailing;
+  final Widget? note;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = SaiTheme.of(context);
+    final c = t.colors;
+    return Padding(
+      padding: const EdgeInsets.only(top: SaiSpace.s),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: c.raised,
+          border: Border.symmetric(horizontal: BorderSide(color: c.line)),
+        ),
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(
+            SaiSpace.m,
+            SaiSpace.xs,
+            trailing == null ? SaiSpace.m : 0,
+            SaiSpace.xs,
+          ),
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        Flexible(child: SaiLabel(label, color: c.muted)),
+                        if (status != null) ...[
+                          const SizedBox(width: SaiSpace.s),
+                          status!,
+                        ],
+                      ],
+                    ),
+                    const SizedBox(height: SaiSpace.xxs),
+                    SaiMarkdown(text.trim(), color: c.muted),
+                    ?note,
+                  ],
+                ),
+              ),
+              ?trailing,
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// A queued message in the transcript (short layout): `YOU · QUEUED`,
+/// and × to take it back.
+class _QueuedItem extends StatelessWidget {
+  const _QueuedItem({
+    super.key,
+    required this.text,
+    required this.removeKey,
+    required this.onRemove,
+  });
+
+  final String text;
+  final Key removeKey;
+  final VoidCallback? onRemove;
+
+  @override
+  Widget build(BuildContext context) => _PendingBand(
+    label: 'You · queued',
+    text: text,
+    trailing: onRemove == null
+        ? null
+        : _RemoveX(removeKey: removeKey, onRemove: onRemove!),
+  );
+}
+
+/// A message just sent: "sending…" until the computer has it, or "not
+/// sent · retry".
+class _OutgoingItem extends StatelessWidget {
+  const _OutgoingItem({
+    super.key,
+    required this.outgoing,
+    required this.onRetry,
+    required this.onDiscard,
+  });
+
+  final Outgoing outgoing;
+  final VoidCallback onRetry;
+  final VoidCallback onDiscard;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = SaiTheme.of(context);
+    final c = t.colors;
+    final o = outgoing;
+    final failed = o.state == OutgoingState.failed;
+    return _PendingBand(
+      label: 'You',
+      text: o.text,
+      status: switch (o.state) {
+        OutgoingState.sending => Text(
+          'sending…',
+          style: t.caption.copyWith(color: c.faint),
+        ),
+        OutgoingState.sent => null,
+        OutgoingState.failed => SaiPressable(
+          key: ChatKeys.retry(o.id),
+          onTap: onRetry,
+          // On the label line: as tall as a tight row, not a full target.
+          minHeight: t.type.row,
+          label: 'Not sent. Send it again',
+          builder: (context, pressed) => Text(
+            'not sent · retry',
+            style: t.caption.copyWith(color: pressed ? c.fg : c.red),
+          ),
+        ),
+      },
+      note: failed && o.error != null
+          ? Text(o.error!, style: t.caption.copyWith(color: c.faint))
+          : null,
+      trailing: failed
+          ? _RemoveX(
+              removeKey: ChatKeys.discard(o.id),
+              onRemove: onDiscard,
+              label: 'Discard this message',
+            )
+          : null,
     );
   }
 }
@@ -605,43 +941,77 @@ class NewChatScreen extends ConsumerWidget {
         ],
       ),
     );
+    final short = isShortLayout(MediaQuery.sizeOf(context));
+    // The short layout's one-row composer: the agent and approval mode as
+    // chips before the field; a tap moves each to its next value.
+    String next(List<String> values, String on) =>
+        values[(values.indexOf(on) + 1) % values.length];
+    final leading = short
+        ? [
+            SaiChip(
+              key: ChatKeys.agentChip,
+              label: providerLabel(s.provider),
+              active: false,
+              onTap: s.sending
+                  ? null
+                  : () => ctl.setProvider(next(providers, s.provider)),
+            ),
+            SaiChip(
+              key: ChatKeys.modeChip,
+              label: s.mode,
+              active: false,
+              onTap: s.sending
+                  ? null
+                  : () => ctl.setMode(next(approvalModes, s.mode)),
+            ),
+          ]
+        : const <Widget>[];
     return _AboveKeyboard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _StatusRow(
-            children: [
-              SaiLabel('new chat', color: c.accent),
-              const SizedBox(width: SaiSpace.s),
-              Expanded(
-                child: Text(
-                  where,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: t.caption.copyWith(color: c.muted),
+          if (!short)
+            _StatusRow(
+              children: [
+                SaiLabel('new chat', color: c.accent),
+                const SizedBox(width: SaiSpace.s),
+                Expanded(
+                  child: Text(
+                    where,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: t.caption.copyWith(color: c.muted),
+                  ),
                 ),
-              ),
-            ],
-          ),
+              ],
+            ),
           Expanded(
             child: _Note(
-              s.sending ? 'Starting the chat…' : 'Write the first message.',
+              s.sending
+                  ? 'Starting the chat…'
+                  : short
+                  ? 'Write the first message in $where.'
+                  : 'Write the first message.',
             ),
           ),
           _Composer(
             draftKey: '${project.machineId}|${project.project}|new',
+            short: short,
             working: false,
             sending: s.sending,
             error: s.error,
             queued: const [],
             onSend: ctl.start,
-            header: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                pickers('agent', providers, s.provider, ctl.setProvider),
-                pickers('approvals', approvalModes, s.mode, ctl.setMode),
-              ],
-            ),
+            leading: leading,
+            header: short
+                ? null
+                : Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      pickers('agent', providers, s.provider, ctl.setProvider),
+                      pickers('approvals', approvalModes, s.mode, ctl.setMode),
+                    ],
+                  ),
           ),
         ],
       ),

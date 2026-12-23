@@ -9,6 +9,7 @@ import '../theme/tokens.g.dart';
 import 'chat_data.dart';
 import 'markdown.dart';
 import 'transcript.dart';
+import 'working.dart';
 
 /// Lines of tool output shown before the rest folds behind a note.
 const toolOutputLines = 20;
@@ -20,45 +21,20 @@ abstract final class ChatKeys {
   static const send = ValueKey('chat-send');
   static const stop = ValueKey('chat-stop');
   static const pageRetry = ValueKey('chat-page-retry');
+  static const statusRow = ValueKey('chat-status-row');
+  static const working = ValueKey('chat-working');
+  static const worked = ValueKey('chat-worked');
+  static const agentChip = ValueKey('chat-agent-chip');
+  static const modeChip = ValueKey('chat-mode-chip');
+  static ValueKey<String> approval(String id) => ValueKey('chat-approval-$id');
+  static ValueKey<String> retry(int id) => ValueKey('chat-retry-$id');
+  static ValueKey<String> discard(int id) => ValueKey('chat-discard-$id');
   static ValueKey<String> unqueue(int i) => ValueKey('chat-unqueue-$i');
   static ValueKey<String> tool(String id) => ValueKey('chat-tool-$id');
   static ValueKey<String> questionReply(String id) =>
       ValueKey('chat-q-reply-$id');
   static ValueKey<String> questionReplySend(String id) =>
       ValueKey('chat-q-reply-send-$id');
-}
-
-/// The short form of a tool call's input, as the desktop shows it
-/// (`summarize_input`): the command, path, pattern, URL… first line only.
-String toolSummary(String name, Object? input) {
-  String? s(String k) {
-    final v = input is Map ? input[k] : null;
-    return v is String ? v : null;
-  }
-
-  var out = switch (name) {
-    'Bash' || 'bash' || 'shell' => s('command'),
-    'Read' ||
-    'Write' ||
-    'Edit' ||
-    'MultiEdit' ||
-    'NotebookEdit' => s('file_path') ?? s('path'),
-    'Glob' || 'Grep' => s('pattern'),
-    'WebFetch' => s('url'),
-    'WebSearch' => s('query'),
-    'Task' || 'Agent' => s('description'),
-    _ => null,
-  };
-  if (out == null && input is Map) {
-    for (final v in input.values) {
-      if (v is String) {
-        out = v;
-        break;
-      }
-    }
-  }
-  final line = (out ?? '').split('\n').first;
-  return line.length > 200 ? line.substring(0, 200) : line;
 }
 
 /// One transcript item. [index] is its index in the whole chat (keys for
@@ -71,6 +47,7 @@ class ChatItemView extends StatelessWidget {
     required this.chat,
     required this.controller,
     this.speaker,
+    this.dense = false,
   });
 
   final Item item;
@@ -78,6 +55,9 @@ class ChatItemView extends StatelessWidget {
   final ChatState chat;
   final ChatController controller;
   final String? speaker;
+
+  /// The short layout: tight tool rows, approvals on one row.
+  final bool dense;
 
   @override
   Widget build(BuildContext context) {
@@ -99,6 +79,7 @@ class ChatItemView extends StatelessWidget {
         text: text,
         open: chat.expanded.contains('think:$index'),
         onTap: () => controller.toggle('think:$index'),
+        dense: dense,
       ),
       // Keyed by position: a provider may reuse a tool id.
       final ToolItem tool => ToolCard(
@@ -107,12 +88,16 @@ class ChatItemView extends StatelessWidget {
         open: chat.expanded.contains('tool:$index'),
         full: chat.expanded.contains('out:$index'),
         controller: controller,
+        dense: dense,
       ),
       final ApprovalItem a => ApprovalCard(
+        key: ChatKeys.approval(a.id),
         approval: a,
         busy: chat.answering.contains(a.id),
         error: chat.cardErrors[a.id],
         controller: controller,
+        oneRow: dense,
+        open: chat.expanded.contains('approval:${a.id}'),
       ),
       final QuestionItem q => QuestionCard(
         question: q,
@@ -135,10 +120,15 @@ class ChatItemView extends StatelessWidget {
       ),
     };
     final band = item is UserItem;
+    final tight = dense && (item is ToolItem || item is ThinkingItem);
     return Padding(
       padding: EdgeInsets.fromLTRB(
         band ? 0 : SaiSpace.m,
-        band ? SaiSpace.m : SaiSpace.s,
+        band
+            ? (dense ? SaiSpace.s : SaiSpace.m)
+            : tight
+            ? 0
+            : SaiSpace.s,
         band ? 0 : SaiSpace.m,
         0,
       ),
@@ -217,17 +207,28 @@ class _Connector extends StatelessWidget {
 
 /// A tappable line: at least a touch target tall.
 class _Line extends StatelessWidget {
-  const _Line({required this.onTap, required this.children, super.key});
+  const _Line({
+    required this.onTap,
+    required this.children,
+    this.dense = false,
+    super.key,
+  });
 
   final VoidCallback onTap;
   final List<Widget> children;
 
+  /// Tight rows (the short layout): a line and a little, not a full touch
+  /// target, so a run of tool calls stays compact.
+  final bool dense;
+
   @override
   Widget build(BuildContext context) {
-    final c = SaiTheme.of(context).colors;
+    final t = SaiTheme.of(context);
+    final c = t.colors;
     return SaiPressable(
       onTap: onTap,
       button: false,
+      minHeight: dense ? t.type.bodyLine + SaiSpace.s : SaiKit.minTouch,
       builder: (context, pressed) => ColoredBox(
         color: pressed ? c.highlight : const Color(0x00000000),
         child: Row(children: children),
@@ -242,11 +243,13 @@ class _Thinking extends StatelessWidget {
     required this.text,
     required this.open,
     required this.onTap,
+    this.dense = false,
   });
 
   final String text;
   final bool open;
   final VoidCallback onTap;
+  final bool dense;
 
   @override
   Widget build(BuildContext context) {
@@ -262,6 +265,7 @@ class _Thinking extends StatelessWidget {
       children: [
         _Line(
           onTap: onTap,
+          dense: dense,
           children: [
             Text(open ? '↓ ' : '› ', style: t.body.copyWith(color: c.faint)),
             Text('* ', style: t.body.copyWith(color: c.faint)),
@@ -294,9 +298,13 @@ class ToolCard extends StatelessWidget {
     required this.open,
     required this.full,
     required this.controller,
+    this.dense = false,
   });
 
   final ToolItem tool;
+
+  /// Tight rows (the short layout).
+  final bool dense;
 
   /// The item's index in the whole chat.
   final int index;
@@ -333,6 +341,7 @@ class ToolCard extends StatelessWidget {
       children: [
         _Line(
           key: ChatKeys.tool(tool.id),
+          dense: dense,
           onTap: () => controller.toggle('tool:$index'),
           children: [
             Text('● ', style: t.body.copyWith(color: color)),
@@ -443,6 +452,8 @@ class ApprovalCard extends StatelessWidget {
     required this.busy,
     required this.controller,
     this.error,
+    this.oneRow = false,
+    this.open = false,
   });
 
   final ApprovalItem approval;
@@ -452,11 +463,17 @@ class ApprovalCard extends StatelessWidget {
   final String? error;
   final ChatController controller;
 
+  /// The short layout: title and summary on the left, ALLOW / DENY on the
+  /// right; tapping the text shows the whole detail ([open]).
+  final bool oneRow;
+  final bool open;
+
   @override
   Widget build(BuildContext context) {
     final t = SaiTheme.of(context);
     final c = t.colors;
     final pending = approval.state == ApprovalState.pending;
+    if (oneRow) return _oneRow(context, pending);
     return _Card(
       open: pending,
       children: [
@@ -493,6 +510,95 @@ class ApprovalCard extends StatelessWidget {
         if (error != null)
           Text(error!, style: t.caption.copyWith(color: c.red)),
       ],
+    );
+  }
+}
+
+extension on ApprovalCard {
+  Widget _oneRow(BuildContext context, bool pending) {
+    final t = SaiTheme.of(context);
+    final c = t.colors;
+    final detail = approval.detail.trim();
+    final summary = detail.split('\n').first;
+    final more = detail.length > summary.length;
+    final text = SaiPressable(
+      onTap: detail.isEmpty
+          ? null
+          : () => controller.toggle('approval:${approval.id}'),
+      button: false,
+      label: more ? (open ? 'Hide the detail' : 'Show the detail') : null,
+      builder: (context, pressed) => Align(
+        alignment: Alignment.centerLeft,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SaiLabel(approval.title, color: pending ? c.accent : c.muted),
+            if (!open && summary.isNotEmpty)
+              Text(
+                summary,
+                maxLines: 1,
+                softWrap: false,
+                overflow: TextOverflow.ellipsis,
+                style: t.body.copyWith(color: pressed ? c.fg : c.body),
+              ),
+          ],
+        ),
+      ),
+    );
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: c.surface,
+        border: Border.all(color: pending ? c.accent : c.line),
+        borderRadius: BorderRadius.circular(SaiSpace.radius),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: SaiSpace.s),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Expanded(child: text),
+                const SizedBox(width: SaiSpace.s),
+                if (pending) ...[
+                  SaiButton(
+                    label: 'Allow',
+                    haptic: true,
+                    onPressed: busy
+                        ? null
+                        : () => controller.respond(approval.id, allow: true),
+                  ),
+                  const SizedBox(width: SaiSpace.xs),
+                  SaiButton(
+                    label: 'Deny',
+                    tone: SaiTone.ghost,
+                    haptic: true,
+                    onPressed: busy
+                        ? null
+                        : () => controller.respond(approval.id, allow: false),
+                  ),
+                ] else
+                  SaiLabel(switch (approval.state) {
+                    ApprovalState.allowed => 'Allowed',
+                    ApprovalState.denied => 'Denied',
+                    _ => 'Expired',
+                  }, color: c.faint),
+              ],
+            ),
+            if (open && detail.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(bottom: SaiSpace.s),
+                child: Text(detail, style: t.body.copyWith(color: c.fg)),
+              ),
+            if (error != null)
+              Padding(
+                padding: const EdgeInsets.only(bottom: SaiSpace.xs),
+                child: Text(error!, style: t.caption.copyWith(color: c.red)),
+              ),
+          ],
+        ),
+      ),
     );
   }
 }

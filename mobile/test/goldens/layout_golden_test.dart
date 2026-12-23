@@ -187,6 +187,23 @@ void main() {
     );
   });
 
+  testWidgets('golden_duo_cover_short_chat', (tester) async {
+    // The iPhone Duo's cover screen: the short compact layout, under a
+    // status bar and camera (59 pt) with a home indicator (21 pt).
+    const pad = FakeViewPadding(top: 59 * 2, bottom: 21 * 2);
+    tester.view.padding = pad;
+    tester.view.viewPadding = pad;
+    addTearDown(tester.view.resetPadding);
+    addTearDown(tester.view.resetViewPadding);
+    await _pump(tester, const Size(466, 678), _desks());
+    _openChat(tester);
+    await tester.pumpAndSettle();
+    await expectLater(
+      find.byType(WidgetsApp),
+      matchesGoldenFile('duo_cover_466x678.png'),
+    );
+  });
+
   testWidgets('golden_foldable_unfolded_with_hinge', (tester) async {
     tester.view.displayFeatures = [
       const DisplayFeature(

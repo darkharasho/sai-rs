@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../chat/chat_data.dart';
+import '../chat/working.dart';
 import '../inbox/inbox_data.dart';
 import '../inbox/inbox_list.dart';
 import '../inbox/machines_screen.dart';
@@ -349,9 +351,29 @@ class _CompactState extends ConsumerState<_Compact>
     }
   }
 
-  Widget _topBar(ShellPlace place) {
+  /// The top bar. [short]: it also holds the running turn's clock and the
+  /// CHAT / FILES / CANVAS switch (there's no bottom strip); the name
+  /// truncates first.
+  Widget _topBar(ShellPlace place, {required bool short}) {
     final c = SaiTheme.of(context).colors;
     final home = place.project == null;
+    final shell = ref.read(shellProvider.notifier);
+    final views = short
+        ? Row(
+            key: ShellKeys.headerViews,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final (i, v) in SaiView.numbered.indexed) ...[
+                if (i > 0) const SizedBox(width: SaiSpace.xs),
+                SaiChip(
+                  label: v.label,
+                  active: v == place.state.view,
+                  onTap: () => shell.setView(v),
+                ),
+              ],
+            ],
+          )
+        : null;
     return KeyedSubtree(
       key: ShellKeys.topBar,
       child: PaneRow(
@@ -368,13 +390,17 @@ class _CompactState extends ConsumerState<_Compact>
               '‹',
               key: ShellKeys.back,
               semantics: 'Back to the inbox',
-              onTap: ref.read(shellProvider.notifier).home,
+              onTap: shell.home,
             ),
             const SizedBox(width: SaiSpace.xs),
             const Expanded(child: _PlaceName()),
             const SizedBox(width: SaiSpace.s),
-            SaiLabel(place.state.view.label, color: c.accent),
+            if (short)
+              _TurnClock(place: place)
+            else
+              SaiLabel(place.state.view.label, color: c.accent),
           ],
+          if (views != null) ...[const SizedBox(width: SaiSpace.s), views],
         ],
       ),
     );
@@ -395,6 +421,28 @@ class _CompactState extends ConsumerState<_Compact>
     final place = ref.watch(shellPlaceProvider);
     final slots = ref.watch(viewSlotsProvider);
     final shell = ref.read(shellProvider.notifier);
+    final short = isShortLayout(MediaQuery.sizeOf(context));
+    final s = place.state;
+    // Who takes the home indicator: the strip (tall), the chat's composer
+    // (short; its surface runs under it), or a safe area.
+    final composer =
+        s.view == SaiView.chat &&
+        s.machineId != null &&
+        (s.chatId != null || (s.newChat && s.project != null));
+    final Widget body;
+    if (!short) {
+      body = MediaQuery.removePadding(
+        context: context,
+        removeBottom: true,
+        child: SafeArea(top: false, bottom: false, child: _body(place, slots)),
+      );
+    } else {
+      body = SafeArea(
+        top: false,
+        bottom: !composer,
+        child: _body(place, slots),
+      );
+    }
     return PopScope(
       canPop: place.project == null && _drawer.value == 0,
       onPopInvokedWithResult: (didPop, _) {
@@ -412,22 +460,17 @@ class _CompactState extends ConsumerState<_Compact>
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  SafeArea(bottom: false, child: _topBar(place)),
+                  SafeArea(bottom: false, child: _topBar(place, short: short)),
                   const Hairline(),
-                  Expanded(
-                    child: SafeArea(
-                      top: false,
-                      bottom: false,
-                      child: _body(place, slots),
+                  Expanded(child: body),
+                  if (!short)
+                    ViewBar(
+                      key: ShellKeys.bottomStrip,
+                      strip: true,
+                      views: SaiView.values,
+                      active: place.state.view,
+                      onView: shell.setView,
                     ),
-                  ),
-                  ViewBar(
-                    key: ShellKeys.bottomStrip,
-                    strip: true,
-                    views: SaiView.values,
-                    active: place.state.view,
-                    onView: shell.setView,
-                  ),
                 ],
               ),
             ),
@@ -472,7 +515,7 @@ class _CompactState extends ConsumerState<_Compact>
                         child: GestureDetector(
                           onHorizontalDragUpdate: _dragUpdate,
                           onHorizontalDragEnd: _dragEnd,
-                          child: _Drawer(onClose: _close),
+                          child: _Drawer(onClose: _close, short: short),
                         ),
                       ),
                     ],
@@ -489,9 +532,13 @@ class _CompactState extends ConsumerState<_Compact>
 
 /// The compact drawer: projects, the project's chats, and its files.
 class _Drawer extends ConsumerWidget {
-  const _Drawer({required this.onClose});
+  const _Drawer({required this.onClose, this.short = false});
 
   final VoidCallback onClose;
+
+  /// The short layout: the views that are on the computer for now are
+  /// listed here (there's no bottom strip).
+  final bool short;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -558,6 +605,20 @@ class _Drawer extends ConsumerWidget {
                     )
                   : files(context, place),
             ),
+            if (short) ...[
+              const Hairline(),
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: SaiSpace.xs),
+                child: ViewBar(
+                  views: [
+                    for (final v in SaiView.values)
+                      if (!v.available) v,
+                  ],
+                  active: null,
+                  onView: shell.setView,
+                ),
+              ),
+            ],
             const Hairline(),
             SaiRow(
               title: 'Machines',
@@ -571,6 +632,26 @@ class _Drawer extends ConsumerWidget {
         ),
       ),
     );
+  }
+}
+
+/// The short top bar's spinner and elapsed time, while the open chat's
+/// turn runs.
+class _TurnClock extends ConsumerWidget {
+  const _TurnClock({required this.place});
+
+  final ShellPlace place;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final m = place.machineId;
+    final id = place.chatId;
+    if (m == null || id == null) return const SizedBox.shrink();
+    final started = ref.watch(
+      chatProvider(ChatKey(m, id)).select((s) => s.busy ? s.turnStart : null),
+    );
+    if (started == null) return const SizedBox.shrink();
+    return HeaderClock(started: started);
   }
 }
 

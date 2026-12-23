@@ -135,6 +135,12 @@ void main() {
       readJson(File('${fixtures.path}/chat_snapshot.json'))['data'],
     )!;
     expect(snap.busy, isTrue);
+    // And how long the turn has run, by the desktop's clock.
+    expect(snap.turnElapsedMs, 34000);
+    expect(
+      ChatSnapshot.from({'items': <Object?>[], 'busy': false})!.turnElapsedMs,
+      isNull,
+    );
   });
 
   test('tool_line_count_follows_the_output', () {

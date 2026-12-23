@@ -1,3 +1,5 @@
+import 'dart:ui' show Size;
+
 /// The three layouts, chosen by window width (not by device).
 enum SaiLayout {
   /// Under 600 dp: a phone, or a foldable folded. One pane at a time.
@@ -22,3 +24,12 @@ SaiLayout layoutFor(double width) => width < SaiBreakpoints.medium
     : width < SaiBreakpoints.expanded
     ? SaiLayout.medium
     : SaiLayout.expanded;
+
+/// Windows shorter than this, in the compact layout, use the short
+/// variant: views in the header, no bottom strip, a one-row composer
+/// (an iPhone Duo's cover screen, a phone in a split or zoomed).
+const shortHeight = 720.0;
+
+/// The compact layout on a short window ([shortHeight]).
+bool isShortLayout(Size window) =>
+    layoutFor(window.width) == SaiLayout.compact && window.height < shortHeight;

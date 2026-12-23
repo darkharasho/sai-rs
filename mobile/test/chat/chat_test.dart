@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
@@ -345,10 +346,20 @@ void main() {
       'text': 'then run clippy',
     });
     expect(desk.link.sent('chat.send'), isEmpty);
-    // The composer is cleared once the computer has it.
-    expect(find.text('then run clippy'), findsNothing);
+    // The composer is cleared at once; the message shows at the end of
+    // the transcript until the computer's queue lists it.
+    expect(
+      tester.widget<EditableText>(find.byType(EditableText)).controller.text,
+      '',
+    );
+    final inTranscript = find.descendant(
+      of: find.byKey(ChatKeys.transcript),
+      matching: find.textContaining('then run clippy', findRichText: true),
+    );
+    expect(inTranscript, findsOneWidget);
     desk.topic.event(batch([], queued: ['then run clippy', 'and fmt']));
     await tester.pumpAndSettle();
+    expect(inTranscript, findsNothing);
     expect(find.text('then run clippy'), findsOneWidget);
     expect(find.text('and fmt'), findsOneWidget);
     await tester.tap(find.byKey(ChatKeys.unqueue(1)));
@@ -379,7 +390,7 @@ void main() {
     });
   });
 
-  testWidgets('failed_send_keeps_the_draft', (tester) async {
+  testWidgets('failed_send_keeps_the_message', (tester) async {
     final desk = ChatDesk(
       snap([item('user', 'go')]),
       setup: (link) => link.on(
@@ -391,7 +402,15 @@ void main() {
     await tester.enterText(find.byKey(ChatKeys.composer), 'hello');
     await tester.tap(find.byKey(ChatKeys.send));
     await tester.pumpAndSettle();
-    expect(find.text('hello'), findsOneWidget);
+    // Kept in the transcript, to send again.
+    expect(
+      find.descendant(
+        of: find.byKey(ChatKeys.transcript),
+        matching: find.textContaining('hello', findRichText: true),
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('not sent · retry'), findsOneWidget);
     expect(find.textContaining('agent missing'), findsOneWidget);
   });
 

@@ -1,0 +1,474 @@
+import 'dart:async';
+
+import 'package:flutter/rendering.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:sai_rs/chat/chat_screen.dart';
+import 'package:sai_rs/chat/working.dart';
+import 'package:sai_rs/kit/kit.dart';
+import 'package:sai_rs/layout/shell_state.dart';
+import 'package:sai_rs/layout/views.dart';
+import 'package:sai_rs/link/link_api.dart';
+import 'package:sai_rs/theme/tokens.g.dart';
+
+import '../support/link_harness.dart';
+import '../support/shell_harness.dart';
+import 'chat_test.dart' show ChatDesk, batch, container, item, root, snap;
+import 'working_test.dart' show busySnap, tool;
+
+/// The iPhone Duo's cover screen (portrait), in points.
+const duo = Size(466, 678);
+
+/// Its status bar and camera, and the home indicator, in points.
+const duoTop = 59.0;
+const duoBottom = 21.0;
+
+/// The app on [size] with the given safe-area insets (points), chat c1
+/// open.
+Future<void> openChatOn(
+  WidgetTester tester,
+  ChatDesk desk,
+  Size size, {
+  EdgeInsets insets = EdgeInsets.zero,
+}) async {
+  useScreen(tester, size);
+  const r = 3.0;
+  final pad = FakeViewPadding(
+    left: insets.left * r,
+    top: insets.top * r,
+    right: insets.right * r,
+    bottom: insets.bottom * r,
+  );
+  tester.view.padding = pad;
+  tester.view.viewPadding = pad;
+  addTearDown(tester.view.resetPadding);
+  addTearDown(tester.view.resetViewPadding);
+  await tester.pumpWidget(shellApp(desk.api));
+  await tester.pumpAndSettle();
+  container(tester).read(shellProvider.notifier).openChat('d1', root, 'c1');
+  await tester.pumpAndSettle();
+}
+
+Future<void> openShort(WidgetTester tester, ChatDesk desk) => openChatOn(
+  tester,
+  desk,
+  duo,
+  insets: const EdgeInsets.only(top: duoTop, bottom: duoBottom),
+);
+
+/// A chat with one of most things the short layout changes: a running
+/// tool, a pending approval, a queued message.
+ChatDesk busyDesk() => ChatDesk(
+  busySnap(
+    [
+      item('user', 'fix the build'),
+      item('assistant', 'Looking at it now.'),
+      tool('t1', 'Bash', {'command': 'cargo build'}, status: 'failed'),
+      tool('t2', 'Read', {'file_path': 'src/main.rs'}, status: 'done'),
+      item('approval', {
+        'id': 'a1',
+        'title': 'Edit main.rs',
+        'detail': 'src/main.rs: add use crate::cfg;\nand re-export it',
+        'state': 'pending',
+      }),
+    ],
+    elapsedMs: 34000,
+    queued: ['then run clippy'],
+  ),
+);
+
+/// Where [r] is visible: clipped by every scroll view above it.
+Rect visibleRect(RenderBox r) {
+  var rect = MatrixUtils.transformRect(
+    r.getTransformTo(null),
+    Offset.zero & r.size,
+  );
+  RenderObject? p = r.parent;
+  while (p != null) {
+    if (p is RenderViewportBase) {
+      final clip = MatrixUtils.transformRect(
+        p.getTransformTo(null),
+        Offset.zero & p.size,
+      );
+      rect = rect.intersect(clip);
+      if (rect.isEmpty || rect.width <= 0 || rect.height <= 0) {
+        return Rect.zero;
+      }
+    }
+    p = p.parent;
+  }
+  return rect;
+}
+
+/// Every text and control on screen that overlaps [region].
+List<String> overlapping(WidgetTester tester, Rect region) {
+  final hits = <String>[];
+  void check(Finder f, String what) {
+    for (final e in f.evaluate()) {
+      final r = e.renderObject;
+      if (r is! RenderBox || !r.hasSize || !r.attached) continue;
+      final v = visibleRect(r);
+      if (v == Rect.zero || v.isEmpty) continue;
+      final o = v.intersect(region);
+      if (o.width > 0.5 && o.height > 0.5) {
+        hits.add('$what ${e.widget.toStringShort()} at $v');
+      }
+    }
+  }
+
+  check(find.byType(RichText), 'text');
+  check(find.byType(EditableText), 'field');
+  check(find.byType(SaiPressable), 'control');
+  check(find.byType(SpinnerGlyph), 'spinner');
+  return hits;
+}
+
+void main() {
+  testWidgets('short_layout_has_no_bottom_strip_or_status_row', (tester) async {
+    await openShort(tester, busyDesk());
+    expect(find.byKey(ShellKeys.bottomStrip), findsNothing);
+    expect(find.byKey(ChatKeys.statusRow), findsNothing);
+    // The views are in the header, with the live elapsed time.
+    final header = find.byKey(ShellKeys.topBar);
+    expect(
+      find.descendant(of: header, matching: find.byKey(ShellKeys.headerViews)),
+      findsOneWidget,
+    );
+    for (final v in ['CHAT', 'FILES', 'CANVAS']) {
+      expect(
+        find.descendant(of: header, matching: find.text(v)),
+        findsOneWidget,
+      );
+    }
+    for (final v in ['TERMINAL', 'GIT', 'SEARCH']) {
+      expect(find.text(v), findsNothing);
+    }
+    expect(
+      find.descendant(of: header, matching: find.text('34s')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: header, matching: find.byType(SpinnerGlyph)),
+      findsOneWidget,
+    );
+    // One-row composer: square Stop and Send beside the field.
+    final field = tester.getRect(find.byKey(ChatKeys.composer));
+    final send = tester.getRect(find.byKey(ChatKeys.send));
+    final stop = tester.getRect(find.byKey(ChatKeys.stop));
+    expect(send.center.dy, moreOrLessEquals(field.center.dy, epsilon: 2));
+    expect(stop.center.dy, moreOrLessEquals(field.center.dy, epsilon: 2));
+    expect(find.text('QUEUE'), findsNothing);
+    expect(find.text('STOP'), findsNothing);
+    // The composer's side margins match the transcript's.
+    expect(field.left, SaiSpace.m);
+  });
+
+  testWidgets('tall_compact_keeps_strip', (tester) async {
+    await openChatOn(
+      tester,
+      busyDesk(),
+      const Size(440, 956),
+      insets: const EdgeInsets.only(top: 62, bottom: 34),
+    );
+    expect(find.byKey(ShellKeys.bottomStrip), findsOneWidget);
+    expect(find.byKey(ChatKeys.statusRow), findsOneWidget);
+    expect(find.byKey(ShellKeys.headerViews), findsNothing);
+    // The working line shows in every layout.
+    expect(find.byKey(ChatKeys.working), findsOneWidget);
+    expect(find.text('(34s · 2 tools)'), findsOneWidget);
+    // Queued stays in its bar over the composer.
+    expect(
+      find.descendant(
+        of: find.byKey(ChatKeys.transcript),
+        matching: find.text('then run clippy'),
+      ),
+      findsNothing,
+    );
+    expect(find.text('then run clippy'), findsOneWidget);
+  });
+
+  testWidgets('header_switches_views_in_short_layout', (tester) async {
+    await openShort(tester, busyDesk());
+    final header = find.byKey(ShellKeys.topBar);
+    await tester.tap(find.descendant(of: header, matching: find.text('FILES')));
+    await tester.pumpAndSettle();
+    expect(container(tester).read(shellProvider).view, SaiView.files);
+    await tester.tap(
+      find.descendant(of: header, matching: find.text('CANVAS')),
+    );
+    await tester.pumpAndSettle();
+    expect(container(tester).read(shellProvider).view, SaiView.canvas);
+    await tester.tap(find.descendant(of: header, matching: find.text('CHAT')));
+    await tester.pumpAndSettle();
+    expect(container(tester).read(shellProvider).view, SaiView.chat);
+    expect(find.byKey(ChatKeys.transcript), findsOneWidget);
+    // Terminal, git and search are in the drawer, saying where they are.
+    await tester.tap(find.byKey(ShellKeys.menu));
+    await tester.pumpAndSettle();
+    final drawer = find.byKey(ShellKeys.drawer);
+    await tester.tap(
+      find.descendant(of: drawer, matching: find.text('TERMINAL')),
+    );
+    await tester.pump();
+    expect(find.text('Terminal is on the computer for now.'), findsOneWidget);
+    expect(container(tester).read(shellProvider).view, SaiView.chat);
+    await tester.pump(const Duration(seconds: 4));
+  });
+
+  testWidgets('long_project_name_truncates_before_the_views', (tester) async {
+    final desk = busyDesk();
+    desk.desks.workspaces['d1'] = [
+      wsJson(root, [
+        chatJson('c1', 'fix the build', status: 'working'),
+      ], name: 'a-really-long-project-name-that-does-not-fit-anywhere'),
+    ];
+    await openShort(tester, desk);
+    expect(tester.takeException(), isNull);
+    final header = find.byKey(ShellKeys.topBar);
+    for (final v in ['CHAT', 'FILES', 'CANVAS']) {
+      final r = tester.getRect(
+        find.descendant(of: header, matching: find.text(v)),
+      );
+      expect(r.right, lessThanOrEqualTo(duo.width));
+    }
+  });
+
+  testWidgets('nothing_under_the_cutout', (tester) async {
+    // Portrait: the status bar and camera on top, the home indicator
+    // below.
+    await openShort(tester, busyDesk());
+    expect(
+      overlapping(tester, const Rect.fromLTWH(0, 0, 466, duoTop)),
+      isEmpty,
+    );
+    expect(
+      overlapping(
+        tester,
+        const Rect.fromLTWH(0, 678 - duoBottom, 466, duoBottom),
+      ),
+      isEmpty,
+    );
+    // The drawer too.
+    await tester.tap(find.byKey(ShellKeys.menu));
+    await tester.pumpAndSettle();
+    expect(
+      overlapping(tester, const Rect.fromLTWH(0, 0, 466, duoTop)),
+      isEmpty,
+    );
+    expect(
+      overlapping(
+        tester,
+        const Rect.fromLTWH(0, 678 - duoBottom, 466, duoBottom),
+      ),
+      isEmpty,
+    );
+  });
+
+  testWidgets('nothing_under_the_cutout_landscape', (tester) async {
+    // Landscape: the cutout on the left.
+    await openChatOn(
+      tester,
+      busyDesk(),
+      const Size(678, 466),
+      insets: const EdgeInsets.only(left: duoTop, bottom: duoBottom),
+    );
+    expect(
+      overlapping(tester, const Rect.fromLTWH(0, 0, duoTop, 466)),
+      isEmpty,
+    );
+    expect(
+      overlapping(
+        tester,
+        const Rect.fromLTWH(0, 466 - duoBottom, 678, duoBottom),
+      ),
+      isEmpty,
+    );
+    // And on the right, turned the other way.
+    await tester.pumpWidget(const SizedBox());
+    await openChatOn(
+      tester,
+      busyDesk(),
+      const Size(678, 466),
+      insets: const EdgeInsets.only(right: duoTop, bottom: duoBottom),
+    );
+    expect(
+      overlapping(tester, const Rect.fromLTWH(678 - duoTop, 0, duoTop, 466)),
+      isEmpty,
+    );
+  });
+
+  testWidgets('queued_messages_render_in_transcript_short', (tester) async {
+    final desk = busyDesk();
+    await openShort(tester, desk);
+    final transcript = find.byKey(ChatKeys.transcript);
+    expect(
+      find.descendant(of: transcript, matching: find.text('YOU · QUEUED')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: transcript, matching: find.text('then run clippy')),
+      findsOneWidget,
+    );
+    // After the last item, before the working line.
+    final queued = tester.getRect(find.text('then run clippy'));
+    expect(
+      queued.top,
+      greaterThan(tester.getRect(find.text('EDIT MAIN.RS')).bottom),
+    );
+    expect(
+      queued.bottom,
+      lessThanOrEqualTo(tester.getRect(find.byKey(ChatKeys.working)).top),
+    );
+    await tester.tap(find.byKey(ChatKeys.unqueue(0)));
+    await tester.pumpAndSettle();
+    expect(desk.link.sent('chat.unqueue').single.args, {
+      'chat_id': 'c1',
+      'index': 0,
+      'text': 'then run clippy',
+    });
+    desk.topic.event(batch([]));
+    await tester.pumpAndSettle();
+    expect(find.text('then run clippy'), findsNothing);
+  });
+
+  testWidgets('approval_collapses_to_one_row_short', (tester) async {
+    final desk = busyDesk();
+    await openShort(tester, desk);
+    final title = tester.getRect(find.text('EDIT MAIN.RS'));
+    final allow = tester.getRect(find.text('ALLOW'));
+    final deny = tester.getRect(find.text('DENY'));
+    // One row: the buttons beside the title, on the right.
+    expect(allow.left, greaterThan(title.right));
+    expect(deny.left, greaterThan(allow.right));
+    final card = tester.getRect(find.byKey(ChatKeys.approval('a1')));
+    expect(card.height, lessThan(56));
+    expect(allow.center.dy, moreOrLessEquals(card.center.dy, epsilon: 4));
+    // The summary is the detail's first line; the rest opens on a tap.
+    expect(find.text('src/main.rs: add use crate::cfg;'), findsOneWidget);
+    expect(find.textContaining('re-export'), findsNothing);
+    await tester.tap(find.text('EDIT MAIN.RS'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('re-export'), findsOneWidget);
+    await tester.tap(find.text('ALLOW'));
+    await tester.pumpAndSettle();
+    expect(desk.link.sent('chat.respond').single.args, {
+      'chat_id': 'c1',
+      'approval_id': 'a1',
+      'allow': true,
+    });
+  });
+
+  testWidgets('instant_send_shows_sending_then_confirms', (tester) async {
+    final replies = <Completer<Object?>>[];
+    final desk = ChatDesk(
+      snap([item('user', 'go'), item('assistant', 'done')]),
+      setup: (link) => link.on('chat.send', (_) {
+        final c = Completer<Object?>();
+        replies.add(c);
+        return c.future;
+      }),
+    );
+    await openShort(tester, desk);
+    await tester.enterText(find.byKey(ChatKeys.composer), 'hello');
+    await tester.tap(find.byKey(ChatKeys.send));
+    await tester.pump();
+    // At once: the box is cleared and the message is in the transcript.
+    final transcript = find.byKey(ChatKeys.transcript);
+    expect(
+      tester.widget<EditableText>(find.byType(EditableText)).controller.text,
+      '',
+    );
+    expect(find.text('sending…'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: transcript,
+        matching: find.textContaining('hello', findRichText: true),
+      ),
+      findsOneWidget,
+    );
+    // The desktop's `user` event confirms it.
+    desk.topic.event(
+      batch([
+        {'kind': 'user', 'text': 'hello'},
+      ]),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('sending…'), findsNothing);
+    expect(
+      find.descendant(
+        of: transcript,
+        matching: find.textContaining('hello', findRichText: true),
+      ),
+      findsOneWidget,
+    );
+    replies.single.complete({'queued': false});
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(
+        of: transcript,
+        matching: find.textContaining('hello', findRichText: true),
+      ),
+      findsOneWidget,
+    );
+    // The reply first, then the event: no gap and no double.
+    desk.topic.event(
+      batch([
+        {'kind': 'turn_done'},
+      ]),
+    );
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(ChatKeys.composer), 'again');
+    await tester.tap(find.byKey(ChatKeys.send));
+    await tester.pump();
+    replies.last.complete({'queued': false});
+    await tester.pumpAndSettle();
+    expect(find.text('sending…'), findsNothing);
+    expect(find.textContaining('again', findRichText: true), findsOneWidget);
+    desk.topic.event(
+      batch([
+        {'kind': 'user', 'text': 'again'},
+      ]),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('again', findRichText: true), findsOneWidget);
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('send_failure_shows_retry_and_resends', (tester) async {
+    var fail = true;
+    final desk = ChatDesk(
+      snap([item('user', 'go'), item('assistant', 'done')]),
+      setup: (link) => link.on('chat.send', (_) {
+        if (fail) {
+          throw const LinkError(LinkErrorKind.failed, 'agent missing');
+        }
+        return {'queued': false};
+      }),
+    );
+    await openShort(tester, desk);
+    await tester.enterText(find.byKey(ChatKeys.composer), 'hello');
+    await tester.tap(find.byKey(ChatKeys.send));
+    await tester.pumpAndSettle();
+    expect(find.text('sending…'), findsNothing);
+    expect(find.text('not sent · retry'), findsOneWidget);
+    expect(find.textContaining('agent missing'), findsOneWidget);
+    fail = false;
+    await tester.tap(find.text('not sent · retry'));
+    await tester.pumpAndSettle();
+    expect(
+      [for (final r in desk.link.sent('chat.send')) r.args],
+      [
+        {'chat_id': 'c1', 'text': 'hello'},
+        {'chat_id': 'c1', 'text': 'hello'},
+      ],
+    );
+    expect(find.text('not sent · retry'), findsNothing);
+    desk.topic.event(
+      batch([
+        {'kind': 'user', 'text': 'hello'},
+      ]),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('hello', findRichText: true), findsOneWidget);
+  });
+}

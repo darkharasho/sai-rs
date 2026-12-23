@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:clock/clock.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -27,6 +28,44 @@ class ChatKey {
   int get hashCode => Object.hash(machineId, chatId);
 }
 
+enum OutgoingState {
+  /// On its way to the computer.
+  sending,
+
+  /// The computer has it; shown until its `user` event (or the queue)
+  /// shows it.
+  sent,
+
+  /// It didn't get there: [Outgoing.error] says why; retry sends it again.
+  failed,
+}
+
+/// A message sent from here, shown at once at the end of the transcript
+/// until the computer's copy arrives.
+@immutable
+class Outgoing {
+  const Outgoing({
+    required this.id,
+    required this.text,
+    this.state = OutgoingState.sending,
+    this.error,
+  });
+
+  /// Unique within the chat, for retries.
+  final int id;
+  final String text;
+  final OutgoingState state;
+  final String? error;
+
+  Outgoing copyWith({OutgoingState? state, String? Function()? error}) =>
+      Outgoing(
+        id: id,
+        text: text,
+        state: state ?? this.state,
+        error: error != null ? error() : this.error,
+      );
+}
+
 /// What the chat screen shows. [items] is a copy, made for each change.
 @immutable
 class ChatState {
@@ -35,14 +74,17 @@ class ChatState {
     this.items = const [],
     this.firstIndex = 0,
     this.working = false,
+    this.busy = false,
+    this.turnStart,
+    this.lastTurn,
     this.queued = const [],
+    this.outbox = const [],
     this.loaded = false,
     this.lost = false,
     this.offline = false,
     this.gone = false,
     this.paging = false,
     this.pagingStopped = false,
-    this.sending = false,
     this.sendError,
     this.expanded = const {},
     this.picks = const {},
@@ -57,7 +99,20 @@ class ChatState {
   /// The index of [items]' first item in the whole chat.
   final int firstIndex;
   final bool working;
+
+  /// A turn is running (not just background work): the working line shows.
+  final bool busy;
+
+  /// When the running turn started, by this device's clock (from the
+  /// snapshot's `turn_elapsed_ms`, or when this device saw it start).
+  final DateTime? turnStart;
+
+  /// How long the last turn took, once it's over ("Worked for").
+  final Duration? lastTurn;
   final List<String> queued;
+
+  /// Messages sent from here the computer's copy hasn't shown yet.
+  final List<Outgoing> outbox;
 
   /// A snapshot has arrived.
   final bool loaded;
@@ -77,8 +132,7 @@ class ChatState {
   /// Paging stopped after an empty page or a failure.
   final bool pagingStopped;
 
-  /// A message is on its way.
-  final bool sending;
+  /// Why taking a queued message back or stopping the turn failed.
   final String? sendError;
 
   /// Open tool cards, thinking blocks and full outputs (see [ChatState]
@@ -105,14 +159,17 @@ class ChatState {
     List<Item>? items,
     int? firstIndex,
     bool? working,
+    bool? busy,
+    DateTime? Function()? turnStart,
+    Duration? Function()? lastTurn,
     List<String>? queued,
+    List<Outgoing>? outbox,
     bool? loaded,
     bool? lost,
     bool? offline,
     bool? gone,
     bool? paging,
     bool? pagingStopped,
-    bool? sending,
     String? Function()? sendError,
     Set<String>? expanded,
     Map<String, List<Set<int>>>? picks,
@@ -124,14 +181,17 @@ class ChatState {
     items: items ?? this.items,
     firstIndex: firstIndex ?? this.firstIndex,
     working: working ?? this.working,
+    busy: busy ?? this.busy,
+    turnStart: turnStart != null ? turnStart() : this.turnStart,
+    lastTurn: lastTurn != null ? lastTurn() : this.lastTurn,
     queued: queued ?? this.queued,
+    outbox: outbox ?? this.outbox,
     loaded: loaded ?? this.loaded,
     lost: lost ?? this.lost,
     offline: offline ?? this.offline,
     gone: gone ?? this.gone,
     paging: paging ?? this.paging,
     pagingStopped: pagingStopped ?? this.pagingStopped,
-    sending: sending ?? this.sending,
     sendError: sendError != null ? sendError() : this.sendError,
     expanded: expanded ?? this.expanded,
     picks: picks ?? this.picks,
@@ -292,6 +352,14 @@ class ChatController extends Notifier<ChatState> {
       case LinkEvent_Event(:final field0):
         final b = ChatBatch.from(_decode(field0));
         if (b == null) return;
+        // What the computer took in as sent: its copy replaces ours.
+        final arrived = [
+          for (final e in b.events)
+            if (e is Map &&
+                (e['kind'] == 'user' || e['kind'] == 'inject_delivered') &&
+                e['text'] is String)
+              e['text'] as String,
+        ];
         if (b.events.length > Transcript.isolateBatch) {
           final gen = _gen;
           final t = await ref.read(batchFolderProvider)(_transcript, b.events);
@@ -300,7 +368,7 @@ class ChatController extends Notifier<ChatState> {
         } else {
           _transcript.applyAll(b.events);
         }
-        _publish(queued: b.queued);
+        _publish(queued: b.queued, arrived: arrived);
       default:
         break;
     }
@@ -317,12 +385,33 @@ class ChatController extends Notifier<ChatState> {
     );
     _pageTimer?.cancel();
     _pageBackoff = Duration.zero;
+    final busy = _transcript.busy;
+    final now = clock.now();
+    final DateTime? start;
+    if (!busy) {
+      start = null;
+    } else if (s.turnElapsedMs case final ms?) {
+      start = now.subtract(Duration(milliseconds: ms));
+    } else {
+      // An older desktop: from when this device saw the turn (still the
+      // one it was timing, after a reconnect).
+      start = state.turnStart ?? now;
+    }
     state = state.copyWith(
       header: s.header,
       items: List.unmodifiable(_transcript.items),
       firstIndex: s.firstIndex,
       working: _transcript.working,
+      busy: busy,
+      turnStart: () => start,
+      // A turn that ended out of sight took an unknown time.
+      lastTurn: () => busy || state.turnStart != null ? null : state.lastTurn,
       queued: s.queued,
+      // The snapshot has whatever the computer took in.
+      outbox: [
+        for (final o in state.outbox)
+          if (o.state != OutgoingState.sent) o,
+      ],
       loaded: true,
       lost: false,
       gone: false,
@@ -332,13 +421,49 @@ class ChatController extends Notifier<ChatState> {
     );
   }
 
-  void _publish({List<String>? queued}) {
+  void _publish({List<String>? queued, List<String> arrived = const []}) {
+    final busy = _transcript.busy;
+    var start = state.turnStart;
+    var last = state.lastTurn;
+    // As the desktop times turns (ChatCore): from when one starts to when
+    // it ends.
+    if (busy && start == null) {
+      start = clock.now();
+      last = null;
+    } else if (!busy && start != null) {
+      last = clock.now().difference(start);
+      start = null;
+    }
     state = state.copyWith(
       items: List.unmodifiable(_transcript.items),
       working: _transcript.working,
+      busy: busy,
+      turnStart: () => start,
+      lastTurn: () => last,
       queued: queued,
+      outbox: _settle(state.outbox, arrived, queued ?? state.queued),
       answering: _stillOpen(state.answering),
     );
+  }
+
+  /// [outbox] less what the computer now shows: messages it took in
+  /// ([arrived], one each) and ones waiting in its [queued].
+  static List<Outgoing> _settle(
+    List<Outgoing> outbox,
+    List<String> arrived,
+    List<String> queued,
+  ) {
+    if (outbox.isEmpty) return outbox;
+    final left = [...arrived];
+    final out = <Outgoing>[];
+    for (final o in outbox) {
+      if (o.state != OutgoingState.failed &&
+          (left.remove(o.text) || queued.contains(o.text))) {
+        continue;
+      }
+      out.add(o);
+    }
+    return out.length == outbox.length ? outbox : out;
   }
 
   /// The ids of [ids] whose card is still open (an answer on its way
@@ -373,21 +498,61 @@ class ChatController extends Notifier<ChatState> {
     return l.call(op, {'chat_id': key.chatId, ...args});
   }
 
+  int _nextOutgoing = 0;
+
   /// Send [text]: queued after the running turn while working (the
-  /// computer sends it at once if nothing runs by then). True once the
-  /// computer has it.
+  /// computer sends it at once if nothing runs by then). It shows at once
+  /// at the end of the transcript, "sending…" until the computer has it;
+  /// true as soon as it's on its way (the box can be cleared).
   Future<bool> send(String text) async {
-    if (text.trim().isEmpty || state.sending) return false;
-    state = state.copyWith(sending: true, sendError: () => null);
+    if (text.trim().isEmpty) return false;
+    final o = Outgoing(id: _nextOutgoing++, text: text);
+    state = state.copyWith(outbox: [...state.outbox, o], sendError: () => null);
+    unawaited(_deliver(o.id));
+    return true;
+  }
+
+  /// Send outgoing message [id] again after it failed.
+  void retry(int id) {
+    final o = _outgoing(id);
+    if (o == null || o.state != OutgoingState.failed) return;
+    _setOutgoing(id, (o) => o.copyWith(state: OutgoingState.sending));
+    unawaited(_deliver(id));
+  }
+
+  /// Drop outgoing message [id] that failed.
+  void discard(int id) => state = state.copyWith(
+    outbox: [
+      for (final o in state.outbox)
+        if (o.id != id || o.state != OutgoingState.failed) o,
+    ],
+  );
+
+  Outgoing? _outgoing(int id) {
+    for (final o in state.outbox) {
+      if (o.id == id) return o;
+    }
+    return null;
+  }
+
+  void _setOutgoing(int id, Outgoing Function(Outgoing) f) => state = state
+      .copyWith(outbox: [for (final o in state.outbox) o.id == id ? f(o) : o]);
+
+  Future<void> _deliver(int id) async {
+    final o = _outgoing(id);
+    if (o == null) return;
     try {
-      await _call(state.working ? 'chat.queue' : 'chat.send', {'text': text});
-      if (ref.mounted) state = state.copyWith(sending: false);
-      return true;
+      await _call(state.working ? 'chat.queue' : 'chat.send', {'text': o.text});
+      if (!ref.mounted) return;
+      // Still shown (its event hasn't come yet): no longer "sending…".
+      _setOutgoing(id, (o) => o.copyWith(state: OutgoingState.sent));
     } catch (e) {
-      if (ref.mounted) {
-        state = state.copyWith(sending: false, sendError: () => errorText(e));
-      }
-      return false;
+      if (!ref.mounted) return;
+      _setOutgoing(
+        id,
+        (o) =>
+            o.copyWith(state: OutgoingState.failed, error: () => errorText(e)),
+      );
     }
   }
 

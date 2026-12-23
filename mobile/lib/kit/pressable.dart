@@ -15,6 +15,7 @@ class SaiPressable extends StatefulWidget {
     this.selected,
     this.label,
     this.button = true,
+    this.minHeight = SaiKit.minTouch,
   });
 
   /// Null disables the control.
@@ -35,6 +36,10 @@ class SaiPressable extends StatefulWidget {
   /// Announced as a button even with no [onTap] (then as a disabled one).
   /// Rows and chips pass false: without a handler they're just content.
   final bool button;
+
+  /// The hit area's least height. Keep [SaiKit.minTouch] unless rows are
+  /// meant to be tight (the short layout's tool rows).
+  final double minHeight;
 
   @override
   State<SaiPressable> createState() => _SaiPressableState();
@@ -72,7 +77,7 @@ class _SaiPressableState extends State<SaiPressable> {
                 onTap();
               },
         child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: SaiKit.minTouch),
+          constraints: BoxConstraints(minHeight: widget.minHeight),
           child: Align(
             widthFactor: 1,
             child: widget.builder(context, _pressed && onTap != null),
