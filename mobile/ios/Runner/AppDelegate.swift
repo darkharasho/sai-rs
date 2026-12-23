@@ -12,7 +12,7 @@ import UniformTypeIdentifiers
   /// attachments (lib/chat/attach_sources.dart).
   private var clipboardChannel: FlutterMethodChannel?
   /// `sai/files`: keep a folder (unsent edits) out of backups and its
-  /// files unreadable while the phone is locked (lib/files/unsent_store.dart).
+  /// files encrypted while the phone is locked (lib/files/unsent_store.dart).
   private var filesChannel: FlutterMethodChannel?
 
   override func application(
@@ -68,15 +68,16 @@ import UniformTypeIdentifiers
   }
 
   /// Keep the folder at `path` out of iCloud and device backups, and give
-  /// it (and so the files made in it) complete file protection. False
-  /// when either fails.
+  /// it (and so the files made in it) "complete unless open" protection:
+  /// encrypted while locked, yet new files can still be written then.
+  /// False when either fails.
   private static func protect(_ path: String) -> Bool {
     var url = URL(fileURLWithPath: path, isDirectory: true)
     do {
       try FileManager.default.createDirectory(
         at: url, withIntermediateDirectories: true, attributes: nil)
       try FileManager.default.setAttributes(
-        [.protectionKey: FileProtectionType.complete], ofItemAtPath: path)
+        [.protectionKey: FileProtectionType.completeUnlessOpen], ofItemAtPath: path)
       var values = URLResourceValues()
       values.isExcludedFromBackup = true
       try url.setResourceValues(values)

@@ -139,9 +139,11 @@ class FileUnsentStore extends UnsentStore {
 
   final Future<String> Function() _dir;
 
-  /// Keep the folder out of backups and locked away (once per run).
-  final Future<void> Function(String dir)? protect;
-  Future<void>? _protected;
+  /// Keep the folder out of backups and locked away: false when that
+  /// failed (tried again on the next write until it works).
+  final Future<bool> Function(String dir)? protect;
+  bool _protected = false;
+  bool _protectLogged = false;
 
   /// The `base` last written per id and its JSON encoding.
   final _bases = <String, (String, String)>{};
@@ -196,10 +198,18 @@ class FileUnsentStore extends UnsentStore {
     try {
       final top = await _root();
       await Directory(top).create(recursive: true);
-      if (protect case final p?) {
-        await (_protected ??= p(top).catchError((Object e) {
-          debugPrint('sai files: protecting unsent edits: $e');
-        }));
+      if (protect case final p? when !_protected) {
+        bool ok;
+        try {
+          ok = await p(top);
+        } catch (e) {
+          ok = false;
+        }
+        _protected = ok;
+        if (!ok && !_protectLogged) {
+          _protectLogged = true;
+          debugPrint("sai files: couldn't protect unsent edits; retrying");
+        }
       }
       final stem = await _stem(machine, id);
       final f = File('$stem.json');
@@ -305,17 +315,20 @@ class FileUnsentStore extends UnsentStore {
   }
 }
 
-/// iOS: keep [dir] out of iCloud and device backups, its files unreadable
-/// while the phone is locked. A build without the channel skips it.
-Future<void> protectUnsentDir(String dir) async {
-  if (kIsWeb || !Platform.isIOS) return;
+/// iOS: keep [dir] out of iCloud and device backups, its files encrypted
+/// while the phone is locked. False when that failed; a build without the
+/// channel (or not iOS) has nothing to do.
+Future<bool> protectUnsentDir(String dir) async {
+  if (kIsWeb || !Platform.isIOS) return true;
   try {
-    await const MethodChannel('sai/files')
-        .invokeMethod<bool>('protect', {'path': dir});
+    return await const MethodChannel('sai/files')
+            .invokeMethod<bool>('protect', {'path': dir}) ??
+        false;
   } on MissingPluginException {
     // An older build without the channel.
-  } on PlatformException catch (e) {
-    debugPrint('sai files: protecting unsent edits: $e');
+    return true;
+  } on PlatformException {
+    return false;
   }
 }
 

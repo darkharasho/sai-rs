@@ -11,9 +11,13 @@ void main() {
 
   test('file_store_keeps_lists_expires_and_forgets', () async {
     final protected = <String>[];
+    // Fails once: tried again on the next write, then not again.
     final store = FileUnsentStore(
       () async => tmp.path,
-      protect: (dir) async => protected.add(dir),
+      protect: (dir) async {
+        protected.add(dir);
+        return protected.length > 1;
+      },
     );
     var changes = 0;
     store.changes.addListener(() => changes++);
@@ -28,8 +32,8 @@ void main() {
     });
     await store.write('d1', 'id-b', '/r', 'b.rs', {'base': 'x'});
     await store.write('d2', 'id-c', '/q', 'c.rs', {'base': 'y'});
-    // Protected once, the whole folder; a change per new entry only.
-    expect(protected, ['${tmp.path}/unsent']);
+    // The whole folder, until it worked; a change per new entry only.
+    expect(protected, ['${tmp.path}/unsent', '${tmp.path}/unsent']);
     expect(changes, 3);
     final a = await store.read('d1', 'id-a');
     expect(a?['base'], base);
