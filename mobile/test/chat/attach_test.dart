@@ -291,22 +291,30 @@ void main() {
     expect(reads, 0);
     expect(big.bytes, isEmpty);
     expect(big.length, maxUploadFileBytes + 1);
-    // Images stop at the desktop's 15 MB.
+    // Images: the phone reads up to 50 MB (it shrinks them first).
     final photo = await readPicked(
       name: 'IMG.HEIC',
       kind: AttachKind.image,
       size: maxUploadImageBytes + 1,
       read: read,
     );
-    expect(reads, 0);
-    expect(photo.length, maxUploadImageBytes + 1);
+    expect(reads, 1);
+    expect(photo.bytes, hasLength(4));
+    final huge = await readPicked(
+      name: 'PANO.HEIC',
+      kind: AttachKind.image,
+      size: maxReadImageBytes + 1,
+      read: read,
+    );
+    expect(reads, 1);
+    expect(huge.length, maxReadImageBytes + 1);
     final small = await readPicked(
       name: 'a.txt',
       kind: AttachKind.file,
       size: 4,
       read: read,
     );
-    expect(reads, 1);
+    expect(reads, 2);
     expect(small.bytes, hasLength(4));
   });
 
@@ -578,5 +586,26 @@ void main() {
     // The transcript keeps most of the screen.
     final transcript = tester.getRect(find.byKey(ChatKeys.transcript));
     expect(transcript.height, greaterThan(678 * 0.45));
+  });
+
+  testWidgets('images_are_checked_against_15_mb_once_prepared', (tester) async {
+    // A 20 MB image is read (under 50 MB); prep that can't shrink it
+    // leaves it over the desktop's 15 MB: refused on its chip.
+    final sources = FakeAttachSources()
+      ..nextFiles = [
+        PickedAttachment(
+          name: 'scan.png',
+          bytes: Uint8List(20000000),
+          kind: AttachKind.image,
+        ),
+      ];
+    final desk = attachDesk(snap([]));
+    await openChat(tester, desk, overrides: attachOverrides(sources));
+    await tester.tap(find.byKey(ChatKeys.attach));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(ChatKeys.attachSource('files')));
+    await tester.pumpAndSettle();
+    expect(desk.link.sent('chat.upload'), isEmpty);
+    expect(find.textContaining('Too large (max 15 MB)'), findsOneWidget);
   });
 }

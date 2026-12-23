@@ -140,6 +140,10 @@ void main() {
       'too large: files up to 25 MB',
     );
     expect(
+      errorText(const LinkError(LinkErrorKind.notPaired, 'not paired')),
+      "This computer doesn't know this phone any more. Pair again.",
+    );
+    expect(
       errorText(const LinkError(LinkErrorKind.offline)),
       "Can't reach the computer right now.",
     );

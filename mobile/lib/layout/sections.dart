@@ -78,7 +78,7 @@ Future<Map<String, bool>?> loadSectionsSeed(UiPrefs prefs) async {
   try {
     return await prefs
         .bools('sections.')
-        .timeout(const Duration(milliseconds: 500));
+        .timeout(const Duration(milliseconds: 150));
   } catch (e) {
     debugPrint('sai sections: $e');
     return null;
@@ -151,6 +151,10 @@ class SectionHeader extends StatelessWidget {
   /// Shown while folded; null when unknown.
   final int? count;
 
+  /// A header's height: a pane header's (PaneRow).
+  static double heightOf(SaiThemeData t) =>
+      math.max(t.type.row + SaiSpace.s, SaiKit.minTouch);
+
   @override
   Widget build(BuildContext context) {
     final t = SaiTheme.of(context);
@@ -166,7 +170,7 @@ class SectionHeader extends StatelessWidget {
         ),
         // As tall as a pane header (PaneRow).
         child: SizedBox(
-          height: math.max(t.type.row + SaiSpace.s, SaiKit.minTouch),
+          height: heightOf(t),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: SaiSpace.m),
             child: Row(

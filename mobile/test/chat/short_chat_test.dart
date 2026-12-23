@@ -168,6 +168,14 @@ void main() {
     expect(attach.right, lessThanOrEqualTo(field.left));
     expect(attach.center.dy, moreOrLessEquals(field.center.dy, epsilon: 2));
     expect(attach.left, SaiSpace.m);
+    // Its icon on the transcript's text margin.
+    final icon = tester.getRect(
+      find.descendant(
+        of: find.byKey(ChatKeys.attach),
+        matching: find.byType(Icon),
+      ),
+    );
+    expect(icon.left, SaiSpace.m);
   });
 
   testWidgets('tall_compact_keeps_strip', (tester) async {

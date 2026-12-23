@@ -1,7 +1,11 @@
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sai_rs/chat/chat_data.dart' show updateNoteText;
 import 'package:sai_rs/kit/kit.dart';
+import 'package:sai_rs/layout/sai_scaffold.dart' show drawerSectionCap;
+import 'package:sai_rs/link/link_api.dart';
+import 'package:sai_rs/theme/sai_theme.dart';
 import 'package:sai_rs/layout/views.dart';
 import 'package:sai_rs/layout/sections.dart';
 import 'package:sai_rs/layout/shell_state.dart';
@@ -11,10 +15,15 @@ import '../support/fake_link_api.dart';
 import '../support/link_harness.dart';
 import '../support/shell_harness.dart';
 
-FakeLinkApi _desk({int extraChats = 0}) {
+FakeLinkApi _desk({
+  int extraChats = 0,
+  int extraProjects = 0,
+  bool oldDesktop = false,
+}) {
   final api = FakeLinkApi();
   FakeDesktops(api)
     ..add('d1', 'studio', [
+      for (var i = 0; i < extraProjects; i++) wsJson('/home/u/p$i', []),
       wsJson(root, [
         chatJson('c1', 'fix the build'),
         chatJson('c2', 'docs'),
@@ -23,12 +32,20 @@ FakeLinkApi _desk({int extraChats = 0}) {
       wsJson('/home/u/code/site', [chatJson('s1', 'landing')]),
       wsJson('/home/u/notes', []),
     ])
-    ..setup = (id, l) => l.reply('fs.list', {
-      'entries': [
-        {'name': 'src', 'kind': 'dir', 'size': 0, 'modified': 1},
-        {'name': 'Cargo.toml', 'kind': 'file', 'size': 1, 'modified': 1},
-      ],
-    });
+    ..setup = (id, l) => oldDesktop
+        ? l.on(
+            'fs.list',
+            (_) => throw const LinkError(
+              LinkErrorKind.failed,
+              'unknown op: fs.list',
+            ),
+          )
+        : l.reply('fs.list', {
+            'entries': [
+              {'name': 'src', 'kind': 'dir', 'size': 0, 'modified': 1},
+              {'name': 'Cargo.toml', 'kind': 'file', 'size': 1, 'modified': 1},
+            ],
+          });
   return api;
 }
 
@@ -60,6 +77,9 @@ Future<void> _openDrawer(
 
 Finder _in(String section, Finder f) =>
     find.descendant(of: find.byKey(ShellKeys.section(section)), matching: f);
+
+double _capOf(double h, {required int open}) =>
+    drawerSectionCap(h, headers: 3, headerHeight: 44, open: open);
 
 void main() {
   testWidgets('drawer_sections_collapse_and_persist', (tester) async {
@@ -190,5 +210,61 @@ void main() {
       ),
       isFalse,
     );
+  });
+
+  test('section_caps_leave_room_for_the_last', () {
+    // Plenty of room: 40 % of what the headers leave.
+    expect(_capOf(1000, open: 3), moreOrLessEquals((1000 - 3 * 44) * 0.4));
+    // Short: two capped sections still leave the last three rows.
+    final cap = _capOf(400, open: 3);
+    expect(400 - 3 * 44 - 2 * cap, greaterThanOrEqualTo(3 * 44 - 0.01));
+    // No room at all: nothing, never negative.
+    expect(_capOf(100, open: 3), 0);
+    // One open section takes all the headers leave.
+    expect(_capOf(500, open: 1), 500 - 3 * 44);
+  });
+
+  testWidgets('duo_drawer_fits_two_long_sections_and_files', (tester) async {
+    useScreen(tester, const Size(466, 678));
+    const pad = FakeViewPadding(top: 59 * 3, bottom: 21 * 3);
+    tester.view.padding = pad;
+    tester.view.viewPadding = pad;
+    addTearDown(tester.view.resetPadding);
+    addTearDown(tester.view.resetViewPadding);
+    final prefs = MemoryUiPrefs()
+      ..values['sections.collapsed.projects'] = false;
+    await tester.pumpWidget(
+      shellApp(_desk(extraChats: 30, extraProjects: 30), prefs: prefs),
+    );
+    await tester.pumpAndSettle();
+    container(tester).read(shellProvider.notifier).openChat('d1', root, 'c1');
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(ShellKeys.menu));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    final drawer = tester.getRect(find.byKey(ShellKeys.drawer));
+    final files = tester.getRect(find.byKey(ShellKeys.section('files')));
+    expect(files.bottom, lessThan(drawer.bottom));
+    // FILES keeps room for its rows.
+    expect(find.text('Cargo.toml'), findsOneWidget);
+    final row = tester.getRect(find.text('Cargo.toml'));
+    expect(row.bottom, lessThan(drawer.bottom));
+  });
+
+  testWidgets('update_note_in_files_is_muted', (tester) async {
+    usePhone(tester);
+    await tester.pumpWidget(
+      shellApp(_desk(oldDesktop: true), prefs: MemoryUiPrefs()),
+    );
+    await tester.pumpAndSettle();
+    container(tester).read(shellProvider.notifier).openChat('d1', root, 'c1');
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(ShellKeys.menu));
+    await tester.pumpAndSettle();
+    final note = tester.widget<Text>(find.text(updateNoteText));
+    final colors = SaiTheme.of(tester.element(find.text(updateNoteText)))
+        .colors;
+    expect(note.style?.color, colors.muted);
+    expect(note.style?.color, isNot(colors.red));
   });
 }

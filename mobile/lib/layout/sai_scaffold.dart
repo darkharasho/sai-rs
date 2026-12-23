@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -675,15 +676,29 @@ class _CompactState extends ConsumerState<_Compact>
   }
 }
 
+/// The height an open drawer section above the last open one may take,
+/// of a list area [height] tall holding [headers] headers and [open] open
+/// sections: 40 % of what the headers leave, and never so much that the
+/// last open section gets under three rows.
+double drawerSectionCap(
+  double height, {
+  required int headers,
+  required double headerHeight,
+  required int open,
+}) {
+  const share = 0.4;
+  const minLast = 3 * SaiKit.minTouch;
+  final avail = math.max(0.0, height - headers * headerHeight);
+  final above = open - 1;
+  if (above <= 0) return avail;
+  return math.max(0.0, math.min(avail * share, (avail - minLast) / above));
+}
+
 /// The compact drawer: projects, the project's chats, and its files.
 class _Drawer extends ConsumerWidget {
   const _Drawer({required this.onClose, this.short = false});
 
   final VoidCallback onClose;
-
-  /// The most of the drawer's list height an open section above the last
-  /// open one takes.
-  static const cap = 0.4;
 
   /// The short layout: the views that are on the computer for now are
   /// listed here (there's no bottom strip).
@@ -779,32 +794,38 @@ class _Drawer extends ConsumerWidget {
             // takes the rest. A folded one is its header.
             Expanded(
               child: LayoutBuilder(
-                builder: (context, box) => Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    for (final s in order) ...[
-                      SectionHeader(
-                        key: ShellKeys.section(s.name),
-                        label: s.name,
-                        count: counts[s],
-                        collapsed: folded(s),
-                        onToggle: () =>
-                            sections.toggle(s, projectOpen: projectOpen),
-                      ),
-                      if (!folded(s))
-                        if (s == open.last)
-                          Expanded(child: body(s, shrink: false))
-                        else
-                          ConstrainedBox(
-                            key: ShellKeys.sectionBody(s.name),
-                            constraints: BoxConstraints(
-                              maxHeight: box.maxHeight * cap,
+                builder: (context, box) {
+                  final cap = drawerSectionCap(
+                    box.maxHeight,
+                    headers: order.length,
+                    headerHeight: SectionHeader.heightOf(t),
+                    open: open.length,
+                  );
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      for (final s in order) ...[
+                        SectionHeader(
+                          key: ShellKeys.section(s.name),
+                          label: s.name,
+                          count: counts[s],
+                          collapsed: folded(s),
+                          onToggle: () =>
+                              sections.toggle(s, projectOpen: projectOpen),
+                        ),
+                        if (!folded(s))
+                          if (s == open.last)
+                            Expanded(child: body(s, shrink: false))
+                          else
+                            ConstrainedBox(
+                              key: ShellKeys.sectionBody(s.name),
+                              constraints: BoxConstraints(maxHeight: cap),
+                              child: body(s, shrink: true),
                             ),
-                            child: body(s, shrink: true),
-                          ),
+                      ],
                     ],
-                  ],
-                ),
+                  );
+                },
               ),
             ),
             if (short) ...[

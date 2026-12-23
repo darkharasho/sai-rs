@@ -157,20 +157,27 @@ class PickedAttachment {
 int maxUploadOf(AttachKind kind) =>
     kind == AttachKind.image ? maxUploadImageBytes : maxUploadFileBytes;
 
-/// What a chip says about something over [maxUploadOf].
-String tooLargeText(AttachKind kind) =>
-    'Too large (max ${maxUploadOf(kind) ~/ 1000000} MB)';
+/// The most the phone reads of a picked image: it shrinks it before the
+/// desktop's [maxUploadImageBytes] applies.
+const maxReadImageBytes = 50000000;
+
+/// The most the phone reads of [kind] as picked.
+int maxReadOf(AttachKind kind) =>
+    kind == AttachKind.image ? maxReadImageBytes : maxUploadFileBytes;
+
+/// What a chip says about something over [max] bytes.
+String tooLargeText(int max) => 'Too large (max ${max ~/ 1000000} MB)';
 
 /// A picked file of [size] bytes (null: unknown), read with [read] only
-/// when it isn't over the limit for [kind] (a 2 GB video never comes into
-/// memory).
+/// when it isn't over the phone's read limit for [kind] ([maxReadOf]: a
+/// 2 GB video never comes into memory).
 Future<PickedAttachment> readPicked({
   required String name,
   required AttachKind kind,
   required int? size,
   required Future<Uint8List> Function() read,
 }) async {
-  if (size != null && size > maxUploadOf(kind)) {
+  if (size != null && size > maxReadOf(kind)) {
     return PickedAttachment(
       name: name,
       bytes: Uint8List(0),
@@ -347,10 +354,11 @@ class PendingAttachments extends Notifier<List<PendingAttachment>> {
   Future<void> _send(int id) async {
     var a = _of(id);
     if (a == null) return;
-    // Over the limit as picked (a file left unread, an image the desktop
-    // wouldn't take even before scaling): no upload, no retry.
-    if (a.picked.length > maxUploadOf(a.picked.kind)) {
-      _fail(id, tooLargeText(a.picked.kind), canRetry: false);
+    // Over what the phone reads (a file left unread): no upload, no
+    // retry. Images are checked again once shrunk.
+    final readMax = maxReadOf(a.picked.kind);
+    if (a.picked.length > readMax) {
+      _fail(id, tooLargeText(readMax), canRetry: false);
       return;
     }
     var prepared = a.prepared;
@@ -370,7 +378,7 @@ class PendingAttachments extends Notifier<List<PendingAttachment>> {
     }
     if (prepared.bytes.length > maxUploadOf(prepared.kind)) {
       _set(id, (a) => a.copyWith(prepared: prepared));
-      _fail(id, tooLargeText(prepared.kind), canRetry: false);
+      _fail(id, tooLargeText(maxUploadOf(prepared.kind)), canRetry: false);
       return;
     }
     _set(

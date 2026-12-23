@@ -4,7 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../chat/chat_data.dart' show ProjectKey;
+import '../chat/chat_data.dart' show ProjectKey, isUpdateNote;
 import '../chat/markdown.dart';
 import '../kit/kit.dart';
 import '../layout/breakpoints.dart';
@@ -257,6 +257,8 @@ class _FileTreeViewState extends ConsumerState<FileTreeView> {
                     style: t.caption.copyWith(
                       color: r.note == 'Loading…' || r.note == 'Empty.'
                           ? c.faint
+                          : isUpdateNote(r.note)
+                          ? c.muted
                           : c.red,
                     ),
                   ),
@@ -404,7 +406,12 @@ class _CanvasListViewState extends ConsumerState<CanvasListView> {
       controller: _scroll,
       padding: EdgeInsets.zero,
       children: [
-        if (s.error != null) _note(context, s.error!, color: c.red),
+        if (s.error != null)
+          _note(
+            context,
+            s.error!,
+            color: isUpdateNote(s.error) ? c.muted : c.red,
+          ),
         if (list == null && s.error == null)
           _note(context, 'Loading…', color: c.faint)
         else if (list != null && list.isEmpty)
@@ -497,7 +504,11 @@ class _CanvasViewState extends ConsumerState<CanvasView> {
       return _note(
         context,
         s.error ?? 'Opening…',
-        color: s.error != null ? c.red : c.faint,
+        color: s.error == null
+            ? c.faint
+            : isUpdateNote(s.error)
+            ? c.muted
+            : c.red,
       );
     }
     if (!identical(text, _parsedFor)) {

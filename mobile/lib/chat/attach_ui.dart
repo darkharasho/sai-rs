@@ -23,7 +23,8 @@ import 'markdown.dart';
 import 'working.dart';
 
 /// The paperclip before the composer's field: borderless, a full touch
-/// target square.
+/// target square with the icon at its left, on the transcript's text
+/// margin.
 class AttachButton extends StatelessWidget {
   const AttachButton({super.key, required this.onTap});
 
@@ -41,7 +42,8 @@ class AttachButton extends StatelessWidget {
       builder: (context, pressed) => SizedBox(
         width: width,
         height: SaiKit.minTouch,
-        child: Center(
+        child: Align(
+          alignment: Alignment.centerLeft,
           child: SaiIcon(
             SaiIcons.paperclip,
             size: SaiIcon.large,
