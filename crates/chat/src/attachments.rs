@@ -553,10 +553,23 @@ mod tests {
                 json!({"text": text, "body": body, "attachments": atts_json(&atts)})
             })
             .collect();
-        let want = serde_json::to_string_pretty(&json!({
+        // Keys sorted whatever serde_json's features are: a workspace build
+        // turns on `preserve_order`, a crate-only one doesn't.
+        fn sorted(v: Value) -> Value {
+            match v {
+                Value::Object(m) => {
+                    let mut kv: Vec<(String, Value)> = m.into_iter().collect();
+                    kv.sort_by(|a, b| a.0.cmp(&b.0));
+                    Value::Object(kv.into_iter().map(|(k, v)| (k, sorted(v))).collect())
+                }
+                Value::Array(a) => Value::Array(a.into_iter().map(sorted).collect()),
+                v => v,
+            }
+        }
+        let want = serde_json::to_string_pretty(&sorted(json!({
             "compose": compose_json,
             "split": split_json,
-        }))
+        })))
         .unwrap()
             + "\n";
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/attachments.json");

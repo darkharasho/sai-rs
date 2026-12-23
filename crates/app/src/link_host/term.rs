@@ -960,7 +960,13 @@ mod tests {
             assert!(ev.get("scroll").is_none(), "{ev}");
         }
         // Output that scrolls goes to the scrollback, every line once.
-        type_in(cx, &fx, &id, "\rseq 1 50; echo sai-end-$((6*7))\r");
+        // Run it and wait for the next prompt before typing more: input typed
+        // early is echoed ahead of the prompt and output shares its row.
+        type_in(cx, &fx, &id, "\r");
+        screen.until(cx, &rx, |s| {
+            s.lines.windows(2).any(|w| w[0] == "ab" && !w[1].is_empty())
+        });
+        type_in(cx, &fx, &id, "seq 1 50; echo sai-end-$((6*7))\r");
         screen.until(cx, &rx, |s| s.lines.iter().any(|l| l == "sai-end-42"));
         let all: Vec<&String> = screen.scrollback.iter().chain(&screen.lines).collect();
         let first = all.iter().position(|l| *l == "1").expect("1 scrolled by");

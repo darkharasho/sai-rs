@@ -1157,6 +1157,14 @@ mod tests {
     #[test]
     fn runs_are_uniformly_wide_or_narrow() {
         let t = Terminal::spawn(std::env::temp_dir(), Some("/bin/sh".into()), 40, 10, &[]).unwrap();
+        // Wait for the prompt: input typed before it is echoed ahead of the
+        // prompt, which then lands on the output's row.
+        mirror_until(&t, None, |m| {
+            m.screen
+                .rows
+                .iter()
+                .any(|r| !line_text(r).trim().is_empty())
+        });
         t.write(
             "printf 'a\\346\\227\\245\\346\\234\\254e\\314\\201x\\n'\r"
                 .as_bytes()
