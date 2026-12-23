@@ -585,7 +585,7 @@ list or any chat's status changes. No incremental events. `args` unused.
 Snapshot `data`:
 
 ```json
-{"header":{...},"items":[Item],"first_index":0,"working":true,"busy":true,"queued":["..."]}
+{"header":{...},"items":[Item],"first_index":0,"working":true,"busy":true,"turn_elapsed_ms":34000,"queued":["..."]}
 ```
 
 - `header`: `{chat_id, provider, project, created, origin?}`; `created` is
@@ -598,6 +598,11 @@ Snapshot `data`:
   `background` non-empty in the folding state below).
 - `busy`: a turn is running (the folding state's `busy`). Added later:
   a device that gets no `busy` uses `working` for it.
+- `turn_elapsed_ms`: optional, only while a turn is running: how long it
+  has been running, in milliseconds, measured on the desktop when the
+  snapshot was built. A device times the turn from it (now minus this), so
+  a reconnect doesn't restart the clock. Added later: a device that gets
+  none times the turn from when it saw it start.
 - `queued`: messages waiting to be sent, oldest first.
 
 Event `data` (`snapshot:false`):

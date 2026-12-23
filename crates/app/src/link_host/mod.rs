@@ -864,14 +864,21 @@ fn chat_header(core: &ChatCore) -> Value {
 fn chat_snapshot(core: &ChatCore) -> Value {
     let items = &core.transcript.items;
     let first = items.len().saturating_sub(SNAPSHOT_ITEMS);
-    json!({
+    let mut snap = json!({
         "header": chat_header(core),
         "items": &items[first..],
         "first_index": first,
         "working": core.transcript.working(),
         "busy": core.transcript.busy,
         "queued": core.queued,
-    })
+    });
+    // How long the running turn has taken, so a device that subscribes
+    // mid-turn times it from when it started, not from when it looked.
+    if let Some(started) = core.turn_started.filter(|_| core.transcript.busy) {
+        let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        snap["turn_elapsed_ms"] = json!(ms);
+    }
+    snap
 }
 
 /// A `chat/<id>` event: the batch, minus what link doesn't carry, and the
@@ -2051,6 +2058,37 @@ pub(super) mod tests {
             (snap["working"].clone(), snap["busy"].clone()),
             (json!(true), json!(false))
         );
+        fx.stop(cx);
+    }
+
+    /// While a turn runs the snapshot says how long it has been running;
+    /// once it ends the field is gone.
+    #[gpui::test]
+    fn chat_snapshot_carries_turn_elapsed_while_busy(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let (id, _session, tx) = working_chat(&fx, cx);
+        let _view = hold(&fx, &id, cx);
+        fx.model.update(cx, |m, _| {
+            let core = m.core_mut(&id).unwrap();
+            core.turn_started = Some(Instant::now() - Duration::from_secs(34));
+        });
+        let rx = fx.client.subscribe(&format!("chat/{id}"), Value::Null);
+        let snap = snapshot(cx, &rx);
+        let ms = snap["turn_elapsed_ms"]
+            .as_u64()
+            .expect("busy: elapsed sent");
+        assert!((34_000..60_000).contains(&ms), "{ms}");
+        drop(rx);
+        tx.try_send(ChatEvent::TurnDone {
+            usage: None,
+            stop_reason: None,
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let rx = fx.client.subscribe(&format!("chat/{id}"), Value::Null);
+        let snap = snapshot(cx, &rx);
+        assert_eq!(snap["busy"], json!(false));
+        assert!(snap.get("turn_elapsed_ms").is_none(), "idle: {snap}");
         fx.stop(cx);
     }
 
