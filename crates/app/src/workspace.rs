@@ -28,18 +28,36 @@ pub fn usable_root(dir: &Path) -> bool {
     dir.parent().is_some() && dir.is_dir()
 }
 
+/// Whether `dir` is one of the app's chat worktrees: a chat's own copy of
+/// a project, never a project of its own to list or reopen.
+fn chat_worktree(dir: &Path) -> bool {
+    in_worktrees(dir, &crate::chat_worktree::worktrees_root())
+}
+
+fn in_worktrees(dir: &Path, root: &Path) -> bool {
+    // Compared both as given and resolved (on Fedora Atomic /home is a link
+    // to /var/home).
+    let real = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    dir.starts_with(root) || dir.starts_with(&real)
+}
+
+/// Projects worth listing as recent: real folders, not chat worktrees.
+fn listable(dir: &Path) -> bool {
+    usable_root(dir) && !chat_worktree(dir)
+}
+
 pub fn recent() -> Vec<PathBuf> {
     std::fs::read(recent_path())
         .ok()
         .and_then(|b| serde_json::from_slice::<Vec<PathBuf>>(&b).ok())
         .unwrap_or_default()
         .into_iter()
-        .filter(|p| usable_root(p))
+        .filter(|p| listable(p))
         .collect()
 }
 
 pub fn remember(root: &Path) {
-    if !usable_root(root) {
+    if !listable(root) {
         return;
     }
     let mut list = recent();
@@ -219,4 +237,23 @@ pub fn prompt_open_folder(into: Option<WindowHandle<Host>>, cx: &mut App) {
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_worktrees_are_not_projects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("worktrees");
+        let wt = root.join("sai-rs-9ebe324f7772de1f").join("08c156ce-19e6");
+        std::fs::create_dir_all(&wt).unwrap();
+        assert!(in_worktrees(&wt, &root));
+        // Resolved paths match too (a linked /home).
+        let real = std::fs::canonicalize(&wt).unwrap();
+        assert!(in_worktrees(&real, &root));
+        assert!(!in_worktrees(tmp.path(), &root));
+        assert!(!in_worktrees(&tmp.path().join("worktrees-not"), &root));
+    }
 }
