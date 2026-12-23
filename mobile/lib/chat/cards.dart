@@ -182,7 +182,8 @@ class _Message extends StatelessWidget {
   }
 }
 
-/// Output hanging off its line by delta's ⎿ connector.
+/// Output hanging off its line by delta's ⎿ connector, drawn as two
+/// hairlines.
 class _Connector extends StatelessWidget {
   const _Connector({required this.child});
 
@@ -192,15 +193,66 @@ class _Connector extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = SaiTheme.of(context);
     return Padding(
-      padding: const EdgeInsets.only(left: SaiSpace.xs),
+      padding: const EdgeInsets.only(left: SaiSpace.xs + SaiIcon.small / 2),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text('└', style: t.body.copyWith(color: t.colors.faint)),
+          SizedBox(
+            width: SaiSpace.s,
+            height: t.type.bodyLine / 2 + 1,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                border: Border(
+                  left: BorderSide(color: t.colors.faint),
+                  bottom: BorderSide(color: t.colors.faint),
+                ),
+              ),
+            ),
+          ),
           const SizedBox(width: SaiSpace.s),
           Expanded(child: child),
         ],
       ),
+    );
+  }
+}
+
+/// A tool's status: a dot, amber while it runs, green done, red failed.
+class _Dot extends StatelessWidget {
+  const _Dot(this.color);
+
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) => SizedBox.square(
+    dimension: 6,
+    child: DecoratedBox(
+      decoration: BoxDecoration(shape: BoxShape.circle, color: color),
+    ),
+  );
+}
+
+/// An answer given to a question: an arrow and the text.
+class _Answer extends StatelessWidget {
+  const _Answer(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = SaiTheme.of(context);
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SizedBox(
+          height: t.type.bodyLine,
+          child: SaiIcon(SaiIcons.answer, color: t.colors.faint),
+        ),
+        const SizedBox(width: SaiSpace.xs),
+        Expanded(
+          child: Text(text, style: t.body.copyWith(color: t.colors.fg)),
+        ),
+      ],
     );
   }
 }
@@ -267,8 +319,13 @@ class _Thinking extends StatelessWidget {
           onTap: onTap,
           dense: dense,
           children: [
-            Text(open ? '↓ ' : '› ', style: t.body.copyWith(color: c.faint)),
-            Text('* ', style: t.body.copyWith(color: c.faint)),
+            SaiIcon(
+              open ? SaiIcons.chevronDown : SaiIcons.chevronRight,
+              color: c.faint,
+            ),
+            const SizedBox(width: SaiSpace.xs),
+            SaiIcon(SaiIcons.brain, color: c.faint),
+            const SizedBox(width: SaiSpace.s),
             Text('Thought', style: t.body.copyWith(color: c.muted)),
           ],
         ),
@@ -344,7 +401,13 @@ class ToolCard extends StatelessWidget {
           dense: dense,
           onTap: () => controller.toggle('tool:$index'),
           children: [
-            Text('● ', style: t.body.copyWith(color: color)),
+            SizedBox(
+              width: SaiIcon.small,
+              child: Center(child: _Dot(color)),
+            ),
+            const SizedBox(width: SaiSpace.xs),
+            SaiIcon(toolIcon(tool.name), color: c.muted),
+            const SizedBox(width: SaiSpace.s),
             Text(
               tool.name,
               style: t.body.copyWith(color: c.fg, fontWeight: FontWeight.bold),
@@ -697,7 +760,7 @@ class _QuestionCardState extends ConsumerState<QuestionCard> {
                 )
             else if (q.answers?.elementAtOrNull(qi) case final a?
                 when a.isNotEmpty)
-              Text('→ $a', style: t.body.copyWith(color: c.fg)),
+              _Answer(a),
           ],
         ),
       );
@@ -766,7 +829,7 @@ class _QuestionCardState extends ConsumerState<QuestionCard> {
         );
       }
     } else if (q.reply case final r?) {
-      children.add(Text('→ $r', style: t.body.copyWith(color: c.fg)));
+      children.add(_Answer(r));
     } else if (q.answers!.every((a) => a.isEmpty)) {
       children.add(SaiLabel('Skipped', color: c.faint));
     }
@@ -794,8 +857,9 @@ class _Option extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = SaiTheme.of(context);
     final c = t.colors;
-    // Glyphs Lilex has: no ballot boxes there.
-    final mark = multi ? (on ? '[x]' : '[ ]') : (on ? '●' : '○');
+    final mark = multi
+        ? (on ? SaiIcons.boxChecked : SaiIcons.box)
+        : (on ? SaiIcons.radioOn : SaiIcons.radio);
     return SaiPressable(
       onTap: onTap,
       button: false,
@@ -811,10 +875,11 @@ class _Option extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               SizedBox(
-                width: multi ? 32 : 16,
-                child: Text(
-                  mark,
-                  style: t.body.copyWith(color: on ? c.accent : c.faint),
+                width: SaiIcon.small + SaiSpace.s,
+                height: t.type.bodyLine,
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: SaiIcon(mark, color: on ? c.accent : c.faint),
                 ),
               ),
               Expanded(

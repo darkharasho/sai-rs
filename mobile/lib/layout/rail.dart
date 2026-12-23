@@ -106,22 +106,10 @@ class SideRail extends StatelessWidget {
                     label: 'Open projects, chats and files',
                     onTap: onMenu,
                     builder: (context, pressed) => Center(
-                      child: SizedBox(
-                        width: 16,
-                        height: 11,
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            for (var i = 0; i < 3; i++)
-                              SizedBox(
-                                height: 1.5,
-                                width: 16,
-                                child: ColoredBox(
-                                  color: pressed ? c.fg : c.muted,
-                                ),
-                              ),
-                          ],
-                        ),
+                      child: SaiIcon(
+                        SaiIcons.menu,
+                        size: SaiIcon.large,
+                        color: pressed ? c.fg : c.muted,
                       ),
                     ),
                   ),

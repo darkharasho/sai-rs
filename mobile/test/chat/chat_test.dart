@@ -256,7 +256,7 @@ void main() {
       ]),
     );
     await tester.pumpAndSettle();
-    expect(find.text('→ a.rs, c.rs'), findsOneWidget);
+    expect(find.text('a.rs, c.rs'), findsOneWidget);
     expect(find.text('SUBMIT'), findsNothing);
   });
 

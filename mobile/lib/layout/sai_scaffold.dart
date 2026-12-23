@@ -183,9 +183,9 @@ Future<void> showSwitcher(BuildContext context) {
   );
 }
 
-/// A pressable uppercase label (MACHINES, NEW, ‹).
+/// A pressable uppercase label (MACHINES, NEW).
 class _Link extends StatelessWidget {
-  const _Link(this.label, {required this.onTap, this.semantics, super.key});
+  const _Link(this.label, {required this.onTap, this.semantics});
 
   final String label;
   final VoidCallback onTap;
@@ -205,37 +205,40 @@ class _Link extends StatelessWidget {
   }
 }
 
-/// Opens the compact drawer: three hairlines, for those who don't know
-/// the left-edge swipe (and for screen readers).
+/// A pressable icon in a bar: the menu, back.
+class _IconLink extends StatelessWidget {
+  const _IconLink(this.icon, {required this.onTap, this.label, super.key});
+
+  final IconData icon;
+  final VoidCallback onTap;
+  final String? label;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = SaiTheme.of(context).colors;
+    return SaiPressable(
+      onTap: onTap,
+      label: label,
+      builder: (context, pressed) =>
+          SaiIcon(icon, color: pressed ? c.fg : c.muted),
+    );
+  }
+}
+
+/// Opens the compact drawer, for those who don't know the left-edge swipe
+/// (and for screen readers).
 class _MenuButton extends StatelessWidget {
   const _MenuButton({required this.onTap});
 
   final VoidCallback onTap;
 
   @override
-  Widget build(BuildContext context) {
-    final c = SaiTheme.of(context).colors;
-    return SaiPressable(
-      key: ShellKeys.menu,
-      label: 'Open projects, chats and files',
-      onTap: onTap,
-      builder: (context, pressed) => SizedBox(
-        width: 16,
-        height: 11,
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            for (var i = 0; i < 3; i++)
-              SizedBox(
-                height: 1.5,
-                width: 16,
-                child: ColoredBox(color: pressed ? c.fg : c.muted),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
+  Widget build(BuildContext context) => _IconLink(
+    SaiIcons.menu,
+    key: ShellKeys.menu,
+    label: 'Open projects, chats and files',
+    onTap: onTap,
+  );
 }
 
 /// The place's name; tapping it opens the switcher.
@@ -524,10 +527,10 @@ class _CompactState extends ConsumerState<_Compact>
             const Expanded(child: SaiLabel('inbox')),
             _Link('machines', onTap: () => unawaited(showMachines(context))),
           ] else ...[
-            _Link(
-              '‹',
+            _IconLink(
+              SaiIcons.back,
               key: ShellKeys.back,
-              semantics: 'Back to the inbox',
+              label: 'Back to the inbox',
               onTap: shell.home,
             ),
             const SizedBox(width: SaiSpace.xs),

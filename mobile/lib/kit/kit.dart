@@ -6,6 +6,7 @@ library;
 export 'button.dart';
 export 'chip.dart';
 export 'hairline.dart';
+export 'icons.dart';
 export 'keycap.dart';
 export 'label.dart';
 export 'pressable.dart';

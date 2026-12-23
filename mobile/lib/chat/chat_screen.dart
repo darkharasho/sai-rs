@@ -423,7 +423,7 @@ class _Top extends StatelessWidget {
 
 /// The message box: queued messages above it, then the field with STOP
 /// (while working) and SEND (QUEUE while working). [short]: one row, the
-/// field and square icon buttons (■ stop, ↑ send), queued messages in the
+/// field and square icon buttons (stop, send), queued messages in the
 /// transcript instead.
 class _Composer extends ConsumerStatefulWidget {
   const _Composer({
@@ -535,10 +535,7 @@ class _ComposerState extends ConsumerState<_Composer> {
                   label: 'Stop',
                   tone: SaiTone.danger,
                   onPressed: () => unawaited(stop()),
-                  child: SizedBox.square(
-                    dimension: 10,
-                    child: ColoredBox(color: c.red),
-                  ),
+                  child: SaiIcon(SaiIcons.stop, color: c.red),
                 ),
               ],
               const SizedBox(width: SaiSpace.xs),
@@ -546,12 +543,10 @@ class _ComposerState extends ConsumerState<_Composer> {
                 key: ChatKeys.send,
                 label: widget.working ? 'Queue' : 'Send',
                 onPressed: canSend ? () => unawaited(_send()) : null,
-                child: Text(
-                  '↑',
-                  style: t.body.copyWith(
-                    color: canSend ? c.accentInk : c.faint,
-                    fontWeight: FontWeight.bold,
-                  ),
+                child: SaiIcon(
+                  SaiIcons.send,
+                  size: SaiIcon.large,
+                  color: canSend ? c.accentInk : c.faint,
                 ),
               ),
             ]
@@ -723,8 +718,7 @@ class _RemoveX extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final t = SaiTheme.of(context);
-    final c = t.colors;
+    final c = SaiTheme.of(context).colors;
     return SaiPressable(
       key: removeKey,
       onTap: onRemove,
@@ -732,10 +726,7 @@ class _RemoveX extends StatelessWidget {
       builder: (context, pressed) => SizedBox(
         width: SaiKit.minTouch,
         child: Center(
-          child: Text(
-            '×',
-            style: t.body.copyWith(color: pressed ? c.fg : c.faint),
-          ),
+          child: SaiIcon(SaiIcons.close, color: pressed ? c.fg : c.faint),
         ),
       ),
     );
