@@ -125,4 +125,50 @@ void main() {
     expect(shiftOffset(5, [const BufferEdit(0, 0, 'ab')]), 7);
     expect(shiftOffset(5, [const BufferEdit(2, 8, 'x')]), 3);
   });
+
+  test('diff_edits_keep_far_changes_apart', () {
+    final from = [for (var i = 0; i < 300; i++) 'line $i\n'].join();
+    final to = from
+        .replaceFirst('line 10\n', 'LINE 10\n')
+        .replaceFirst('line 250\n', 'line 250\nnew\n');
+    final edits = diffEdits(from, to);
+    expect(edits, hasLength(2));
+    expect(applyAll(from, edits), to);
+    // A phone edit between them moves past both.
+    final at = utf8Length(from, from.indexOf('line 200'));
+    final tr = transformEdits(edits, [BufferEdit(at, at, 'X')])!;
+    expect(applyAll(to, tr.local), to.replaceFirst('line 200', 'Xline 200'));
+    expect(diffEdits(from, from), isEmpty);
+    expect(applyAll('', diffEdits('', 'a\nb')), 'a\nb');
+    expect(applyAll('a\nb', diffEdits('a\nb', '')), '');
+  });
+
+  test('diff_edits_turn_one_text_into_another', () {
+    final r = Random(7);
+    const words = ['a\n', 'b\n', 'é\n', '😀\n', 'cc\n', 'd', '\n'];
+    String text(int n) =>
+        [for (var i = 0; i < n; i++) words[r.nextInt(words.length)]].join();
+    for (var i = 0; i < 2000; i++) {
+      final a = text(r.nextInt(30));
+      final b = r.nextBool() ? text(r.nextInt(30)) : _mutate(r, a);
+      expect(applyAll(a, diffEdits(a, b)), b, reason: '$a -> $b');
+    }
+  });
+}
+
+/// [s] with a few lines changed, added or dropped.
+String _mutate(Random r, String s) {
+  final lines = s.split('\n');
+  for (var k = 0; k < 3; k++) {
+    final i = r.nextInt(lines.length + 1);
+    switch (r.nextInt(3)) {
+      case 0:
+        lines.insert(i, 'new$k');
+      case 1:
+        if (i < lines.length) lines.removeAt(i);
+      default:
+        if (i < lines.length) lines[i] = '${lines[i]}!';
+    }
+  }
+  return lines.join('\n');
 }

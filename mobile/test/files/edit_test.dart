@@ -6,7 +6,9 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sai_rs/files/editor_view.dart';
+import 'package:sai_rs/files/buffer_text.dart' show utf8Length;
 import 'package:sai_rs/files/files_data.dart';
+import 'package:sai_rs/files/unsent_store.dart';
 import 'package:sai_rs/layout/screen.dart';
 import 'package:sai_rs/layout/shell_state.dart';
 import 'package:sai_rs/link/link_api.dart';
@@ -474,20 +476,359 @@ void main() {
     expect(find.byKey(FilesKeys.saveSheet), findsNothing);
     expect(bufferOf(tester, 'a.rs').unsaved, isFalse);
 
-    // Again, and this time reload: the computer's text comes fresh.
+    // Again, and this time reload: the computer throws the edits away
+    // and takes its disk's text (buffer.revert), as one whole-text event.
     saves.clear();
-    await ime.type('?');
+    ctrlOf(tester, 'a.rs').edit(const EditorSelection((0, 6), (0, 6)), '?');
     final topic = desk.link.topic(bufferTopic('a.rs'));
-    topic.snapshotOnSubscribe(bufferSnap('from disk\n', version: v0 + 9));
+    final reverts = <Map<Object?, Object?>>[];
+    desk.link.on('buffer.revert', (args) {
+      final a = args! as Map;
+      reverts.add(a);
+      topic.event({
+        'version': v0 + 3,
+        'edits': [
+          {
+            'range': [0, 8],
+            'text': 'from disk\n',
+          },
+        ],
+      });
+      return {'version': v0 + 3};
+    });
     await tester.tap(find.byKey(FilesKeys.save));
     await tester.pumpAndSettle();
     expect(find.byKey(FilesKeys.saveSheet), findsOneWidget);
     await tester.tap(find.text('RELOAD'));
     await tester.pumpAndSettle();
     expect(find.byKey(FilesKeys.saveSheet), findsNothing);
-    expect(topic.subscribes, hasLength(2));
-    expect(bufferOf(tester, 'a.rs').text!.text, 'from disk\n');
+    expect(reverts, [
+      {'root': root, 'path': 'a.rs', 'version': v0 + 2},
+    ]);
+    // The request has the fixture's shape (docs/link-protocol.md).
+    final req = jsonDecode(
+      File('${fixtures.path}/req_buffer_revert.json').readAsStringSync(),
+    ) as Map<String, Object?>;
+    expect(reverts.single.keys.toSet(), (req['args']! as Map).keys.toSet());
+    expect(topic.subscribes, hasLength(1));
+    var s = bufferOf(tester, 'a.rs');
+    expect(s.text!.text, 'from disk\n');
+    expect(s.version, v0 + 3);
+    expect(s.unsaved, isFalse);
     expect(saves, hasLength(1));
+    // The text from before is one undo away (sent as an edit again).
+    ctrlOf(tester, 'a.rs').undo();
+    await tester.pump();
+    expect(bufferOf(tester, 'a.rs').text!.text, 'hello!?\n');
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pumpAndSettle();
+    s = bufferOf(tester, 'a.rs');
+    expect(s.text!.text, 'hello!?\n');
+    expect(s.unsaved, isTrue);
+    expect(
+      (desk.link.sent('buffer.edit').last.args! as Map)['base_version'],
+      v0 + 3,
+    );
+  });
+
+  testWidgets('reload_without_revert_rereads', (tester) async {
+    final desk = deskWith(
+      'a.rs',
+      'hello\n',
+      server: EditServer('a.rs'),
+      setup: (link) {
+        link.hostInfo = const HostInfo(
+          name: 'studio',
+          appVersion: '0.9.0',
+          features: ['chat', 'files', 'buffer', 'buffer_edit'],
+        );
+        link.on('buffer.save', (_) => {'saved': false, 'conflict': 'disk'});
+      },
+    );
+    final ime = await openEditing(tester, desk, 'a.rs', col: 5);
+    await ime.type('!');
+    final topic = desk.link.topic(bufferTopic('a.rs'));
+    topic.snapshotOnSubscribe(bufferSnap('hello!\n', version: v0 + 1));
+    await tester.tap(find.byKey(FilesKeys.save));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('RELOAD'));
+    await tester.pumpAndSettle();
+    // An older computer: no revert; its text again, edits still unsaved.
+    expect(desk.link.sent('buffer.revert'), isEmpty);
+    expect(topic.subscribes, hasLength(2));
+    expect(find.textContaining('still unsaved there'), findsOneWidget);
+  });
+
+  testWidgets('offline_edit_survives_far_desktop_edit', (tester) async {
+    final lines = [for (var i = 0; i < 30; i++) 'line $i\n'].join();
+    var snap = bufferSnap(lines, version: v0);
+    final desk = deskWith(
+      'a.rs',
+      lines,
+      server: EditServer('a.rs', version: v0 + 5),
+      setup: (link) =>
+          link.topic(bufferTopic('a.rs')).snapshotOnSubscribe(snap),
+    );
+    final ime = await openEditing(tester, desk, 'a.rs', line: 20);
+    // The computer drops off; the phone edits line 20 meanwhile.
+    desk.link.connected = false;
+    desk.link.topic(bufferTopic('a.rs')).lose();
+    await tester.pump();
+    await ime.type('X');
+    await tester.pump(const Duration(seconds: 3));
+    expect(bufferOf(tester, 'a.rs').offline, isTrue);
+    expect(bufferOf(tester, 'a.rs').unsent, isTrue);
+    expect(find.byKey(FilesKeys.notSent), findsOneWidget);
+    expect(find.text('NOT SENT'), findsOneWidget);
+    // The computer's line 1 changed while it was away.
+    final theirs = lines.replaceFirst('line 1\n', 'LINE ONE\n');
+    snap = bufferSnap(theirs, version: v0 + 5);
+    desk.link.topic(bufferTopic('a.rs')).snapshotOnSubscribe(snap);
+    // The link comes back.
+    desk.link.connected = true;
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
+    // Both: the computer's change kept, the phone's moved past it and
+    // sent against the fresh text.
+    final want = theirs.replaceFirst('line 20\n', 'Xline 20\n');
+    final last = desk.link.sent('buffer.edit').last.args! as Map;
+    expect(last['base_version'], v0 + 5);
+    final at = utf8Length(theirs, theirs.indexOf('line 20'));
+    expect(last['edits'], [
+      {
+        'range': [at, at],
+        'text': 'X',
+      },
+    ]);
+    final s = bufferOf(tester, 'a.rs');
+    expect(s.text!.text, want);
+    expect(s.version, v0 + 6);
+    expect(s.unsent, isFalse);
+    expect(s.note, isNull);
+    expect(find.byKey(FilesKeys.notSent), findsNothing);
+  });
+
+  testWidgets('conflict_far_from_edit_rebases_not_undo', (tester) async {
+    final lines = [for (var i = 0; i < 30; i++) 'line $i\n'].join();
+    final theirs = lines.replaceFirst('line 2\n', 'line two\n');
+    var refuse = true;
+    final desk = deskWith(
+      'a.rs',
+      lines,
+      setup: (link) {
+        link.on('buffer.edit', (args) {
+          // The first try: the computer's coarse record of its own
+          // typing overlapped it.
+          if (refuse) {
+            refuse = false;
+            throw const LinkError(LinkErrorKind.failed, 'conflict');
+          }
+          final a = args! as Map;
+          link.topic(bufferTopic('a.rs')).event({
+            'version': v0 + 8,
+            'edits': a['edits'],
+            'edit_id': a['edit_id'],
+          });
+          return {'version': v0 + 8};
+        });
+      },
+    );
+    final ime = await openEditing(tester, desk, 'a.rs', line: 25);
+    desk.link
+        .topic(bufferTopic('a.rs'))
+        .snapshotOnSubscribe(bufferSnap(theirs, version: v0 + 7));
+    await ime.type('Y');
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pumpAndSettle();
+    final sent = desk.link.sent('buffer.edit');
+    expect(sent, hasLength(2));
+    expect((sent.last.args! as Map)['base_version'], v0 + 7);
+    final s = bufferOf(tester, 'a.rs');
+    expect(s.text!.text, theirs.replaceFirst('line 25', 'Yline 25'));
+    expect(s.note, isNull);
+    expect(s.version, v0 + 8);
+  });
+
+  testWidgets('unsent_edits_survive_app_kill', (tester) async {
+    final store = MemoryUnsentStore();
+    final lines = [for (var i = 0; i < 10; i++) 'line $i\n'].join();
+    var text = lines;
+    final desk = FilesDesk(
+      setup: (link) {
+        link
+            .topic(bufferTopic('a.rs'))
+            .snapshotOnSubscribe(bufferSnap(text, version: v0 + 2));
+        link.on('buffer.spans', (a) => spansFor(a, v0 + 2));
+        EditServer('a.rs', version: v0 + 2).install(link);
+      },
+    );
+    usePhone(tester);
+    await tester.pumpWidget(shellApp(desk.api, unsent: store));
+    await tester.pumpAndSettle();
+    final shell = container(tester).read(shellProvider.notifier);
+    shell.openProject('d1', root);
+    await tester.pumpAndSettle();
+    shell.openFile('a.rs');
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(FilesKeys.editToggle));
+    await tester.pumpAndSettle();
+    await tapAt(tester, 6, 0);
+    desk.link.connected = false;
+    await Ime(tester).type('Z');
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pump();
+    // Kept on the phone in a moment.
+    await tester.pump(BufferController.keepAfter);
+    expect(store.values, hasLength(1));
+    // The app is killed; the computer's first line changed meanwhile.
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpAndSettle();
+    text = lines.replaceFirst('line 0', 'line zero');
+    await tester.pumpWidget(shellApp(desk.api, unsent: store));
+    await tester.pumpAndSettle();
+    final shell2 = container(tester).read(shellProvider.notifier);
+    shell2.openProject('d1', root);
+    await tester.pumpAndSettle();
+    shell2.openFile('a.rs');
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pumpAndSettle();
+    // Back, moved past the computer's change, and sent.
+    final link = desk.link;
+    final sent = link.sent('buffer.edit');
+    expect(sent, hasLength(1));
+    final at = utf8Length(text, text.indexOf('line 6'));
+    expect((sent.single.args! as Map)['edits'], [
+      {
+        'range': [at, at],
+        'text': 'Z',
+      },
+    ]);
+    final s = bufferOf(tester, 'a.rs');
+    expect(s.text!.text, text.replaceFirst('line 6', 'Zline 6'));
+    expect(s.unsaved, isTrue);
+    expect(s.unsent, isFalse);
+    expect(find.textContaining('when sai-rs closed'), findsOneWidget);
+    // In now: nothing left to keep.
+    await tester.pump(BufferController.keepAfter);
+    expect(store.values, isEmpty);
+  });
+
+  testWidgets('going_to_background_sends_at_once', (tester) async {
+    final desk = deskWith('a.rs', 'abc\n', server: EditServer('a.rs'));
+    final ime = await openEditing(tester, desk, 'a.rs', col: 3);
+    await ime.type('!');
+    expect(desk.link.sent('buffer.edit'), isEmpty);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await tester.pump();
+    expect(desk.link.sent('buffer.edit'), hasLength(1));
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('late_error_of_an_old_send_is_ignored', (tester) async {
+    final first = Completer<void>();
+    final second = Completer<void>();
+    var calls = 0;
+    final ids = <Object?>[];
+    final desk = deskWith(
+      'a.rs',
+      'abc\n',
+      setup: (link) => link.on('buffer.edit', (args) async {
+        ids.add((args! as Map)['edit_id']);
+        if (++calls == 1) {
+          await first.future;
+          throw const LinkError(LinkErrorKind.timeout, 'no answer');
+        }
+        await second.future;
+        link.topic(bufferTopic('a.rs')).event({
+          'version': v0 + 4,
+          'edits': (args as Map)['edits'],
+          'edit_id': args['edit_id'],
+        });
+        return {'version': v0 + 4};
+      }),
+    );
+    final ime = await openEditing(tester, desk, 'a.rs', col: 3);
+    await ime.type('1');
+    await tester.pump(const Duration(milliseconds: 200));
+    // Dropped before the answer; the fresh text lacks it: sent again.
+    final topic = desk.link.topic(bufferTopic('a.rs'));
+    topic.snapshotOnSubscribe(bufferSnap('abc\n', version: v0 + 3));
+    topic.lose();
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pump();
+    expect(calls, 2);
+    // The first send's answer comes late, as an error: not this send's.
+    first.complete();
+    await tester.pump();
+    await tester.pump();
+    expect(topic.subscribes, hasLength(2));
+    // The second's event still counts.
+    second.complete();
+    await tester.pumpAndSettle();
+    final s = bufferOf(tester, 'a.rs');
+    expect(s.version, v0 + 4);
+    expect(s.text!.text, 'abc1\n');
+    expect(s.unsent, isFalse);
+  });
+
+  testWidgets('big_edits_split_and_huge_paste_refused', (tester) async {
+    final desk = deskWith('a.rs', 'abc\n', server: EditServer('a.rs'));
+    await openEditing(tester, desk, 'a.rs', col: 3);
+    final ctrl = ctrlOf(tester, 'a.rs');
+    // Two 1 MiB edits (2 bytes a char) typed together: over
+    // a request's text, so two requests.
+    final mib = 'é' * (1 << 19);
+    ctrl.edit(const EditorSelection((0, 0), (0, 0)), mib);
+    ctrl.edit(const EditorSelection((0, 0), (0, 0)), mib);
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pumpAndSettle();
+    final sent = desk.link.sent('buffer.edit');
+    expect(sent, hasLength(2));
+    for (final r in sent) {
+      final edits = (r.args! as Map)['edits'] as List;
+      final bytes = edits.fold<int>(
+        0,
+        (n, e) => n + utf8Length((e as Map)['text'] as String),
+      );
+      expect(bytes, lessThanOrEqualTo(BufferController.maxEditBytes));
+    }
+    // A paste over the limit is refused up front, with a word why.
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async => call.method == 'Clipboard.getData'
+          ? {'text': 'y' * (BufferController.maxEditBytes + 1)}
+          : null,
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      ),
+    );
+    final before = bufferOf(tester, 'a.rs').text!.text.length;
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyV);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await tester.pumpAndSettle();
+    expect(bufferOf(tester, 'a.rs').text!.text.length, before);
+    expect(find.textContaining('Too big to paste'), findsOneWidget);
+  });
+
+  testWidgets('stopped_file_says_unsent_edits_are_lost', (tester) async {
+    final server = EditServer('a.rs')
+      ..manual = true
+      ..gate = Completer<void>();
+    final desk = deskWith('a.rs', 'abc\n', server: server);
+    final ime = await openEditing(tester, desk, 'a.rs', col: 3);
+    await ime.type('!');
+    await tester.pump(const Duration(milliseconds: 200));
+    desk.link.topic(bufferTopic('a.rs')).event({'error': 'outside project'});
+    await tester.pumpAndSettle();
+    final s = bufferOf(tester, 'a.rs');
+    expect(s.text!.text, 'abc!\n');
+    expect(s.note, contains('still here to copy'));
+    expect(find.textContaining('still here to copy'), findsOneWidget);
   });
 
   testWidgets('save_failure_shows_reason', (tester) async {

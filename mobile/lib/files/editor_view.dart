@@ -25,6 +25,7 @@ abstract final class FilesKeys {
   static const saveSheet = ValueKey('files-save-sheet');
   static const keyRow = ValueKey('files-key-row');
   static const note = ValueKey('files-note');
+  static const notSent = ValueKey('files-not-sent');
   static const startHandle = ValueKey('files-handle-start');
   static const endHandle = ValueKey('files-handle-end');
 
@@ -1037,8 +1038,14 @@ class _EditorViewState extends ConsumerState<EditorView> with TextInputClient {
     final data = await Clipboard.getData(Clipboard.kTextPlain);
     final text = data?.text;
     if (!mounted || text == null || text.isEmpty) return;
-    if (text.length > 1 << 20) {
+    final bytes = utf8Length(text);
+    if (bytes > BufferController.maxEditBytes) {
       _hideMenu();
+      final mb = (bytes / (1024 * 1024)).toStringAsFixed(1);
+      _ctrl.showNote(
+        "Too big to paste: $mb MB, and one edit can carry 1.5 MB. "
+        'Paste it in parts.',
+      );
       return;
     }
     _ctrl.edit(_sel(), text);
@@ -1091,7 +1098,7 @@ class _EditorViewState extends ConsumerState<EditorView> with TextInputClient {
   }
 
   void _hideMenu() {
-    _menu.hide();
+    if (_menu.isShowing) _menu.hide();
     if (_sysShown) {
       _sysShown = false;
       unawaited(_sysMenu?.hide());

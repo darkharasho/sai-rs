@@ -240,7 +240,7 @@ class _FileScreenState extends ConsumerState<FileScreen> {
     if (choice == 'mine') {
       await _save(force: true);
     } else if (choice == 'reload') {
-      ctrl.reload();
+      unawaited(ctrl.reload());
     }
   }
 
@@ -249,9 +249,15 @@ class _FileScreenState extends ConsumerState<FileScreen> {
     final c = SaiTheme.of(context).colors;
     final file = _file;
     final language = ref.watch(bufferProvider(file).select((s) => s.language));
-    final (editing, unsaved, saving, editable) = ref.watch(
+    final (editing, unsaved, saving, editable, notSent) = ref.watch(
       bufferProvider(file).select(
-        (s) => (s.editing, s.unsaved, s.saving, s.loaded && !s.tooLarge),
+        (s) => (
+          s.editing,
+          s.unsaved,
+          s.saving,
+          s.loaded && !s.tooLarge,
+          s.notSent,
+        ),
       ),
     );
     final canEdit = ref.watch(
@@ -273,7 +279,9 @@ class _FileScreenState extends ConsumerState<FileScreen> {
                 )
               : null,
           trailing: [
-            if (saving)
+            if (notSent)
+              SaiLabel('not sent', key: FilesKeys.notSent, color: c.yellow)
+            else if (saving)
               SaiLabel('saving…', color: c.faint)
             else if (unsaved)
               SaiLabel('unsaved', color: c.accent)

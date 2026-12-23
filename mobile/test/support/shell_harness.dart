@@ -1,6 +1,7 @@
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:sai_rs/app.dart';
+import 'package:sai_rs/files/unsent_store.dart' show UnsentStore;
 import 'package:sai_rs/layout/sections.dart' show UiPrefs;
 
 import 'fake_link_api.dart';
@@ -12,7 +13,14 @@ Widget shellApp(
   FakeLinkApi api, {
   List<Override> overrides = const [],
   UiPrefs? prefs,
-}) => linkApp(const SaiHome(), api: api, overrides: overrides, prefs: prefs);
+  UnsentStore? unsent,
+}) => linkApp(
+  const SaiHome(),
+  api: api,
+  overrides: overrides,
+  prefs: prefs,
+  unsent: unsent,
+);
 
 /// A chat as the `workspaces` topic lists it.
 Map<String, Object?> chatJson(

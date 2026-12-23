@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sai_rs/app.dart';
+import 'package:sai_rs/files/unsent_store.dart';
 import 'package:sai_rs/layout/sections.dart';
 import 'package:sai_rs/link/lan_browser.dart';
 import 'package:sai_rs/link/providers.dart';
@@ -18,8 +19,10 @@ List<Override> linkOverrides(
   LanBrowser lan = const NoLanBrowser(),
   String deviceName = 'Test Phone',
   UiPrefs? prefs,
+  UnsentStore? unsent,
 }) => [
   uiPrefsProvider.overrideWithValue(prefs ?? MemoryUiPrefs()),
+  unsentStoreProvider.overrideWithValue(unsent ?? MemoryUnsentStore()),
   linkApiProvider.overrideWithValue(api),
   secureKvProvider.overrideWithValue(kv ?? MemorySecureKv()),
   pairingsDirProvider.overrideWithValue(() async => '/fake/pairings'),
@@ -35,9 +38,10 @@ Widget linkApp(
   LanBrowser lan = const NoLanBrowser(),
   List<Override> overrides = const [],
   UiPrefs? prefs,
+  UnsentStore? unsent,
 }) => ProviderScope(
   overrides: [
-    ...linkOverrides(api, kv: kv, lan: lan, prefs: prefs),
+    ...linkOverrides(api, kv: kv, lan: lan, prefs: prefs, unsent: unsent),
     ...overrides,
   ],
   child: SaiApp(home: home),
