@@ -48,6 +48,9 @@ class _RecLink implements rust.Link {
   @override
   String path() => 'lan';
   @override
+  rust.HostInfo hostInfo() =>
+      const rust.HostInfo(name: 'w', appVersion: '1', features: ['chat']);
+  @override
   void retry() {}
   bool disposed = false;
 
@@ -164,7 +167,11 @@ void main() {
       final dir = await Directory.systemTemp.createTemp('sai-link-test');
       addTearDown(() => dir.delete(recursive: true));
       const api = FfiLinkApi();
-      final dev = rust.Device(private: api.newIdentity(), dir: dir.path);
+      final dev = rust.Device(
+        private: api.newIdentity(),
+        dir: dir.path,
+        appVersion: '1.0.0',
+      );
       expect(api.pairings(dev), isEmpty);
       await expectLater(
         api.connect(dev, 'nobody'),

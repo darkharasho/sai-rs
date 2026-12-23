@@ -43,6 +43,21 @@ class MachineConnection {
 
   String get id => machine.desktopId;
 
+  /// What the computer serves (its hello's `features`), or null while
+  /// there is no link to ask.
+  List<String>? get features => link?.hostInfo.features;
+
+  /// The computer is known not to serve [feature] (an older sai-rs).
+  bool lacks(String feature) {
+    final f = features;
+    return f != null && !f.contains(feature);
+  }
+
+  /// What to show instead of a view the computer doesn't serve: [what] is
+  /// what the update would allow ("browse files").
+  String updateNote(String what) =>
+      'Update sai-rs on ${machine.name} to $what here.';
+
   MachineConnection copyWith({
     PairingInfo? machine,
     ConnState? state,

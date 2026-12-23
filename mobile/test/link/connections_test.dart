@@ -283,6 +283,8 @@ void main() {
     final dev = await c.read(machineStoreProvider).device();
     expect(dev.private, hasLength(32));
     expect(dev.dir, '/fake/pairings');
+    // The hello's app version comes from Dart (the build name).
+    expect(dev.appVersion, appVersion);
     expect(kv.values.keys, [MachineStore.identityKey]);
     expect(api.identitiesMade, 1);
 
@@ -292,5 +294,16 @@ void main() {
     final dev2 = await again.read(machineStoreProvider).device();
     expect(dev2.private, dev.private);
     expect(api.identitiesMade, 1);
+  });
+
+  test('device_carries_the_app_version', () async {
+    final store = MachineStore(
+      api: FakeLinkApi(),
+      kv: MemorySecureKv(),
+      dir: () async => '/p',
+      name: () async => 'n',
+      version: '2.4.0',
+    );
+    expect((await store.device()).appVersion, '2.4.0');
   });
 }

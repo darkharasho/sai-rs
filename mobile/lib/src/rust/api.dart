@@ -9,8 +9,8 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'api.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `dir`, `find`, `identity`, `info`, `invalid`, `kinded`, `lock`, `new`, `pair_err`, `parse_args`, `parse_kind`, `request_err`, `store`, `subscribe_with`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `drop`, `drop`, `eq`, `eq`, `fmt`, `fmt`
+// These functions are ignored because they are not marked as `pub`: `announce`, `dir`, `find`, `identity`, `info`, `invalid`, `kinded`, `lock`, `new`, `pair_err`, `parse_args`, `parse_kind`, `request_err`, `store`, `subscribe_with`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `drop`, `drop`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`
 
 /// A fresh identity key (32 private bytes) for Dart to keep in the keychain.
 Uint8List newIdentity() => RustLib.instance.api.crateApiNewIdentity();
@@ -78,6 +78,10 @@ abstract class Link implements RustOpaqueInterface {
   /// Disconnect for good; subscriptions get `Lost`.
   Future<void> close();
 
+  /// What the desktop said about itself on the latest connect (it may
+  /// have been updated while the link was down).
+  HostInfo hostInfo();
+
   /// Connected right now (the link reconnects on its own while not).
   bool isConnected();
 
@@ -127,16 +131,24 @@ abstract class PairAttempt implements RustOpaqueInterface {
   String sas();
 }
 
-/// This device: its private key (32 bytes, from the keychain) and the app
-/// support directory that keeps `pairings.json`.
+/// This device: its private key (32 bytes, from the keychain), the app
+/// support directory that keeps `pairings.json`, and the app's version
+/// (its build name) for the hello. Empty: this library's version. Coming
+/// from Dart, a version bump never changes the native library, so it
+/// doesn't block Shorebird patches.
 class Device {
   final Uint8List private;
   final String dir;
+  final String appVersion;
 
-  const Device({required this.private, required this.dir});
+  const Device({
+    required this.private,
+    required this.dir,
+    required this.appVersion,
+  });
 
   @override
-  int get hashCode => private.hashCode ^ dir.hashCode;
+  int get hashCode => private.hashCode ^ dir.hashCode ^ appVersion.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -144,7 +156,35 @@ class Device {
       other is Device &&
           runtimeType == other.runtimeType &&
           private == other.private &&
-          dir == other.dir;
+          dir == other.dir &&
+          appVersion == other.appVersion;
+}
+
+/// What a connected desktop said about itself in its hello. `features`
+/// lists what it serves (`files`, `buffer`, `canvas`, `chat_unqueue`, ...;
+/// docs/link-protocol.md, `hello`): hide what is missing.
+class HostInfo {
+  final String name;
+  final String appVersion;
+  final List<String> features;
+
+  const HostInfo({
+    required this.name,
+    required this.appVersion,
+    required this.features,
+  });
+
+  @override
+  int get hashCode => name.hashCode ^ appVersion.hashCode ^ features.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is HostInfo &&
+          runtimeType == other.runtimeType &&
+          name == other.name &&
+          appVersion == other.appVersion &&
+          features == other.features;
 }
 
 @freezed

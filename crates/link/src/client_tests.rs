@@ -149,3 +149,27 @@ fn second_sub_on_same_topic_replaces_the_first() {
     c.close();
     srv.stop();
 }
+
+#[test]
+fn host_info_is_the_desktops_hello() {
+    let (desk, dev) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (host, _a) = MockHost::new(true);
+    let srv = server(desk.path(), &host);
+    let p = pre_pair(&srv, desk.path(), dev.path());
+    let c = LinkClient::connect(dev.path().to_path_buf(), p).unwrap();
+    let h = c.host_info();
+    assert_eq!(
+        (
+            h.name.as_str(),
+            h.app_version.as_str(),
+            h.features.as_slice()
+        ),
+        ("workstation", "0.0.0-test", ["chat".to_string()].as_slice())
+    );
+    // Still known after a reconnect.
+    drop(c.drop_transport_and_hold());
+    assert!(c.wait_connected(T));
+    assert_eq!(c.host_info(), h);
+    c.close();
+    srv.stop();
+}

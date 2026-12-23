@@ -10,6 +10,7 @@ import '../src/rust/api.dart' as rust;
 export '../src/rust/api.dart'
     show
         Device,
+        HostInfo,
         LinkEvent,
         LinkEvent_Event,
         LinkEvent_Lost,
@@ -165,6 +166,10 @@ abstract interface class LinkHandle {
   /// `lan` or `relay`: the transport in use, or last used.
   String get path;
 
+  /// What the computer said about itself (name, app version, features)
+  /// on the latest connect. `features` tells which views it serves.
+  rust.HostInfo get hostInfo;
+
   /// The computer keeps refusing this device; reconnecting stopped.
   bool get isRefused;
 
@@ -305,6 +310,7 @@ class FfiLinkHandle implements LinkHandle {
   final rust.Link _link;
   bool _closing = false;
   String _lastPath = 'relay';
+  rust.HostInfo? _lastHost;
 
   /// The stream that owns each topic's subscription right now. A replaced
   /// stream's cancel must not end its successor.
@@ -384,6 +390,12 @@ class FfiLinkHandle implements LinkHandle {
   String get path => _dead ? _lastPath : (_lastPath = _link.path());
 
   @override
+  rust.HostInfo get hostInfo => _dead
+      ? (_lastHost ??
+            const rust.HostInfo(name: '', appVersion: '', features: []))
+      : (_lastHost = _link.hostInfo());
+
+  @override
   bool get isRefused => !_dead && _link.isRefused();
 
   @override
@@ -396,6 +408,7 @@ class FfiLinkHandle implements LinkHandle {
   Future<void> close() async {
     if (_dead) return;
     _lastPath = _link.path();
+    _lastHost = _link.hostInfo();
     _closing = true;
     try {
       await _link.close();

@@ -464,6 +464,39 @@ void main() {
     expect(copied.last, 'first line\nsecond line\n');
   });
 
+  testWidgets('older_desktop_says_update_instead_of_files', (tester) async {
+    final desk = FilesDesk(
+      setup: (link) => link.hostInfo = const HostInfo(
+        name: 'studio',
+        appVersion: '0.8.0',
+        features: ['chat', 'workspaces', 'notify'],
+      ),
+    );
+    await openProject(tester, desk);
+    container(tester).read(shellProvider.notifier).setView(SaiView.files);
+    await tester.pumpAndSettle();
+    expect(
+      find.text('Update sai-rs on studio to browse files here.'),
+      findsOneWidget,
+    );
+    expect(desk.link.sent('fs.list'), isEmpty);
+    container(tester).read(shellProvider.notifier).setView(SaiView.canvas);
+    await tester.pumpAndSettle();
+    expect(
+      find.text('Update sai-rs on studio to see canvases here.'),
+      findsOneWidget,
+    );
+    expect(desk.link.sent('canvas.list'), isEmpty);
+    // A file asked for anyway (say, from a link) isn't opened either.
+    container(tester).read(shellProvider.notifier).openFile('a.rs');
+    await tester.pumpAndSettle();
+    expect(
+      find.text('Update sai-rs on studio to open files here.'),
+      findsOneWidget,
+    );
+    expect(desk.link.topic(bufferTopic('a.rs')).subscribes, isEmpty);
+  });
+
   testWidgets('canvas_tick_sends_toggle', (tester) async {
     final desk = FilesDesk(
       setup: (link) {

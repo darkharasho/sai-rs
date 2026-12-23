@@ -10,6 +10,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../kit/kit.dart';
 import '../layout/views.dart';
+import '../link/connections.dart';
 import '../theme/sai_theme.dart';
 import '../theme/tokens.g.dart';
 import 'cards.dart';
@@ -169,6 +170,16 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final c = t.colors;
     final chat = ref.watch(chatProvider(widget.chat));
     final ctl = ref.read(chatProvider(widget.chat).notifier);
+    // An older sai-rs can't take a queued message back (`chat_unqueue`).
+    final canUnqueue =
+        !(ref
+                .watch(
+                  connectionsProvider.select(
+                    (c) => c.of(widget.chat.machineId),
+                  ),
+                )
+                ?.lacks('chat_unqueue') ??
+            false);
     final items = chat.items;
     final provider = providerLabel(chat.header?.provider ?? '');
     // A list shorter than the screen can't be scrolled to its top: page
@@ -255,7 +266,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             queued: chat.queued,
             onSend: ctl.send,
             onStop: chat.working ? ctl.interrupt : null,
-            onUnqueue: ctl.unqueue,
+            onUnqueue: canUnqueue ? ctl.unqueue : null,
             onFocus: _toBottom,
             enabled: chat.loaded && !chat.gone,
           ),
@@ -525,20 +536,24 @@ class _QueuedRow extends StatelessWidget {
               style: t.body.copyWith(color: c.muted),
             ),
           ),
-          SaiPressable(
-            key: removeKey,
-            onTap: onRemove,
-            label: 'Remove from the queue',
-            builder: (context, pressed) => SizedBox(
-              width: SaiKit.minTouch,
-              child: Center(
-                child: Text(
-                  '×',
-                  style: t.body.copyWith(color: pressed ? c.fg : c.faint),
+          // Hidden when the computer can't take it back (older sai-rs).
+          if (onRemove != null)
+            SaiPressable(
+              key: removeKey,
+              onTap: onRemove,
+              label: 'Remove from the queue',
+              builder: (context, pressed) => SizedBox(
+                width: SaiKit.minTouch,
+                child: Center(
+                  child: Text(
+                    '×',
+                    style: t.body.copyWith(color: pressed ? c.fg : c.faint),
+                  ),
                 ),
               ),
-            ),
-          ),
+            )
+          else
+            const SizedBox(height: SaiKit.minTouch),
         ],
       ),
     );

@@ -83,7 +83,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Device dco_decode_device(dynamic raw);
 
   @protected
+  HostInfo dco_decode_host_info(dynamic raw);
+
+  @protected
   LinkEvent dco_decode_link_event(dynamic raw);
+
+  @protected
+  List<String> dco_decode_list_String(dynamic raw);
 
   @protected
   List<PairingInfo> dco_decode_list_pairing_info(dynamic raw);
@@ -169,7 +175,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Device sse_decode_device(SseDeserializer deserializer);
 
   @protected
+  HostInfo sse_decode_host_info(SseDeserializer deserializer);
+
+  @protected
   LinkEvent sse_decode_link_event(SseDeserializer deserializer);
+
+  @protected
+  List<String> sse_decode_list_String(SseDeserializer deserializer);
 
   @protected
   List<PairingInfo> sse_decode_list_pairing_info(SseDeserializer deserializer);
@@ -268,7 +280,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_device(Device self, SseSerializer serializer);
 
   @protected
+  void sse_encode_host_info(HostInfo self, SseSerializer serializer);
+
+  @protected
   void sse_encode_link_event(LinkEvent self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_list_String(List<String> self, SseSerializer serializer);
 
   @protected
   void sse_encode_list_pairing_info(

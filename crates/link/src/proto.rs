@@ -160,6 +160,8 @@ pub mod features {
     pub const FILES: &str = "files";
     pub const BUFFER: &str = "buffer";
     pub const CANVAS: &str = "canvas";
+    /// The desktop serves `chat.unqueue`.
+    pub const CHAT_UNQUEUE: &str = "chat_unqueue";
 }
 
 #[cfg(test)]

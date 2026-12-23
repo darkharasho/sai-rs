@@ -16,7 +16,7 @@ use serde_json::Value;
 use crate::device::{device_hello, device_name};
 use crate::pairing::{MODE_IK, ModeWire};
 use crate::proto::{self, Msg};
-use crate::server::{lock, version_text};
+use crate::server::{HostInfo, lock, version_text};
 use crate::session::{recv_msg, send_msg};
 use crate::wire::RefusalWire;
 use crate::{DesktopId, Identity, Pairing, Path, SecureChannel, dial_any, noise, relay, relay_url};
@@ -68,6 +68,8 @@ struct State {
     refused: bool,
     /// Tests: keep the transport down until released.
     hold: bool,
+    /// What the desktop said in its hello on the latest connect.
+    host: HostInfo,
 }
 
 struct Shared {
@@ -138,8 +140,9 @@ struct Target {
     relay_only: bool,
 }
 
-/// IK over `w`, then the hello exchange and the version check.
-fn handshake(w: Box<dyn crate::Wire>, t: &Target) -> io::Result<SecureChannel> {
+/// IK over `w`, then the hello exchange and the version check. Returns the
+/// channel and what the desktop's hello said.
+fn handshake(w: Box<dyn crate::Wire>, t: &Target) -> io::Result<(SecureChannel, HostInfo)> {
     // A desktop that won't serve us says why in a plaintext refusal frame
     // before closing; only "not paired" reads as `PermissionDenied`. A bare
     // close is just a dropped connection.
@@ -156,11 +159,21 @@ fn handshake(w: Box<dyn crate::Wire>, t: &Target) -> io::Result<SecureChannel> {
             Some(Msg::Hello {
                 version,
                 min_version,
+                name,
+                os,
+                app_version,
+                features,
                 ..
             }) => {
                 proto::negotiate((version, min_version), (proto::VERSION, proto::MIN_VERSION))
                     .map_err(|e| io::Error::other(version_text(e)))?;
-                return Ok(ch);
+                let host = HostInfo {
+                    name,
+                    os,
+                    app_version,
+                    features,
+                };
+                return Ok((ch, host));
             }
             Some(Msg::Unknown) | None => {}
             Some(_) => {
@@ -175,19 +188,19 @@ fn handshake(w: Box<dyn crate::Wire>, t: &Target) -> io::Result<SecureChannel> {
 
 /// One connect attempt: LAN and relay raced; an IK failure over the LAN
 /// (stale address, spoofed advert) retries over the relay.
-fn connect_once(t: &Target) -> io::Result<(SecureChannel, Path)> {
+fn connect_once(t: &Target) -> io::Result<(SecureChannel, HostInfo, Path)> {
     let relay = t.p.relay.clone().unwrap_or_else(relay_url);
     let no_lan = std::env::var_os("SAI_LINK_NO_LAN").is_some_and(|v| !v.is_empty());
     if t.relay_only || no_lan {
         let w = relay::dial(&relay, &t.did, DIAL)?;
-        return handshake(w, t).map(|c| (c, Path::Relay));
+        return handshake(w, t).map(|(c, h)| (c, h, Path::Relay));
     }
     let (w, path) = dial_any(&t.p, &t.did, DIAL)?;
     match handshake(w, t) {
-        Ok(c) => Ok((c, path)),
+        Ok((c, h)) => Ok((c, h, path)),
         Err(e) if path == Path::Lan => relay::dial(&relay, &t.did, DIAL)
             .and_then(|w| handshake(w, t))
-            .map(|c| (c, Path::Relay))
+            .map(|(c, h)| (c, h, Path::Relay))
             .map_err(|_| e),
         Err(e) => Err(e),
     }
@@ -220,7 +233,7 @@ impl LinkClient {
             did,
             relay_only,
         };
-        let (ch, path) = connect_once(&t)?;
+        let (ch, host, path) = connect_once(&t)?;
         let (cmd, cmds) = mpsc::channel();
         let shared = Arc::new(Shared {
             cmd,
@@ -230,6 +243,7 @@ impl LinkClient {
                 closed: false,
                 refused: false,
                 hold: false,
+                host,
             }),
             cv: Condvar::new(),
             next_id: AtomicU64::new(1),
@@ -290,6 +304,13 @@ impl LinkClient {
             let _ = tx.try_send(ClientEvent::Lost);
         }
         rx
+    }
+
+    /// What the desktop said about itself (name, app version, features)
+    /// in its hello on the latest connect. A desktop updated while the
+    /// link was down shows its new features after the reconnect.
+    pub fn host_info(&self) -> HostInfo {
+        lock(&self.shared.state).host.clone()
     }
 
     /// The transport in use (or last used).
@@ -438,8 +459,9 @@ impl Io {
                         break;
                     }
                     match connect_once(&self.target) {
-                        Ok((mut ch, path)) => {
+                        Ok((mut ch, host, path)) => {
                             refusals = 0;
+                            lock(&self.shared.state).host = host;
                             if self.resubscribe(&mut ch) {
                                 self.shared.set_connected(Some(path));
                                 conn = Some(ch);

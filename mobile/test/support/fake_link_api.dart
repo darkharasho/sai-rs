@@ -237,6 +237,25 @@ class FakeLink implements LinkHandle {
   @override
   bool isRefused = false;
 
+  /// Every feature a current desktop serves; tests of older desktops
+  /// replace it.
+  static const allFeatures = [
+    'chat',
+    'workspaces',
+    'notify',
+    'files',
+    'buffer',
+    'canvas',
+    'chat_unqueue',
+  ];
+
+  @override
+  HostInfo hostInfo = const HostInfo(
+    name: 'studio',
+    appVersion: '0.9.0',
+    features: allFeatures,
+  );
+
   bool closed = false;
   int closeCalls = 0;
   int retries = 0;

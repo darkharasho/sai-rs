@@ -3,6 +3,12 @@ import 'dart:convert';
 import 'link_api.dart';
 import 'secure_kv.dart';
 
+/// The app's version (its build name: `--build-name`, from the `v*` tag in
+/// release builds), sent in the link hello. Dart owns it, so a version bump
+/// never touches the native library and Shorebird patches still apply.
+/// Empty when the tool didn't set it: Rust then sends its own.
+const appVersion = String.fromEnvironment('FLUTTER_BUILD_NAME');
+
 /// This device's identity and its paired computers.
 ///
 /// The identity key is made once and kept in [kv] under [identityKey];
@@ -14,6 +20,7 @@ class MachineStore {
     required this.kv,
     required this.dir,
     required this.name,
+    this.version = appVersion,
   });
 
   static const identityKey = 'sai.identity';
@@ -26,6 +33,9 @@ class MachineStore {
 
   /// This device's name, as the computer will show it.
   final Future<String> Function() name;
+
+  /// The app version the hello carries ([appVersion]).
+  final String version;
 
   Future<Device>? _device;
 
@@ -44,11 +54,11 @@ class MachineStore {
       if (key.length != 32) {
         throw StateError('stored identity key is ${key.length} bytes, not 32');
       }
-      return Device(private: key, dir: await dir());
+      return Device(private: key, dir: await dir(), appVersion: version);
     }
     final fresh = api.newIdentity();
     await kv.write(identityKey, base64Encode(fresh));
-    return Device(private: fresh, dir: await dir());
+    return Device(private: fresh, dir: await dir(), appVersion: version);
   }
 
   /// The paired computers.

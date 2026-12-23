@@ -534,6 +534,7 @@ fn start_server(
                 features::FILES,
                 features::BUFFER,
                 features::CANVAS,
+                features::CHAT_UNQUEUE,
             ]
             .map(String::from)
             .to_vec(),
@@ -2104,6 +2105,14 @@ pub(super) mod tests {
     #[gpui::test]
     fn unknown_op_is_error_not_crash(cx: &mut TestAppContext) {
         let fx = setup(cx);
+        // The hello lists every feature this desktop serves, as the
+        // fixture does.
+        let hello: Value = serde_json::from_str(include_str!(
+            "../../../link/fixtures/v1/hello_desktop_2a.json"
+        ))
+        .unwrap();
+        let want: Vec<String> = serde_json::from_value(hello["features"].clone()).unwrap();
+        assert_eq!(fx.client.host_info().features, want);
         let e = call(cx, &fx, "chat.fly", json!({})).unwrap_err();
         assert!(e.contains("unknown op"), "{e}");
         let e = call(

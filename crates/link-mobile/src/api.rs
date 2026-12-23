@@ -74,15 +74,24 @@ fn pair_err(e: io::Error, by_code: bool) -> anyhow::Error {
     kinded(kind, e)
 }
 
-/// This device: its private key (32 bytes, from the keychain) and the app
-/// support directory that keeps `pairings.json`.
+/// This device: its private key (32 bytes, from the keychain), the app
+/// support directory that keeps `pairings.json`, and the app's version
+/// (its build name) for the hello. Empty: this library's version. Coming
+/// from Dart, a version bump never changes the native library, so it
+/// doesn't block Shorebird patches.
 #[derive(Clone)]
 pub struct Device {
     pub private: Vec<u8>,
     pub dir: String,
+    pub app_version: String,
 }
 
 impl Device {
+    /// The hello's `app_version` (process-wide; one app, one version).
+    fn announce(&self) {
+        sai_link::set_app_version(&self.app_version);
+    }
+
     fn identity(&self) -> Result<Identity> {
         let k: [u8; 32] = self
             .private
@@ -118,6 +127,16 @@ fn info(p: &Pairing) -> PairingInfo {
         relay: p.relay.clone(),
         lan_addr: p.lan_addr.clone(),
     }
+}
+
+/// What a connected desktop said about itself in its hello. `features`
+/// lists what it serves (`files`, `buffer`, `canvas`, `chat_unqueue`, ...;
+/// docs/link-protocol.md, `hello`): hide what is missing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostInfo {
+    pub name: String,
+    pub app_version: String,
+    pub features: Vec<String>,
 }
 
 /// What a subscription delivers. `Snapshot` and `Event` carry JSON text.
@@ -159,6 +178,7 @@ pub fn public_of(private: Vec<u8>) -> Result<Vec<u8>> {
     let d = Device {
         private,
         dir: String::new(),
+        app_version: String::new(),
     };
     Ok(d.identity()?.public.to_vec())
 }
@@ -235,6 +255,7 @@ pub fn pair_code(
     let id = dev.identity()?;
     let dir = dev.dir()?;
     let kind = parse_kind(&kind)?;
+    dev.announce();
     let relay = if relay.is_empty() {
         sai_link::relay_url()
     } else {
@@ -274,6 +295,7 @@ pub fn pair_qr(
     let id = dev.identity()?;
     let dir = dev.dir()?;
     let kind = parse_kind(&kind)?;
+    dev.announce();
     let hint = lan_hint.as_deref().filter(|h| !h.is_empty());
     let r = sai_link::pair_with_qr_as(&id, &dir, &uri, &name, kind, hint)
         .map_err(|e| pair_err(e, false))?;
@@ -322,6 +344,7 @@ pub fn connect(dev: Device, desktop_id: String, lan_hint: Option<String>) -> Res
     if let Some(h) = lan_hint.filter(|h| !h.is_empty()) {
         p.lan_addr = Some(h);
     }
+    dev.announce();
     let client = LinkClient::connect_with(id, p).map_err(|e| {
         let kind = if e.kind() == io::ErrorKind::PermissionDenied {
             "not_paired"
@@ -464,6 +487,18 @@ impl Link {
     #[frb(sync)]
     pub fn is_connected(&self) -> bool {
         self.client.is_connected()
+    }
+
+    /// What the desktop said about itself on the latest connect (it may
+    /// have been updated while the link was down).
+    #[frb(sync)]
+    pub fn host_info(&self) -> HostInfo {
+        let h = self.client.host_info();
+        HostInfo {
+            name: h.name,
+            app_version: h.app_version,
+            features: h.features,
+        }
     }
 
     /// `"lan"` or `"relay"`: the transport in use (or last used).

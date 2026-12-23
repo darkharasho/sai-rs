@@ -95,13 +95,33 @@ pub(crate) fn device_name() -> String {
         .unwrap_or_else(|| "sai link device".into())
 }
 
+/// The app version devices send in their hello, set by the app (the phone
+/// app passes its own build name, so a version bump doesn't have to change
+/// the native library). Unset: this crate's version.
+static APP_VERSION: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
+
+/// Set the `app_version` this process's device hellos carry (pairing and
+/// connect). Empty: back to this crate's version.
+pub fn set_app_version(v: &str) {
+    *APP_VERSION.write().unwrap_or_else(|p| p.into_inner()) = v.trim().to_string();
+}
+
+pub(crate) fn app_version() -> String {
+    let v = APP_VERSION.read().unwrap_or_else(|p| p.into_inner());
+    if v.is_empty() {
+        env!("CARGO_PKG_VERSION").to_string()
+    } else {
+        v.clone()
+    }
+}
+
 pub(crate) fn device_hello(name: &str, kind: Option<PeerKind>) -> Msg {
     Msg::Hello {
         version: proto::VERSION,
         min_version: proto::MIN_VERSION,
         name: name.to_string(),
         os: std::env::consts::OS.to_string(),
-        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        app_version: app_version(),
         features: vec![],
         kind: kind.map(|k| kind_str(k).to_string()),
     }
@@ -387,4 +407,28 @@ pub fn pair_with_qr_over_as(
     c.pairing.relay = p.relay.clone();
     c.pairing.lan_addr = p.lan_addr.clone();
     Ok((p, sas, c))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn version_of(m: Msg) -> String {
+        match m {
+            Msg::Hello { app_version, .. } => app_version,
+            other => panic!("not a hello: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hello_carries_the_apps_version() {
+        // The only test touching the process-wide version.
+        set_app_version("2.4.0");
+        assert_eq!(version_of(device_hello("p", None)), "2.4.0");
+        set_app_version("");
+        assert_eq!(
+            version_of(device_hello("p", None)),
+            env!("CARGO_PKG_VERSION")
+        );
+    }
 }

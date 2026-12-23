@@ -10,6 +10,7 @@ import '../kit/kit.dart';
 import '../layout/breakpoints.dart';
 import '../layout/shell_state.dart';
 import '../layout/views.dart';
+import '../link/connections.dart';
 import '../theme/sai_theme.dart';
 import '../theme/tokens.g.dart';
 import 'editor_view.dart';
@@ -80,18 +81,25 @@ Widget _note(BuildContext context, String text, {Color? color}) {
   );
 }
 
+/// What to show when [machine] is known not to serve [feature] (an older
+/// sai-rs there), or null when it does (or can't say yet).
+String? _missing(WidgetRef ref, String machine, String feature, String what) {
+  final m = ref.watch(connectionsProvider.select((c) => c.of(machine)));
+  return m != null && m.lacks(feature) ? m.updateNote(what) : null;
+}
+
 // ---------------------------------------------------------------------------
 // Files.
 
 /// The files view's content: the open file, or (on a phone, where there
 /// is no list pane) the tree to pick one from.
-class FilesSlot extends StatelessWidget {
+class FilesSlot extends ConsumerWidget {
   const FilesSlot({super.key, required this.place});
 
   final ShellPlace place;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final machine = place.machineId;
     final project = place.project;
     final file = place.file;
@@ -101,6 +109,10 @@ class FilesSlot extends StatelessWidget {
         empty: 'Pick a project.',
       );
     }
+    final note = file != null
+        ? _missing(ref, machine, 'buffer', 'open files')
+        : _missing(ref, machine, 'files', 'browse files');
+    if (note != null) return SlotPlaceholder(view: SaiView.files, empty: note);
     final Widget child;
     if (file != null) {
       child = FileScreen(
@@ -117,19 +129,24 @@ class FilesSlot extends StatelessWidget {
 }
 
 /// The files view's list: the project's tree.
-class FilesListSlot extends StatelessWidget {
+class FilesListSlot extends ConsumerWidget {
   const FilesListSlot({super.key, required this.place});
 
   final ShellPlace place;
 
   @override
-  Widget build(BuildContext context) {
-    if (place.machineId == null || place.project == null) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    final machine = place.machineId;
+    if (machine == null || place.project == null) {
       return const SlotPlaceholder(
         view: SaiView.files,
         empty: 'Pick a project.',
         list: true,
       );
+    }
+    final note = _missing(ref, machine, 'files', 'browse files');
+    if (note != null) {
+      return SlotPlaceholder(view: SaiView.files, empty: note, list: true);
     }
     return KeyedSubtree(
       key: const ValueKey('slot-files-list'),
@@ -281,13 +298,13 @@ class _FileTreeViewState extends ConsumerState<FileTreeView> {
 // ---------------------------------------------------------------------------
 // Canvases.
 
-class CanvasSlot extends StatelessWidget {
+class CanvasSlot extends ConsumerWidget {
   const CanvasSlot({super.key, required this.place});
 
   final ShellPlace place;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final machine = place.machineId;
     final project = place.project;
     final name = place.canvas;
@@ -297,6 +314,8 @@ class CanvasSlot extends StatelessWidget {
         empty: 'Pick a project.',
       );
     }
+    final note = _missing(ref, machine, 'canvas', 'see canvases');
+    if (note != null) return SlotPlaceholder(view: SaiView.canvas, empty: note);
     final Widget child;
     if (name != null) {
       child = CanvasScreen(
@@ -315,19 +334,24 @@ class CanvasSlot extends StatelessWidget {
   }
 }
 
-class CanvasListSlot extends StatelessWidget {
+class CanvasListSlot extends ConsumerWidget {
   const CanvasListSlot({super.key, required this.place});
 
   final ShellPlace place;
 
   @override
-  Widget build(BuildContext context) {
-    if (place.machineId == null || place.project == null) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    final machine = place.machineId;
+    if (machine == null || place.project == null) {
       return const SlotPlaceholder(
         view: SaiView.canvas,
         empty: 'Pick a project.',
         list: true,
       );
+    }
+    final note = _missing(ref, machine, 'canvas', 'see canvases');
+    if (note != null) {
+      return SlotPlaceholder(view: SaiView.canvas, empty: note, list: true);
     }
     return KeyedSubtree(
       key: const ValueKey('slot-canvas-list'),

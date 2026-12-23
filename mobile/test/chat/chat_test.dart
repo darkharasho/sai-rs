@@ -319,6 +319,21 @@ void main() {
     });
   });
 
+  testWidgets('older_desktop_hides_queued_remove', (tester) async {
+    final desk = ChatDesk(
+      snap([item('user', 'go')], working: true, queued: ['then run clippy']),
+      setup: (link) => link.hostInfo = const HostInfo(
+        name: 'studio',
+        appVersion: '0.8.0',
+        features: ['chat', 'workspaces', 'notify'],
+      ),
+    );
+    await openChat(tester, desk);
+    expect(find.text('then run clippy'), findsOneWidget);
+    // No `chat_unqueue`: no remove button to fail with `unknown op`.
+    expect(find.byKey(ChatKeys.unqueue(0)), findsNothing);
+  });
+
   testWidgets('send_while_busy_queues', (tester) async {
     final desk = ChatDesk(snap([item('user', 'go')], working: true));
     await openChat(tester, desk);

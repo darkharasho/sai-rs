@@ -29,6 +29,7 @@ pub use pairing::{
     PairingOffer, QrOffer, REFUSAL, REFUSED_BUSY, REFUSED_NOT_PAIRED, REFUSED_SHUTTING_DOWN,
     normalize_code, pair_with_code, pair_with_code_as, pair_with_code_over, pair_with_code_over_as,
     pair_with_qr, pair_with_qr_as, pair_with_qr_over, pair_with_qr_over_as, parse_qr,
+    set_app_version,
 };
 pub use pake::{Side, code, exchange};
 pub use server::{

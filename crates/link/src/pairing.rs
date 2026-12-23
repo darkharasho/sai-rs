@@ -30,7 +30,7 @@ use crate::{DesktopId, Pairing, Path, PeerKind, SecureChannel, Wire, noise, pake
 pub use crate::device::{
     CANCEL_POLL, Confirm, ConfirmCancel, QrOffer, normalize_code, pair_with_code,
     pair_with_code_as, pair_with_code_over, pair_with_code_over_as, pair_with_qr, pair_with_qr_as,
-    pair_with_qr_over, pair_with_qr_over_as, parse_qr,
+    pair_with_qr_over, pair_with_qr_over_as, parse_qr, set_app_version,
 };
 pub use crate::wire::ModeWire;
 

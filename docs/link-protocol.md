@@ -319,11 +319,13 @@ MUST be ignored (not an error). Fields marked optional may be absent or
 - `kind` (optional): `phone`, `tablet` or `desktop`. Sent by a device that is
   pairing; unknown values are shown as is. Desktops omit it.
 - `features` (absent means none): strings; this version defines `chat`,
-  `workspaces`, `notify`, `files`, `buffer` and `canvas`. A side hides what
-  the other doesn't list and ignores unknown names. `files`, `buffer` and
-  `canvas` were added later (phase 2a) without a version bump: a desktop
-  without them answers their ops and topics with `unknown op` and
-  `unknown topic`.
+  `workspaces`, `notify`, `files`, `buffer`, `canvas` and `chat_unqueue`. A
+  side hides what the other doesn't list and ignores unknown names.
+  `files`, `buffer`, `canvas` and `chat_unqueue` were added later (phase
+  2a) without a version bump: a desktop without them answers their ops and
+  topics with `unknown op` and `unknown topic`. `chat_unqueue` means the
+  desktop serves `chat.unqueue` (it comes with `chat`). Devices send no
+  features.
 
 Each side sends exactly one `hello`: the device first, then the desktop
 (sections 4.4 and 5).
@@ -467,8 +469,9 @@ absolute desktop paths. `args` is a JSON object.
   chat's `queued`) back out of the queue, unsent. `text` must be that
   message's text, so a queue that changed meanwhile doesn't lose the wrong
   one: if it isn't, nothing changes and the request fails with
-  `not in the queue any more`. Subscribers get the new `queued`. A desktop
-  older than this op answers `unknown op: chat.unqueue`.
+  `not in the queue any more`. Subscribers get the new `queued`. Needs
+  feature `chat_unqueue`; a desktop older than this op answers
+  `unknown op: chat.unqueue`.
 - `chat.inject`: adds the message to the running turn. With a provider
   that can't take messages mid-turn, the desktop queues it instead (sent
   when the turn ends) and still answers `{}`; the change shows in the

@@ -56,7 +56,7 @@ impl Host for MockRef {
             name: "workstation".into(),
             os: "linux".into(),
             app_version: "0.0.0-test".into(),
-            features: vec![],
+            features: vec!["chat".into(), "files".into()],
         }
     }
 
@@ -124,6 +124,7 @@ fn device(dir: &std::path::Path) -> Device {
     Device {
         private: new_identity(),
         dir: dir.to_string_lossy().into_owned(),
+        app_version: "1.0.0-test".into(),
     }
 }
 
@@ -185,6 +186,7 @@ fn a_bad_private_key_is_an_error_not_a_file() {
     let dev = Device {
         private: vec![7; 16],
         dir: tmp.path().to_string_lossy().into_owned(),
+        app_version: String::new(),
     };
     assert!(connect(dev.clone(), "x".into(), None).is_err());
     assert!(
@@ -234,6 +236,15 @@ fn pair_code_then_connect_roundtrip() {
     let link = connect(dev.clone(), did.clone(), Some(loopback(&srv))).unwrap();
     assert_eq!(link.path(), "lan");
     assert!(!link.is_refused());
+    // What the desktop's hello said, for the app to hide what it lacks.
+    assert_eq!(
+        link.host_info(),
+        crate::api::HostInfo {
+            name: "workstation".into(),
+            app_version: "0.0.0-test".into(),
+            features: vec!["chat".into(), "files".into()],
+        }
+    );
     let echoed = link
         .request("echo".into(), r#"{"x":1}"#.into(), 5000)
         .unwrap();
@@ -474,6 +485,7 @@ fn errors_carry_stable_kinds() {
     let bad_key = Device {
         private: vec![1; 3],
         dir: dev.dir.clone(),
+        app_version: String::new(),
     };
     assert_eq!(
         kind_of(connect(bad_key, "x".into(), None).err().unwrap()),
