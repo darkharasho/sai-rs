@@ -1,14 +1,17 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_riverpod/misc.dart' show KeepAliveLink;
 
 import '../chat/chat_data.dart' show ProjectKey, errorText;
 import '../link/connections.dart';
 import '../link/link_api.dart';
 import '../theme/tokens.g.dart';
 import 'buffer_text.dart';
+import 'edit_ops.dart';
 
 /// `<root>/<rest>` without a doubled slash.
 String joinRoot(String root, String rest) =>
@@ -300,6 +303,12 @@ class BufferState {
     this.selection,
     this.rev = 0,
     this.spans,
+    this.editing = false,
+    this.unsaved = false,
+    this.saving = false,
+    this.note,
+    this.canUndo = false,
+    this.canRedo = false,
   });
 
   final bool loaded;
@@ -325,6 +334,18 @@ class BufferState {
   /// Spans per line, the controller's own list.
   final List<List<HighlightSpan>?>? spans;
 
+  /// The pencil is on: taps place a caret and bring the keyboard up.
+  final bool editing;
+
+  /// The phone edited the file since it last saved it.
+  final bool unsaved;
+  final bool saving;
+
+  /// A passing word about editing (a refused edit, a failed save).
+  final String? note;
+  final bool canUndo;
+  final bool canRedo;
+
   bool get reconnecting => loaded && (lost || offline);
 
   /// The spans of line [i] (empty while unknown).
@@ -346,6 +367,12 @@ class BufferState {
     bool? offline,
     EditorSelection? Function()? selection,
     List<List<HighlightSpan>?>? Function()? spans,
+    bool? editing,
+    bool? unsaved,
+    bool? saving,
+    String? Function()? note,
+    bool? canUndo,
+    bool? canRedo,
   }) => BufferState(
     loaded: loaded ?? this.loaded,
     version: version ?? this.version,
@@ -359,7 +386,53 @@ class BufferState {
     selection: selection != null ? selection() : this.selection,
     rev: rev + 1,
     spans: spans != null ? spans() : this.spans,
+    editing: editing ?? this.editing,
+    unsaved: unsaved ?? this.unsaved,
+    saving: saving ?? this.saving,
+    note: note != null ? note() : this.note,
+    canUndo: canUndo ?? this.canUndo,
+    canRedo: canRedo ?? this.canRedo,
   );
+}
+
+/// How a save went.
+enum SaveOutcome {
+  saved,
+
+  /// The file changed on the computer's disk since it was read: nothing
+  /// was written (`buffer.save` `{saved: false, conflict: "disk"}`).
+  diskConflict,
+  failed,
+}
+
+/// Edits of the phone's not yet in the computer's text: sent as one
+/// `buffer.edit` once [due].
+class _Batch {
+  _Batch(this.edits);
+
+  List<BufferEdit> edits;
+
+  /// Its `edit_id` once sent; its event carries it back.
+  String? id;
+
+  /// Typing paused: send it as soon as the batch before it is in.
+  bool due = false;
+
+  bool get sent => id != null;
+}
+
+/// One step of the phone's undo (or redo): edits that take the text back
+/// (in order, against the text as it is now).
+class _Step {
+  _Step(this.edits, {this.caret = -1, this.typing = false});
+
+  List<BufferEdit> edits;
+
+  /// Where typing went on (UTF-8): a typed char right there joins the
+  /// step, while [typing].
+  int caret;
+  bool typing;
+  int bytes = 0;
 }
 
 /// One open file: its `buffer/<path>` subscription, the text with live
@@ -412,6 +485,45 @@ class BufferController extends Notifier<BufferState> {
   double scrollY = 0;
   double scrollX = 0;
 
+  /// How long typing rests before its edits go out.
+  static const sendAfter = Duration(milliseconds: 150);
+
+  /// How long a save waits for the edits before it to be in.
+  static const drainTimeout = Duration(seconds: 15);
+
+  /// The protocol's limits per `buffer.edit`, with room to spare.
+  static const _maxEdits = 900;
+  static const _maxBatchBytes = 1 << 20;
+
+  /// Undo steps kept.
+  static const _maxSteps = 200;
+
+  /// The computer's text (of [BufferState.version]) while the phone has
+  /// edits it hasn't confirmed; null when it's the same as [_text].
+  BufferText? _server;
+  final _pending = <_Batch>[];
+  Timer? _send;
+
+  /// The fate of a sent batch is unknown (the link dropped): nothing more
+  /// goes out until a fresh snapshot shows what the computer has.
+  bool _awaitSnapshot = false;
+  KeepAliveLink? _keep;
+  final _undo = <_Step>[];
+  final _redo = <_Step>[];
+
+  /// The phone's text when the computer refused its edits: offered back
+  /// as an undo step once the computer's text is in.
+  String? _lostText;
+  String? _lostNote;
+
+  /// Bumped when the phone's edits are dropped: answers to requests made
+  /// before are ignored.
+  int _gen = 0;
+  final _drained = <Completer<bool>>[];
+  late final String _idPrefix =
+      'm${math.Random().nextInt(1 << 32).toRadixString(36)}-';
+  int _ids = 0;
+
   @override
   BufferState build() {
     ref.onDispose(() {
@@ -419,6 +531,10 @@ class BufferController extends Notifier<BufferState> {
       _spanTimer?.cancel();
       _settle?.cancel();
       _throttle?.cancel();
+      _send?.cancel();
+      for (final c in _drained) {
+        if (!c.isCompleted) c.complete(false);
+      }
       unawaited(_sub?.cancel());
       _sub = null;
     });
@@ -473,6 +589,8 @@ class BufferController extends Notifier<BufferState> {
 
   void _lost(LinkHandle link, bool delivered) {
     _sub = null;
+    // An edit's event may be lost with it: the next snapshot tells.
+    if (_pending.any((b) => b.sent)) _awaitSnapshot = true;
     if (!delivered && link.isConnected && !link.isRefused) {
       state = state.copyWith(
         error: () => "Can't open this file on the computer.",
@@ -502,26 +620,92 @@ class BufferController extends Notifier<BufferState> {
     final text = j['text'];
     final lines = j['lines'];
     final language = j['language'];
-    _text = !tooLarge && text is String ? BufferText(text) : null;
+    final fresh = !tooLarge && text is String ? text : null;
+    final v = version is int ? version : 0;
+    if (fresh != null && _keepsLocal(fresh, v)) {
+      _awaitSnapshot = false;
+      state = state.copyWith(
+        loaded: true,
+        version: v,
+        language: language is String ? language : '',
+        error: () => null,
+        lost: false,
+      );
+      _flush();
+      return;
+    }
+    // The phone's edits can't stand on this text: kept as an undo step.
+    final mine = _lostText ?? (_pending.isEmpty ? null : _text?.text);
+    final why = _lostNote ?? (mine != null ? _clashNote : null);
+    final old = _text;
+    final sameText = old != null && fresh != null && old.text == fresh;
+    _dropPending();
+    _lostText = null;
+    _lostNote = null;
+    _awaitSnapshot = false;
+    _text = fresh != null ? BufferText(fresh) : null;
     final count = _text?.lineCount ?? (lines is int ? lines : 0);
     _spans = List<List<HighlightSpan>?>.filled(
       _text?.lineCount ?? 0,
       null,
       growable: true,
     );
+    if (!sameText) {
+      _undo.clear();
+      _redo.clear();
+    }
+    String? note = state.note;
+    if (mine != null && fresh != null && mine != fresh) {
+      final back = diffEdit(fresh, mine)!;
+      _undo.add(_Step([back]));
+      note = why;
+    }
     _newVersion(settle: false);
+    final t = _text;
     state = state.copyWith(
       loaded: true,
-      version: version is int ? version : 0,
+      version: v,
       language: language is String ? language : '',
       lines: count,
-      tooLarge: tooLarge || _text == null,
-      text: () => _text,
+      tooLarge: tooLarge || t == null,
+      text: () => t,
       error: () => null,
       lost: false,
-      selection: () => null,
+      selection: () =>
+          state.editing && t != null ? _clamp(state.selection, t) : null,
       spans: () => _spans,
+      note: () => note,
+      canUndo: _undo.isNotEmpty,
+      canRedo: _redo.isNotEmpty,
+      editing: state.editing && t != null,
     );
+  }
+
+  static const _clashNote =
+      'Your edit clashed with a change on the computer. Undo brings it back.';
+
+  /// A fresh snapshot [fresh] of version [v] while the phone has edits
+  /// out: true when they still stand on it (none, or just the first, got
+  /// in), and they're kept to send again.
+  bool _keepsLocal(String fresh, int v) {
+    final server = _server;
+    if (_lostText != null || server == null || _pending.isEmpty) return false;
+    final known = server.text;
+    if (fresh != known) {
+      final first = _pending.first;
+      if (!first.sent) return false;
+      final after = server.copy();
+      if (!after.apply(first.edits) || after.text != fresh) return false;
+      _pending.removeAt(0);
+    }
+    _server = BufferText(fresh);
+    for (final b in _pending) {
+      b
+        ..id = null
+        ..due = true;
+    }
+    if (_pending.isEmpty) _settled();
+    return true;
   }
 
   void _event(Object? j) {
@@ -532,10 +716,12 @@ class BufferController extends Notifier<BufferState> {
       _retry?.cancel();
       unawaited(_sub?.cancel());
       _sub = null;
+      _dropPending();
       state = state.copyWith(
         error: () => j['error'] == 'outside project'
             ? 'This file is outside the project now.'
             : j['error'] as String,
+        editing: false,
       );
       return;
     }
@@ -543,6 +729,75 @@ class BufferController extends Notifier<BufferState> {
     final edits = BufferEdit.listFrom(j['edits']);
     final t = _text;
     if (version is! int || edits == null || t == null) return;
+    if (_awaitSnapshot) return;
+    final server = _server;
+    var rebuilt = false;
+    if (server != null && _pending.isNotEmpty) {
+      final first = _pending.first;
+      final id = j['edit_id'];
+      if (first.sent && id is String && id == first.id) {
+        // The phone's own edit, in.
+        _pending.removeAt(0);
+        if (!server.apply(edits)) return _refused('bad range');
+        if (!sameEdits(edits, first.edits)) {
+          // The computer placed it otherwise (next to its own typing):
+          // its text plus the edits still out.
+          final mine = server.copy();
+          for (final b in _pending) {
+            if (!mine.apply(b.edits)) return _refused('conflict');
+          }
+          _text = mine;
+          _spans = List<List<HighlightSpan>?>.filled(
+            mine.lineCount,
+            null,
+            growable: true,
+          );
+          _undo.clear();
+          _redo.clear();
+          rebuilt = true;
+        }
+      } else {
+        // The computer's edit, made before the phone's got there: the
+        // phone's move past it, as the computer will move them.
+        final flat = [for (final b in _pending) ...b.edits];
+        final tr = transformEdits(edits, flat);
+        if (tr == null) return _refused('conflict');
+        if (!server.apply(edits)) return _refused('bad range');
+        var i = 0;
+        for (final b in _pending) {
+          b.edits = tr.local.sublist(i, i + b.edits.length);
+          i += b.edits.length;
+        }
+        if (!_applyRemote(t, tr.remote)) return _refused('bad range');
+      }
+    } else if (!_applyRemote(t, edits)) {
+      debugPrint('sai files: an edit of ${key.topic} did not fit; resyncing');
+      _resubscribe();
+      return;
+    }
+    if (_pending.isEmpty) _settled();
+    final now = _text!;
+    _newVersion(settle: true);
+    state = state.copyWith(
+      version: version,
+      lines: now.lineCount,
+      text: rebuilt ? () => now : null,
+      spans: rebuilt ? () => _spans : null,
+      selection: () => _clamp(state.selection, now),
+      canUndo: _undo.isNotEmpty,
+      canRedo: _redo.isNotEmpty,
+    );
+    _askVisible();
+    _flush();
+  }
+
+  /// Apply the computer's [edits] to the phone's text [t]: spans, the
+  /// selection and the undo history move with them. False when they
+  /// don't fit.
+  bool _applyRemote(BufferText t, List<BufferEdit> edits) {
+    final sel = state.selection;
+    final a = sel == null ? null : t.offsetAt(sel.start);
+    final b = sel == null ? null : t.offsetAt(sel.end);
     final ok = t.apply(
       edits,
       onChange: (c) => _spans.replaceRange(
@@ -551,18 +806,81 @@ class BufferController extends Notifier<BufferState> {
         List<List<HighlightSpan>?>.filled(c.added, null),
       ),
     );
-    if (!ok) {
-      debugPrint('sai files: an edit of ${key.topic} did not fit; resyncing');
-      _resubscribe();
-      return;
+    if (!ok) return false;
+    _rebaseSteps(_undo, edits);
+    _rebaseSteps(_redo, edits);
+    if (a != null && b != null) {
+      state = state.copyWith(
+        selection: () => EditorSelection(
+          t.positionAt(shiftOffset(a, edits)),
+          t.positionAt(shiftOffset(b, edits)),
+        ),
+      );
     }
-    _newVersion(settle: true);
-    state = state.copyWith(
-      version: version,
-      lines: t.lineCount,
-      selection: () => _clamp(state.selection, t),
-    );
-    _askVisible();
+    return true;
+  }
+
+  /// Move undo steps past the computer's [edits] (made on the text as it
+  /// is now): each step against the text the steps above it leave. A step
+  /// the edits overlap can't be undone any more, nor the ones under it.
+  static void _rebaseSteps(List<_Step> steps, List<BufferEdit> edits) {
+    var cur = edits;
+    for (var i = steps.length - 1; i >= 0; i--) {
+      final s = steps[i];
+      if (i == steps.length - 1 && s.caret >= 0) {
+        s.caret = shiftOffset(s.caret, cur);
+      }
+      final tr = transformEdits(cur, s.edits);
+      if (tr == null) {
+        steps.removeRange(0, i + 1);
+        return;
+      }
+      s.edits = tr.local;
+      cur = tr.remote;
+    }
+  }
+
+  /// The phone's edits are all in.
+  void _settled() {
+    _server = null;
+    _keep?.close();
+    _keep = null;
+    for (final c in _drained) {
+      if (!c.isCompleted) c.complete(true);
+    }
+    _drained.clear();
+  }
+
+  /// Forget the edits not yet in (the computer's text replaces them).
+  void _dropPending() {
+    _gen++;
+    _send?.cancel();
+    _send = null;
+    _pending.clear();
+    _server = null;
+    _keep?.close();
+    _keep = null;
+    for (final c in _drained) {
+      if (!c.isCompleted) c.complete(false);
+    }
+    _drained.clear();
+  }
+
+  /// The computer refused the phone's edits ([why]: `conflict`, a bad
+  /// range, read-only…): take its text afresh, and keep the phone's as
+  /// an undo step.
+  void _refused(String why) {
+    final t = _text;
+    _lostText ??= t?.text;
+    _lostNote = why == 'conflict'
+        ? _clashNote
+        : "The computer didn't take your edit ($why). Undo brings it back.";
+    _dropPending();
+    _undo.clear();
+    _redo.clear();
+    _awaitSnapshot = true;
+    state = state.copyWith(canUndo: false, canRedo: false);
+    _resubscribe();
   }
 
   EditorSelection? _clamp(EditorSelection? s, BufferText t) {
@@ -616,8 +934,10 @@ class BufferController extends Notifier<BufferState> {
     final t = _text;
     final link = _link;
     if (v == null || t == null || link == null || state.tooLarge) return;
-    // Right after an edit: the settle timer asks.
-    if (_settle != null) return;
+    // Right after an edit: the settle timer asks. While the phone has
+    // edits out, the computer's spans are for another text: its event
+    // brings a new version, which asks.
+    if (_settle != null || _server != null) return;
     final last = v.$2.clamp(0, t.lineCount - 1);
     for (var c = v.$1 ~/ chunk; c <= last ~/ chunk; c++) {
       if (_fresh.contains(c) || _asking.contains(c)) continue;
@@ -658,7 +978,12 @@ class BufferController extends Notifier<BufferState> {
     } finally {
       if (ref.mounted && state.version == version) _asking.remove(c);
     }
-    if (!ref.mounted || state.version != version || r is! Map) return;
+    if (!ref.mounted ||
+        state.version != version ||
+        r is! Map ||
+        _server != null) {
+      return;
+    }
     final got = r['version'];
     final lines = r['lines'];
     if (got != version || lines is! List) {
@@ -697,7 +1022,280 @@ class BufferController extends Notifier<BufferState> {
   }
 
   void select(EditorSelection? s) {
+    if (_undo.isNotEmpty) _undo.last.typing = false;
     if (s != state.selection) state = state.copyWith(selection: () => s);
+  }
+
+  // -------------------------------------------------------------------
+  // Editing (`buffer.edit`, `buffer.save`).
+
+  /// Turn the pencil on or off.
+  void setEditing(bool on) {
+    if (on == state.editing) return;
+    if (on && (_text == null || state.tooLarge)) return;
+    state = state.copyWith(editing: on, note: () => null);
+  }
+
+  void clearNote() {
+    if (state.note != null) state = state.copyWith(note: () => null);
+  }
+
+  /// Replace [range] of the text with [text] and put the caret after it,
+  /// [back] UTF-16 units before its end (a pair's closing half). [typing]:
+  /// a typed char, which joins the undo step of the chars typed before it.
+  void edit(
+    EditorSelection range,
+    String text, {
+    int back = 0,
+    bool typing = false,
+  }) {
+    final t = _text;
+    if (t == null || state.tooLarge || !state.editing) return;
+    final a = t.offsetAt(range.start);
+    final b = t.offsetAt(range.end);
+    if (a == b && text.isEmpty) return;
+    final e = BufferEdit(a, b, text);
+    _local([e], typing: typing && !text.contains('\n'));
+    final end = a + utf8Length(text);
+    final at = end - utf8Length(text.substring(text.length - back));
+    final p = t.positionAt(at);
+    state = state.copyWith(selection: () => EditorSelection(p, p));
+  }
+
+  /// Apply the phone's own [edits] to its text, keep them to send, and
+  /// record how to take them back: on the undo stack, or (for an undo)
+  /// on [into].
+  void _local(
+    List<BufferEdit> edits, {
+    bool typing = false,
+    List<_Step>? into,
+  }) {
+    final t = _text!;
+    _server ??= t.copy();
+    final back = <BufferEdit>[];
+    for (final e in edits) {
+      final gone = t.slice(e.start, e.end);
+      if (gone == null) return;
+      back.insert(0, BufferEdit(e.start, e.start + utf8Length(e.text), gone));
+      t.apply(
+        [e],
+        onChange: (c) => _spans.replaceRange(
+          c.first,
+          c.first + c.removed,
+          List<List<HighlightSpan>?>.filled(c.added, null),
+        ),
+      );
+    }
+    _queue(edits);
+    if (into != null) {
+      into.add(_Step(back));
+    } else {
+      _redo.clear();
+      _record(back, edits, typing);
+    }
+    if (_undo.length > _maxSteps) _undo.removeAt(0);
+    if (_redo.length > _maxSteps) _redo.removeAt(0);
+    state = state.copyWith(
+      lines: t.lineCount,
+      unsaved: true,
+      note: () => null,
+      canUndo: _undo.isNotEmpty,
+      canRedo: _redo.isNotEmpty,
+    );
+  }
+
+  void _record(List<BufferEdit> back, List<BufferEdit> done, bool typing) {
+    final last = done.last;
+    final caret = last.start + utf8Length(last.text);
+    final top = _undo.isEmpty ? null : _undo.last;
+    final size = done.fold(0, (n, e) => n + utf8Length(e.text));
+    final joins =
+        typing &&
+        top != null &&
+        top.typing &&
+        done.length == 1 &&
+        (last.start == top.caret || last.end == top.caret) &&
+        top.bytes + size <= 40;
+    if (joins) {
+      top.edits = [...back, ...top.edits];
+      top.caret = caret;
+      top.bytes += size;
+      return;
+    }
+    _undo.add(_Step(back, caret: caret, typing: typing)..bytes = size);
+  }
+
+  void undo() => _step(_undo, _redo);
+
+  void redo() => _step(_redo, _undo);
+
+  void _step(List<_Step> from, List<_Step> to) {
+    final t = _text;
+    if (from.isEmpty || t == null || state.tooLarge) return;
+    final s = from.removeLast();
+    _local(s.edits, into: to);
+    final last = s.edits.last;
+    final p = t.positionAt(last.start + utf8Length(last.text));
+    state = state.copyWith(
+      selection: () => EditorSelection(p, p),
+      canUndo: _undo.isNotEmpty,
+      canRedo: _redo.isNotEmpty,
+    );
+  }
+
+  /// Keep [edits] to send: onto the batch being typed, or a new one; it
+  /// goes out once typing rests for [sendAfter].
+  void _queue(List<BufferEdit> edits) {
+    _keep ??= ref.keepAlive();
+    var b = _pending.isEmpty || _pending.last.sent ? null : _pending.last;
+    for (final e in edits) {
+      if (b == null ||
+          b.edits.length >= _maxEdits ||
+          b.edits.fold(0, (n, e) => n + e.text.length) > _maxBatchBytes) {
+        b = _Batch([]);
+        _pending.add(b);
+      }
+      final merged = b.edits.isEmpty ? null : mergeEdits(b.edits.last, e);
+      if (merged != null) {
+        b.edits.removeLast();
+        if (merged.start != merged.end || merged.text.isNotEmpty) {
+          b.edits.add(merged);
+        }
+      } else {
+        b.edits.add(e);
+      }
+    }
+    _pending.removeWhere((b) => !b.sent && b.edits.isEmpty);
+    if (_pending.isEmpty) {
+      // Typed and taken back before it went out.
+      _settled();
+      return;
+    }
+    _send?.cancel();
+    _send = Timer(sendAfter, () {
+      _send = null;
+      if (!ref.mounted) return;
+      for (final b in _pending) {
+        b.due = true;
+      }
+      _flush();
+    });
+  }
+
+  /// Send the first batch, when it's due and nothing is out.
+  void _flush() {
+    final link = _link;
+    if (_awaitSnapshot || link == null || _pending.isEmpty) return;
+    final b = _pending.first;
+    if (b.sent || !b.due) return;
+    if (b.edits.isEmpty) {
+      _pending.removeAt(0);
+      if (_pending.isEmpty) _settled();
+      return _flush();
+    }
+    final id = b.id = '$_idPrefix${++_ids}';
+    final gen = _gen;
+    unawaited(_post(link, b, id, gen));
+  }
+
+  Future<void> _post(LinkHandle link, _Batch b, String id, int gen) async {
+    try {
+      await link.call('buffer.edit', {
+        'root': key.root,
+        'path': key.path,
+        'base_version': state.version,
+        'edits': [
+          for (final e in b.edits)
+            {
+              'range': [e.start, e.end],
+              'text': e.text,
+            },
+        ],
+        'edit_id': id,
+      });
+      // Its event (before or after this answer) confirms it.
+    } catch (e) {
+      if (!ref.mounted || gen != _gen || !_pending.contains(b)) return;
+      if (e is LinkError && e.kind == LinkErrorKind.failed) {
+        _refused(e.message);
+      } else {
+        // Never answered: did it get in? A fresh snapshot tells.
+        debugPrint('sai files: edit ${key.path}: $e');
+        _awaitSnapshot = true;
+        if (identical(link, _link) && link.isConnected) _resubscribe();
+      }
+    }
+  }
+
+  /// Wait until every edit is in the computer's text (true), or dropped.
+  Future<bool> _drain() {
+    if (_pending.isEmpty) return Future.value(true);
+    for (final b in _pending) {
+      b.due = true;
+    }
+    _send?.cancel();
+    _send = null;
+    _flush();
+    final c = Completer<bool>();
+    _drained.add(c);
+    return c.future.timeout(drainTimeout, onTimeout: () => false);
+  }
+
+  /// Save the file on the computer: the edits go out first, then
+  /// `buffer.save` of the version they made. [force] overwrites a file
+  /// that changed on disk.
+  Future<(SaveOutcome, String?)> save({bool force = false}) async {
+    if (state.saving) return (SaveOutcome.failed, null);
+    state = state.copyWith(saving: true, note: () => null);
+    (SaveOutcome, String?) out;
+    var saved = -1;
+    try {
+      if (!await _drain()) {
+        out = (
+          SaveOutcome.failed,
+          "Your edits didn't reach the computer. Not saved.",
+        );
+      } else {
+        final link = _link;
+        if (link == null) {
+          throw const LinkError(LinkErrorKind.offline, 'not connected');
+        }
+        final r = await link.call('buffer.save', {
+          'root': key.root,
+          'path': key.path,
+          'version': state.version,
+          if (force) 'force': true,
+        });
+        if (r is Map && r['saved'] == true) {
+          final v = r['version'];
+          saved = v is int ? v : state.version;
+          out = (SaveOutcome.saved, null);
+        } else if (r is Map && r['conflict'] == 'disk') {
+          out = (SaveOutcome.diskConflict, null);
+        } else {
+          out = (SaveOutcome.failed, 'The computer did not save it.');
+        }
+      }
+    } catch (e) {
+      out = (SaveOutcome.failed, 'Not saved: ${errorText(e)}');
+    }
+    if (!ref.mounted) return out;
+    state = state.copyWith(
+      saving: false,
+      // Typing that went in meanwhile isn't saved.
+      unsaved: saved >= state.version && _pending.isEmpty ? false : null,
+      note: () => out.$2,
+    );
+    return out;
+  }
+
+  /// Take the computer's text afresh (after a save found the disk
+  /// changed): the phone's edits stay unsaved on the computer.
+  void reload() {
+    state = state.copyWith(
+      note: () => 'Not saved. The file changed on the computer; your edits are still unsaved there.',
+    );
+    _resubscribe();
   }
 
   /// The selected text, or null.
@@ -719,6 +1317,28 @@ class BufferController extends Notifier<BufferState> {
       ..write('\n')
       ..write(t.line(l1).substring(0, c1));
     return b.toString();
+  }
+
+  /// One step of indent for this file: a tab where lines start with
+  /// tabs, else as many spaces as its smallest indent (4 when none).
+  String indentUnit() {
+    final t = _text;
+    if (t == null) return '    ';
+    var tabs = 0;
+    var spaces = 0;
+    var least = 0;
+    for (var i = 0; i < t.lineCount && i < 1000; i++) {
+      final l = t.line(i);
+      if (l.startsWith('\t')) {
+        tabs++;
+      } else if (l.startsWith(' ') && l.trim().isNotEmpty) {
+        spaces++;
+        final n = l.length - l.trimLeft().length;
+        if (n >= 2 && (least == 0 || n < least)) least = n;
+      }
+    }
+    if (tabs > spaces) return '\t';
+    return ' ' * (least >= 2 && least <= 8 ? least : 4);
   }
 
   void selectAll() {

@@ -48,10 +48,11 @@ class LineChange {
   final int added;
 }
 
-/// The UTF-8 length of [s] without encoding it.
-int utf8Length(String s) {
+/// The UTF-8 length of [s] (of its first [end] UTF-16 units) without
+/// encoding it.
+int utf8Length(String s, [int? end]) {
   var n = 0;
-  final len = s.length;
+  final len = end ?? s.length;
   for (var i = 0; i < len; i++) {
     final u = s.codeUnitAt(i);
     if (u < 0x80) {
@@ -60,7 +61,7 @@ int utf8Length(String s) {
       n += 2;
     } else if (u >= 0xD800 &&
         u <= 0xDBFF &&
-        i + 1 < len &&
+        i + 1 < s.length &&
         (s.codeUnitAt(i + 1) & 0xFC00) == 0xDC00) {
       n += 4;
       i++;
@@ -93,8 +94,9 @@ int charToUtf16(String line, int col) {
   return i;
 }
 
-/// A read-only text as lines, with each line's UTF-8 start so the
-/// desktop's byte-range edits apply without scanning the whole text.
+/// A text as lines, with each line's UTF-8 start so byte-range edits
+/// (the desktop's and the phone's own) apply without scanning the whole
+/// text.
 ///
 /// An edit re-reads only the lines it touches; the starts of the lines
 /// after it shift by one integer add each.
@@ -140,6 +142,64 @@ class BufferText {
 
   /// The whole text (built on demand: copying it out).
   String get text => _lines.join('\n');
+
+  /// A copy that edits don't share.
+  BufferText copy() => BufferText._copy(this);
+
+  BufferText._copy(BufferText o) {
+    _lines = List.of(o._lines);
+    _lineBytes = List.of(o._lineBytes);
+    _starts = List.of(o._starts);
+    _maxLength = o._maxLength;
+  }
+
+  /// The UTF-8 offset of line [line], UTF-16 column [col] (both clamped
+  /// into the text; a column inside a surrogate pair moves before it).
+  int offsetAt((int, int) p) {
+    final l = p.$1.clamp(0, _lines.length - 1);
+    final s = _lines[l];
+    var c = p.$2.clamp(0, s.length);
+    if (c > 0 &&
+        c < s.length &&
+        (s.codeUnitAt(c) & 0xFC00) == 0xDC00 &&
+        (s.codeUnitAt(c - 1) & 0xFC00) == 0xD800) {
+      c--;
+    }
+    return _starts[l] + utf8Length(s, c);
+  }
+
+  /// The line and UTF-16 column of UTF-8 offset [b], clamped into the
+  /// text (an offset inside a char moves to its start).
+  (int, int) positionAt(int b) {
+    final at = b.clamp(0, byteLength);
+    for (var back = 0; back < 4; back++) {
+      final p = _locate(at - back);
+      if (p != null) return p;
+    }
+    return (0, 0);
+  }
+
+  /// The text of UTF-8 range [start, end), or null when it isn't on char
+  /// boundaries inside the text.
+  String? slice(int start, int end) {
+    if (end < start) return null;
+    final a = _locate(start);
+    final b = _locate(end);
+    if (a == null || b == null) return null;
+    final (l0, c0) = a;
+    final (l1, c1) = b;
+    if (l0 == l1) return _lines[l0].substring(c0, c1);
+    final out = StringBuffer(_lines[l0].substring(c0));
+    for (var i = l0 + 1; i < l1; i++) {
+      out
+        ..write('\n')
+        ..write(_lines[i]);
+    }
+    out
+      ..write('\n')
+      ..write(_lines[l1].substring(0, c1));
+    return out.toString();
+  }
 
   /// The line holding byte [b] and the UTF-16 column there, or null when
   /// [b] is past the end or inside a char.

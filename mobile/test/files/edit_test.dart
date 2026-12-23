@@ -1,0 +1,665 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:sai_rs/files/editor_view.dart';
+import 'package:sai_rs/files/files_data.dart';
+import 'package:sai_rs/layout/screen.dart';
+import 'package:sai_rs/layout/shell_state.dart';
+import 'package:sai_rs/link/link_api.dart';
+
+import '../support/fake_link_api.dart';
+import '../support/link_harness.dart';
+import '../support/shell_harness.dart';
+import 'files_test.dart'
+    show
+        FilesDesk,
+        big,
+        bufferSnap,
+        bufferTopic,
+        container,
+        fixtures,
+        openFile,
+        root,
+        spansFor;
+
+/// Versions are seeded from the desktop's clock in milliseconds: past
+/// 32 bits.
+const v0 = 1766400000000;
+
+/// A desktop that applies `buffer.edit`s as the real one does when
+/// nothing else changed: the event (with the `edit_id`) goes out first,
+/// then the answer.
+class EditServer {
+  EditServer(this.path, {this.version = v0});
+
+  final String path;
+  int version;
+
+  /// Hold the next answers until completed (null answers at once).
+  Completer<void>? gate;
+
+  /// Echo nothing: the test sends the events itself.
+  bool manual = false;
+
+  void install(FakeLink link) {
+    link.on('buffer.edit', (args) async {
+      final a = args! as Map;
+      await gate?.future;
+      if (manual) return {'version': version};
+      version++;
+      link.topic(bufferTopic(path)).event({
+        'version': version,
+        'edits': a['edits'],
+        'edit_id': a['edit_id'],
+      });
+      return {'version': version};
+    });
+  }
+}
+
+FileKey keyOf(String path) => FileKey('d1', root, path);
+
+BufferState bufferOf(WidgetTester tester, String path) =>
+    container(tester).read(bufferProvider(keyOf(path)));
+
+BufferController ctrlOf(WidgetTester tester, String path) =>
+    container(tester).read(bufferProvider(keyOf(path)).notifier);
+
+/// What the keyboard has: the editor's last value, typed into.
+class Ime {
+  Ime(this.tester);
+
+  final WidgetTester tester;
+  TextEditingValue? _value;
+  int _seen = -1;
+
+  TextEditingValue get value {
+    final log = tester.testTextInput.log;
+    final last = log.lastIndexWhere(
+      (c) => c.method == 'TextInput.setEditingState',
+    );
+    if (last > _seen || _value == null) {
+      _seen = last;
+      _value = TextEditingValue.fromJSON(tester.testTextInput.editingState!);
+    }
+    return _value!;
+  }
+
+  /// Type [s] at the caret (over the selection).
+  Future<void> type(String s) async {
+    final v = value;
+    final sel = v.selection;
+    final text = v.text.replaceRange(sel.start, sel.end, s);
+    final next = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: sel.start + s.length),
+    );
+    _value = next;
+    _seen = tester.testTextInput.log.lastIndexWhere(
+      (c) => c.method == 'TextInput.setEditingState',
+    );
+    tester.testTextInput.updateEditingValue(next);
+    await tester.pump();
+  }
+
+  /// Backspace once.
+  Future<void> backspace() async {
+    final v = value;
+    final sel = v.selection;
+    final start = sel.isCollapsed ? sel.start - 1 : sel.start;
+    final next = TextEditingValue(
+      text: v.text.replaceRange(start, sel.end, ''),
+      selection: TextSelection.collapsed(offset: start),
+    );
+    _value = next;
+    _seen = tester.testTextInput.log.lastIndexWhere(
+      (c) => c.method == 'TextInput.setEditingState',
+    );
+    tester.testTextInput.updateEditingValue(next);
+    await tester.pump();
+  }
+}
+
+/// Open [path] (a snapshot of [text]) on a phone, turn editing on and
+/// tap line [line] at column [col].
+Future<Ime> openEditing(
+  WidgetTester tester,
+  FilesDesk desk,
+  String path, {
+  int line = 0,
+  int col = 0,
+}) async {
+  await openFile(tester, desk, path);
+  await tester.tap(find.byKey(FilesKeys.editToggle));
+  await tester.pumpAndSettle();
+  await tapAt(tester, line, col);
+  return Ime(tester);
+}
+
+/// Tap the editor at [line], [col] (columns of a monospace cell).
+Future<void> tapAt(WidgetTester tester, int line, int col) async {
+  final origin = tester.getTopLeft(find.byKey(FilesKeys.editorScroll));
+  final cell = EditorPainter.debugCell;
+  final lineH = EditorPainter.debugLineHeight;
+  final y = editorScrollY(tester);
+  await tester.tapAt(
+    origin +
+        Offset(
+          EditorPainter.debugTextLeft + col * cell + 1,
+          (line + 0.5) * lineH - y,
+        ),
+  );
+  await tester.pumpAndSettle();
+}
+
+double editorScrollY(WidgetTester tester) => tester
+    .state<ScrollableState>(
+      find
+          .descendant(
+            of: find.byKey(FilesKeys.editorScroll),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    )
+    .position
+    .pixels;
+
+FilesDesk deskWith(
+  String path,
+  String text, {
+  EditServer? server,
+  int version = v0,
+  void Function(FakeLink)? setup,
+}) => FilesDesk(
+  setup: (link) {
+    link
+        .topic(bufferTopic(path))
+        .snapshotOnSubscribe(bufferSnap(text, version: version));
+    link.on('buffer.spans', (a) => spansFor(a, version));
+    server?.install(link);
+    setup?.call(link);
+  },
+);
+
+/// iOS's answer on the Duo cover screen: the status bar runs down the
+/// right-hand column, under the camera.
+class _DuoScreen extends NativeScreenNotifier {
+  @override
+  NativeScreen build() => const NativeScreen(
+    statusBar: Rect.fromLTWH(407, 0, 59, 230),
+    safeArea: EdgeInsets.fromLTRB(0, 0, 59, 21),
+  );
+}
+
+void main() {
+  testWidgets('typing_sends_debounced_edits', (tester) async {
+    final server = EditServer('a.rs');
+    final desk = deskWith('a.rs', 'fn a() {}\nfn b() {}\n', server: server);
+    final ime = await openEditing(tester, desk, 'a.rs', line: 1, col: 9);
+    expect(tester.testTextInput.isVisible, isTrue);
+    for (final ch in ['x', 'y', 'z']) {
+      await ime.type(ch);
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    // Typing still going on: nothing sent yet.
+    expect(desk.link.sent('buffer.edit'), isEmpty);
+    expect(bufferOf(tester, 'a.rs').text!.line(1), 'fn b() {}xyz');
+    await tester.pump(const Duration(milliseconds: 150));
+    await tester.pump();
+    final sent = desk.link.sent('buffer.edit');
+    expect(sent, hasLength(1));
+    final args = sent.single.args! as Map;
+    expect(args['root'], root);
+    expect(args['path'], 'a.rs');
+    expect(args['base_version'], v0);
+    expect(args['edits'], [
+      {
+        'range': [19, 19],
+        'text': 'xyz',
+      },
+    ]);
+    expect(args['edit_id'], isA<String>());
+    // The request has the fixture's shape (docs/link-protocol.md).
+    final req = jsonDecode(
+      File('${fixtures.path}/req_buffer_edit.json').readAsStringSync(),
+    ) as Map<String, Object?>;
+    expect(args.keys.toSet(), (req['args']! as Map).keys.toSet());
+    await tester.pumpAndSettle();
+    // Its own event changed nothing more.
+    var s = bufferOf(tester, 'a.rs');
+    expect(s.version, v0 + 1);
+    expect(s.text!.text, 'fn a() {}\nfn b() {}xyz\n');
+    expect(s.unsaved, isTrue);
+
+    // A backspace and a letter: the next request is made against the
+    // version the first one made.
+    await ime.backspace();
+    await ime.type('Z');
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pumpAndSettle();
+    final second = desk.link.sent('buffer.edit').last.args! as Map;
+    expect(second['base_version'], v0 + 1);
+    s = bufferOf(tester, 'a.rs');
+    expect(s.text!.text, 'fn a() {}\nfn b() {}xyZ\n');
+    expect(s.version, v0 + 2);
+    expect(desk.link.sent('buffer.edit'), hasLength(2));
+  });
+
+  testWidgets('unacked_edits_survive_incoming_change', (tester) async {
+    final server = EditServer('a.rs')..manual = true;
+    final gate = server.gate = Completer<void>();
+    final desk = deskWith('a.rs', 'line one\nline two\n', server: server);
+    final ime = await openEditing(tester, desk, 'a.rs', line: 1);
+    await ime.type('X');
+    await tester.pump(const Duration(milliseconds: 200));
+    final sent = desk.link.sent('buffer.edit');
+    expect(sent, hasLength(1));
+    final id = (sent.single.args! as Map)['edit_id'];
+    expect((sent.single.args! as Map)['edits'], [
+      {
+        'range': [9, 9],
+        'text': 'X',
+      },
+    ]);
+    // The computer types at the top before the phone's edit gets there.
+    final topic = desk.link.topic(bufferTopic('a.rs'));
+    topic.event({
+      'version': v0 + 1,
+      'edits': [
+        {
+          'range': [0, 0],
+          'text': '// top\n',
+        },
+      ],
+    });
+    await tester.pump();
+    var s = bufferOf(tester, 'a.rs');
+    expect(s.text!.text, '// top\nline one\nXline two\n');
+    expect(s.version, v0 + 1);
+    // Typing goes on meanwhile: kept, and sent after the first is in.
+    await ime.type('Y');
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(desk.link.sent('buffer.edit'), hasLength(1));
+    expect(
+      bufferOf(tester, 'a.rs').text!.text,
+      '// top\nline one\nXYline two\n',
+    );
+    // The phone's edit, rebased by the computer past the new line.
+    topic.event({
+      'version': v0 + 2,
+      'edits': [
+        {
+          'range': [16, 16],
+          'text': 'X',
+        },
+      ],
+      'edit_id': id,
+    });
+    gate.complete();
+    await tester.pump();
+    await tester.pump();
+    s = bufferOf(tester, 'a.rs');
+    expect(s.text!.text, '// top\nline one\nXYline two\n');
+    expect(s.version, v0 + 2);
+    final next = desk.link.sent('buffer.edit');
+    expect(next, hasLength(2));
+    final a2 = next.last.args! as Map;
+    expect(a2['base_version'], v0 + 2);
+    expect(a2['edits'], [
+      {
+        'range': [17, 17],
+        'text': 'Y',
+      },
+    ]);
+    // Another edit from the computer after the phone's: applied as is.
+    topic.event({
+      'version': v0 + 3,
+      'edits': [
+        {
+          'range': [0, 2],
+          'text': '#',
+        },
+      ],
+    });
+    topic.event({
+      'version': v0 + 4,
+      'edits': [
+        {
+          'range': [16, 16],
+          'text': 'Y',
+        },
+      ],
+      'edit_id': a2['edit_id'],
+    });
+    await tester.pumpAndSettle();
+    s = bufferOf(tester, 'a.rs');
+    expect(s.version, v0 + 4);
+    // The second edit was sent against v0 + 2, so the computer moved it
+    // past its own; the phone's guess and the computer's agree.
+    expect(s.text!.text, '# top\nline one\nXYline two\n');
+  });
+
+  testWidgets('conflict_resyncs_keeps_undo', (tester) async {
+    final desk = deskWith(
+      'a.rs',
+      'abc\n',
+      setup: (link) => link.on(
+        'buffer.edit',
+        (_) => throw const LinkError(LinkErrorKind.failed, 'conflict'),
+      ),
+    );
+    final ime = await openEditing(tester, desk, 'a.rs', col: 3);
+    final topic = desk.link.topic(bufferTopic('a.rs'));
+    // The computer changed the same place meanwhile.
+    topic.snapshotOnSubscribe(bufferSnap('abd\n', version: v0 + 5));
+    await ime.type('!');
+    expect(bufferOf(tester, 'a.rs').text!.text, 'abc!\n');
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pumpAndSettle();
+    expect(desk.link.sent('buffer.edit'), hasLength(1));
+    // Subscribed again: the computer's text, with a note.
+    expect(topic.subscribes, hasLength(2));
+    var s = bufferOf(tester, 'a.rs');
+    expect(s.text!.text, 'abd\n');
+    expect(s.version, v0 + 5);
+    expect(find.byKey(FilesKeys.note), findsOneWidget);
+    // Undo brings the phone's text back, sent as an edit of the new text.
+    desk.link.on('buffer.edit', (args) {
+      final a = args! as Map;
+      topic.event({
+        'version': v0 + 6,
+        'edits': a['edits'],
+        'edit_id': a['edit_id'],
+      });
+      return {'version': v0 + 6};
+    });
+    await tester.tap(find.byKey(FilesKeys.key('undo')));
+    await tester.pump();
+    expect(bufferOf(tester, 'a.rs').text!.text, 'abc!\n');
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pumpAndSettle();
+    final a = desk.link.sent('buffer.edit').last.args! as Map;
+    expect(a['base_version'], v0 + 5);
+    s = bufferOf(tester, 'a.rs');
+    expect(s.text!.text, 'abc!\n');
+    expect(s.version, v0 + 6);
+    // And redo takes the computer's text again.
+    await tester.tap(find.byKey(FilesKeys.key('redo')));
+    await tester.pump();
+    expect(bufferOf(tester, 'a.rs').text!.text, 'abd\n');
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('edits_out_survive_a_dropped_subscription', (tester) async {
+    final server = EditServer('a.rs')
+      ..manual = true
+      ..gate = Completer<void>();
+    final desk = deskWith('a.rs', 'abc\n', server: server);
+    final ime = await openEditing(tester, desk, 'a.rs', col: 3);
+    await ime.type('1');
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(desk.link.sent('buffer.edit'), hasLength(1));
+    final topic = desk.link.topic(bufferTopic('a.rs'));
+    // The subscription drops before the edit's event; the computer never
+    // got it: sent again against the fresh text.
+    topic.snapshotOnSubscribe(bufferSnap('abc\n', version: v0 + 3));
+    topic.lose();
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pump();
+    var sent = desk.link.sent('buffer.edit');
+    expect(sent, hasLength(2));
+    final a2 = sent.last.args! as Map;
+    expect(a2['base_version'], v0 + 3);
+    expect(a2['edit_id'], isNot((sent.first.args! as Map)['edit_id']));
+    expect(bufferOf(tester, 'a.rs').text!.text, 'abc1\n');
+    // Dropped again, and this time it got in: not sent a third time.
+    topic.snapshotOnSubscribe(bufferSnap('abc1\n', version: v0 + 4));
+    topic.lose();
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pump();
+    sent = desk.link.sent('buffer.edit');
+    expect(sent, hasLength(2));
+    final s = bufferOf(tester, 'a.rs');
+    expect(s.text!.text, 'abc1\n');
+    expect(s.version, v0 + 4);
+    // Typing goes on from there.
+    await ime.type('2');
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(
+      (desk.link.sent('buffer.edit').last.args! as Map)['base_version'],
+      v0 + 4,
+    );
+  });
+
+  testWidgets('save_and_disk_conflict_sheet', (tester) async {
+    final server = EditServer('a.rs');
+    final saves = <Map<Object?, Object?>>[];
+    final desk = deskWith(
+      'a.rs',
+      'hello\n',
+      server: server,
+      setup: (link) => link.on('buffer.save', (args) {
+        final a = args! as Map;
+        saves.add(a);
+        if (a['force'] != true && saves.length == 1) {
+          return {'saved': false, 'conflict': 'disk'};
+        }
+        return {'saved': true, 'version': a['version']};
+      }),
+    );
+    final ime = await openEditing(tester, desk, 'a.rs', col: 5);
+    await ime.type('!');
+    // Saving straight away sends the edit first, then saves its version.
+    await tester.tap(find.byKey(FilesKeys.save));
+    await tester.pumpAndSettle();
+    expect(desk.link.sent('buffer.edit'), hasLength(1));
+    expect(saves.first, {'root': root, 'path': 'a.rs', 'version': v0 + 1});
+    // The disk changed under it: a sheet asks.
+    expect(find.byKey(FilesKeys.saveSheet), findsOneWidget);
+    expect(find.text('KEEP MINE'), findsOneWidget);
+    expect(find.text('RELOAD'), findsOneWidget);
+    await tester.tap(find.text('KEEP MINE'));
+    await tester.pumpAndSettle();
+    expect(saves.last, {
+      'root': root,
+      'path': 'a.rs',
+      'version': v0 + 1,
+      'force': true,
+    });
+    expect(find.byKey(FilesKeys.saveSheet), findsNothing);
+    expect(bufferOf(tester, 'a.rs').unsaved, isFalse);
+
+    // Again, and this time reload: the computer's text comes fresh.
+    saves.clear();
+    await ime.type('?');
+    final topic = desk.link.topic(bufferTopic('a.rs'));
+    topic.snapshotOnSubscribe(bufferSnap('from disk\n', version: v0 + 9));
+    await tester.tap(find.byKey(FilesKeys.save));
+    await tester.pumpAndSettle();
+    expect(find.byKey(FilesKeys.saveSheet), findsOneWidget);
+    await tester.tap(find.text('RELOAD'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(FilesKeys.saveSheet), findsNothing);
+    expect(topic.subscribes, hasLength(2));
+    expect(bufferOf(tester, 'a.rs').text!.text, 'from disk\n');
+    expect(saves, hasLength(1));
+  });
+
+  testWidgets('save_failure_shows_reason', (tester) async {
+    final desk = deskWith(
+      'a.rs',
+      'hello\n',
+      server: EditServer('a.rs'),
+      setup: (link) => link.on(
+        'buffer.save',
+        (_) => throw const LinkError(LinkErrorKind.failed, 'permission denied'),
+      ),
+    );
+    await openEditing(tester, desk, 'a.rs');
+    await tester.tap(find.byKey(FilesKeys.save));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('permission denied'), findsOneWidget);
+  });
+
+  testWidgets('editor_cursor_stays_above_keyboard_short', (tester) async {
+    const duo = Size(466, 678);
+    useScreen(tester, duo);
+    const r = 3.0;
+    const pad = FakeViewPadding(right: 59 * r, bottom: 21 * r);
+    tester.view.padding = pad;
+    tester.view.viewPadding = pad;
+    addTearDown(tester.view.resetPadding);
+    addTearDown(tester.view.resetViewPadding);
+    addTearDown(tester.view.resetViewInsets);
+    final desk = deskWith('a.rs', big(200), server: EditServer('a.rs'));
+    await tester.pumpWidget(
+      shellApp(
+        desk.api,
+        overrides: [nativeScreenProvider.overrideWith(_DuoScreen.new)],
+      ),
+    );
+    await tester.pumpAndSettle();
+    final shell = container(tester).read(shellProvider.notifier);
+    shell.openProject('d1', root);
+    await tester.pumpAndSettle();
+    shell.openFile('a.rs');
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(FilesKeys.editToggle));
+    await tester.pumpAndSettle();
+    // A line near the foot of the editor.
+    final editor = tester.getRect(find.byKey(FilesKeys.editorScroll));
+    final lineH = EditorPainter.debugLineHeight;
+    final line = ((editor.height - lineH * 2) / lineH).floor();
+    await tapAt(tester, line, 4);
+    // The keyboard comes up over the lower half.
+    tester.view.viewInsets = const FakeViewPadding(bottom: 300 * r);
+    await tester.pumpAndSettle();
+    const kbTop = 678.0 - 300;
+    final row = tester.getRect(find.byKey(FilesKeys.keyRow));
+    expect(row.bottom, lessThanOrEqualTo(kbTop));
+    expect(row.bottom, greaterThan(kbTop - 8));
+    // Off the rail.
+    expect(row.right, lessThanOrEqualTo(407));
+    expect(row.height, greaterThanOrEqualTo(44));
+    // Every key a full target.
+    for (final name in FilesKeys.keyNames) {
+      final k = find.byKey(FilesKeys.key(name));
+      expect(k, findsOneWidget, reason: name);
+    }
+    final caret = caretRect(tester);
+    expect(caret, isNotNull);
+    final top = tester.getTopLeft(find.byKey(FilesKeys.editorScroll)).dy;
+    expect(caret!.top, greaterThanOrEqualTo(top));
+    expect(caret.bottom, lessThanOrEqualTo(row.top));
+    expect(bufferOf(tester, 'a.rs').selection!.start, (line, 4));
+
+    // Typing on the last line of the file keeps it in view too.
+    final ime = Ime(tester);
+    container(tester)
+        .read(bufferProvider(keyOf('a.rs')).notifier)
+        .select(const EditorSelection((199, 0), (199, 0)));
+    await tester.pumpAndSettle();
+    await ime.type('\n\n\n');
+    await tester.pumpAndSettle();
+    final c2 = caretRect(tester)!;
+    expect(c2.bottom, lessThanOrEqualTo(row.top));
+    expect(c2.top, greaterThanOrEqualTo(top));
+    expect(bufferOf(tester, 'a.rs').selection!.start, (202, 0));
+  });
+
+  testWidgets('key_row_pairs_and_moves', (tester) async {
+    final desk = deskWith('a.rs', 'ab\ncd\n', server: EditServer('a.rs'));
+    await openEditing(tester, desk, 'a.rs', col: 1);
+    await tester.tap(find.byKey(FilesKeys.key('parens')));
+    await tester.pump();
+    expect(bufferOf(tester, 'a.rs').text!.line(0), 'a()b');
+    expect(bufferOf(tester, 'a.rs').selection!.start, (0, 2));
+    await tester.tap(find.byKey(FilesKeys.key('down')));
+    await tester.pump();
+    expect(bufferOf(tester, 'a.rs').selection!.start, (1, 2));
+    await tester.tap(find.byKey(FilesKeys.key('tab')));
+    await tester.pump();
+    expect(bufferOf(tester, 'a.rs').text!.line(1), 'cd    ');
+    await tester.tap(find.byKey(FilesKeys.key('undo')));
+    await tester.pump();
+    expect(bufferOf(tester, 'a.rs').text!.line(1), 'cd');
+    await tester.tap(find.byKey(FilesKeys.key('undo')));
+    await tester.pump();
+    expect(bufferOf(tester, 'a.rs').text!.line(0), 'ab');
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('edit_toggle_hidden_without_feature', (tester) async {
+    final desk = deskWith(
+      'a.rs',
+      'fn a() {}\n',
+      setup: (link) => link.hostInfo = const HostInfo(
+        name: 'studio',
+        appVersion: '0.9.0',
+        features: ['chat', 'workspaces', 'notify', 'files', 'buffer'],
+      ),
+    );
+    await openFile(tester, desk, 'a.rs');
+    expect(bufferOf(tester, 'a.rs').text!.line(0), 'fn a() {}');
+    expect(find.byKey(FilesKeys.editToggle), findsNothing);
+    expect(find.byKey(FilesKeys.save), findsNothing);
+    // Taps don't bring a keyboard up.
+    final origin = tester.getTopLeft(find.byKey(FilesKeys.editorScroll));
+    await tester.tapAt(origin + const Offset(80, 8));
+    await tester.pumpAndSettle();
+    expect(tester.testTextInput.isVisible, isFalse);
+  });
+
+  testWidgets('read_only_until_pencil', (tester) async {
+    final desk = deskWith('a.rs', 'fn a() {}\n', server: EditServer('a.rs'));
+    await openFile(tester, desk, 'a.rs');
+    expect(find.byKey(FilesKeys.editToggle), findsOneWidget);
+    expect(find.byKey(FilesKeys.save), findsOneWidget);
+    // Scrolling and tapping a file to read it doesn't start editing.
+    await tapAt(tester, 0, 2);
+    expect(tester.testTextInput.isVisible, isFalse);
+    expect(find.byKey(FilesKeys.keyRow), findsNothing);
+    await tester.tap(find.byKey(FilesKeys.editToggle));
+    await tester.pumpAndSettle();
+    await tapAt(tester, 0, 2);
+    expect(tester.testTextInput.isVisible, isTrue);
+    expect(find.byKey(FilesKeys.keyRow), findsOneWidget);
+    // Off again: the keyboard goes.
+    await tester.tap(find.byKey(FilesKeys.editToggle));
+    await tester.pumpAndSettle();
+    expect(tester.testTextInput.isVisible, isFalse);
+    expect(find.byKey(FilesKeys.keyRow), findsNothing);
+  });
+
+  testWidgets('cmd_s_saves', (tester) async {
+    final saves = <Object?>[];
+    final desk = deskWith(
+      'a.rs',
+      'hello\n',
+      server: EditServer('a.rs'),
+      setup: (link) => link.on('buffer.save', (args) {
+        saves.add(args);
+        return {'saved': true, 'version': (args! as Map)['version']};
+      }),
+    );
+    await openFile(tester, desk, 'a.rs');
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyS);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await tester.pumpAndSettle();
+    expect(saves, hasLength(1));
+  });
+}
+
+/// The caret on screen, from the last paint.
+Rect? caretRect(WidgetTester tester) {
+  final c = EditorPainter.debugCaret;
+  if (c == null) return null;
+  return c.shift(tester.getTopLeft(find.byKey(FilesKeys.editorScroll)));
+}

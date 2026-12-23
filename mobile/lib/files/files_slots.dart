@@ -155,16 +155,112 @@ class FilesListSlot extends ConsumerWidget {
   }
 }
 
-/// An open file: its path and language over the editor.
-class FileScreen extends ConsumerWidget {
+/// An open file: its path and language over the editor, with the pencil
+/// (editing on or off) and save when the computer takes edits.
+class FileScreen extends ConsumerStatefulWidget {
   const FileScreen({super.key, required this.file});
 
   final FileKey file;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<FileScreen> createState() => _FileScreenState();
+}
+
+class _FileScreenState extends ConsumerState<FileScreen> {
+  FileKey get _file => widget.file;
+
+  bool get _canEdit {
+    final m = ref.read(connectionsProvider).of(_file.machineId);
+    return m?.features?.contains('buffer_edit') ?? false;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    HardwareKeyboard.instance.addHandler(_onKey);
+  }
+
+  @override
+  void dispose() {
+    HardwareKeyboard.instance.removeHandler(_onKey);
+    super.dispose();
+  }
+
+  /// ⌘S saves (an iPad's keyboard), whatever has focus, while this is
+  /// the top route.
+  bool _onKey(KeyEvent e) {
+    if (e is! KeyDownEvent || e.logicalKey != LogicalKeyboardKey.keyS) {
+      return false;
+    }
+    final kb = HardwareKeyboard.instance;
+    if (!kb.isMetaPressed && !kb.isControlPressed) return false;
+    if (!mounted || !(ModalRoute.of(context)?.isCurrent ?? true)) return false;
+    if (!_canEdit) return false;
+    unawaited(_save());
+    return true;
+  }
+
+  Future<void> _save({bool force = false}) async {
+    final ctrl = ref.read(bufferProvider(_file).notifier);
+    final (outcome, _) = await ctrl.save(force: force);
+    if (!mounted || outcome != SaveOutcome.diskConflict) return;
+    final choice = await showSaiSheet<String>(
+      context,
+      (context) => SaiSheet(
+        key: FilesKeys.saveSheet,
+        title: 'Changed on disk',
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              '${_file.path} changed on the computer since it was read. '
+              'Keep your version (overwriting that change), or reload '
+              "the computer's text?",
+              style: SaiTheme.of(context).body,
+            ),
+            const SizedBox(height: SaiSpace.m),
+            SaiButton(
+              label: 'Keep mine',
+              expand: true,
+              onPressed: () => Navigator.of(context).pop('mine'),
+            ),
+            const SizedBox(height: SaiSpace.s),
+            SaiButton(
+              label: 'Reload',
+              tone: SaiTone.ghost,
+              expand: true,
+              onPressed: () => Navigator.of(context).pop('reload'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted) return;
+    if (choice == 'mine') {
+      await _save(force: true);
+    } else if (choice == 'reload') {
+      ctrl.reload();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final c = SaiTheme.of(context).colors;
+    final file = _file;
     final language = ref.watch(bufferProvider(file).select((s) => s.language));
+    final (editing, unsaved, saving, editable) = ref.watch(
+      bufferProvider(file).select(
+        (s) => (s.editing, s.unsaved, s.saving, s.loaded && !s.tooLarge),
+      ),
+    );
+    final canEdit = ref.watch(
+      connectionsProvider.select(
+        (cs) =>
+            cs.of(file.machineId)?.features?.contains('buffer_edit') ?? false,
+      ),
+    );
+    final ctrl = ref.read(bufferProvider(file).notifier);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -177,11 +273,79 @@ class FileScreen extends ConsumerWidget {
                 )
               : null,
           trailing: [
-            if (language.isNotEmpty) SaiLabel(language, color: c.faint),
+            if (saving)
+              SaiLabel('saving…', color: c.faint)
+            else if (unsaved)
+              SaiLabel('unsaved', color: c.accent)
+            else if (language.isNotEmpty)
+              SaiLabel(language, color: c.faint),
+            if (canEdit && editable) ...[
+              _IconButton(
+                key: FilesKeys.editToggle,
+                icon: SaiIcons.pencil,
+                label: editing ? 'Stop editing' : 'Edit',
+                active: editing,
+                onTap: () => ctrl.setEditing(!editing),
+              ),
+              _IconButton(
+                key: FilesKeys.save,
+                icon: SaiIcons.save,
+                label: 'Save',
+                onTap: saving ? null : () => unawaited(_save()),
+              ),
+            ],
           ],
         ),
         Expanded(child: EditorView(file: file)),
       ],
+    );
+  }
+}
+
+/// A header's icon button: a touch target round a Lucide icon, amber
+/// while [active].
+class _IconButton extends StatelessWidget {
+  const _IconButton({
+    super.key,
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.active = false,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback? onTap;
+  final bool active;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = SaiTheme.of(context).colors;
+    return SaiPressable(
+      onTap: onTap,
+      label: label,
+      selected: active,
+      builder: (context, pressed) => DecoratedBox(
+        decoration: BoxDecoration(
+          color: active ? c.highlight : null,
+          borderRadius: BorderRadius.circular(SaiSpace.radius),
+        ),
+        child: SizedBox(
+          width: SaiKit.minTouch,
+          height: SaiKit.minTouch,
+          child: Center(
+            child: SaiIcon(
+              icon,
+              size: SaiIcon.large,
+              color: onTap == null
+                  ? c.faint
+                  : active || pressed
+                  ? c.accent
+                  : c.muted,
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

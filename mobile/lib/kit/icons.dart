@@ -42,6 +42,16 @@ abstract final class SaiIcons {
   static const file = LucideIcons.file;
   static const link = LucideIcons.link;
 
+  // Editing.
+  static const save = LucideIcons.save;
+  static const undo = LucideIcons.undo2;
+  static const redo = LucideIcons.redo2;
+  static const tab = LucideIcons.arrowRightToLine;
+  static const left = LucideIcons.arrowLeft;
+  static const right = LucideIcons.arrowRight;
+  static const up = LucideIcons.arrowUp;
+  static const down = LucideIcons.arrowDown;
+
   // Attachments.
   static const paperclip = LucideIcons.paperclip;
   static const image = LucideIcons.image;

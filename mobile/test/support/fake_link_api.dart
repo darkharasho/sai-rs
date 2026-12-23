@@ -248,6 +248,7 @@ class FakeLink implements LinkHandle {
     'canvas',
     'chat_unqueue',
     'attachments',
+    'buffer_edit',
   ];
 
   @override
