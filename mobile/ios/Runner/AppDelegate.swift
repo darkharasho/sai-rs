@@ -85,8 +85,11 @@ import UserNotifications
       channel.setMethodCallHandler { [weak self] call, result in
         guard let self = self else { return result(nil) }
         switch call.method {
+        case "authorize":
+          self.authorizePush(result)
         case "register":
-          self.registerForPush(result)
+          self.tokenWaiters.append(result)
+          UIApplication.shared.registerForRemoteNotifications()
         case "cancelRegister":
           // Dart gave up waiting: fail whatever still waits.
           self.failTokenWaiters("APNs did not answer")
@@ -111,9 +114,10 @@ import UserNotifications
     }
   }
 
-  /// Ask to show notifications (iOS asks the user once), then register
-  /// with APNs. `result` gets `{token, env}`, or nil when the user said no.
-  private func registerForPush(_ result: @escaping FlutterResult) {
+  /// Ask to show notifications (iOS asks the user once). `result` gets
+  /// whether they may; an error is a failure to ask, not the user's no.
+  /// `register` then asks APNs for the token (`{token, env}`).
+  private func authorizePush(_ result: @escaping FlutterResult) {
     UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) {
       granted, error in
       DispatchQueue.main.async {
@@ -122,9 +126,7 @@ import UserNotifications
           return result(
             FlutterError(code: "auth", message: error.localizedDescription, details: nil))
         }
-        guard granted else { return result(nil) }
-        self.tokenWaiters.append(result)
-        UIApplication.shared.registerForRemoteNotifications()
+        result(granted)
       }
     }
   }

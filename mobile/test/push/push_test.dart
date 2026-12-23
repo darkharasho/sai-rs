@@ -451,6 +451,23 @@ void main() {
     expect(relay.registers, hasLength(1));
   });
 
+  testWidgets('a_failure_is_retried_when_focus_returns_unhidden', (
+    tester,
+  ) async {
+    final api = _desk();
+    final native = FakePushNative()
+      ..registerError = const PushRegisterError('no network');
+    await _start(tester, api, native, FakePushRelay());
+    expect(_container(tester).read(pushProvider).status, PushStatus.failed);
+    native.registerError = null;
+    // A system prompt or sheet: inactive and back, never hidden.
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(native.registers, 2);
+    expect(_container(tester).read(pushProvider).status, PushStatus.ready);
+  });
+
   test('dart_aes_gcm_opens_the_desktop_fixture', () async {
     final plain = await aesGcmOpen(
       base64Decode(_fixture['key']! as String),

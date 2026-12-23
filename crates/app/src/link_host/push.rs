@@ -90,6 +90,10 @@ fn load_book(dir: &Path) -> Book {
         .unwrap_or_default()
 }
 
+/// Held while `push.json` is read for a change or written, so writes go
+/// one at a time and the last one writes the latest book.
+static SAVING: Mutex<()> = Mutex::new(());
+
 /// Write the book through a temp file and a rename: owner-only (0600) on
 /// Unix; on Windows it inherits the folder's ACL (the user's profile).
 fn save_book(dir: &Path, book: &Book) -> io::Result<()> {
@@ -128,6 +132,7 @@ pub(super) fn forget_in(dir: &Path, public: &[u8; 32]) {
     let _ = std::thread::Builder::new()
         .name("link-push-save".into())
         .spawn(move || {
+            let _one = lock(&SAVING);
             let mut book = load_book(&dir);
             if book.remove(&phone).is_some()
                 && let Err(e) = save_book(&dir, &book)
@@ -242,8 +247,10 @@ enum Outcome {
 struct State {
     book: Book,
     /// `push.state` as each connection last said it, by connection id.
-    /// A connection that never said is in the foreground.
-    foreground: HashMap<u64, bool>,
+    /// `push.state` as each phone last said it, by its key (standard
+    /// base64), whichever connection said it: a reconnect inherits it.
+    /// A phone that never said counts as in front while connected.
+    foreground: HashMap<String, bool>,
     /// When each phone's recent pushes went, for the rate limit.
     recent: HashMap<String, VecDeque<Instant>>,
     /// No posts at all before this (APNs isn't set up on the relay).
@@ -262,9 +269,6 @@ struct Inner {
     machine: OnceLock<String>,
     base: Mutex<String>,
     state: Mutex<State>,
-    /// Held while `push.json` is written, so writes go one at a time and
-    /// the last one writes the latest book.
-    saving: Mutex<()>,
     jobs: Mutex<Option<mpsc::SyncSender<Job>>>,
 }
 
@@ -310,14 +314,13 @@ impl Push {
                 phone_paused: HashMap::new(),
                 logged: None,
             }),
-            saving: Mutex::new(()),
             jobs: Mutex::new(None),
         }))
     }
 
     /// Write the book as it is now (never under the state lock).
     fn persist(&self) -> io::Result<()> {
-        let _one = lock(&self.0.saving);
+        let _one = lock(&SAVING);
         let book = lock(&self.0.state).book.clone();
         save_book(&self.0.dir, &book)
     }
@@ -364,7 +367,9 @@ impl Push {
             }
             ops::PUSH_STATE => match args.get("foreground").and_then(Value::as_bool) {
                 Some(fg) => {
-                    lock(&self.0.state).foreground.insert(peer.conn, fg);
+                    lock(&self.0.state)
+                        .foreground
+                        .insert(STANDARD.encode(peer.public), fg);
                     Ok(())
                 }
                 None => Err(bad("foreground")),
@@ -426,15 +431,13 @@ impl Push {
     }
 
     /// Whether a phone with push settings gets this note: it is still
-    /// paired and none of its live connections is in the foreground.
+    /// paired, and it has no live connection or last said it is in the
+    /// background.
     /// `peers` are the live connections, `paired` the paired keys.
     pub(super) fn notify(&self, note: &Note, peers: &[Peer], paired: &[[u8; 32]]) {
         let now = Instant::now();
         let jobs: Vec<Job> = {
             let mut st = lock(&self.0.state);
-            // Connections that ended said their last.
-            st.foreground
-                .retain(|conn, _| peers.iter().any(|p| p.conn == *conn));
             if st.paused_until.is_some_and(|t| now < t) {
                 return;
             }
@@ -454,10 +457,8 @@ impl Push {
                 if !paired.iter().any(|p| p[..] == public[..]) {
                     continue;
                 }
-                let in_front = peers
-                    .iter()
-                    .filter(|p| p.public[..] == public[..])
-                    .any(|p| foreground.get(&p.conn).copied().unwrap_or(true));
+                let connected = peers.iter().any(|p| p.public[..] == public[..]);
+                let in_front = connected && foreground.get(phone).copied().unwrap_or(true);
                 if in_front || phone_paused.contains_key(phone) {
                     continue;
                 }
@@ -861,6 +862,30 @@ mod tests {
                 .unwrap()
                 .contains(other_id)
         });
+    }
+
+    #[gpui::test]
+    fn a_reconnect_inherits_background_state(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let relay = Relay::start();
+        use_relay(cx, &relay);
+        call(cx, &fx, "push.enable", enable_args(PUSH_ID)).unwrap();
+        call(cx, &fx, "push.state", json!({"foreground": false})).unwrap();
+        // The link drops and comes back before the phone says anything.
+        fx.client.close();
+        until(cx, |cx| cx.update(|cx| peers(cx).is_empty()));
+        let again = fx.reconnect();
+        until(cx, |cx| cx.update(|cx| !peers(cx).is_empty()));
+        emit(&fx, notifications::Kind::Done, "x", cx);
+        got_n(cx, &relay, 1);
+        // Until it says it's in front.
+        req(cx, &again, "push.state", json!({"foreground": true})).unwrap();
+        emit(&fx, notifications::Kind::Done, "y", cx);
+        std::thread::sleep(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(relay.got().len(), 1);
+        again.close();
+        cx.update(stop);
     }
 
     #[gpui::test]

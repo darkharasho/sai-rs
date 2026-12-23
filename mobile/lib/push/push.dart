@@ -316,14 +316,17 @@ class Push extends Notifier<PushState> {
   }
 
   /// The app came to the front or left it: tell every desktop.
+  /// [fg] true also comes when the app regains focus without having been
+  /// hidden (after the permission prompt): a failed registration is tried
+  /// again then too.
   void setForeground(bool fg) {
-    if (_foreground == fg) return;
-    _foreground = fg;
     if (fg && state.status == PushStatus.failed) {
       // Only here: a failure isn't retried on every connection change.
       _registering = false;
       _onConnections(ref.read(connectionsProvider));
     }
+    if (_foreground == fg) return;
+    _foreground = fg;
     for (final m in _pushable()) {
       unawaited(
         m.link!

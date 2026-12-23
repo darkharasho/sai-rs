@@ -87,9 +87,18 @@ class ChannelPushNative implements PushNative {
 
   /// Null only when the user declined; an APNs failure or no answer in
   /// [registerTimeout] throws [PushRegisterError] (and the waiting call is
-  /// dropped on the iOS side).
+  /// dropped on the iOS side). The timeout starts once notifications are
+  /// allowed: the permission prompt waits on the user.
   @override
   Future<ApnsToken?> register() async {
+    try {
+      final allowed = await _channel.invokeMethod<bool>('authorize');
+      if (allowed != true) return null;
+    } on PlatformException catch (e) {
+      throw PushRegisterError(e.message ?? e.code);
+    } on MissingPluginException {
+      return null;
+    }
     final Map? r;
     try {
       r = await _channel.invokeMethod<Map>('register').timeout(registerTimeout);

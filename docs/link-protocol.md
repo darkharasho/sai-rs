@@ -836,13 +836,13 @@ forgets them when the pairing is revoked. All need feature `push`.
   padding). Sending it again replaces the earlier values. Returns `{}`.
 - `push.disable {}`: stop, and forget the values. Returns `{}`.
 - `push.state {foreground}`: `foreground` (bool) says whether the app is
-  in front. It holds for this connection; a connection that never sent it
-  counts as in front. Returns `{}`.
+  in front. It holds for the device until it says otherwise, across
+  reconnects (not across desktop restarts); a device that never sent it
+  counts as in front while connected. Returns `{}`.
 
 On each `notify` event (`done`, `approval`, `question`, `error`) the
 desktop pushes to every device with push values that is still paired and
-has no live connection in front (none at all, or each one's last
-`push.state` was `false`). It posts `{pushId, sendSecret, sealed, kind}`
+has no live connection, or whose last `push.state` was `false`. It posts `{pushId, sendSecret, sealed, kind}`
 to the relay's `POST /v1/push`, where `kind` is the event's kind and
 `sealed` is standard base64 of `nonce(12) ‖ ciphertext ‖ tag(16)`:
 AES-256-GCM with `key`, a random nonce and no associated data (CryptoKit's
