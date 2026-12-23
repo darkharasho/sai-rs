@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:cryptography/cryptography.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
@@ -31,7 +32,7 @@ final _fixture = jsonDecode(
 const _token =
     'abababababababababababababababababababababababababababababababab';
 
-/// APNs and CryptoKit, faked: opening knows the fixture's key and blob.
+/// APNs faked; opening is real AES-GCM ([aesGcmOpen]), as CryptoKit does.
 class FakePushNative implements PushNative {
   FakePushNative({this.token = const ApnsToken(_token, 'sandbox')});
 
@@ -41,17 +42,13 @@ class FakePushNative implements PushNative {
   final tapsCtl = StreamController<Map<String, Object?>>.broadcast();
   final opened = <String>[];
 
-  /// sealed → (key base64, plaintext).
-  final sealedNotes = <String, (String, String)>{
-    _fixture['sealed']! as String: (
-      _fixture['key']! as String,
-      _fixture['plain_text']! as String,
-    ),
-  };
+  /// When set, `register` throws it (APNs failed).
+  Object? registerError;
 
   @override
   Future<ApnsToken?> register() async {
     registers++;
+    if (registerError case final e?) throw e;
     return token;
   }
 
@@ -68,9 +65,30 @@ class FakePushNative implements PushNative {
   @override
   Future<Uint8List?> open(Uint8List key, String sealed) async {
     opened.add(base64Encode(key));
-    final n = sealedNotes[sealed];
-    if (n == null || n.$1 != base64Encode(key)) return null;
-    return Uint8List.fromList(utf8.encode(n.$2));
+    return aesGcmOpen(key, sealed);
+  }
+}
+
+/// What the iOS side does with CryptoKit, in pure Dart (tests only):
+/// nonce(12) ‖ ciphertext ‖ tag(16), AES-256-GCM, no associated data.
+Future<Uint8List?> aesGcmOpen(Uint8List key, String sealed) async {
+  try {
+    final all = base64Decode(sealed);
+    if (all.length < 28) return null;
+    final box = SecretBox(
+      all.sublist(12, all.length - 16),
+      nonce: all.sublist(0, 12),
+      mac: Mac(all.sublist(all.length - 16)),
+    );
+    final plain = await AesGcm.with256bits().decrypt(
+      box,
+      secretKey: SecretKey(key),
+    );
+    return Uint8List.fromList(plain);
+  } on SecretBoxAuthenticationError {
+    return null;
+  } on FormatException {
+    return null;
   }
 }
 
@@ -385,6 +403,64 @@ void main() {
     await tester.pumpAndSettle();
     expect(_container(tester).read(pushProvider).status, PushStatus.ready);
     expect(api.link('d1').sent('push.enable'), isNotEmpty);
+  });
+
+  testWidgets('a_reconnect_under_the_same_link_resends_state', (tester) async {
+    final api = _desk();
+    await _start(tester, api, FakePushNative(), FakePushRelay());
+    final link = api.link('d1');
+    expect(link.sent('push.state'), hasLength(1));
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    await tester.pump();
+    expect(link.sent('push.state').last.args, {'foreground': false});
+    // The link drops and comes back by itself: a new connection on the
+    // desktop, which must hear again that the app is away.
+    link.connected = false;
+    await tester.pump(Connections.poll * 2);
+    link.connected = true;
+    await tester.pump(Connections.poll * 2);
+    await tester.pump();
+    expect(link.sent('push.state'), hasLength(3));
+    expect(link.sent('push.state').last.args, {'foreground': false});
+    expect(link.sent('push.enable'), hasLength(2));
+    expect(api.handedOut['d1'], hasLength(1));
+  });
+
+  testWidgets('apns_failure_is_failed_not_declined_and_retried', (
+    tester,
+  ) async {
+    final api = _desk();
+    final native = FakePushNative()
+      ..registerError = const PushRegisterError('no network');
+    final relay = FakePushRelay();
+    await _start(tester, api, native, relay);
+    expect(_container(tester).read(pushProvider).status, PushStatus.failed);
+    showMachines(tester.element(find.byType(HomeGate)));
+    await tester.pumpAndSettle();
+    expect(find.text('off in iOS settings'), findsNothing);
+    native.registerError = null;
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    await tester.pump();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(native.registers, 2);
+    expect(_container(tester).read(pushProvider).status, PushStatus.ready);
+    expect(relay.registers, hasLength(1));
+  });
+
+  test('dart_aes_gcm_opens_the_desktop_fixture', () async {
+    final plain = await aesGcmOpen(
+      base64Decode(_fixture['key']! as String),
+      _fixture['sealed']! as String,
+    );
+    expect(utf8.decode(plain!), _fixture['plain_text']);
+    expect(
+      await aesGcmOpen(Uint8List(32), _fixture['sealed']! as String),
+      isNull,
+    );
   });
 
   testWidgets('declined_notifications_say_so', (tester) async {

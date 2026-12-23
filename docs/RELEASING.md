@@ -196,6 +196,11 @@ turns it on; if the export fails on a profile without push, enable it there
 and run the release again. Notifications need the relay's APNs secrets too
 (below).
 
+Tests open the desktop's sealed fixture (`crates/link/fixtures/v1/push`)
+with a Dart AES-GCM, not with the app's CryptoKit code in `AppDelegate.swift`
+(it only builds on macOS). TODO: on a Mac or the first TestFlight build,
+check that tapping a notification opens its chat.
+
 ## Secrets
 
 | Secret | Source |

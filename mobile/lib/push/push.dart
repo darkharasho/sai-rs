@@ -14,7 +14,7 @@ import 'push_native.dart';
 import 'push_relay.dart';
 import 'push_store.dart';
 
-export 'push_native.dart' show ApnsToken, PushNative;
+export 'push_native.dart' show ApnsToken, PushNative, PushRegisterError;
 export 'push_relay.dart' show PushRelay, RelayRegistration, RelaySecret;
 
 /// The desktop feature that serves `push.*` (docs/link-protocol.md).
@@ -34,7 +34,8 @@ enum PushStatus {
   /// No APNs here (the Linux build).
   unavailable,
 
-  /// The relay couldn't be reached or refused; tried again next launch.
+  /// APNs or the relay failed (not the user's choice); tried again when
+  /// the app next comes to the front.
   failed,
 }
 
@@ -118,7 +119,10 @@ class Push extends Notifier<PushState> {
   Future<void>? _loading;
   bool _registering = false;
 
-  /// Links that heard everything they need.
+  /// Links that heard everything they need, while connected. A link that
+  /// drops out (it reconnects under the same handle, as a new connection
+  /// the desktop knows nothing about) or closes leaves the set, so it
+  /// hears it all again once back.
   final _synced = <LinkHandle>{};
 
   /// Desktops with a sync under way.
@@ -172,7 +176,16 @@ class Push extends Notifier<PushState> {
 
   Future<void> _register() async {
     final native = ref.read(pushNativeProvider);
-    final token = await native.register();
+    final ApnsToken? token;
+    try {
+      token = await native.register();
+    } catch (e) {
+      // APNs failed or didn't answer: not the user's choice. Tried again
+      // when the app next comes to the front.
+      debugPrint('sai push: APNs registration failed: $e');
+      _setStatus(PushStatus.failed);
+      return;
+    }
     if (!ref.mounted) return;
     if (token == null) {
       _setStatus(
@@ -206,7 +219,6 @@ class Push extends Notifier<PushState> {
     } catch (e) {
       debugPrint('sai push: relay registration failed: $e');
       // Tried again when the app next comes to the front.
-      _registering = false;
       _setStatus(PushStatus.failed);
     }
   }
@@ -230,6 +242,8 @@ class Push extends Notifier<PushState> {
 
   void _sync() {
     if (!ref.mounted || _loading == null) return;
+    final live = {for (final m in _pushable()) m.link!};
+    _synced.removeWhere((l) => !live.contains(l));
     for (final m in _pushable()) {
       final l = m.link!;
       if (_synced.contains(l) || _syncing.contains(m.id)) continue;
@@ -306,6 +320,8 @@ class Push extends Notifier<PushState> {
     if (_foreground == fg) return;
     _foreground = fg;
     if (fg && state.status == PushStatus.failed) {
+      // Only here: a failure isn't retried on every connection change.
+      _registering = false;
       _onConnections(ref.read(connectionsProvider));
     }
     for (final m in _pushable()) {

@@ -87,6 +87,10 @@ import UserNotifications
         switch call.method {
         case "register":
           self.registerForPush(result)
+        case "cancelRegister":
+          // Dart gave up waiting: fail whatever still waits.
+          self.failTokenWaiters("APNs did not answer")
+          result(nil)
         case "takeTap":
           self.tapsReady = true
           result(self.pendingTap)
@@ -111,8 +115,13 @@ import UserNotifications
   /// with APNs. `result` gets `{token, env}`, or nil when the user said no.
   private func registerForPush(_ result: @escaping FlutterResult) {
     UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) {
-      granted, _ in
+      granted, error in
       DispatchQueue.main.async {
+        // An error is a failure to ask, not the user's no.
+        if let error = error {
+          return result(
+            FlutterError(code: "auth", message: error.localizedDescription, details: nil))
+        }
         guard granted else { return result(nil) }
         self.tokenWaiters.append(result)
         UIApplication.shared.registerForRemoteNotifications()
@@ -142,12 +151,18 @@ import UserNotifications
     _ application: UIApplication,
     didFailToRegisterForRemoteNotificationsWithError error: Error
   ) {
+    failTokenWaiters(error.localizedDescription)
+    super.application(application, didFailToRegisterForRemoteNotificationsWithError: error)
+  }
+
+  /// Answer every waiting `register` with an error (Dart: `failed`, tried
+  /// again later; not the user's decline).
+  private func failTokenWaiters(_ message: String) {
     let waiters = tokenWaiters
     tokenWaiters = []
     for w in waiters {
-      w(FlutterError(code: "apns", message: error.localizedDescription, details: nil))
+      w(FlutterError(code: "apns", message: message, details: nil))
     }
-    super.application(application, didFailToRegisterForRemoteNotificationsWithError: error)
   }
 
   /// A tap on a notification: its sealed note (`s`) goes to Dart, which

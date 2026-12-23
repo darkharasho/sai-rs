@@ -21,7 +21,8 @@ class ApnsToken {
 /// runs on the UI isolate).
 abstract interface class PushNative {
   /// Ask to show notifications (iOS asks the user once) and register with
-  /// APNs. Null when the user said no or the platform has no APNs.
+  /// APNs. Null when the user said no or the platform has no APNs; throws
+  /// when APNs registration failed or took longer than [registerTimeout].
   Future<ApnsToken?> register();
 
   /// The notification the app was opened from, if it hasn't been handled
@@ -34,6 +35,19 @@ abstract interface class PushNative {
   /// Open [sealed] (standard base64 of nonce, ciphertext and tag) with
   /// [key]; null when it isn't sealed with that key.
   Future<Uint8List?> open(Uint8List key, String sealed);
+}
+
+/// How long [PushNative.register] waits for APNs.
+const registerTimeout = Duration(seconds: 20);
+
+/// APNs registration failed (not the user's choice).
+class PushRegisterError implements Exception {
+  const PushRegisterError(this.message);
+
+  final String message;
+
+  @override
+  String toString() => 'PushRegisterError($message)';
 }
 
 /// No notifications (Linux builds and tests).
@@ -71,19 +85,30 @@ class ChannelPushNative implements PushNative {
     for (final e in m.entries) '${e.key}': e.value,
   };
 
+  /// Null only when the user declined; an APNs failure or no answer in
+  /// [registerTimeout] throws [PushRegisterError] (and the waiting call is
+  /// dropped on the iOS side).
   @override
   Future<ApnsToken?> register() async {
+    final Map? r;
     try {
-      final r = await _channel.invokeMethod<Map>('register');
-      final token = r?['token'], env = r?['env'];
-      if (token is! String || env is! String) return null;
-      return ApnsToken(token, env);
+      r = await _channel.invokeMethod<Map>('register').timeout(registerTimeout);
+    } on TimeoutException {
+      unawaited(
+        _channel.invokeMethod<void>('cancelRegister').catchError((_) {}),
+      );
+      throw const PushRegisterError('APNs did not answer');
     } on PlatformException catch (e) {
-      debugPrint('sai push: APNs registration failed: ${e.message}');
-      return null;
+      throw PushRegisterError(e.message ?? e.code);
     } on MissingPluginException {
       return null;
     }
+    if (r == null) return null;
+    final token = r['token'], env = r['env'];
+    if (token is! String || env is! String) {
+      throw const PushRegisterError('bad answer');
+    }
+    return ApnsToken(token, env);
   }
 
   @override
