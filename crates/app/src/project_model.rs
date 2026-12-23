@@ -90,6 +90,10 @@ pub struct ProjectModel {
 
 impl EventEmitter<ProjectEvent> for ProjectModel {}
 
+/// Canvas ticks saved by [`ProjectModel::saved_canvas_ticks`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SavedTicks(Vec<(String, String, bool, bool)>);
+
 /// Where a loaded chat runs: its worktree if that's still on disk.
 fn cwd_for(project: &Path, transcript: &Transcript) -> PathBuf {
     match &transcript.worktree {
@@ -166,6 +170,22 @@ impl ProjectModel {
     /// Canvas ticks waiting for the next message.
     pub fn canvas_ticks(&self) -> usize {
         self.canvas_ticks.len()
+    }
+
+    /// The waiting canvas ticks, to put back with
+    /// [`Self::restore_canvas_ticks`] if the message that took them
+    /// (`with_canvas_ticks`) never went out.
+    pub fn saved_canvas_ticks(&self) -> SavedTicks {
+        SavedTicks(self.canvas_ticks.clone())
+    }
+
+    /// Put back ticks saved before a message that failed. Ticks noted
+    /// since then apply on top, as if they came after.
+    pub fn restore_canvas_ticks(&mut self, saved: SavedTicks) {
+        let newer = std::mem::replace(&mut self.canvas_ticks, saved.0);
+        for (canvas, task, _, done) in newer {
+            self.note_canvas_task(canvas, task, done);
+        }
     }
 
     /// `body` with the waiting canvas ticks after it, which are then sent.
@@ -948,6 +968,8 @@ pub(crate) mod test_support {
     #[derive(Clone, Default)]
     pub(crate) struct ScriptedSession {
         pub(crate) calls: Arc<Mutex<Vec<String>>>,
+        /// While true, `send` and `inject` fail (an agent that died).
+        pub(crate) broken: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl ScriptedSession {
@@ -958,16 +980,24 @@ pub(crate) mod test_support {
         fn note(&self, call: String) {
             self.calls.lock().unwrap().push(call);
         }
+
+        fn check(&self) -> io::Result<()> {
+            if self.broken.load(std::sync::atomic::Ordering::SeqCst) {
+                Err(io::Error::other("agent exited"))
+            } else {
+                Ok(())
+            }
+        }
     }
 
     impl Session for ScriptedSession {
         fn send(&mut self, text: &str) -> io::Result<()> {
             self.note(format!("send {text}"));
-            Ok(())
+            self.check()
         }
         fn inject(&mut self, text: &str) -> io::Result<Injected> {
             self.note(format!("inject {text}"));
-            Ok(Injected::Sent)
+            self.check().map(|()| Injected::Sent)
         }
         fn interrupt(&mut self) {
             self.note("interrupt".into());

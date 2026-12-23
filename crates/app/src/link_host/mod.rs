@@ -1284,6 +1284,22 @@ fn run_chat_op(
     model: &Entity<ProjectModel>,
     cx: &mut App,
 ) -> Result<Value, String> {
+    // Canvas ticks a message takes along come back if it fails.
+    let saved = model.read(cx).saved_canvas_ticks();
+    let r = apply_chat_op(op, id, args, model, cx);
+    if r.is_err() && matches!(op, ops::CHAT_SEND | ops::CHAT_QUEUE | ops::CHAT_INJECT) {
+        model.update(cx, |m, _| m.restore_canvas_ticks(saved));
+    }
+    r
+}
+
+fn apply_chat_op(
+    op: &str,
+    id: &str,
+    args: &Value,
+    model: &Entity<ProjectModel>,
+    cx: &mut App,
+) -> Result<Value, String> {
     // A turn running (as the desktop's composer sees it; background work
     // alone doesn't hold a message back).
     let working = model.read(cx).core(id).is_some_and(|c| c.transcript.busy);
@@ -2321,6 +2337,70 @@ pub(super) mod tests {
         let r = call(cx, &fx, "chat.send", json!({"chat_id": id, "text": "next"}));
         assert_eq!(r, Ok(json!({"queued": false})));
         assert_eq!(session.calls(), ["send next"]);
+        fx.stop(cx);
+    }
+
+    /// Canvas ticks a device message took along come back when it can't
+    /// be sent, for the next message.
+    #[gpui::test]
+    fn failed_send_keeps_canvas_ticks(cx: &mut TestAppContext) {
+        use std::sync::atomic::Ordering;
+        let fx = setup(cx);
+        let (id, session, tx) = working_chat(&fx, cx);
+        let _view = hold(&fx, &id, cx);
+        // A failed send drops the session; the next one starts it again.
+        let s = session.clone();
+        fx.model.update(cx, |m, _| {
+            m.start_override = Some(Box::new(move || {
+                let (_tx, rx) = async_channel::unbounded();
+                (Box::new(s.clone()) as Box<dyn sai_chat::Session>, rx)
+            }));
+        });
+        tx.try_send(ChatEvent::TurnDone {
+            usage: None,
+            stop_reason: None,
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let tick = |cx: &mut TestAppContext| {
+            fx.model.update(cx, |m, _| {
+                m.note_canvas_task("Plan".into(), "two".into(), true)
+            })
+        };
+        let ticks = |cx: &mut TestAppContext| fx.model.read_with(cx, |m, _| m.canvas_ticks());
+        tick(cx);
+        session.broken.store(true, Ordering::SeqCst);
+        for op in ["chat.send", "chat.queue"] {
+            let r = call(cx, &fx, op, json!({"chat_id": id, "text": "next"}));
+            assert!(
+                r.as_ref().is_err_and(|e| e.contains("agent exited")),
+                "{op}: {r:?}"
+            );
+            assert_eq!(ticks(cx), 1, "{op}");
+        }
+        session.broken.store(false, Ordering::SeqCst);
+        call(cx, &fx, "chat.send", json!({"chat_id": id, "text": "next"})).unwrap();
+        assert_eq!(ticks(cx), 0);
+        let last = session.calls().last().cloned().unwrap();
+        assert!(
+            last.contains("[Canvas update] Plan: checked \"two\""),
+            "{last}"
+        );
+
+        // Mid-turn, an inject the agent refuses keeps them too.
+        tick(cx);
+        session.broken.store(true, Ordering::SeqCst);
+        let r = call(
+            cx,
+            &fx,
+            "chat.inject",
+            json!({"chat_id": id, "text": "also"}),
+        );
+        assert!(
+            r.as_ref().is_err_and(|e| e.contains("agent exited")),
+            "{r:?}"
+        );
+        assert_eq!(ticks(cx), 1);
         fx.stop(cx);
     }
 
