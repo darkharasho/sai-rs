@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../kit/kit.dart';
 import '../theme/sai_theme.dart';
 import '../theme/tokens.g.dart';
+import 'attach_ui.dart';
 import 'chat_data.dart';
 import 'markdown.dart';
 import 'transcript.dart';
@@ -35,6 +36,21 @@ abstract final class ChatKeys {
       ValueKey('chat-q-reply-$id');
   static ValueKey<String> questionReplySend(String id) =>
       ValueKey('chat-q-reply-send-$id');
+  static const attach = ValueKey('chat-attach');
+  static const attachSheet = ValueKey('chat-attach-sheet');
+  static const attachChips = ValueKey('chat-attach-chips');
+  static const sendBusy = ValueKey('chat-send-busy');
+  static const imageViewer = ValueKey('chat-image-viewer');
+  static const imageViewerClose = ValueKey('chat-image-viewer-close');
+  static ValueKey<String> attachSource(String id) =>
+      ValueKey('chat-attach-source-$id');
+  static ValueKey<String> attachChip(int id) =>
+      ValueKey('chat-attach-chip-$id');
+  static ValueKey<String> attachRemove(int id) =>
+      ValueKey('chat-attach-remove-$id');
+  static ValueKey<String> attachRetry(int id) =>
+      ValueKey('chat-attach-retry-$id');
+  static ValueKey<String> thumb(String path) => ValueKey('chat-thumb-$path');
 }
 
 /// One transcript item. [index] is its index in the whole chat (keys for
@@ -68,7 +84,11 @@ class ChatItemView extends StatelessWidget {
         label: 'You',
         labelColor: c.fg,
         band: true,
-        child: SaiMarkdown(text.trim()),
+        child: MessageBody(
+          text: text,
+          machineId: controller.key.machineId,
+          dense: dense,
+        ),
       ),
       AssistantItem(:final text) => _Message(
         label: speaker,

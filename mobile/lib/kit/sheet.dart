@@ -14,6 +14,7 @@ class SaiSheet extends StatelessWidget {
     required this.title,
     required this.child,
     this.trailing,
+    this.padded = true,
   });
 
   final String title;
@@ -21,6 +22,10 @@ class SaiSheet extends StatelessWidget {
 
   /// Right of the header, e.g. a close button.
   final Widget? trailing;
+
+  /// Space around [child]; false for a list of rows that runs edge to
+  /// edge, like the panes' lists.
+  final bool padded;
 
   @override
   Widget build(BuildContext context) {
@@ -49,12 +54,14 @@ class SaiSheet extends StatelessWidget {
           ),
           const Hairline(),
           Padding(
-            padding: EdgeInsets.fromLTRB(
-              SaiSpace.m,
-              SaiSpace.m,
-              SaiSpace.m,
-              SaiSpace.m + bottom,
-            ),
+            padding: padded
+                ? EdgeInsets.fromLTRB(
+                    SaiSpace.m,
+                    SaiSpace.m,
+                    SaiSpace.m,
+                    SaiSpace.m + bottom,
+                  )
+                : EdgeInsets.only(bottom: bottom),
             child: child,
           ),
         ],

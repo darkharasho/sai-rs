@@ -14,9 +14,10 @@ import '../layout/views.dart';
 import '../link/connections.dart';
 import '../theme/sai_theme.dart';
 import '../theme/tokens.g.dart';
+import 'attach_ui.dart';
+import 'attachments.dart';
 import 'cards.dart';
 import 'chat_data.dart';
-import 'markdown.dart';
 import 'transcript.dart';
 import 'working.dart';
 
@@ -175,15 +176,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final chat = ref.watch(chatProvider(widget.chat));
     final ctl = ref.read(chatProvider(widget.chat).notifier);
     // An older sai-rs can't take a queued message back (`chat_unqueue`).
-    final canUnqueue =
-        !(ref
-                .watch(
-                  connectionsProvider.select(
-                    (c) => c.of(widget.chat.machineId),
-                  ),
-                )
-                ?.lacks('chat_unqueue') ??
-            false);
+    final conn = ref.watch(
+      connectionsProvider.select((c) => c.of(widget.chat.machineId)),
+    );
+    final canUnqueue = !(conn?.lacks('chat_unqueue') ?? false);
+    // An older sai-rs takes no attachments (`attachments`).
+    final attachable = !(conn?.lacks(attachmentsFeature) ?? false);
+    final machineId = widget.chat.machineId;
     final items = chat.items;
     final provider = providerLabel(chat.header?.provider ?? '');
     final short = isShortWindow(MediaQuery.sizeOf(context));
@@ -195,6 +194,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         for (final (i, q) in chat.queued.indexed)
           _QueuedItem(
             key: ValueKey('queued-$i'),
+            machineId: machineId,
             text: q,
             removeKey: ChatKeys.unqueue(i),
             onRemove: canUnqueue ? () => unawaited(ctl.unqueue(i)) : null,
@@ -203,6 +203,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         if (o.state != OutgoingState.queued)
           _OutgoingItem(
             key: ValueKey('out-${o.id}'),
+            machineId: machineId,
             outgoing: o,
             onRetry: () => ctl.retry(o.id),
             onDiscard: () => ctl.discard(o.id),
@@ -320,6 +321,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             WorkedLine(key: ChatKeys.worked, took: chat.lastTurn!),
           _Composer(
             draftKey: '${widget.chat.machineId}|${widget.chat.chatId}',
+            machineId: machineId,
+            attachable: attachable,
             short: short,
             working: chat.working,
             error: chat.sendError,
@@ -428,6 +431,8 @@ class _Top extends StatelessWidget {
 class _Composer extends ConsumerStatefulWidget {
   const _Composer({
     required this.draftKey,
+    required this.machineId,
+    this.attachable = false,
     required this.working,
     required this.queued,
     required this.onSend,
@@ -443,6 +448,12 @@ class _Composer extends ConsumerStatefulWidget {
   });
 
   final String draftKey;
+
+  /// The computer the message (and its attachments) go to.
+  final String machineId;
+
+  /// The computer takes attachments: the paperclip shows.
+  final bool attachable;
   final bool short;
   final bool working;
 
@@ -490,12 +501,26 @@ class _ComposerState extends ConsumerState<_Composer> {
     super.dispose();
   }
 
+  AttachmentsKey get _attachments =>
+      AttachmentsKey(widget.machineId, widget.draftKey);
+
   Future<void> _send() async {
     final text = _text.text;
-    if (text.trim().isEmpty) return;
-    if (await widget.onSend(text) && mounted) {
+    final pending = ref.read(pendingAttachmentsProvider(_attachments));
+    // Every attachment uploaded first (Send is off meanwhile).
+    if (pending.any((a) => a.state != UploadState.done)) return;
+    final refs = [for (final a in pending) ?a.uploaded];
+    if (text.trim().isEmpty && refs.isEmpty) return;
+    // Marker lines as the desktop's composer writes them, so the echo
+    // matches what the outbox shows.
+    final message = refs.isEmpty ? text : composeAttachments(text, refs);
+    if (await widget.onSend(message) && mounted) {
       // Only what was sent: a word typed meanwhile stays.
       if (_text.text == text) _text.clear();
+      final ctl = ref.read(pendingAttachmentsProvider(_attachments).notifier);
+      for (final a in pending) {
+        ctl.remove(a.id);
+      }
     }
   }
 
@@ -504,7 +529,29 @@ class _ComposerState extends ConsumerState<_Composer> {
     final t = SaiTheme.of(context);
     final c = t.colors;
     final short = widget.short;
-    final canSend = widget.enabled && !widget.sending;
+    final pending = ref.watch(pendingAttachmentsProvider(_attachments));
+    // Uploads on their way, or one failed: Send waits.
+    final uploading = pending.any(
+      (a) =>
+          a.state == UploadState.preparing || a.state == UploadState.uploading,
+    );
+    final held = pending.any((a) => a.state != UploadState.done);
+    final canSend = widget.enabled && !widget.sending && !held;
+    final attach = widget.attachable
+        ? AttachButton(
+            onTap: widget.enabled && !widget.sending
+                ? () => unawaited(showAttachSheet(context, ref, _attachments))
+                : null,
+          )
+        : null;
+    final busy = KeyedSubtree(
+      key: ChatKeys.sendBusy,
+      child: TurnClock(
+        started: DateTime.now(),
+        builder: (context, elapsed) =>
+            SpinnerGlyph(frame: spinnerStep(elapsed), color: c.faint, size: 12),
+      ),
+    );
     final field = Expanded(
       child: ConstrainedBox(
         constraints: BoxConstraints(maxHeight: short ? 120 : 160),
@@ -527,6 +574,7 @@ class _ComposerState extends ConsumerState<_Composer> {
                 w,
                 const SizedBox(width: SaiSpace.xs),
               ],
+              ?attach,
               field,
               if (stop != null) ...[
                 const SizedBox(width: SaiSpace.xs),
@@ -543,14 +591,17 @@ class _ComposerState extends ConsumerState<_Composer> {
                 key: ChatKeys.send,
                 label: widget.working ? 'Queue' : 'Send',
                 onPressed: canSend ? () => unawaited(_send()) : null,
-                child: SaiIcon(
-                  SaiIcons.send,
-                  size: SaiIcon.large,
-                  color: canSend ? c.accentInk : c.faint,
-                ),
+                child: uploading
+                    ? busy
+                    : SaiIcon(
+                        SaiIcons.send,
+                        size: SaiIcon.large,
+                        color: canSend ? c.accentInk : c.faint,
+                      ),
               ),
             ]
           : [
+              ?attach,
               field,
               if (stop != null) ...[
                 const SizedBox(width: SaiSpace.xs),
@@ -564,6 +615,13 @@ class _ComposerState extends ConsumerState<_Composer> {
                 ),
               ],
               const SizedBox(width: SaiSpace.xs),
+              if (uploading) ...[
+                SizedBox(
+                  height: SaiKit.minTouch,
+                  child: Center(child: busy),
+                ),
+                const SizedBox(width: SaiSpace.xs),
+              ],
               KeyedSubtree(
                 key: ChatKeys.send,
                 child: SaiButton(
@@ -608,6 +666,11 @@ class _ComposerState extends ConsumerState<_Composer> {
               Padding(
                 padding: const EdgeInsets.only(bottom: SaiSpace.xs),
                 child: Text(e, style: t.caption.copyWith(color: c.red)),
+              ),
+            if (pending.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(bottom: SaiSpace.xs),
+                child: AttachmentChips(attachments: _attachments),
               ),
             row,
           ],
@@ -687,7 +750,7 @@ class _QueuedRow extends StatelessWidget {
           const SizedBox(width: SaiSpace.s),
           Expanded(
             child: Text(
-              text,
+              _queuedText(text),
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
               style: t.body.copyWith(color: c.muted),
@@ -702,6 +765,14 @@ class _QueuedRow extends StatelessWidget {
       ),
     );
   }
+}
+
+/// A queued message's text for its row: attachments as a count.
+String _queuedText(String text) {
+  final (body, atts) = splitAttachments(text);
+  if (atts.isEmpty) return text;
+  final n = atts.length == 1 ? '1 attachment' : '${atts.length} attachments';
+  return body.trim().isEmpty ? n : '${body.trim()} · $n';
 }
 
 /// The × that takes a queued message back.
@@ -739,6 +810,7 @@ class _PendingBand extends StatelessWidget {
   const _PendingBand({
     required this.label,
     required this.text,
+    required this.machineId,
     this.status,
     this.trailing,
     this.note,
@@ -749,6 +821,7 @@ class _PendingBand extends StatelessWidget {
 
   final String label;
   final String text;
+  final String machineId;
   final Widget? status;
   final Widget? trailing;
   final Widget? note;
@@ -772,7 +845,7 @@ class _PendingBand extends StatelessWidget {
           ],
         ),
         const SizedBox(height: SaiSpace.xxs),
-        SaiMarkdown(text.trim(), color: c.muted),
+        MessageBody(text: text, machineId: machineId, color: c.muted),
         ?note,
       ],
     );
@@ -821,11 +894,13 @@ class _PendingBand extends StatelessWidget {
 class _QueuedItem extends StatelessWidget {
   const _QueuedItem({
     super.key,
+    required this.machineId,
     required this.text,
     required this.removeKey,
     required this.onRemove,
   });
 
+  final String machineId;
   final String text;
   final Key removeKey;
   final VoidCallback? onRemove;
@@ -834,6 +909,7 @@ class _QueuedItem extends StatelessWidget {
   Widget build(BuildContext context) => _PendingBand(
     label: 'You · queued',
     text: text,
+    machineId: machineId,
     trailing: onRemove == null
         ? null
         : _RemoveX(removeKey: removeKey, onRemove: onRemove!),
@@ -845,11 +921,13 @@ class _QueuedItem extends StatelessWidget {
 class _OutgoingItem extends StatelessWidget {
   const _OutgoingItem({
     super.key,
+    required this.machineId,
     required this.outgoing,
     required this.onRetry,
     required this.onDiscard,
   });
 
+  final String machineId;
   final Outgoing outgoing;
   final VoidCallback onRetry;
   final VoidCallback onDiscard;
@@ -863,6 +941,7 @@ class _OutgoingItem extends StatelessWidget {
     return _PendingBand(
       label: 'You',
       text: o.text,
+      machineId: machineId,
       status: switch (o.state) {
         OutgoingState.sending => Text(
           'sending…',
@@ -906,6 +985,13 @@ class NewChatScreen extends ConsumerWidget {
     final c = t.colors;
     final s = ref.watch(newChatProvider(project));
     final ctl = ref.read(newChatProvider(project).notifier);
+    final attachable =
+        !(ref
+                .watch(
+                  connectionsProvider.select((c) => c.of(project.machineId)),
+                )
+                ?.lacks(attachmentsFeature) ??
+            false);
     final where =
         name ??
         project.project
@@ -992,6 +1078,8 @@ class NewChatScreen extends ConsumerWidget {
           ),
           _Composer(
             draftKey: '${project.machineId}|${project.project}|new',
+            machineId: project.machineId,
+            attachable: attachable,
             short: short,
             working: false,
             sending: s.sending,

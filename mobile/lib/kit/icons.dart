@@ -50,8 +50,11 @@ abstract final class SaiIcons {
 
 /// The icon for a tool call, by the tool's name (Claude's and Codex's).
 IconData toolIcon(String name) => switch (name) {
-  'Bash' || 'bash' || 'shell' || 'exec_command' || 'run_command' =>
-    SaiIcons.terminal,
+  'Bash' ||
+  'bash' ||
+  'shell' ||
+  'exec_command' ||
+  'run_command' => SaiIcons.terminal,
   'Read' || 'read_file' || 'view' => SaiIcons.fileText,
   'Edit' ||
   'MultiEdit' ||

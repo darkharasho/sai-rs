@@ -1,0 +1,453 @@
+/// Files and images attached to a message. The phone uploads each one
+/// (`chat.upload`, docs/link-protocol.md "Attachments") and puts the
+/// desktop path it gets back into the message as the desktop's own marker
+/// line, so the message is exactly what the desktop's composer would send
+/// (and the outbox matches its echo). [composeAttachments] and
+/// [splitAttachments] are ports of `compose` and `split` in
+/// crates/chat/src/attachments.rs, checked against its fixture.
+library;
+
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../link/connections.dart';
+import '../link/link_api.dart';
+import 'chat_data.dart' show errorText;
+import 'image_prep.dart';
+
+const _imageTag = '[Attached image: ';
+const _fileTag = '[Attached file: ';
+
+/// The link feature that says the computer takes attachments.
+const attachmentsFeature = 'attachments';
+
+/// Largest image the desktop takes before preparing it, and largest file.
+const maxUploadImageBytes = 15000000;
+const maxUploadFileBytes = 25000000;
+
+enum AttachKind {
+  image,
+  file;
+
+  static AttachKind fromWire(Object? s) => s == 'image' ? image : file;
+}
+
+/// An attachment as a message carries it: a desktop path and its kind.
+@immutable
+class AttachmentRef {
+  const AttachmentRef(this.path, this.kind);
+
+  final String path;
+  final AttachKind kind;
+
+  bool get isImage => kind == AttachKind.image;
+
+  /// The file name (a desktop path: `/` or `\` between parts).
+  String get name => path.split(RegExp(r'[/\\]')).last;
+
+  @override
+  bool operator ==(Object other) =>
+      other is AttachmentRef && other.path == path && other.kind == kind;
+
+  @override
+  int get hashCode => Object.hash(path, kind);
+
+  @override
+  String toString() => 'AttachmentRef($path, ${kind.name})';
+}
+
+/// Rust's `str::trim_end`: whitespace off the end.
+String _trimEnd(String s) => s.trimRight();
+
+/// The message carrying [attachments] after [text] (`compose`).
+String composeAttachments(String text, List<AttachmentRef> attachments) {
+  final body = _trimEnd(text);
+  if (attachments.isEmpty) return body;
+  final out = StringBuffer(body);
+  if (body.isNotEmpty) out.write('\n\n');
+  out.write(
+    attachments
+        .map((a) => '${a.isImage ? _imageTag : _fileTag}${a.path}]')
+        .join('\n'),
+  );
+  return out.toString();
+}
+
+/// An absolute desktop path: `/…`, `C:\…` / `C:/…`, or `\\server\…`.
+bool _absolute(String p) =>
+    p.startsWith('/') ||
+    p.startsWith(r'\\') ||
+    RegExp(r'^[A-Za-z]:[\\/]').hasMatch(p);
+
+AttachmentRef? _parseLine(String line) {
+  final AttachKind kind;
+  final String rest;
+  if (line.startsWith(_imageTag)) {
+    kind = AttachKind.image;
+    rest = line.substring(_imageTag.length);
+  } else if (line.startsWith(_fileTag)) {
+    kind = AttachKind.file;
+    rest = line.substring(_fileTag.length);
+  } else {
+    return null;
+  }
+  if (!rest.endsWith(']')) return null;
+  final path = rest.substring(0, rest.length - 1);
+  return _absolute(path) ? AttachmentRef(path, kind) : null;
+}
+
+/// Rust's `str::lines`: split at `\n`, a `\r` before it dropped, no last
+/// empty line for a final `\n`.
+List<String> _lines(String text) {
+  if (text.isEmpty) return const [];
+  final parts = text.split('\n');
+  if (parts.last.isEmpty) parts.removeLast();
+  return [
+    for (final p in parts) p.endsWith('\r') ? p.substring(0, p.length - 1) : p,
+  ];
+}
+
+/// Undo [composeAttachments] (`split`): the text without its attachment
+/// lines, and the attachments. Whole lines anywhere count (canvas updates
+/// follow them), only with an absolute path.
+(String, List<AttachmentRef>) splitAttachments(String text) {
+  final atts = <AttachmentRef>[];
+  final kept = <String>[];
+  for (final line in _lines(text)) {
+    final a = _parseLine(line);
+    if (a != null) {
+      atts.add(a);
+    } else {
+      kept.add(line);
+    }
+  }
+  if (atts.isEmpty) return (text, atts);
+  return (_trimEnd(kept.join('\n')), atts);
+}
+
+// ---------------------------------------------------------------------------
+// Pending attachments (the composer's chips).
+
+/// Something picked to attach: its name on the phone and its bytes.
+@immutable
+class PickedAttachment {
+  const PickedAttachment({
+    required this.name,
+    required this.bytes,
+    required this.kind,
+  });
+
+  final String name;
+  final Uint8List bytes;
+  final AttachKind kind;
+}
+
+/// Makes a picked image fit to send (`image_prep.dart`); tests swap it.
+typedef UploadPrep = Future<PickedAttachment> Function(PickedAttachment p);
+
+final uploadPrepProvider = Provider<UploadPrep>((ref) => prepareForUpload);
+
+enum UploadState { preparing, uploading, done, failed }
+
+/// A chip above the composer: what was picked, what is being sent, and
+/// once uploaded the desktop's path.
+@immutable
+class PendingAttachment {
+  const PendingAttachment({
+    required this.id,
+    required this.picked,
+    this.prepared,
+    this.state = UploadState.preparing,
+    this.uploaded,
+    this.error,
+    this.canRetry = true,
+  });
+
+  final int id;
+  final PickedAttachment picked;
+
+  /// What goes to the desktop (an image scaled and re-encoded).
+  final PickedAttachment? prepared;
+  final UploadState state;
+
+  /// Where the desktop keeps it.
+  final AttachmentRef? uploaded;
+  final String? error;
+
+  /// A retry could help (not for a file that is too large).
+  final bool canRetry;
+
+  /// The bytes to show: the prepared image once there is one.
+  Uint8List get bytes => (prepared ?? picked).bytes;
+  AttachKind get kind => uploaded?.kind ?? (prepared ?? picked).kind;
+  String get name => (prepared ?? picked).name;
+
+  PendingAttachment copyWith({
+    PickedAttachment? prepared,
+    UploadState? state,
+    AttachmentRef? uploaded,
+    String? Function()? error,
+    bool? canRetry,
+  }) => PendingAttachment(
+    id: id,
+    picked: picked,
+    prepared: prepared ?? this.prepared,
+    state: state ?? this.state,
+    uploaded: uploaded ?? this.uploaded,
+    error: error != null ? error() : this.error,
+    canRetry: canRetry ?? this.canRetry,
+  );
+}
+
+/// A composer's attachments: one computer, one draft.
+@immutable
+class AttachmentsKey {
+  const AttachmentsKey(this.machineId, this.draftKey);
+
+  final String machineId;
+  final String draftKey;
+
+  @override
+  bool operator ==(Object other) =>
+      other is AttachmentsKey &&
+      other.machineId == machineId &&
+      other.draftKey == draftKey;
+
+  @override
+  int get hashCode => Object.hash(machineId, draftKey);
+}
+
+/// How long an upload may take (a 25 MB file over the relay).
+const uploadTimeout = Duration(minutes: 3);
+
+/// The attachments waiting in a composer. Each one uploads as soon as it
+/// is added; [refs] are the uploaded ones, in order, for the message.
+/// Kept across layout changes, like the draft.
+class PendingAttachments extends Notifier<List<PendingAttachment>> {
+  PendingAttachments(this.key);
+
+  final AttachmentsKey key;
+  int _next = 0;
+
+  @override
+  List<PendingAttachment> build() => const [];
+
+  /// Some are still on their way: Send waits.
+  bool get busy => state.any(
+    (a) => a.state == UploadState.preparing || a.state == UploadState.uploading,
+  );
+
+  /// All uploaded (and at least one).
+  bool get ready =>
+      state.isNotEmpty && state.every((a) => a.state == UploadState.done);
+
+  List<AttachmentRef> get refs => [for (final a in state) ?a.uploaded];
+
+  void add(List<PickedAttachment> picked) {
+    for (final p in picked) {
+      final a = PendingAttachment(id: _next++, picked: p);
+      state = [...state, a];
+      unawaited(_send(a.id));
+    }
+  }
+
+  void remove(int id) => state = [
+    for (final a in state)
+      if (a.id != id) a,
+  ];
+
+  void clear() => state = const [];
+
+  void retry(int id) {
+    final a = _of(id);
+    if (a == null || a.state != UploadState.failed || !a.canRetry) return;
+    _set(
+      id,
+      (a) => a.copyWith(state: UploadState.preparing, error: () => null),
+    );
+    unawaited(_send(id));
+  }
+
+  PendingAttachment? _of(int id) {
+    for (final a in state) {
+      if (a.id == id) return a;
+    }
+    return null;
+  }
+
+  void _set(int id, PendingAttachment Function(PendingAttachment) f) =>
+      state = [for (final a in state) a.id == id ? f(a) : a];
+
+  void _fail(int id, String error, {bool canRetry = true}) => _set(
+    id,
+    (a) => a.copyWith(
+      state: UploadState.failed,
+      error: () => error,
+      canRetry: canRetry,
+    ),
+  );
+
+  Future<void> _send(int id) async {
+    var a = _of(id);
+    if (a == null) return;
+    var prepared = a.prepared;
+    if (prepared == null) {
+      if (a.picked.kind == AttachKind.image) {
+        try {
+          prepared = await ref.read(uploadPrepProvider)(a.picked);
+        } catch (e) {
+          if (!ref.mounted || _of(id) == null) return;
+          _fail(id, "Couldn't read this image.");
+          return;
+        }
+      } else {
+        prepared = a.picked;
+      }
+      if (!ref.mounted || _of(id) == null) return;
+    }
+    final max = prepared.kind == AttachKind.image
+        ? maxUploadImageBytes
+        : maxUploadFileBytes;
+    if (prepared.bytes.length > max) {
+      _set(id, (a) => a.copyWith(prepared: prepared));
+      _fail(
+        id,
+        'Too large: ${prepared.kind == AttachKind.image ? 'images' : 'files'} '
+        'up to ${max ~/ 1000000} MB.',
+        canRetry: false,
+      );
+      return;
+    }
+    _set(
+      id,
+      (a) => a.copyWith(prepared: prepared, state: UploadState.uploading),
+    );
+    final link = ref.read(connectionsProvider).of(key.machineId)?.link;
+    try {
+      if (link == null) {
+        throw const LinkError(LinkErrorKind.offline, 'not connected');
+      }
+      final bytes = prepared.bytes;
+      // A big file's base64 off the UI isolate.
+      final data = bytes.length > 512 * 1024
+          ? await compute(base64Encode, bytes)
+          : base64Encode(bytes);
+      final r = await link.call('chat.upload', {
+        'name': prepared.name,
+        'kind': prepared.kind.name,
+        'data': data,
+      }, uploadTimeout);
+      final m = r is Map ? r : const {};
+      final path = m['path'];
+      if (path is! String) {
+        throw const LinkError(LinkErrorKind.failed, 'no path');
+      }
+      final kind = AttachKind.fromWire(m['kind']);
+      if (!ref.mounted) return;
+      // Shown from here in the transcript, never fetched back.
+      ref.read(attachmentCacheProvider).put(key.machineId, path, bytes);
+      if (_of(id) == null) return;
+      _set(
+        id,
+        (a) => a.copyWith(
+          state: UploadState.done,
+          uploaded: AttachmentRef(path, kind),
+        ),
+      );
+    } catch (e) {
+      if (!ref.mounted || _of(id) == null) return;
+      _fail(id, errorText(e));
+    }
+  }
+}
+
+final pendingAttachmentsProvider =
+    NotifierProvider.family<
+      PendingAttachments,
+      List<PendingAttachment>,
+      AttachmentsKey
+    >(PendingAttachments.new);
+
+// ---------------------------------------------------------------------------
+// Attachment bytes for the transcript.
+
+/// Attachment bytes by computer and path: what this phone uploaded, and
+/// what it fetched back (`chat.attachment`) for earlier messages. In
+/// memory only, the least recently used dropped past [maxBytes].
+class AttachmentCache {
+  AttachmentCache(this._link, {this.maxBytes = 48 * 1000 * 1000});
+
+  final LinkHandle? Function(String machineId) _link;
+  final int maxBytes;
+
+  /// Insertion-ordered: the first key is the least recently used.
+  final _bytes = <String, Uint8List>{};
+  final _loading = <String, Future<Uint8List?>>{};
+
+  /// Paths that failed recently, so a scroll doesn't ask again each frame.
+  final _failed = <String>{};
+  int _total = 0;
+
+  static String _key(String machineId, String path) => '$machineId|$path';
+
+  Uint8List? peek(String machineId, String path) {
+    final k = _key(machineId, path);
+    final b = _bytes.remove(k);
+    if (b != null) _bytes[k] = b;
+    return b;
+  }
+
+  bool failed(String machineId, String path) =>
+      _failed.contains(_key(machineId, path));
+
+  void put(String machineId, String path, Uint8List bytes) {
+    final k = _key(machineId, path);
+    _failed.remove(k);
+    final old = _bytes.remove(k);
+    if (old != null) _total -= old.length;
+    _bytes[k] = bytes;
+    _total += bytes.length;
+    while (_total > maxBytes && _bytes.length > 1) {
+      final first = _bytes.keys.first;
+      _total -= _bytes.remove(first)!.length;
+    }
+  }
+
+  /// The bytes, fetched from the computer if not here yet; null if it
+  /// can't give them.
+  Future<Uint8List?> load(String machineId, String path) {
+    final have = peek(machineId, path);
+    if (have != null) return SynchronousFuture(have);
+    final k = _key(machineId, path);
+    return _loading[k] ??= () async {
+      try {
+        final link = _link(machineId);
+        if (link == null) return null;
+        final r = await link.call('chat.attachment', {
+          'path': path,
+        }, uploadTimeout);
+        final data = r is Map ? r['data'] : null;
+        if (data is! String) return null;
+        final bytes = base64Decode(data);
+        put(machineId, path, bytes);
+        return bytes;
+      } catch (e) {
+        debugPrint('sai attachments: $path: $e');
+        _failed.add(k);
+        return null;
+      } finally {
+        unawaited(Future(() => _loading.remove(k)));
+      }
+    }();
+  }
+
+  /// Forget failures (the link came back).
+  void retryFailed() => _failed.clear();
+}
+
+final attachmentCacheProvider = Provider<AttachmentCache>(
+  (ref) => AttachmentCache((id) => ref.read(connectionsProvider).of(id)?.link),
+);

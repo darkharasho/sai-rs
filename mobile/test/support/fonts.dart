@@ -19,6 +19,8 @@ Future<void> loadAppFonts() async {
   // A package's font goes by `packages/<package>/<family>`; the test
   // bundle carries its file.
   final lucide = FontLoader('packages/lucide_icons_flutter/Lucide')
-    ..addFont(rootBundle.load('packages/lucide_icons_flutter/assets/lucide.ttf'));
+    ..addFont(
+      rootBundle.load('packages/lucide_icons_flutter/assets/lucide.ttf'),
+    );
   await Future.wait([lilex.load(), plex.load(), lucide.load()]);
 }

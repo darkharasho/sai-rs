@@ -1,11 +1,16 @@
 import Flutter
 import UIKit
+import UniformTypeIdentifiers
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   /// `sai/screen`: the status bar frame and safe area, for the side rail
   /// (lib/layout/screen.dart).
   private var screenChannel: FlutterMethodChannel?
+  /// `sai/clipboard`: whether the pasteboard holds an image (asked without
+  /// reading it, so iOS shows no paste prompt) and the image itself, for
+  /// attachments (lib/chat/attach_sources.dart).
+  private var clipboardChannel: FlutterMethodChannel?
 
   override func application(
     _ application: UIApplication,
@@ -28,6 +33,38 @@ import UIKit
       }
       screenChannel = channel
     }
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "SaiClipboard") {
+      let channel = FlutterMethodChannel(
+        name: "sai/clipboard", binaryMessenger: registrar.messenger())
+      channel.setMethodCallHandler { call, result in
+        switch call.method {
+        case "hasImage":
+          result(UIPasteboard.general.hasImages)
+        case "image":
+          result(AppDelegate.clipboardImage())
+        default:
+          result(FlutterMethodNotImplemented)
+        }
+      }
+      clipboardChannel = channel
+    }
+  }
+
+  /// The pasteboard's image as `{data, ext}`: PNG or JPEG bytes as copied,
+  /// else the image re-encoded as PNG. Nil when there is none.
+  private static func clipboardImage() -> [String: Any]? {
+    let pb = UIPasteboard.general
+    guard pb.hasImages else { return nil }
+    if let d = pb.data(forPasteboardType: UTType.png.identifier) {
+      return ["data": FlutterStandardTypedData(bytes: d), "ext": "png"]
+    }
+    if let d = pb.data(forPasteboardType: UTType.jpeg.identifier) {
+      return ["data": FlutterStandardTypedData(bytes: d), "ext": "jpg"]
+    }
+    if let d = pb.image?.pngData() {
+      return ["data": FlutterStandardTypedData(bytes: d), "ext": "png"]
+    }
+    return nil
   }
 
   /// The foreground scene's status bar frame ([x, y, w, h]) and its key
