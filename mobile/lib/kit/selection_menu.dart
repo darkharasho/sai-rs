@@ -2,8 +2,7 @@ import 'package:flutter/widgets.dart';
 
 import '../theme/sai_theme.dart';
 import '../theme/tokens.g.dart';
-import 'label.dart';
-import 'pressable.dart';
+import 'kit.dart';
 
 /// The menu over selected (read-only) text: COPY, SELECT ALL… in a
 /// hairline box by the selection. For [SelectableRegion]'s
@@ -63,23 +62,28 @@ class SaiSelectionMenu extends StatelessWidget {
             border: Border.all(color: c.lineStrong),
             borderRadius: BorderRadius.circular(SaiSpace.radius),
           ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              for (final i in shown)
-                SaiPressable(
-                  onTap: i.onPressed,
-                  builder: (context, pressed) => ColoredBox(
-                    color: pressed ? c.highlight : const Color(0x00000000),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: SaiSpace.m,
+          // One touch-target tall: the layout's constraints are loose, and
+          // the pressables would otherwise grow to the screen's height.
+          child: SizedBox(
+            height: SaiKit.minTouch,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (final i in shown)
+                  SaiPressable(
+                    onTap: i.onPressed,
+                    builder: (context, pressed) => ColoredBox(
+                      color: pressed ? c.highlight : const Color(0x00000000),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: SaiSpace.m,
+                        ),
+                        child: SaiLabel(_label(i), color: c.fg),
                       ),
-                      child: SaiLabel(_label(i), color: c.fg),
                     ),
                   ),
-                ),
-            ],
+              ],
+            ),
           ),
         ),
       ),

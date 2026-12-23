@@ -37,6 +37,12 @@ Rust (`crates/link-mobile`), reached through flutter_rust_bridge 2.
   `crates/link/fixtures/v1/fold`); `chat_data.dart` is the `chat/<id>`
   subscription, paging and ops; `chat_screen.dart`, `cards.dart` and
   `markdown.dart` draw it with the kit (Markdown via `package:markdown`).
+- `lib/files/`: files and canvases. `buffer_text.dart` keeps a file as
+  lines with UTF-8 line starts so `buffer/...` byte-range edits apply
+  without rescanning; `editor_view.dart` is the read-only editor (a
+  `CustomPainter` over the lines in view, spans fetched per 400-line
+  chunk); `files_data.dart` has the tree (`fs.list`), buffer and canvas
+  providers; `files_slots.dart` plugs them into the shell.
 - `lib/inbox/`: the inbox (each computer's `workspaces` and `notify`,
   pending approvals and questions first) and the machines screen.
 - `test/goldens/`: the three layouts, rendered on Linux with the bundled

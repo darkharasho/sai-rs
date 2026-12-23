@@ -75,6 +75,19 @@ FakeLinkApi _desks() {
     ..setup = (id, l) {
       if (id == 'd2') l.path = 'relay';
       l.topic('chat/c1').snapshotOnSubscribe(_chat);
+      // The expanded sidebar lists the project's files.
+      l.reply('fs.list', {
+        'entries': [
+          for (final (name, kind) in [
+            ('crates', 'dir'),
+            ('docs', 'dir'),
+            ('src', 'dir'),
+            ('Cargo.toml', 'file'),
+            ('README.md', 'file'),
+          ])
+            {'name': name, 'kind': kind, 'size': 0, 'modified': 0},
+        ],
+      });
     };
   return api;
 }

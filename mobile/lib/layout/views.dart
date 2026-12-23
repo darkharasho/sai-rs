@@ -2,6 +2,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../chat/chat_screen.dart';
+import '../files/files_slots.dart';
 import '../inbox/inbox_data.dart';
 import '../kit/kit.dart';
 import '../link/connections.dart';
@@ -122,36 +123,17 @@ class ViewSlot {
   final SlotBuilder? list;
 }
 
-/// The views' slots. Chat is `lib/chat`; Task 8 (files, canvas) replaces
-/// the placeholders here; the shell needs no other change.
+/// The views' slots: chat is `lib/chat`, files and canvases `lib/files`.
 final viewSlotsProvider = Provider<Map<SaiView, ViewSlot>>(
   (ref) => {
     SaiView.chat: ViewSlot(content: (context, place) => ChatSlot(place: place)),
     SaiView.files: ViewSlot(
-      content: (context, place) => SlotPlaceholder(
-        view: SaiView.files,
-        title: place.file,
-        empty: place.project == null ? 'Pick a project.' : 'Pick a file.',
-        ready: place.file != null,
-      ),
-      list: (context, place) => const SlotPlaceholder(
-        view: SaiView.files,
-        empty: 'The file tree lands here.',
-        list: true,
-      ),
+      content: (context, place) => FilesSlot(place: place),
+      list: (context, place) => FilesListSlot(place: place),
     ),
     SaiView.canvas: ViewSlot(
-      content: (context, place) => SlotPlaceholder(
-        view: SaiView.canvas,
-        title: place.canvas,
-        empty: place.project == null ? 'Pick a project.' : 'Pick a canvas.',
-        ready: place.canvas != null,
-      ),
-      list: (context, place) => const SlotPlaceholder(
-        view: SaiView.canvas,
-        empty: 'Canvases land here.',
-        list: true,
-      ),
+      content: (context, place) => CanvasSlot(place: place),
+      list: (context, place) => CanvasListSlot(place: place),
     ),
   },
 );

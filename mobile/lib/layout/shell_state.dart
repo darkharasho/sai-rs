@@ -138,6 +138,13 @@ class Shell extends Notifier<ShellState> {
     centre: SaiView.files,
   );
 
+  /// Back to the file tree (on a phone, where the tree and the file share
+  /// the screen).
+  void closeFile() => state = state.copyWith(file: () => null);
+
+  /// Back to the canvas list.
+  void closeCanvas() => state = state.copyWith(canvas: () => null);
+
   /// Open canvas [name] in the canvas view.
   void openCanvas(String name) => state = state.copyWith(
     canvas: () => name,
