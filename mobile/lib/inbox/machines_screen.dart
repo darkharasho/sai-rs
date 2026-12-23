@@ -1,9 +1,13 @@
 import 'dart:async';
 
+import 'package:cupertino_ui/cupertino_ui.dart'
+    show cupertinoTextSelectionHandleControls;
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../kit/kit.dart';
+import '../layout/screen.dart';
 import '../layout/views.dart';
 import '../link/connections.dart';
 import '../pairing/pair_screen.dart';
@@ -12,6 +16,31 @@ import '../theme/tokens.g.dart';
 import 'inbox_list.dart';
 
 export 'inbox_list.dart' show connStateLook;
+
+abstract final class MachinesKeys {
+  static const screenInfo = ValueKey('machines-screen-info');
+}
+
+/// The screen as the app sees it, on one line, so real numbers can be
+/// read off a device: window size, padding, view padding (left, top,
+/// right, bottom, in points) and iOS's status bar frame.
+String screenInfo(MediaQueryData mq, NativeScreen native) {
+  String n(double v) =>
+      v == v.roundToDouble() ? v.toInt().toString() : v.toStringAsFixed(1);
+  String ins(EdgeInsets e) =>
+      'L${n(e.left)} T${n(e.top)} R${n(e.right)} B${n(e.bottom)}';
+  final bar = native.statusBar;
+  return [
+    '${n(mq.size.width)}×${n(mq.size.height)}',
+    'padding ${ins(mq.padding)}',
+    'view ${ins(mq.viewPadding)}',
+    if (native.safeArea case final s?) 'ios safe ${ins(s)}',
+    bar == null
+        ? 'status bar ?'
+        : 'status bar ${n(bar.left)},${n(bar.top)} '
+              '${n(bar.width)}×${n(bar.height)}',
+  ].join(' · ');
+}
 
 /// Push the machines screen.
 Future<void> showMachines(BuildContext context) => Navigator.of(context).push(
@@ -146,6 +175,30 @@ class MachinesScreen extends ConsumerWidget {
                   ),
           ),
           const Hairline(),
+          // Screen info: faint, selectable, for reading a device's insets.
+          Padding(
+            key: MachinesKeys.screenInfo,
+            padding: const EdgeInsets.fromLTRB(
+              SaiSpace.m,
+              SaiSpace.s,
+              SaiSpace.m,
+              0,
+            ),
+            child: SelectableRegion(
+              selectionControls: switch (defaultTargetPlatform) {
+                TargetPlatform.iOS ||
+                TargetPlatform.android => cupertinoTextSelectionHandleControls,
+                _ => emptyTextSelectionControls,
+              },
+              contextMenuBuilder: (context, state) =>
+                  SaiSelectionMenu.of(state),
+              child: Text(
+                'Screen info: '
+                '${screenInfo(MediaQuery.of(context), ref.watch(nativeScreenProvider))}',
+                style: t.caption.copyWith(color: c.faint),
+              ),
+            ),
+          ),
           Padding(
             padding: const EdgeInsets.all(SaiSpace.m),
             child: SaiButton(
