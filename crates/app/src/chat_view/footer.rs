@@ -743,4 +743,22 @@ mod tests {
         assert_eq!(next_index(&ids, Some("gone")), 0, "restarts when it ended");
         assert_eq!(next_index(&[], Some("a")), 0);
     }
+
+    /// The shared fixture the phone's port of the status line checks too.
+    #[test]
+    fn tool_verbs_match_fixture() {
+        let fx: serde_json::Value =
+            serde_json::from_str(include_str!("../../fixtures/tool_verbs.json")).unwrap();
+        let cases = fx["cases"].as_array().unwrap();
+        assert!(cases.len() >= 20);
+        for c in cases {
+            let name = c["name"].as_str().unwrap();
+            let input = &c["input"];
+            assert_eq!(
+                tool_verb(name, &providers::summarize_input(name, input)),
+                c["verb"].as_str().unwrap(),
+                "{c}"
+            );
+        }
+    }
 }

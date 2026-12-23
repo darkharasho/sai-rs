@@ -1,0 +1,198 @@
+{
+ "_comment": "The status line's verb for a running tool: tool_verb(name, summarize_input(name, input)) in crates/app/src/chat_view/footer.rs. Checked by its tests and by mobile/test/chat/working_test.dart, so the phone's port says the same.",
+ "cases": [
+  {
+   "name": "Read",
+   "input": {
+    "file_path": "src/main.rs"
+   },
+   "verb": "Reading src/main.rs…"
+  },
+  {
+   "name": "Read",
+   "input": {
+    "path": "notes.md"
+   },
+   "verb": "Reading notes.md…"
+  },
+  {
+   "name": "Read",
+   "input": {},
+   "verb": "Reading…"
+  },
+  {
+   "name": "view",
+   "input": {
+    "path": "src/lib.rs"
+   },
+   "verb": "Reading src/lib.rs…"
+  },
+  {
+   "name": "read_file",
+   "input": {
+    "path": "Cargo.toml"
+   },
+   "verb": "Reading Cargo.toml…"
+  },
+  {
+   "name": "Edit",
+   "input": {
+    "file_path": "src/app.rs",
+    "old_string": "a",
+    "new_string": "b"
+   },
+   "verb": "Editing src/app.rs…"
+  },
+  {
+   "name": "MultiEdit",
+   "input": {
+    "file_path": "src/app.rs",
+    "edits": []
+   },
+   "verb": "Editing src/app.rs…"
+  },
+  {
+   "name": "Write",
+   "input": {
+    "file_path": "README.md",
+    "content": "# hi"
+   },
+   "verb": "Editing README.md…"
+  },
+  {
+   "name": "apply_patch",
+   "input": {
+    "input": "*** Begin Patch\n*** Update File: a.rs"
+   },
+   "verb": "Editing *** Begin Patch…"
+  },
+  {
+   "name": "Bash",
+   "input": {
+    "command": "cargo build"
+   },
+   "verb": "Running cargo build…"
+  },
+  {
+   "name": "Bash",
+   "input": {
+    "command": "cargo test --workspace --all-features -- --nocapture --test-threads=1 extra words here"
+   },
+   "verb": "Running cargo test --workspace --all-features -- --nocapture --test-…"
+  },
+  {
+   "name": "Bash",
+   "input": {
+    "command": "echo hi\r\necho there"
+   },
+   "verb": "Running echo hi…"
+  },
+  {
+   "name": "shell",
+   "input": {
+    "command": "ls -la"
+   },
+   "verb": "Running ls -la…"
+  },
+  {
+   "name": "exec_command",
+   "input": {
+    "timeout": 5,
+    "cmd": "make test"
+   },
+   "verb": "Running make test…"
+  },
+  {
+   "name": "run_command",
+   "input": {
+    "cmd": [
+     "git",
+     "status"
+    ],
+    "cwd": "/tmp"
+   },
+   "verb": "Running /tmp…"
+  },
+  {
+   "name": "Grep",
+   "input": {
+    "pattern": "fn main",
+    "path": "src"
+   },
+   "verb": "Searching fn main…"
+  },
+  {
+   "name": "Glob",
+   "input": {
+    "pattern": "**/*.dart"
+   },
+   "verb": "Searching **/*.dart…"
+  },
+  {
+   "name": "find",
+   "input": {
+    "query": "TODO"
+   },
+   "verb": "Searching TODO…"
+  },
+  {
+   "name": "WebFetch",
+   "input": {
+    "url": "https://example.com/docs",
+    "prompt": "summarize"
+   },
+   "verb": "Browsing https://example.com/docs…"
+  },
+  {
+   "name": "WebSearch",
+   "input": {
+    "query": "flutter font fallback"
+   },
+   "verb": "Browsing flutter font fallback…"
+  },
+  {
+   "name": "web_search",
+   "input": {
+    "q": "rust ropey"
+   },
+   "verb": "Browsing rust ropey…"
+  },
+  {
+   "name": "Task",
+   "input": {
+    "description": "find the flaky test",
+    "prompt": "long"
+   },
+   "verb": "Delegating find the flaky test…"
+  },
+  {
+   "name": "Agent",
+   "input": {
+    "description": "review the diff"
+   },
+   "verb": "Delegating review the diff…"
+  },
+  {
+   "name": "mcp__sai__canvas_write",
+   "input": {
+    "name": "plan",
+    "text": "x"
+   },
+   "verb": "mcp__sai__canvas_write…"
+  },
+  {
+   "name": "TodoWrite",
+   "input": {
+    "todos": []
+   },
+   "verb": "TodoWrite…"
+  },
+  {
+   "name": "Read",
+   "input": {
+    "file_path": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+   },
+   "verb": "Reading éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé…"
+  }
+ ]
+}
