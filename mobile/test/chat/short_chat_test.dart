@@ -162,8 +162,20 @@ void main() {
     expect(stop.center.dy, moreOrLessEquals(field.center.dy, epsilon: 2));
     expect(find.text('QUEUE'), findsNothing);
     expect(find.text('STOP'), findsNothing);
-    // The composer's side margins match the transcript's.
-    expect(field.left, SaiSpace.m);
+    // The paperclip before the field, its icon on the transcript's
+    // margin.
+    final attach = tester.getRect(find.byKey(ChatKeys.attach));
+    expect(attach.right, lessThanOrEqualTo(field.left));
+    expect(attach.center.dy, moreOrLessEquals(field.center.dy, epsilon: 2));
+    expect(attach.left, SaiSpace.m);
+    // Its icon on the transcript's text margin.
+    final icon = tester.getRect(
+      find.descendant(
+        of: find.byKey(ChatKeys.attach),
+        matching: find.byType(Icon),
+      ),
+    );
+    expect(icon.left, SaiSpace.m);
   });
 
   testWidgets('tall_compact_keeps_strip', (tester) async {
@@ -525,10 +537,11 @@ void main() {
       await tester.pumpWidget(const SizedBox());
       await openChatOn(tester, busyDesk(), size, insets: insets);
       final pane = tester.getRect(find.byKey(ChatKeys.transcript));
-      final field = tester.getRect(find.byKey(ChatKeys.composer));
+      // The composer's first control is the paperclip.
+      final first = tester.getRect(find.byKey(ChatKeys.attach));
       final send = tester.getRect(find.byKey(ChatKeys.send));
       final why = '$size';
-      expect(field.left - pane.left, SaiSpace.m, reason: why);
+      expect(first.left - pane.left, SaiSpace.m, reason: why);
       expect(pane.right - send.right, SaiSpace.m, reason: why);
       // The tall windows keep the normal chrome (the inner screen too).
       expect(

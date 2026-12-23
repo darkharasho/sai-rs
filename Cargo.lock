@@ -6020,6 +6020,7 @@ version = "0.7.2"
 dependencies = [
  "anyhow",
  "async-channel",
+ "base64 0.22.1",
  "dunce",
  "gpui",
  "gpui_platform",

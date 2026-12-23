@@ -3,7 +3,10 @@
 # higher build number) through the iOS workflow's keepalive_tag input, waits for it, then sends the
 # over-the-air update to that build so testers keep what shipped since the tag.
 #
-# Same version name means no new App Store review: asc-submit.py reconcile matches versions by name.
+# Apple refuses builds of a version it has approved (ITMS-90062), so when the tag's version is
+# approved or live the rebuild takes the next patch version (asc-submit.py keepalive-version).
+# Neither way starts an App Store review: reconcile does nothing for a version already live, approved
+# or in flight, and skips a build made from the same commit as a live version.
 # The build runs on main, so the iOS workflow's tag-only jobs (App Store review, release publishing)
 # don't run. If the update refuses (native changes on main since the tag), the TestFlight build
 # still counts; ship a release when you can.
@@ -46,6 +49,8 @@ jobs:
       OTA_WORKFLOW: patch.yml
       OTA_ARGS: ""
       MAX_DAYS: "30"
+      # Whether a keep-alive may take the next patch version when the tag's is approved or live.
+      ALLOW_BUMP: "true"
       ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
       ASC_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
       GH_TOKEN: ${{ github.token }}
@@ -78,32 +83,42 @@ jobs:
             echo "Under $MAX_DAYS days: nothing to do." | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          active="$(gh run list --workflow "$IOS_WORKFLOW" --json status \
-            --jq '[.[] | select(.status != "completed")] | length')"
+          # Pull request runs never upload, so only other runs count.
+          active="$(gh run list --workflow "$IOS_WORKFLOW" --json status,event \
+            --jq '[.[] | select(.status != "completed" and .event != "pull_request")] | length')"
           if [ "$active" != 0 ]; then
             echo "::notice::An $IOS_WORKFLOW run is already going; it brings a new build. Skipping."
             exit 0
           fi
           tag="$(git tag -l 'v*' --sort=-v:refname | head -1)"
           [ -n "$tag" ] || { echo "::error::No v* tag to rebuild."; exit 1; }
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "build=true" >> "$GITHUB_OUTPUT"
+          name="${tag#v}"
+          version="$(python3 scripts/asc-submit.py keepalive-version "$BUNDLE_ID" "$name")"
+          if [ "$version" != "$name" ]; then
+            if [ "$ALLOW_BUMP" != true ]; then
+              echo "::error::App Store Connect no longer takes builds of $name (approved or live), and this app's keep-alive can't take a new version. Ship a release to refresh TestFlight."
+              exit 1
+            fi
+            echo "$name is approved or live, so the rebuild uploads as $version." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          { echo "tag=$tag"; echo "version=$version"; echo "build=true"; } >> "$GITHUB_OUTPUT"
 
       - name: Rebuild the newest release for TestFlight
         if: steps.age.outputs.build == 'true'
         env:
           TAG: ${{ steps.age.outputs.tag }}
+          VERSION: ${{ steps.age.outputs.version }}
         run: |
-          name="${TAG#v}"
+          name="$VERSION"
           newest() { git tag -l "$NATIVE_PREFIX/$name+*" | sed "s#^$NATIVE_PREFIX/##" | sort -t+ -k2,2n | tail -1; }
           if [ "$DRY_RUN" = true ]; then
-            echo "Dry run: would rebuild $TAG with $IOS_WORKFLOW ($IOS_ARGS), then $OTA_WORKFLOW." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "Dry run: would rebuild $TAG as $VERSION with $IOS_WORKFLOW ($IOS_ARGS), then $OTA_WORKFLOW." | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           before="$(newest)"
           since="$(date -u -d '-10 seconds' +%FT%TZ)"
           # shellcheck disable=SC2086 # IOS_ARGS is a list of -f flags
-          gh workflow run "$IOS_WORKFLOW" --ref main -f keepalive_tag="$TAG" $IOS_ARGS
+          gh workflow run "$IOS_WORKFLOW" --ref main -f keepalive_tag="$TAG" -f keepalive_version="$VERSION" $IOS_ARGS
           id=""
           for _ in $(seq 1 10); do
             sleep 6
@@ -113,7 +128,7 @@ jobs:
           done
           [ -n "$id" ] || { echo "::error::Couldn't find the $IOS_WORKFLOW run that was just started."; exit 1; }
           url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id"
-          echo "Rebuilding $TAG: $url" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Rebuilding $TAG as $VERSION: $url" | tee -a "$GITHUB_STEP_SUMMARY"
           gh run watch "$id" --exit-status --interval 60 > /dev/null \
             || { echo "::error::The keep-alive build failed: $url"; exit 1; }
           git fetch --tags --force --quiet

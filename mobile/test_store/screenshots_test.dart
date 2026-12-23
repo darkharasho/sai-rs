@@ -19,6 +19,7 @@ import 'package:sai_rs/pairing/pair_screen.dart';
 import '../test/support/fake_link_api.dart';
 import '../test/support/link_harness.dart';
 import '../test/support/shell_harness.dart';
+import '../test/support/fonts.dart';
 
 /// A store device: its pixel size, scale and safe-area insets (points).
 class Device {
@@ -43,19 +44,6 @@ const root = '/home/dev/code/sai-rs';
 const famchat = '/home/dev/code/famchat';
 const filePath = 'crates/link/src/backoff.rs';
 const relayPath = 'crates/link/src/relay.rs';
-
-Future<void> _loadFonts() async {
-  Future<ByteData> bytes(String path) async =>
-      ByteData.sublistView(await File(path).readAsBytes());
-  final lilex = FontLoader('Lilex')
-    ..addFont(bytes('assets/fonts/lilex/Lilex-Regular.ttf'))
-    ..addFont(bytes('assets/fonts/lilex/Lilex-Bold.ttf'))
-    ..addFont(bytes('assets/fonts/lilex/Lilex-Italic.ttf'));
-  final plex = FontLoader('IBM Plex Sans')
-    ..addFont(bytes('assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf'))
-    ..addFont(bytes('assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf'));
-  await Future.wait([lilex.load(), plex.load()]);
-}
 
 // ---------------------------------------------------------------------------
 // Fake content.
@@ -617,7 +605,7 @@ Future<void> _expandTree(WidgetTester tester) async {
 }
 
 void main() {
-  setUpAll(_loadFonts);
+  setUpAll(loadAppFonts);
 
   test('sources_fit_the_ipad_centre_pane', () {
     for (final text in _files.values) {

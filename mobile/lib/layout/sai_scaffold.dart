@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../chat/chat_data.dart';
 import '../chat/working.dart';
+import '../files/files_data.dart' show fileTreeProvider;
 import '../inbox/inbox_data.dart';
 import '../inbox/inbox_list.dart';
 import '../inbox/machines_screen.dart';
@@ -15,6 +17,7 @@ import '../theme/tokens.g.dart';
 import 'breakpoints.dart';
 import 'hinge.dart';
 import 'rail.dart';
+import 'sections.dart';
 import 'screen.dart';
 import 'shell_state.dart';
 import 'shortcuts.dart';
@@ -183,9 +186,9 @@ Future<void> showSwitcher(BuildContext context) {
   );
 }
 
-/// A pressable uppercase label (MACHINES, NEW, ‹).
+/// A pressable uppercase label (MACHINES, NEW).
 class _Link extends StatelessWidget {
-  const _Link(this.label, {required this.onTap, this.semantics, super.key});
+  const _Link(this.label, {required this.onTap, this.semantics});
 
   final String label;
   final VoidCallback onTap;
@@ -205,37 +208,40 @@ class _Link extends StatelessWidget {
   }
 }
 
-/// Opens the compact drawer: three hairlines, for those who don't know
-/// the left-edge swipe (and for screen readers).
+/// A pressable icon in a bar: the menu, back.
+class _IconLink extends StatelessWidget {
+  const _IconLink(this.icon, {required this.onTap, this.label, super.key});
+
+  final IconData icon;
+  final VoidCallback onTap;
+  final String? label;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = SaiTheme.of(context).colors;
+    return SaiPressable(
+      onTap: onTap,
+      label: label,
+      builder: (context, pressed) =>
+          SaiIcon(icon, color: pressed ? c.fg : c.muted),
+    );
+  }
+}
+
+/// Opens the compact drawer, for those who don't know the left-edge swipe
+/// (and for screen readers).
 class _MenuButton extends StatelessWidget {
   const _MenuButton({required this.onTap});
 
   final VoidCallback onTap;
 
   @override
-  Widget build(BuildContext context) {
-    final c = SaiTheme.of(context).colors;
-    return SaiPressable(
-      key: ShellKeys.menu,
-      label: 'Open projects, chats and files',
-      onTap: onTap,
-      builder: (context, pressed) => SizedBox(
-        width: 16,
-        height: 11,
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            for (var i = 0; i < 3; i++)
-              SizedBox(
-                height: 1.5,
-                width: 16,
-                child: ColoredBox(color: pressed ? c.fg : c.muted),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
+  Widget build(BuildContext context) => _IconLink(
+    SaiIcons.menu,
+    key: ShellKeys.menu,
+    label: 'Open projects, chats and files',
+    onTap: onTap,
+  );
 }
 
 /// The place's name; tapping it opens the switcher.
@@ -524,10 +530,10 @@ class _CompactState extends ConsumerState<_Compact>
             const Expanded(child: SaiLabel('inbox')),
             _Link('machines', onTap: () => unawaited(showMachines(context))),
           ] else ...[
-            _Link(
-              '‹',
+            _IconLink(
+              SaiIcons.back,
               key: ShellKeys.back,
-              semantics: 'Back to the inbox',
+              label: 'Back to the inbox',
               onTap: shell.home,
             ),
             const SizedBox(width: SaiSpace.xs),
@@ -670,6 +676,24 @@ class _CompactState extends ConsumerState<_Compact>
   }
 }
 
+/// The height an open drawer section above the last open one may take,
+/// of a list area [height] tall holding [headers] headers and [open] open
+/// sections: 40 % of what the headers leave, and never so much that the
+/// last open section gets under three rows.
+double drawerSectionCap(
+  double height, {
+  required int headers,
+  required double headerHeight,
+  required int open,
+}) {
+  const share = 0.4;
+  const minLast = 3 * SaiKit.minTouch;
+  final avail = math.max(0.0, height - headers * headerHeight);
+  final above = open - 1;
+  if (above <= 0) return avail;
+  return math.max(0.0, math.min(avail * share, (avail - minLast) / above));
+}
+
 /// The compact drawer: projects, the project's chats, and its files.
 class _Drawer extends ConsumerWidget {
   const _Drawer({required this.onClose, this.short = false});
@@ -693,12 +717,67 @@ class _Drawer extends ConsumerWidget {
     final inbox = ref.watch(inboxProvider);
     final shell = ref.read(shellProvider.notifier);
     final files = slotOf(slots, SaiView.files).list;
-    Widget section(String label) => DecoratedBox(
-      decoration: BoxDecoration(
-        border: Border(bottom: BorderSide(color: c.line)),
+    final chosen = ref.watch(sectionsProvider);
+    final sections = ref.read(sectionsProvider.notifier);
+    final projectOpen = place.project != null;
+    bool folded(ListSection s) =>
+        Sections.collapsedIn(chosen, s, projectOpen: projectOpen);
+    final projects = [
+      for (final m in conns)
+        for (final w in inbox.of(m.$1).sorted()) (m, w),
+    ];
+    final m = place.machineId;
+    final chats = m == null || place.project == null
+        ? null
+        : inbox
+              .of(m)
+              .sorted()
+              .where((w) => w.root == place.project)
+              .firstOrNull
+              ?.chats
+              .length;
+    final rootEntries = m == null || place.project == null
+        ? null
+        : ref
+              .watch(fileTreeProvider(ProjectKey(m, place.project!)))
+              .folder('')
+              .entries
+              ?.length;
+    Widget body(ListSection s, {required bool shrink}) => switch (s) {
+      ListSection.projects => ListView(
+        padding: EdgeInsets.zero,
+        shrinkWrap: shrink,
+        children: [
+          for (final (m, w) in projects)
+            SaiRow(
+              title: w.name,
+              detail: m.$2,
+              selected: place.machineId == m.$1 && place.project == w.root,
+              onTap: () {
+                shell.openProject(m.$1, w.root);
+              },
+            ),
+        ],
       ),
-      child: PaneRow(children: [SaiLabel(label)]),
-    );
+      ListSection.chats => ProjectChats(onOpened: onClose, shrinkWrap: shrink),
+      _ =>
+        place.project == null || files == null
+            ? Padding(
+                padding: const EdgeInsets.all(SaiSpace.m),
+                child: Text(
+                  'Pick a project.',
+                  style: t.body.copyWith(color: c.muted),
+                ),
+              )
+            : files(context, place),
+    };
+    const order = [ListSection.projects, ListSection.chats, ListSection.files];
+    final counts = {
+      ListSection.projects: projects.length,
+      ListSection.chats: chats,
+      ListSection.files: rootEntries,
+    };
+    final open = order.where((s) => !folded(s)).toList();
     return DecoratedBox(
       key: ShellKeys.drawer,
       decoration: BoxDecoration(
@@ -710,40 +789,44 @@ class _Drawer extends ConsumerWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            section('projects'),
+            // Open sections take what their rows need, up to [_Drawer.cap]
+            // of the height each (scrolling inside); the last open one
+            // takes the rest. A folded one is its header.
             Expanded(
-              flex: 2,
-              child: ListView(
-                padding: EdgeInsets.zero,
-                children: [
-                  for (final m in conns)
-                    for (final w in inbox.of(m.$1).sorted())
-                      SaiRow(
-                        title: w.name,
-                        detail: m.$2,
-                        selected:
-                            place.machineId == m.$1 && place.project == w.root,
-                        onTap: () {
-                          shell.openProject(m.$1, w.root);
-                        },
-                      ),
-                ],
+              child: LayoutBuilder(
+                builder: (context, box) {
+                  final cap = drawerSectionCap(
+                    box.maxHeight,
+                    headers: order.length,
+                    headerHeight: SectionHeader.heightOf(t),
+                    open: open.length,
+                  );
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      for (final s in order) ...[
+                        SectionHeader(
+                          key: ShellKeys.section(s.name),
+                          label: s.name,
+                          count: counts[s],
+                          collapsed: folded(s),
+                          onToggle: () =>
+                              sections.toggle(s, projectOpen: projectOpen),
+                        ),
+                        if (!folded(s))
+                          if (s == open.last)
+                            Expanded(child: body(s, shrink: false))
+                          else
+                            ConstrainedBox(
+                              key: ShellKeys.sectionBody(s.name),
+                              constraints: BoxConstraints(maxHeight: cap),
+                              child: body(s, shrink: true),
+                            ),
+                      ],
+                    ],
+                  );
+                },
               ),
-            ),
-            section('chats'),
-            Expanded(flex: 3, child: ProjectChats(onOpened: onClose)),
-            section('files'),
-            Expanded(
-              flex: 2,
-              child: place.project == null || files == null
-                  ? Padding(
-                      padding: const EdgeInsets.all(SaiSpace.m),
-                      child: Text(
-                        'Pick a project.',
-                        style: t.body.copyWith(color: c.muted),
-                      ),
-                    )
-                  : files(context, place),
             ),
             if (short) ...[
               const Hairline(),
@@ -983,6 +1066,15 @@ class _Expanded extends ConsumerWidget {
     final centreSlot = slotOf(slots, centre);
     final chatFront = place.state.view == SaiView.chat;
     final centreList = centreSlot.list;
+    // Files and canvases fold apart.
+    final listSection = centre == SaiView.canvas
+        ? ListSection.canvases
+        : ListSection.files;
+    final filesFolded = Sections.collapsedIn(
+      ref.watch(sectionsProvider),
+      listSection,
+      projectOpen: true,
+    );
 
     final sidebar = SizedBox(
       key: ShellKeys.sidebar,
@@ -998,11 +1090,20 @@ class _Expanded extends ConsumerWidget {
           ),
           const Hairline(),
           const Expanded(flex: 3, child: InboxList()),
+          // The centre view's list (files, canvases), foldable like the
+          // drawer's sections (files shares the drawer's FILES state).
           if (place.project != null && centreList != null) ...[
             const Hairline(),
-            PaneRow(children: [SaiLabel(centre.label)]),
-            const Hairline(),
-            Expanded(flex: 2, child: centreList(context, place)),
+            SectionHeader(
+              key: ShellKeys.section(listSection.name),
+              label: centre.label,
+              collapsed: filesFolded,
+              onToggle: () => ref
+                  .read(sectionsProvider.notifier)
+                  .toggle(listSection, projectOpen: true),
+            ),
+            if (!filesFolded)
+              Expanded(flex: 2, child: centreList(context, place)),
           ],
         ],
       ),

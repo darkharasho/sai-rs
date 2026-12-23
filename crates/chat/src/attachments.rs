@@ -188,6 +188,60 @@ pub fn save_pasted(bytes: &[u8], ext: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+/// `name` (a device's file name) made safe to keep: the last part of any
+/// path, only ASCII letters, digits, `.`, `-` and `_` (runs of anything
+/// else become one `-`), no leading dots, a stem of at most 60 characters.
+/// Returns (stem, extension), the extension lowercased and empty when
+/// there is none (or it isn't letters and digits).
+pub fn safe_name(name: &str) -> (String, String) {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let (stem, ext) = match base.rsplit_once('.') {
+        Some((s, e))
+            if !s.trim_start_matches('.').is_empty()
+                && !e.is_empty()
+                && e.len() <= 10
+                && e.chars().all(|c| c.is_ascii_alphanumeric()) =>
+        {
+            (s, e.to_ascii_lowercase())
+        }
+        _ => (base, String::new()),
+    };
+    let mut clean = String::new();
+    for c in stem.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+            clean.push(c);
+        } else if !clean.ends_with('-') {
+            clean.push('-');
+        }
+    }
+    let clean = clean.trim_start_matches('.').trim_matches('-');
+    let clean: String = clean.chars().take(60).collect();
+    let clean = clean.trim_end_matches(['-', '.']);
+    let stem = if clean.is_empty() { "upload" } else { clean };
+    (stem.to_string(), ext)
+}
+
+/// Save `bytes` a device sent as `name` in `dir`, under its safe name
+/// ([`safe_name`]) with a unique suffix.
+pub fn save_named_in(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    let (stem, ext) = safe_name(name);
+    std::fs::create_dir_all(dir)?;
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let file = if ext.is_empty() {
+        format!("{stem}-{}", &id[..8])
+    } else {
+        format!("{stem}-{}.{ext}", &id[..8])
+    };
+    let path = dir.join(file);
+    // Never over an existing file, however unlikely the suffix repeats.
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    io::Write::write_all(&mut f, bytes)?;
+    Ok(path)
+}
+
 /// Make an image sendable: one the providers take, within the size
 /// limits, is used as is; anything bigger is scaled down and anything in
 /// another format converted, into a new file under [`dir`]. Errors are
@@ -196,7 +250,8 @@ pub fn prepare_image(path: &Path) -> Result<PathBuf, String> {
     prepare_image_in(path, &dir())
 }
 
-fn prepare_image_in(path: &Path, out_dir: &Path) -> Result<PathBuf, String> {
+/// [`prepare_image`], writing any new file into `out_dir`.
+pub fn prepare_image_in(path: &Path, out_dir: &Path) -> Result<PathBuf, String> {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -390,5 +445,130 @@ mod tests {
         assert_eq!(media, "image/png");
         assert!(data.starts_with("iVBOR"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe_names_keep_no_folders_or_odd_characters() {
+        assert_eq!(safe_name("shot.PNG"), ("shot".into(), "png".into()));
+        assert_eq!(
+            safe_name("../../etc/pass wd.txt"),
+            ("pass-wd".into(), "txt".into())
+        );
+        assert_eq!(
+            safe_name("C:\\Users\\x\\a b.jpeg"),
+            ("a-b".into(), "jpeg".into())
+        );
+        assert_eq!(safe_name(".hidden"), ("hidden".into(), "".into()));
+        assert_eq!(safe_name(""), ("upload".into(), "".into()));
+        assert_eq!(safe_name("..."), ("upload".into(), "".into()));
+        assert_eq!(safe_name("résumé.pdf"), ("r-sum".into(), "pdf".into()));
+        assert_eq!(safe_name("a.tar.gz"), ("a.tar".into(), "gz".into()));
+        let (stem, _) = safe_name(&"x".repeat(300));
+        assert_eq!(stem.len(), 60);
+        // An extension that isn't one stays in the stem's place.
+        assert_eq!(safe_name("notes.d$ta"), ("notes.d-ta".into(), "".into()));
+    }
+
+    #[test]
+    fn save_named_stays_in_its_folder() {
+        let dir = std::env::temp_dir().join(format!("sai-up-{}", uuid::Uuid::new_v4()));
+        let p = save_named_in(&dir, "../../x/report final.pdf", b"%PDF").unwrap();
+        assert_eq!(p.parent().unwrap(), dir);
+        let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with("report-final-") && name.ends_with(".pdf"),
+            "{name}"
+        );
+        assert_eq!(std::fs::read(&p).unwrap(), b"%PDF");
+        // No extension: none added.
+        let p = save_named_in(&dir, "Makefile", b"all:").unwrap();
+        assert!(p.extension().is_none(), "{p:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The compose/split cases the phone's port checks itself against
+    /// (`mobile/test/chat/attachments_test.dart`), written by this code.
+    /// `SAI_UPDATE_FIXTURES=1` rewrites the file.
+    #[test]
+    fn compose_split_fixture_is_current() {
+        use serde_json::{Value, json};
+        let img = |p: &str| Attachment {
+            path: PathBuf::from(p),
+            kind: Kind::Image,
+        };
+        let file = |p: &str| Attachment {
+            path: PathBuf::from(p),
+            kind: Kind::File,
+        };
+        let atts_json = |atts: &[Attachment]| -> Value {
+            atts.iter()
+                .map(|a| {
+                    json!({
+                        "path": a.path.display().to_string(),
+                        "kind": if a.is_image() { "image" } else { "file" },
+                    })
+                })
+                .collect()
+        };
+        let compose_cases: Vec<(&str, Vec<Attachment>)> = vec![
+            (
+                "look at this\n",
+                vec![
+                    img("/home/u/.local/share/sai-rs/attachments/shot-1a2b3c4d.png"),
+                    file("/home/u/notes.md"),
+                ],
+            ),
+            ("", vec![img("/home/u/a.jpg")]),
+            ("hi", vec![]),
+            ("hi  \n\n", vec![]),
+            (
+                "  two\nlines  \n\n",
+                vec![
+                    img("/home/u/x.webp"),
+                    file("/home/u/My Files/report final.pdf"),
+                ],
+            ),
+            ("   ", vec![file("/home/u/a.txt")]),
+        ];
+        let compose_json: Vec<Value> = compose_cases
+            .iter()
+            .map(|(text, atts)| {
+                json!({"text": text, "attachments": atts_json(atts), "out": compose(text, atts)})
+            })
+            .collect();
+        let split_cases = [
+            "no attachments\n\n[Attached image: relative.png]\nend",
+            "look\n\n[Attached image: /home/u/shot.png]\n[Attached file: /home/u/notes.md]",
+            "[Attached image: /home/u/a.jpg]",
+            "msg\n\n[Attached image: /home/u/x.webp]\n\n[Canvas update] plan: checked \"a\"",
+            "a\r\n[Attached file: /home/u/b.txt]\r\n",
+            "[Attached image: /home/u/x.png] \n[Attached file: ]\n[Attached file: /y",
+            "middle\n[Attached file: /home/u/m.txt]\nafter\n",
+            "plain\n\n",
+        ];
+        let split_json: Vec<Value> = split_cases
+            .iter()
+            .map(|text| {
+                let (body, atts) = split(text);
+                json!({"text": text, "body": body, "attachments": atts_json(&atts)})
+            })
+            .collect();
+        let want = serde_json::to_string_pretty(&json!({
+            "compose": compose_json,
+            "split": split_json,
+        }))
+        .unwrap()
+            + "\n";
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/attachments.json");
+        if std::env::var_os("SAI_UPDATE_FIXTURES").is_some() {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &want).unwrap();
+        }
+        let have = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(
+            have == want,
+            "crates/chat/fixtures/attachments.json is stale: run \
+             SAI_UPDATE_FIXTURES=1 cargo test -p sai-chat compose_split_fixture"
+        );
     }
 }

@@ -33,9 +33,11 @@
 		<string>_sai-link._tcp</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
-	<string>Scan the pairing code shown in sai-rs.</string>
+	<string>Scan the pairing code shown in sai-rs, and take photos to attach to a chat.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Find sai-rs on computers on this network.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Choose photos and screenshots to attach to a chat.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

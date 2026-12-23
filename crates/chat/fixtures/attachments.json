@@ -1,0 +1,133 @@
+{
+  "compose": [
+    {
+      "attachments": [
+        {
+          "kind": "image",
+          "path": "/home/u/.local/share/sai-rs/attachments/shot-1a2b3c4d.png"
+        },
+        {
+          "kind": "file",
+          "path": "/home/u/notes.md"
+        }
+      ],
+      "out": "look at this\n\n[Attached image: /home/u/.local/share/sai-rs/attachments/shot-1a2b3c4d.png]\n[Attached file: /home/u/notes.md]",
+      "text": "look at this\n"
+    },
+    {
+      "attachments": [
+        {
+          "kind": "image",
+          "path": "/home/u/a.jpg"
+        }
+      ],
+      "out": "[Attached image: /home/u/a.jpg]",
+      "text": ""
+    },
+    {
+      "attachments": [],
+      "out": "hi",
+      "text": "hi"
+    },
+    {
+      "attachments": [],
+      "out": "hi",
+      "text": "hi  \n\n"
+    },
+    {
+      "attachments": [
+        {
+          "kind": "image",
+          "path": "/home/u/x.webp"
+        },
+        {
+          "kind": "file",
+          "path": "/home/u/My Files/report final.pdf"
+        }
+      ],
+      "out": "  two\nlines\n\n[Attached image: /home/u/x.webp]\n[Attached file: /home/u/My Files/report final.pdf]",
+      "text": "  two\nlines  \n\n"
+    },
+    {
+      "attachments": [
+        {
+          "kind": "file",
+          "path": "/home/u/a.txt"
+        }
+      ],
+      "out": "[Attached file: /home/u/a.txt]",
+      "text": "   "
+    }
+  ],
+  "split": [
+    {
+      "attachments": [],
+      "body": "no attachments\n\n[Attached image: relative.png]\nend",
+      "text": "no attachments\n\n[Attached image: relative.png]\nend"
+    },
+    {
+      "attachments": [
+        {
+          "kind": "image",
+          "path": "/home/u/shot.png"
+        },
+        {
+          "kind": "file",
+          "path": "/home/u/notes.md"
+        }
+      ],
+      "body": "look",
+      "text": "look\n\n[Attached image: /home/u/shot.png]\n[Attached file: /home/u/notes.md]"
+    },
+    {
+      "attachments": [
+        {
+          "kind": "image",
+          "path": "/home/u/a.jpg"
+        }
+      ],
+      "body": "",
+      "text": "[Attached image: /home/u/a.jpg]"
+    },
+    {
+      "attachments": [
+        {
+          "kind": "image",
+          "path": "/home/u/x.webp"
+        }
+      ],
+      "body": "msg\n\n\n[Canvas update] plan: checked \"a\"",
+      "text": "msg\n\n[Attached image: /home/u/x.webp]\n\n[Canvas update] plan: checked \"a\""
+    },
+    {
+      "attachments": [
+        {
+          "kind": "file",
+          "path": "/home/u/b.txt"
+        }
+      ],
+      "body": "a",
+      "text": "a\r\n[Attached file: /home/u/b.txt]\r\n"
+    },
+    {
+      "attachments": [],
+      "body": "[Attached image: /home/u/x.png] \n[Attached file: ]\n[Attached file: /y",
+      "text": "[Attached image: /home/u/x.png] \n[Attached file: ]\n[Attached file: /y"
+    },
+    {
+      "attachments": [
+        {
+          "kind": "file",
+          "path": "/home/u/m.txt"
+        }
+      ],
+      "body": "middle\nafter",
+      "text": "middle\n[Attached file: /home/u/m.txt]\nafter\n"
+    },
+    {
+      "attachments": [],
+      "body": "plain\n\n",
+      "text": "plain\n\n"
+    }
+  ]
+}

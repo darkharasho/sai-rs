@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sai_rs/chat/chat_screen.dart';
 import 'package:sai_rs/chat/working.dart';
@@ -26,12 +27,19 @@ class _DuoScreen extends NativeScreenNotifier {
 
 const duoRight = EdgeInsets.only(right: 59, bottom: 21);
 
-Future<void> openDuoRight(WidgetTester tester, {Size size = duo}) => openChatOn(
+/// The Duo's cover screen with the rail on the right, [desk]'s chat c1
+/// open (a busy one by default).
+Future<void> openDuoRight(
+  WidgetTester tester, {
+  Size size = duo,
+  ChatDesk? desk,
+  List<Override> overrides = const [],
+}) => openChatOn(
   tester,
-  busyDesk(),
+  desk ?? busyDesk(),
   size,
   insets: duoRight,
-  overrides: [nativeScreenProvider.overrideWith(_DuoScreen.new)],
+  overrides: [nativeScreenProvider.overrideWith(_DuoScreen.new), ...overrides],
 );
 
 void main() {

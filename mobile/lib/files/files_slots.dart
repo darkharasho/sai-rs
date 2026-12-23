@@ -4,7 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../chat/chat_data.dart' show ProjectKey;
+import '../chat/chat_data.dart' show ProjectKey, isUpdateNote;
 import '../chat/markdown.dart';
 import '../kit/kit.dart';
 import '../layout/breakpoints.dart';
@@ -257,6 +257,8 @@ class _FileTreeViewState extends ConsumerState<FileTreeView> {
                     style: t.caption.copyWith(
                       color: r.note == 'Loading…' || r.note == 'Empty.'
                           ? c.faint
+                          : isUpdateNote(r.note)
+                          ? c.muted
                           : c.red,
                     ),
                   ),
@@ -266,27 +268,24 @@ class _FileTreeViewState extends ConsumerState<FileTreeView> {
           );
         }
         final isOpen = e.isDir && open.contains(r.path);
-        final mark = e.isDir
-            ? CustomPaint(
-                size: const Size(SaiSpace.s, SaiSpace.s),
-                painter: _Chevron(open: isOpen, color: c.muted),
-              )
-            : const SizedBox.shrink();
+        final selected = !e.isDir && r.path == current;
+        final mark = SaiIcon(
+          e.isDir
+              ? (isOpen ? SaiIcons.folderOpen : SaiIcons.folder)
+              : e.kind == 'symlink'
+              ? SaiIcons.link
+              : SaiIcons.file,
+          color: selected ? c.accent : c.faint,
+        );
         return SaiRow(
           key: ValueKey('tree-${r.path}'),
           title: e.name,
           detail: e.kind == 'symlink' ? 'link' : null,
           divider: false,
-          selected: !e.isDir && r.path == current,
+          selected: selected,
           leading: Row(
             mainAxisSize: MainAxisSize.min,
-            children: [
-              indent,
-              SizedBox(
-                width: SaiSpace.s + 2,
-                child: Center(child: mark),
-              ),
-            ],
+            children: [indent, mark],
           ),
           onTap: () => e.isDir ? tree.toggle(r.path) : shell.openFile(r.path),
         );
@@ -407,7 +406,12 @@ class _CanvasListViewState extends ConsumerState<CanvasListView> {
       controller: _scroll,
       padding: EdgeInsets.zero,
       children: [
-        if (s.error != null) _note(context, s.error!, color: c.red),
+        if (s.error != null)
+          _note(
+            context,
+            s.error!,
+            color: isUpdateNote(s.error) ? c.muted : c.red,
+          ),
         if (list == null && s.error == null)
           _note(context, 'Loading…', color: c.faint)
         else if (list != null && list.isEmpty)
@@ -500,7 +504,11 @@ class _CanvasViewState extends ConsumerState<CanvasView> {
       return _note(
         context,
         s.error ?? 'Opening…',
-        color: s.error != null ? c.red : c.faint,
+        color: s.error == null
+            ? c.faint
+            : isUpdateNote(s.error)
+            ? c.muted
+            : c.red,
       );
     }
     if (!identical(text, _parsedFor)) {
@@ -550,7 +558,8 @@ class _CanvasViewState extends ConsumerState<CanvasView> {
   }
 }
 
-/// One task line: `[ ]`, `[x]` or `[!]` and its text; tap to tick.
+/// One task line: its box (empty, ticked, or flagged for `[!]`) and its
+/// text; tap to tick.
 class CanvasTask extends StatelessWidget {
   const CanvasTask({
     super.key,
@@ -576,10 +585,10 @@ class CanvasTask extends StatelessWidget {
     final t = SaiTheme.of(context);
     final c = t.colors;
     final box = !checked
-        ? '[ ]'
+        ? SaiIcons.box
         : mark == '!'
-        ? '[!]'
-        : '[x]';
+        ? SaiIcons.boxFlagged
+        : SaiIcons.boxChecked;
     final boxColor = !checked
         ? c.muted
         : mark == '!'
@@ -600,7 +609,11 @@ class CanvasTask extends StatelessWidget {
             children: [
               SizedBox(
                 width: 4 * t.type.sm * SaiFonts.monoCellEm,
-                child: Text(box, style: t.body.copyWith(color: boxColor)),
+                height: t.type.bodyLine,
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: SaiIcon(box, color: boxColor),
+                ),
               ),
               Expanded(
                 child: SaiMarkdown(text, color: checked ? c.muted : c.fg),
@@ -611,36 +624,4 @@ class CanvasTask extends StatelessWidget {
       ),
     );
   }
-}
-
-/// A folder's chevron: pointing right when closed, down when open (Lilex
-/// has no triangle glyphs).
-class _Chevron extends CustomPainter {
-  const _Chevron({required this.open, required this.color});
-
-  final bool open;
-  final Color color;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final p = Paint()
-      ..color = color
-      ..strokeWidth = 1.2
-      ..style = PaintingStyle.stroke;
-    final w = size.width;
-    final h = size.height;
-    final path = open
-        ? (Path()
-            ..moveTo(0, h * 0.3)
-            ..lineTo(w / 2, h * 0.75)
-            ..lineTo(w, h * 0.3))
-        : (Path()
-            ..moveTo(w * 0.3, 0)
-            ..lineTo(w * 0.75, h / 2)
-            ..lineTo(w * 0.3, h));
-    canvas.drawPath(path, p);
-  }
-
-  @override
-  bool shouldRepaint(_Chevron old) => old.open != open || old.color != color;
 }

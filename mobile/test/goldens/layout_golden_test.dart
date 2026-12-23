@@ -1,7 +1,6 @@
 // Golden screenshots of the shell at the three layouts, rendered on Linux
 // (the fedora44-build distrobox) with the bundled Lilex and IBM Plex Sans.
 // Regenerate with `flutter test --update-goldens test/goldens`.
-import 'dart:io';
 import 'dart:ui';
 
 import 'package:flutter/services.dart';
@@ -13,19 +12,7 @@ import 'package:sai_rs/layout/shell_state.dart';
 import '../support/fake_link_api.dart';
 import '../support/link_harness.dart';
 import '../support/shell_harness.dart';
-
-Future<void> _loadFonts() async {
-  Future<ByteData> bytes(String path) async =>
-      ByteData.sublistView(await File(path).readAsBytes());
-  final lilex = FontLoader('Lilex')
-    ..addFont(bytes('assets/fonts/lilex/Lilex-Regular.ttf'))
-    ..addFont(bytes('assets/fonts/lilex/Lilex-Bold.ttf'))
-    ..addFont(bytes('assets/fonts/lilex/Lilex-Italic.ttf'));
-  final plex = FontLoader('IBM Plex Sans')
-    ..addFont(bytes('assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf'))
-    ..addFont(bytes('assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf'));
-  await Future.wait([lilex.load(), plex.load()]);
-}
+import '../support/fonts.dart';
 
 /// Text antialiasing can differ a little between Flutter releases and
 /// hosts (CI pins an older Flutter): allow a tiny share of pixels to
@@ -172,7 +159,7 @@ void _openChat(WidgetTester tester) =>
 
 void main() {
   setUpAll(() async {
-    await _loadFonts();
+    await loadAppFonts();
     final base = goldenFileComparator as LocalFileComparator;
     goldenFileComparator = _TolerantComparator(
       base.basedir.resolve('layout_golden_test.dart'),

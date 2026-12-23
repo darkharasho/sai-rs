@@ -220,12 +220,38 @@ class ChatState {
   );
 }
 
-String errorText(Object e) => switch (e) {
-  LinkError(kind: LinkErrorKind.offline) =>
-    "Can't reach the computer right now.",
-  LinkError(:final message) when message.isNotEmpty => message,
-  _ => 'Something went wrong.',
-};
+/// What to tell the user about [e]. The computer's own answers
+/// (`failed`) are worded for people and shown as they are, except an op or
+/// topic it doesn't know (an older sai-rs): then it needs an update. Link
+/// internals become a plain sentence; the details go to the log.
+/// What [errorText] says when the computer doesn't know an op or topic:
+/// not a failure, so lists show it muted ([isUpdateNote]).
+const updateNoteText =
+    'Update sai-rs on the computer to do this from the phone.';
+
+bool isUpdateNote(String? text) => text == updateNoteText;
+
+String errorText(Object e) {
+  switch (e) {
+    case LinkError(kind: LinkErrorKind.offline):
+      return "Can't reach the computer right now.";
+    case LinkError(kind: LinkErrorKind.notPaired):
+      return "This computer doesn't know this phone any more. Pair again.";
+    case LinkError(kind: LinkErrorKind.timeout):
+      return "The computer didn't answer in time.";
+    case LinkError(kind: LinkErrorKind.failed, :final message)
+        when message.startsWith('unknown op') ||
+            message.startsWith('unknown topic'):
+      debugPrint('sai: $e');
+      return updateNoteText;
+    case LinkError(kind: LinkErrorKind.failed, :final message)
+        when message.isNotEmpty:
+      return message;
+    default:
+      debugPrint('sai: $e');
+      return 'Something went wrong. Try again.';
+  }
+}
 
 /// One open chat: its `chat/<id>` subscription on the computer's current
 /// link, the folded transcript, and what the screen keeps across layout

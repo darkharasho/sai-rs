@@ -164,16 +164,16 @@ class _Renderer {
       if (li is! md.Element) continue;
       final kids = li.children ?? const <md.Node>[];
       // Task lists: a checkbox first.
-      String? box;
+      bool? box;
       final rest = <md.Node>[];
       for (final k in kids) {
         if (k is md.Element && k.tag == 'input') {
-          box = k.attributes['checked'] != null ? '[x]' : '[ ]';
+          box = k.attributes['checked'] != null;
         } else {
           rest.add(k);
         }
       }
-      final mark = box ?? (ordered ? '${number++}.' : '•');
+      final mark = ordered ? '${number++}.' : '•';
       final body = Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: blocks(rest, style: style),
@@ -185,7 +185,18 @@ class _Renderer {
           children: [
             SizedBox(
               width: ordered || box != null ? 28 : 14,
-              child: Text(mark, style: style.copyWith(color: c.faint)),
+              child: box != null
+                  ? Align(
+                      alignment: Alignment.topLeft,
+                      child: SizedBox(
+                        height: (style.fontSize ?? 13) * (style.height ?? 1.4),
+                        child: SaiIcon(
+                          box ? SaiIcons.boxChecked : SaiIcons.box,
+                          color: box ? c.green : c.faint,
+                        ),
+                      ),
+                    )
+                  : Text(mark, style: style.copyWith(color: c.faint)),
             ),
             Expanded(child: body),
           ],
@@ -312,8 +323,18 @@ class _Renderer {
         case 'img':
           out.add(TextSpan(text: n.attributes['alt'] ?? ''));
         case 'input':
+          final on = n.attributes['checked'] != null;
           out.add(
-            TextSpan(text: n.attributes['checked'] != null ? '[x] ' : '[ ] '),
+            WidgetSpan(
+              alignment: PlaceholderAlignment.middle,
+              child: Padding(
+                padding: const EdgeInsets.only(right: SaiSpace.xs),
+                child: SaiIcon(
+                  on ? SaiIcons.boxChecked : SaiIcons.box,
+                  color: on ? c.green : c.faint,
+                ),
+              ),
+            ),
           );
         default:
           out.add(TextSpan(text: n.textContent));

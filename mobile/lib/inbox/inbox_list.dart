@@ -427,7 +427,7 @@ class ProjectChats extends ConsumerWidget {
       children: [
         SaiRow(
           title: 'New chat',
-          leading: SaiLabel('+', color: t.colors.accent),
+          leading: SaiIcon(SaiIcons.plus, color: t.colors.accent),
           selected: place.newChat,
           onTap: () {
             shell.newChat();
