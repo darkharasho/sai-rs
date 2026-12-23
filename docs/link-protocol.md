@@ -421,7 +421,8 @@ dropped. A reconnecting device re-sends every `sub` with `since` set to the last
 `seq` it received on that topic. If the desktop still holds every event after
 `since`, it replays them in order with `snapshot:false`. Otherwise it sends a
 fresh snapshot (`snapshot:true`). A device MUST apply a snapshot by replacing
-its state, and MUST NOT assume events arrive twice or never; ignore any `ev`
+its state (for `term/<id>`, its screen; scrollback it already has may
+stay), and MUST NOT assume events arrive twice or never; ignore any `ev`
 whose `seq` is not greater than the last one applied for that subscription,
 except a snapshot.
 
@@ -997,7 +998,10 @@ feature `term`. Snapshot `data`:
   a character index.
 - No history comes with the snapshot: a device that attaches (or
   re-subscribes without `since`) starts with an empty scrollback, which
-  fills from `scroll` events from then on.
+  fills from `scroll` events from then on. A device MUST replace its
+  screen state (lines, size, cursor, title) from every snapshot, and MAY
+  keep the scrollback it already built up (after a reconnect or a
+  resize, lines may be missing between the two; it may mark the gap).
 - `title`: as in `term.list`. `owner`: `desktop` or `device`.
 - `exited` (optional): `true` once the shell exited (the screen stays).
 
