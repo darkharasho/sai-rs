@@ -25,7 +25,7 @@ use crate::session::{self, Resume};
 use crate::wire::{ConnCtl, ConnWire};
 use crate::{DesktopId, Identity, Pairing, PairingStore, Path, PeerKind, Wire, lan, noise};
 
-pub use crate::session::{EventSink, RESUME_BYTES, RESUME_EVENTS};
+pub use crate::session::{EventSink, PARK_TTL, RESUME_BYTES, RESUME_EVENTS};
 
 /// Most authenticated (live) sessions at once.
 pub const MAX_SESSIONS: usize = 8;

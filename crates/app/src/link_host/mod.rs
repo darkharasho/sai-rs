@@ -35,6 +35,7 @@ use serde_json::{Value, json};
 
 mod attachments;
 mod files;
+mod term;
 
 use crate::{
     app_settings::AppSettings,
@@ -292,6 +293,8 @@ enum Topic {
     Buffer(PathBuf),
     /// A canvas file, by canonical path (`canvas/<root>/<name>`).
     Canvas(PathBuf),
+    /// A terminal, by id (`term/<id>`).
+    Term(String),
 }
 
 struct Sub {
@@ -314,6 +317,8 @@ struct State {
     dirty: bool,
     /// Files and canvases devices follow or asked about.
     files: files::Files,
+    /// Terminals devices made or follow.
+    terms: term::Terms,
 }
 
 type Shared = Rc<RefCell<State>>;
@@ -537,6 +542,7 @@ fn start_server(
                 features::CANVAS,
                 features::CHAT_UNQUEUE,
                 features::ATTACHMENTS,
+                features::TERM,
             ]
             .map(String::from)
             .to_vec(),
@@ -556,6 +562,7 @@ fn start_server(
         refreshing: false,
         dirty: false,
         files: files::Files::default(),
+        terms: term::Terms::default(),
     }));
     watch_projects(&st, cx);
     cx.spawn(async move |cx| {
@@ -578,6 +585,7 @@ fn release_all(st: &Shared, cx: &mut App) {
         s.files = files::Files::default();
         (std::mem::take(&mut s.subs), std::mem::take(&mut s.work))
     };
+    term::release_all(st, cx);
     let mut held: Vec<(String, Held)> = work.into_iter().collect();
     held.extend(subs.into_values().filter_map(|sub| match sub.topic {
         Topic::Chat { id, held } => Some((id, held)),
@@ -608,6 +616,7 @@ fn handle(st: &Shared, call: LinkCall, cx: &mut App) {
         }
         LinkCall::PeersChanged => {
             release_orphans(st, cx);
+            term::peers_changed(st, cx);
             let ui = st.borrow().ui.clone();
             ui.update(cx, |_, cx| cx.emit(LinkHostEvent::PeersChanged));
         }
@@ -1221,6 +1230,13 @@ fn request(st: &Shared, peer: &Peer, op: &str, args: Value, reply: Reply, cx: &m
             files::request(st, op, &args, reply, cx);
         }
         ops::CHAT_UPLOAD | ops::CHAT_ATTACHMENT => attachments::request(op, args, reply, cx),
+        ops::TERM_LIST
+        | ops::TERM_CREATE
+        | ops::TERM_INPUT
+        | ops::TERM_RESIZE
+        | ops::TERM_CLOSE => {
+            term::request(st, peer, op, &args, reply, cx);
+        }
         _ => {
             let _ = reply.send(Err(format!("unknown op: {op}")));
         }
@@ -1585,6 +1601,8 @@ fn subscribe(
         files::subscribe_buffer(st, file, sink, reply, cx);
     } else if let Some(rest) = topic.strip_prefix(topics::CANVAS_PREFIX) {
         files::subscribe_canvas(st, rest, sink, reply, cx);
+    } else if let Some(id) = topic.strip_prefix(topics::TERM_PREFIX) {
+        term::subscribe(st, id, sink, reply, cx);
     } else {
         let _ = reply.send(Err(format!("unknown topic: {topic}")));
     }
@@ -1621,6 +1639,7 @@ fn unsubscribe(st: &Shared, key: u64, cx: &mut App) {
         }
         Some(Topic::Buffer(path)) => files::buffer_unsubscribed(st, &path),
         Some(Topic::Canvas(path)) => files::canvas_unsubscribed(st, &path),
+        Some(Topic::Term(id)) => term::unsubscribed(st, &id),
         _ => {}
     }
 }
@@ -2170,7 +2189,7 @@ pub(super) mod tests {
         // The hello lists every feature this desktop serves, as the
         // fixture does.
         let hello: Value = serde_json::from_str(include_str!(
-            "../../../link/fixtures/v1/hello_desktop_2a.json"
+            "../../../link/fixtures/v1/hello_desktop_2b.json"
         ))
         .unwrap();
         let want: Vec<String> = serde_json::from_value(hello["features"].clone()).unwrap();
@@ -2471,6 +2490,7 @@ pub(super) mod tests {
                 refreshing: false,
                 dirty: false,
                 files: files::Files::default(),
+                terms: term::Terms::default(),
             }))
         });
         let gone = Peer {

@@ -1,0 +1,1 @@
+{"t":"ev","sub":6,"seq":1,"snapshot":true,"data":{"id":"t3","cols":8,"rows":2,"title":"Terminal","cursor":[1,0],"lines":[[{"text":"$ ls","fg":2,"bold":true},{"text":"    "}],[{"text":"a.txt","fg":"#5fafff"},{"text":"   "}]],"owner":"device"}}

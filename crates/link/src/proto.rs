@@ -123,10 +123,16 @@ pub mod ops {
     pub const CANVAS_TOGGLE: &str = "canvas.toggle";
     pub const CHAT_UPLOAD: &str = "chat.upload";
     pub const CHAT_ATTACHMENT: &str = "chat.attachment";
+    pub const TERM_LIST: &str = "term.list";
+    pub const TERM_CREATE: &str = "term.create";
+    pub const TERM_INPUT: &str = "term.input";
+    pub const TERM_RESIZE: &str = "term.resize";
+    pub const TERM_CLOSE: &str = "term.close";
 }
 
 /// Subscription topics. `project/<root>`, `chat/<id>`,
-/// `buffer/<root>/<path>` and `canvas/<root>/<name>` are prefixes.
+/// `buffer/<root>/<path>`, `canvas/<root>/<name>` and `term/<id>` are
+/// prefixes.
 pub mod topics {
     pub const WORKSPACES: &str = "workspaces";
     pub const NOTIFY: &str = "notify";
@@ -134,6 +140,7 @@ pub mod topics {
     pub const CHAT_PREFIX: &str = "chat/";
     pub const BUFFER_PREFIX: &str = "buffer/";
     pub const CANVAS_PREFIX: &str = "canvas/";
+    pub const TERM_PREFIX: &str = "term/";
 
     pub fn project(root: &str) -> String {
         format!("{PROJECT_PREFIX}{root}")
@@ -152,6 +159,10 @@ pub mod topics {
     pub fn canvas(root: &str, name: &str) -> String {
         format!("{CANVAS_PREFIX}{root}/{name}")
     }
+
+    pub fn term(id: &str) -> String {
+        format!("{TERM_PREFIX}{id}")
+    }
 }
 
 /// Names for `Hello.features`.
@@ -166,6 +177,8 @@ pub mod features {
     pub const CHAT_UNQUEUE: &str = "chat_unqueue";
     /// The desktop serves `chat.upload` and `chat.attachment`.
     pub const ATTACHMENTS: &str = "attachments";
+    /// The desktop serves the `term.*` ops and `term/<id>` topics.
+    pub const TERM: &str = "term";
 }
 
 #[cfg(test)]

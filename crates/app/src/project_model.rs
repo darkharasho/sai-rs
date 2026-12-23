@@ -2,26 +2,35 @@
 //! remote (sai link) clients are views on the same [`ProjectModel`]: a
 //! chat keeps running and logging with no window showing it, and nothing
 //! one client opens pops up in another.
+//!
+//! A project also knows its terminals: the desktop's terminal tabs, and
+//! terminals a paired device made, which live here (held by a
+//! [`TermLease`]) with no tab showing them.
 
 use std::{
+    cell::Cell,
     collections::HashMap,
     path::{Path, PathBuf},
+    rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
     time::Instant,
 };
 
 use async_channel::Receiver;
-use gpui::{App, AppContext, Context, Entity, EntityId, EventEmitter, Global, Task};
+use gpui::{App, AppContext, Context, Entity, EntityId, EventEmitter, Global, Task, WeakEntity};
 use sai_chat::{
     ApprovalMode, ChatEvent, Injected, ProviderKind, StartOptions, Transcript,
     log::{self, ChatLog, Header},
     providers,
 };
+use sai_terminal::{TermEvent, Terminal};
 
 use crate::{
     app_settings::AppSettings,
     chat_core::{ChatCore, ChatLease, Handoff, approval_mode, notification_for, title_of},
     chat_view::ChatStatus,
     chat_worktree, notifications,
+    terminal_view::TerminalView,
 };
 
 /// The id agent tool calls are routed by: a window's chat pane.
@@ -83,6 +92,8 @@ pub struct ProjectModel {
     /// to any chat of this project: (canvas, task, state before, state
     /// now). They go out with that next message.
     canvas_ticks: Vec<(String, String, bool, bool)>,
+    /// The project's terminals, oldest first.
+    terminals: Vec<ProjectTerm>,
     /// Starts sessions in place of the provider CLIs.
     #[cfg(test)]
     pub(crate) start_override: Option<StartFn>,
@@ -147,6 +158,7 @@ impl ProjectModel {
             windows: Vec::new(),
             chats_dir: log::chats_dir(),
             canvas_ticks: Vec::new(),
+            terminals: Vec::new(),
             #[cfg(test)]
             start_override: None,
         }
@@ -239,6 +251,84 @@ impl ProjectModel {
     /// The most recently used chat pane of this project.
     pub fn recent_window(&self) -> Option<WindowId> {
         self.windows.last().copied()
+    }
+
+    /// List a desktop terminal tab as one of this project's terminals, so
+    /// paired devices can attach to it. It stays listed while the tab
+    /// lives. Returns its id.
+    pub fn add_desktop_terminal(&mut self, view: WeakEntity<TerminalView>) -> String {
+        let id = next_term_id();
+        self.terminals.push(ProjectTerm {
+            id: id.clone(),
+            kind: TermKind::Desktop(view),
+        });
+        id
+    }
+
+    /// Start a terminal a paired device asked for (`cols` × `rows`, in
+    /// `cwd`), kept here until nothing holds it ([`Self::terminal_lease`],
+    /// [`Self::release_terminal`]) or it is closed. Returns its id.
+    pub fn create_terminal(
+        &mut self,
+        cwd: PathBuf,
+        shell: Option<String>,
+        cols: usize,
+        rows: usize,
+        cx: &mut Context<Self>,
+    ) -> std::io::Result<String> {
+        let term = Terminal::spawn(cwd, shell, cols, rows, &[])?;
+        let entity = cx.new(|cx| DeviceTerminal::new(term, cx));
+        let id = next_term_id();
+        self.terminals.push(ProjectTerm {
+            id: id.clone(),
+            kind: TermKind::Device {
+                entity,
+                holds: Rc::default(),
+            },
+        });
+        Ok(id)
+    }
+
+    /// The live terminals, oldest first.
+    pub fn terminals(&self, cx: &App) -> Vec<(String, TermRef)> {
+        self.terminals
+            .iter()
+            .filter_map(|t| Some((t.id.clone(), t.handle(cx)?)))
+            .collect()
+    }
+
+    pub fn terminal(&self, id: &str, cx: &App) -> Option<TermRef> {
+        self.terminals.iter().find(|t| t.id == id)?.handle(cx)
+    }
+
+    /// Hold a device's terminal: it stays while the lease lives. Drop it
+    /// and call [`Self::release_terminal`] when done. `None` for an
+    /// unknown id or a desktop tab (the tab holds that).
+    pub fn terminal_lease(&self, id: &str) -> Option<TermLease> {
+        match &self.terminals.iter().find(|t| t.id == id)?.kind {
+            TermKind::Device { holds, .. } => {
+                holds.set(holds.get() + 1);
+                Some(TermLease(holds.clone()))
+            }
+            TermKind::Desktop(_) => None,
+        }
+    }
+
+    /// A holder let go of terminal `id`: once nothing holds it, it closes
+    /// (its shell is ended).
+    pub fn release_terminal(&mut self, id: &str) {
+        self.terminals.retain(|t| {
+            t.id != id || matches!(&t.kind, TermKind::Device { holds, .. } if holds.get() > 0)
+        });
+    }
+
+    /// Close a device's terminal whoever holds it. False for an unknown
+    /// id or a desktop tab.
+    pub fn close_terminal(&mut self, id: &str) -> bool {
+        let before = self.terminals.len();
+        self.terminals
+            .retain(|t| t.id != id || matches!(t.kind, TermKind::Desktop(_)));
+        self.terminals.len() != before
     }
 
     /// Start a chat (nothing is written until its first message).
@@ -872,6 +962,147 @@ impl ProjectModel {
             title,
             message: message.to_string(),
         });
+    }
+}
+
+/// Terminal ids are unique across projects (`term/<id>` names no project).
+fn next_term_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!("t{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+struct ProjectTerm {
+    id: String,
+    kind: TermKind,
+}
+
+enum TermKind {
+    /// A desktop terminal tab: listed while it lives.
+    Desktop(WeakEntity<TerminalView>),
+    /// A terminal a device made: kept while leases hold it.
+    Device {
+        entity: Entity<DeviceTerminal>,
+        holds: Rc<Cell<usize>>,
+    },
+}
+
+impl ProjectTerm {
+    fn handle(&self, cx: &App) -> Option<TermRef> {
+        match &self.kind {
+            TermKind::Desktop(v) => v
+                .upgrade()
+                .filter(|v| v.read(cx).terminal().is_some())
+                .map(|_| TermRef::Desktop(v.clone())),
+            TermKind::Device { entity, .. } => Some(TermRef::Device(entity.downgrade())),
+        }
+    }
+}
+
+/// One of a project's terminals, without holding it.
+#[derive(Clone)]
+pub enum TermRef {
+    Desktop(WeakEntity<TerminalView>),
+    Device(WeakEntity<DeviceTerminal>),
+}
+
+impl TermRef {
+    /// Run `f` on the terminal, if it is still there.
+    pub fn with<R>(&self, cx: &App, f: impl FnOnce(&Terminal) -> R) -> Option<R> {
+        match self {
+            TermRef::Desktop(v) => v.upgrade()?.read(cx).terminal().map(f),
+            TermRef::Device(d) => Some(f(&d.upgrade()?.read(cx).term)),
+        }
+    }
+
+    /// Its title as its tab shows it (`(exited)` after an exit).
+    pub fn title(&self, cx: &App) -> Option<String> {
+        match self {
+            TermRef::Desktop(v) => Some(v.upgrade()?.read(cx).title()),
+            TermRef::Device(d) => Some(d.upgrade()?.read(cx).title()),
+        }
+    }
+
+    /// Its shell exited.
+    pub fn exited(&self, cx: &App) -> bool {
+        match self {
+            TermRef::Desktop(v) => v.upgrade().is_none_or(|v| v.read(cx).exited()),
+            TermRef::Device(d) => d.upgrade().is_none_or(|d| d.read(cx).exited),
+        }
+    }
+
+    pub fn is_desktop(&self) -> bool {
+        matches!(self, TermRef::Desktop(_))
+    }
+}
+
+/// A hold on a device's terminal (see [`ProjectModel::terminal_lease`]).
+pub struct TermLease(Rc<Cell<usize>>);
+
+impl Drop for TermLease {
+    fn drop(&mut self) {
+        self.0.set(self.0.get().saturating_sub(1));
+    }
+}
+
+/// A terminal a paired device made: no tab shows it. It notifies on new
+/// output, a new title and its shell's exit.
+pub struct DeviceTerminal {
+    pub(crate) term: Terminal,
+    title: String,
+    exited: bool,
+    _events: Task<()>,
+}
+
+impl DeviceTerminal {
+    fn new(term: Terminal, cx: &mut Context<Self>) -> Self {
+        let rx = term.events.clone();
+        let events = cx.spawn(async move |this, cx| {
+            while let Ok(ev) = rx.recv().await {
+                let mut batch = vec![ev];
+                while let Ok(more) = rx.try_recv() {
+                    batch.push(more);
+                }
+                let alive = this.update(cx, |this, cx| {
+                    this.term.clear_wakeup();
+                    for ev in batch {
+                        match ev {
+                            TermEvent::Title(t) => this.title = t,
+                            TermEvent::Exit => this.exited = true,
+                            TermEvent::Wakeup | TermEvent::Bell | TermEvent::Copy(_) => {}
+                        }
+                    }
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            term,
+            title: String::new(),
+            exited: false,
+            _events: events,
+        }
+    }
+
+    /// Its title as a tab would show it.
+    pub fn title(&self) -> String {
+        let t = if self.title.is_empty() {
+            "Terminal"
+        } else {
+            &self.title
+        };
+        if self.exited {
+            format!("{t} (exited)")
+        } else {
+            t.to_string()
+        }
+    }
+
+    pub fn resize(&mut self, cols: usize, rows: usize, cx: &mut Context<Self>) {
+        self.term.resize(cols, rows, 8., 16.);
+        cx.notify();
     }
 }
 

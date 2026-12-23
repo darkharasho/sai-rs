@@ -319,14 +319,15 @@ MUST be ignored (not an error). Fields marked optional may be absent or
 - `kind` (optional): `phone`, `tablet` or `desktop`. Sent by a device that is
   pairing; unknown values are shown as is. Desktops omit it.
 - `features` (absent means none): strings; this version defines `chat`,
-  `workspaces`, `notify`, `files`, `buffer`, `canvas`, `chat_unqueue` and
-  `attachments`. A side hides what the other doesn't list and ignores
-  unknown names. `files`, `buffer`, `canvas`, `chat_unqueue` and
-  `attachments` were added later (phase 2a and after) without a version
-  bump: a desktop without them answers their ops and topics with
+  `workspaces`, `notify`, `files`, `buffer`, `canvas`, `chat_unqueue`,
+  `attachments` and `term`. A side hides what the other doesn't list and
+  ignores unknown names. `files`, `buffer`, `canvas`, `chat_unqueue`,
+  `attachments` and `term` were added later (phase 2a and after) without a
+  version bump: a desktop without them answers their ops and topics with
   `unknown op` and `unknown topic`. `chat_unqueue` means the desktop serves
   `chat.unqueue` (it comes with `chat`); `attachments` that it serves
-  `chat.upload` and `chat.attachment`. Devices send no features.
+  `chat.upload` and `chat.attachment`; `term` that it serves the `term.*`
+  ops and `term/<id>` topics. Devices send no features.
 
 Each side sends exactly one `hello`: the device first, then the desktop
 (sections 4.4 and 5).
@@ -442,6 +443,11 @@ absolute desktop paths. `args` is a JSON object.
 | `canvas.toggle` | `{root, name, line, checked, text?}` | `{}` |
 | `chat.upload` | `{name, kind, data}` | `{path, kind, name}` |
 | `chat.attachment` | `{path}` | `{name, kind, data}` |
+| `term.list` | `{root}` | `[{id, title, owner}]` |
+| `term.create` | `{root, cwd?, cols, rows}` | `{id}` |
+| `term.input` | `{id, data}` | `{}` |
+| `term.resize` | `{id, cols, rows}` | `{}` |
+| `term.close` | `{id}` | `{}` |
 
 - `workspaces.list`: the projects the desktop has open or recent. See
   `Workspace` below. Needs feature `workspaces`.
@@ -609,6 +615,40 @@ against them.
   doesn't exist fails with `no such attachment: <path>`; files over
   25 000 000 bytes with `too large: ...`. Needs feature `attachments`.
 
+**Terminals.** A project's terminals are the desktop's terminal tabs for
+it (`owner` `desktop`) and the terminals devices made (`owner` `device`).
+Terminal ids are strings, unique across projects while the desktop app
+runs. A device's terminal runs on the desktop with no tab showing it, in
+the user's shell (on the host, for a sandboxed desktop). It stays until a
+`term.close`, or until the device that made it has been disconnected for
+10 minutes (as long as the desktop keeps a disconnected device's
+subscriptions alive); its shell exiting by itself doesn't remove it. A
+device sizes its own terminals. A desktop terminal keeps the desktop's
+size (a device shows it at that size and scrolls or zooms); a device may
+type into it but not resize or close it. All need feature `term`.
+
+- `term.list {root}`: the terminals of the open project at `root` (the path
+  rule above), oldest first. `title` is what its tab would show (the
+  program's title, `Terminal` without one; ` (exited)` after the shell
+  exited).
+- `term.create {root, cwd?, cols, rows}`: starts a terminal of `cols`
+  (2 to 1000) by `rows` (2 to 500) cells in the project at `root`. `cwd`
+  (optional) is a folder inside it, relative to `root` or absolute (the
+  path rule applies); the default is `root`. Returns `{id}`; subscribe to
+  `term/<id>` to see it.
+- `term.input {id, data}`: types `data` into the terminal: its bytes in
+  standard base64 (with padding), exactly as a terminal sends them (UTF-8
+  text, `\r` for enter, escape sequences for keys), at most 1 MiB. The
+  view goes back to the bottom, as typing on the desktop does.
+- `term.resize {id, cols, rows}`: resizes a device's terminal (same limits
+  as `term.create`). Subscribers get a fresh snapshot. A desktop terminal
+  fails with an error text containing `desktop`.
+- `term.close {id}`: ends a device's terminal and its shell. Subscribers
+  get a last event `{"exited":true}`. A desktop terminal fails with an
+  error text containing `desktop`.
+
+Unknown terminals fail with `unknown terminal`.
+
 Unknown chat or project, and bad args, return `ok:false` with an error text.
 
 ## 11. Topics
@@ -758,7 +798,65 @@ a symlink.
 {"text":"# Plan\n- [x] one\n- [ ] two\n"}
 ```
 
+### `term/<id>`
+
+A terminal's screen (`id` from `term.list` or `term.create`). Needs
+feature `term`. Snapshot `data`:
+
+```json
+{"id":"t3","cols":8,"rows":2,"title":"Terminal","cursor":[1,0],"lines":[[{"text":"$ ls","fg":2,"bold":true},{"text":"    "}],[{"text":"a.txt","fg":"#5fafff"},{"text":"   "}]],"owner":"device"}
+```
+
+- `cols`, `rows`: its size in cells. `lines` holds `rows` lines, top to
+  bottom, each a list of `Run`s covering the line's cells (section 12).
+  The screen is the bottom of the terminal, whatever the desktop's view
+  of it is scrolled to.
+- `cursor`: `[row, column]`, 0-based, or `null` while the program hides it.
+- `title`: as in `term.list`. `owner`: `desktop` or `device`.
+- `exited` (optional): `true` once the shell exited (the screen stays).
+
+Event `data` (`snapshot:false`):
+
+```json
+{"rows":{"0":[{"text":"a.txt","fg":"#5fafff"},{"text":"   "}],"1":[{"text":"$ ","fg":2,"bold":true},{"text":" ","inverse":true},{"text":"     "}]},"cursor":[1,2],"title":"sh","scroll":[[{"text":"$ ls","fg":2,"bold":true},{"text":"    "}]]}
+```
+
+- `scroll` (optional): lines that scrolled off the top into the
+  terminal's history since the last event, oldest first. Append them to
+  the device's scrollback first. While the desktop's own history is full
+  it finds them by matching the old screen, so it can miss some; one
+  event carries at most 1000.
+- `rows`: then replace these lines of the screen (keys are row numbers as
+  strings); lines not listed are unchanged. Always present, maybe empty.
+- `cursor`: always present, as in the snapshot.
+- `title` (optional): the new title, when it changed.
+- `exited` (optional): `true` when the shell exited, or (alone) when the
+  terminal closed; nothing more comes after a close.
+
+The desktop sends at most one event per terminal every 33 ms, whatever the
+output: a burst of output becomes one event per 33 ms with what changed.
+When the size changes (`term.resize`, or a desktop terminal's pane) it
+sends a fresh snapshot instead. Switching to or from a full-screen
+program's screen (alternate screen) scrolls nothing into history.
+
 ## 12. Data shapes
+
+### `Run`
+
+A stretch of a terminal line with one look:
+
+```json
+{"text":"error","fg":1,"bg":"#303030","bold":true,"italic":true,"underline":true,"inverse":true}
+```
+
+`text` is what the cells show (a wide character takes two cells). `fg`
+and `bg` are a colour: an integer 0-15 is that ANSI colour (8-15 the
+bright ones) in the device's terminal theme; a string `#rrggbb` is that
+colour (256-colour and true-colour output). Absent means the theme's
+default foreground or background. `bold`, `italic`, `underline` are absent
+when false. `inverse` (absent when false) means reverse video: draw with
+`fg` and `bg` swapped, after filling in the defaults. Dim text is sent
+as normal text.
 
 ### `Entry`
 
@@ -926,8 +1024,12 @@ question). For files, buffers and canvases: `res_fs_list`,
 `ev_buffer_snapshot`'s text, exactly as the desktop computes them) and
 `ev_canvas`. For attachments: `req_chat_upload`, `res_chat_upload`,
 `req_chat_attachment`, `res_chat_attachment` and
-`res_error_outside_attachments`; `hello_desktop_2a` is a current desktop's
-hello, with every feature. Each file is one
+`res_error_outside_attachments`. For terminals: `req_term_create`,
+`res_term_list`, `req_term_input`, `ev_term_snapshot` and `ev_term_rows`
+(an event on that snapshot), written as the desktop's code writes them
+(`term_fixtures_are_desktop_output` in `crates/app`). `hello_desktop_2b` is
+a current desktop's hello, with every feature (`hello_desktop_2a` the one
+before `term`). Each file is one
 application message. Decode it, re-encode it, and compare as JSON values.
 
 `fold/*.json` are not messages either: each is

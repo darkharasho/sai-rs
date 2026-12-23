@@ -27,7 +27,7 @@ pub const RESUME_EVENTS: usize = 2048;
 /// oldest events go, so an older `since` gets a snapshot instead.
 pub const RESUME_BYTES: usize = 8 << 20;
 /// How long a disconnected device's subscriptions are kept alive.
-const PARK_TTL: Duration = Duration::from_secs(10 * 60);
+pub const PARK_TTL: Duration = Duration::from_secs(10 * 60);
 /// How often an idle session wakes to flush outgoing events.
 const POLL: Duration = Duration::from_millis(20);
 /// The error a replaced subscription gets.

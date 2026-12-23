@@ -1138,6 +1138,9 @@ impl Shell {
         let cwd = self.active_root.clone();
         let view = cx.new(|cx| TerminalView::new(cwd, env, cx));
         cx.observe(&view, |_, _, cx| cx.notify()).detach();
+        // Paired devices can attach to it (sai link `term/<id>`).
+        let project = crate::project_model::Projects::get_or_create(&self.root, cx);
+        project.update(cx, |m, _| m.add_desktop_terminal(view.downgrade()));
         self.tabs.push(Tab::Terminal(view));
         let ix = self.tabs.len() - 1;
         self.activate(ix, window, cx);

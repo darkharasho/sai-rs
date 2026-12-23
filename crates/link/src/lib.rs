@@ -34,7 +34,7 @@ pub use pairing::{
 pub use pake::{Side, code, exchange};
 pub use server::{
     DIR_IN_USE, EventSink, HANDSHAKE_DEADLINE, Host, HostInfo, LinkServer, MAX_PREAUTH,
-    MAX_SESSIONS, PREAUTH_DEADLINE, PairingRequest, Peer, RESUME_BYTES, RESUME_EVENTS,
+    MAX_SESSIONS, PARK_TTL, PREAUTH_DEADLINE, PairingRequest, Peer, RESUME_BYTES, RESUME_EVENTS,
     ServerOptions, SubGuard,
 };
 pub use wire::{MemWire, Wire, mem_pair};

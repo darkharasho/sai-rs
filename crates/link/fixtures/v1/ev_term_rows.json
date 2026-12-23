@@ -1,0 +1,1 @@
+{"t":"ev","sub":6,"seq":2,"snapshot":false,"data":{"rows":{"0":[{"text":"a.txt","fg":"#5fafff"},{"text":"   "}],"1":[{"text":"$ ","fg":2,"bold":true},{"text":" ","inverse":true},{"text":"     "}]},"cursor":[1,2],"title":"sh","scroll":[[{"text":"$ ls","fg":2,"bold":true},{"text":"    "}]]}}

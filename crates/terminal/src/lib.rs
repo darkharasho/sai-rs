@@ -97,7 +97,10 @@ impl Dimensions for Size {
     }
 }
 
-/// Colours the UI wants: 16 ANSI colours plus defaults.
+/// Colours the UI wants: 16 ANSI colours plus defaults. Values above
+/// `0xffffff` may stand for colours the caller fills in later (sai link
+/// sends ANSI indices and "default" that way); they come back unchanged in
+/// runs, also for dim text.
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub ansi: [u32; 16],
@@ -456,64 +459,7 @@ impl Terminal {
             if row >= rows_n {
                 continue;
             }
-            let cell = item.cell;
-            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                continue;
-            }
-            let bold = cell.flags.contains(Flags::BOLD);
-            let mut fg = resolve(cell.fg, p, colors, bold).unwrap_or(p.fg);
-            let mut bg = resolve(cell.bg, p, colors, false);
-            if cell.flags.contains(Flags::INVERSE) {
-                let f = fg;
-                fg = bg.unwrap_or(p.bg);
-                bg = Some(f);
-            }
-            if cell.flags.contains(Flags::DIM) {
-                fg = dim(fg);
-            }
-            let width = if cell.flags.contains(Flags::WIDE_CHAR) {
-                2
-            } else {
-                1
-            };
-            let ch = if cell.flags.contains(Flags::HIDDEN) || cell.c == '\0' {
-                ' '
-            } else {
-                cell.c
-            };
-            let italic = cell.flags.contains(Flags::ITALIC);
-            let underline = cell.flags.intersects(Flags::ALL_UNDERLINES);
-            let line = &mut rows[row];
-            match line.last_mut() {
-                Some(r)
-                    if r.fg == fg
-                        && r.bg == bg
-                        && r.bold == bold
-                        && r.italic == italic
-                        && r.underline == underline =>
-                {
-                    r.text.push(ch);
-                    if let Some(z) = cell.zerowidth() {
-                        r.text.extend(z);
-                    }
-                    r.cols += width;
-                }
-                _ => {
-                    let mut text = String::from(ch);
-                    if let Some(z) = cell.zerowidth() {
-                        text.extend(z);
-                    }
-                    line.push(Run {
-                        text,
-                        cols: width,
-                        fg,
-                        bg,
-                        bold,
-                        italic,
-                        underline,
-                    });
-                }
-            }
+            push_cell(&mut rows[row], item.cell, p, colors);
         }
         let cursor_point = content.cursor.point;
         let crow = cursor_point.line.0 + offset as i32;
@@ -552,9 +498,138 @@ impl Terminal {
             mode: content.mode,
         }
     }
+    /// Lines of history kept above the screen.
+    pub fn history_size(&self) -> usize {
+        self.term.lock().grid().history_size()
+    }
+
+    /// The screen as the program drew it (at the bottom, whatever the
+    /// view is scrolled to), and the last `history` lines above it, taken
+    /// together: for mirroring the terminal elsewhere (sai link).
+    pub fn mirror(&self, p: &Palette, history: usize) -> Mirror {
+        let term = self.term.lock();
+        let grid = term.grid();
+        let colors = term.colors();
+        let cols = self.size.cols.min(grid.columns());
+        let rows_n = grid.screen_lines();
+        let history_size = grid.history_size();
+        let line_runs = |line: i32| {
+            let mut runs = Vec::new();
+            let row = &grid[Line(line)];
+            for col in 0..cols {
+                push_cell(&mut runs, &row[Column(col)], p, colors);
+            }
+            runs
+        };
+        let n = history.min(history_size) as i32;
+        let history = (-n..0).map(line_runs).collect();
+        let rows = (0..rows_n as i32).map(line_runs).collect();
+        let mode = *term.mode();
+        let point = grid.cursor.point;
+        let cursor = (mode.contains(TermMode::SHOW_CURSOR)
+            && point.line.0 >= 0
+            && (point.line.0 as usize) < rows_n)
+            .then_some((point.line.0 as usize, point.column.0));
+        Mirror {
+            screen: Snapshot {
+                rows,
+                cols,
+                cursor,
+                cursor_block: true,
+                selection: Vec::new(),
+                display_offset: 0,
+                mode,
+            },
+            history,
+            history_size,
+        }
+    }
 }
 
+/// What [`Terminal::mirror`] returns.
+#[derive(Clone, Debug)]
+pub struct Mirror {
+    /// The screen at the bottom: no selection, `display_offset` 0.
+    pub screen: Snapshot,
+    /// The last lines of history, oldest first, just above the screen.
+    pub history: Vec<Vec<Run>>,
+    /// All the lines of history there are (the active screen's: the
+    /// alternate screen has none).
+    pub history_size: usize,
+}
+
+/// Add one cell to a line's runs, joining it to the last run when they
+/// look the same.
+fn push_cell(
+    line: &mut Vec<Run>,
+    cell: &alacritty_terminal::term::cell::Cell,
+    p: &Palette,
+    colors: &alacritty_terminal::term::color::Colors,
+) {
+    if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+        return;
+    }
+    let bold = cell.flags.contains(Flags::BOLD);
+    let mut fg = resolve(cell.fg, p, colors, bold).unwrap_or(p.fg);
+    let mut bg = resolve(cell.bg, p, colors, false);
+    if cell.flags.contains(Flags::INVERSE) {
+        let f = fg;
+        fg = bg.unwrap_or(p.bg);
+        bg = Some(f);
+    }
+    if cell.flags.contains(Flags::DIM) {
+        fg = dim(fg);
+    }
+    let width = if cell.flags.contains(Flags::WIDE_CHAR) {
+        2
+    } else {
+        1
+    };
+    let ch = if cell.flags.contains(Flags::HIDDEN) || cell.c == '\0' {
+        ' '
+    } else {
+        cell.c
+    };
+    let italic = cell.flags.contains(Flags::ITALIC);
+    let underline = cell.flags.intersects(Flags::ALL_UNDERLINES);
+    match line.last_mut() {
+        Some(r)
+            if r.fg == fg
+                && r.bg == bg
+                && r.bold == bold
+                && r.italic == italic
+                && r.underline == underline =>
+        {
+            r.text.push(ch);
+            if let Some(z) = cell.zerowidth() {
+                r.text.extend(z);
+            }
+            r.cols += width;
+        }
+        _ => {
+            let mut text = String::from(ch);
+            if let Some(z) = cell.zerowidth() {
+                text.extend(z);
+            }
+            line.push(Run {
+                text,
+                cols: width,
+                fg,
+                bg,
+                bold,
+                italic,
+                underline,
+            });
+        }
+    }
+}
+
+/// Dimmed text: two thirds of each channel. Colours above `0xffffff` are
+/// placeholders a caller resolves itself (see [`Palette`]): left alone.
 fn dim(c: u32) -> u32 {
+    if c > 0xff_ffff {
+        return c;
+    }
     let f = |v: u32| v * 2 / 3;
     (f(c >> 16 & 0xff) << 16) | (f(c >> 8 & 0xff) << 8) | f(c & 0xff)
 }
@@ -946,6 +1021,53 @@ mod tests {
             assert!(Instant::now() < deadline, "no output:\n{text}");
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// The mirror shows the bottom whatever the view is scrolled to, with
+    /// the history just above it; placeholder colours stay as they are.
+    #[cfg(unix)]
+    #[test]
+    fn mirror_is_the_bottom_with_history() {
+        let t = Terminal::spawn(std::env::temp_dir(), Some("/bin/sh".into()), 40, 10, &[]).unwrap();
+        t.write(b"seq 1 30; echo sai-done\r".to_vec());
+        let p = Palette {
+            ansi: std::array::from_fn(|i| 0x100_0000 | i as u32),
+            fg: 0x100_0100,
+            bg: 0x100_0101,
+            cursor: 0,
+        };
+        let text = |r: &Vec<Run>| r.iter().map(|x| x.text.as_str()).collect::<String>();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let m = loop {
+            let m = t.mirror(&p, 50);
+            if m.screen
+                .rows
+                .iter()
+                .any(|r| text(r).starts_with("sai-done"))
+            {
+                break m;
+            }
+            assert!(Instant::now() < deadline, "no output");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(m.screen.rows.len(), 10);
+        assert_eq!(m.history.len(), m.history_size.min(50));
+        assert!(m.history_size >= 20, "{}", m.history_size);
+        let all: Vec<String> = m.history.iter().chain(&m.screen.rows).map(text).collect();
+        let at = |s: &str| all.iter().position(|l| l.trim_end() == s).unwrap();
+        assert_eq!(at("2"), at("1") + 1, "{all:?}");
+        assert_eq!(at("30"), at("1") + 29);
+        assert!(
+            m.screen.rows[0]
+                .iter()
+                .all(|r| r.fg == p.fg && r.bg.is_none())
+        );
+        // Scrolling the view back doesn't move the mirror.
+        t.scroll(5);
+        let again = t.mirror(&p, 0);
+        assert_eq!(again.screen.rows, m.screen.rows);
+        assert!(again.history.is_empty());
+        assert_eq!(dim(p.fg), p.fg);
     }
 
     #[test]

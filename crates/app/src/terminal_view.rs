@@ -215,6 +215,11 @@ impl TerminalView {
         self.exited || self.term.is_none()
     }
 
+    /// Its terminal, if its shell started.
+    pub fn terminal(&self) -> Option<&Terminal> {
+        self.term.as_ref()
+    }
+
     /// Type `command` at the prompt and press enter (once the shell is up).
     pub fn run(&mut self, command: &str) {
         if self.ready {

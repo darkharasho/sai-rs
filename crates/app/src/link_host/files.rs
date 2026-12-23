@@ -148,7 +148,7 @@ enum Delta {
 // ---- Paths ----
 
 /// The open projects' roots (canonical).
-fn roots(cx: &App) -> Vec<PathBuf> {
+pub(super) fn roots(cx: &App) -> Vec<PathBuf> {
     Projects::list(cx)
         .iter()
         .map(|m| Projects::root_of(m, cx).unwrap_or_else(|| m.read(cx).root().to_path_buf()))
@@ -175,7 +175,7 @@ fn aliases(path: &Path, cx: &App) -> Vec<PathBuf> {
 
 /// `target`, canonical, and the (deepest) project root it lies in. Reads
 /// the disk: off the UI thread.
-fn inside(roots: &[PathBuf], target: &Path) -> Result<(PathBuf, PathBuf), String> {
+pub(super) fn inside(roots: &[PathBuf], target: &Path) -> Result<(PathBuf, PathBuf), String> {
     if !target.is_absolute() {
         return Err(OUTSIDE.into());
     }
@@ -240,7 +240,7 @@ fn still_there(path: &Path) -> Option<bool> {
 }
 
 /// `root`, canonical, if it is an open project's root.
-fn project_of(roots: &[PathBuf], root: &Path) -> Result<PathBuf, String> {
+pub(super) fn project_of(roots: &[PathBuf], root: &Path) -> Result<PathBuf, String> {
     let (c, r) = inside(roots, root)?;
     if c != r {
         return Err(format!("no such project: {}", root.display()));
