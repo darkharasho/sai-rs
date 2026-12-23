@@ -118,5 +118,18 @@ jobs:
         run: flutter analyze
 
       - name: Test
+        id: test
         working-directory: mobile
         run: flutter test
+
+      # Goldens render with this Flutter; when they fail, regenerate them here
+      # and upload the result (with the failure diffs), to check and commit.
+      - name: Regenerate goldens
+        if: failure() && steps.test.outcome == 'failure'
+        working-directory: mobile
+        run: flutter test --update-goldens test/goldens
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        if: failure() && steps.test.outcome == 'failure'
+        with:
+          name: goldens-flutter-${{ env.FLUTTER_VERSION }}
+          path: mobile/test/goldens/

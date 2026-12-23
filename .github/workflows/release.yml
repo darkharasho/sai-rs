@@ -2,13 +2,26 @@ name: release
 
 # Push a `v<version>` tag (matching the workspace version in Cargo.toml) to build,
 # sign and publish every platform. The builds upload to a workflow artifact; the
-# release is only published once every platform has built and passed its signing
-# check, so an unsigned build can never go out. Manual runs build without publishing.
+# release is only published once every desktop platform has built and passed its
+# signing check, so an unsigned build can never go out. Manual runs build without
+# publishing (pick platforms with `-f platforms=ios`).
+#
+# The same tag builds the phone app (mobile/) for iOS as a Shorebird release and
+# sends it to TestFlight, then to App Store review (asc-submit.py reconcile); see
+# docs/RELEASING.md, "Phone app". The iOS jobs never hold up the desktop release.
 
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      platforms:
+        description: "Comma-separated subset of linux,windows,macos,ios, or all"
+        default: all
+      store_upload:
+        description: "iOS: upload to TestFlight (off: only archive and export the IPA)"
+        type: boolean
+        default: false
 
 # Read-only by default; only the publish job can write releases.
 # Actions are pinned to commits (tag in the comment); bump them deliberately.
@@ -18,12 +31,19 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # The phone app. Shorebird supports this Flutter; move it only to versions
+  # `shorebird flutter versions list` shows (FamChat's pin).
+  FLUTTER_VERSION: "3.47.9"
+  BUNDLE_ID: com.project96.sairs
 
 jobs:
   version:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.v.outputs.version }}
+      # The iOS build number: minutes since the Unix epoch, so it only grows
+      # (App Store Connect refuses a number it already has).
+      number: ${{ steps.v.outputs.number }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - id: v
@@ -35,9 +55,11 @@ jobs:
             echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $version"; exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "number=$(( $(date +%s) / 60 ))" >> "$GITHUB_OUTPUT"
 
   linux:
     needs: version
+    if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || contains(inputs.platforms, 'linux')
     # The oldest supported runner, so the binary runs on older glibc.
     runs-on: ubuntu-22.04
     env:
@@ -133,6 +155,7 @@ jobs:
 
   windows:
     needs: version
+    if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || contains(inputs.platforms, 'windows')
     runs-on: windows-2022
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -213,6 +236,7 @@ jobs:
 
   macos:
     needs: version
+    if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || contains(inputs.platforms, 'macos')
     runs-on: macos-15-intel
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -320,6 +344,272 @@ jobs:
           name: macos
           path: dist/*
           if-no-files-found: error
+
+  # The phone app for iOS: a Shorebird release (so Dart-only fixes can follow as
+  # patches, patch.yml), archived unsigned, then signed at export by Xcode with the
+  # App Store Connect API key (automatic, cloud-managed signing) and uploaded to
+  # TestFlight. Version from the tag (Cargo.toml's), build number from the version
+  # job. It degrades instead of failing while setup is missing:
+  # - no SHOREBIRD_TOKEN or no app_id in mobile/shorebird.yaml: a plain Flutter
+  #   build, which can't be patched;
+  # - no App Store Connect secrets: an ad-hoc signed IPA (installable on nothing,
+  #   proof the archive builds) instead of an App Store signed one;
+  # - no App Store Connect app record: no upload.
+  # The IPA is a workflow artifact either way. publish doesn't wait for this job.
+  ios:
+    needs: version
+    if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || contains(inputs.platforms, 'ios')
+    # Xcode 27 (FamChat's image); patch.yml patches these releases on the same
+    # image, since Shorebird links a patch against its release's Xcode build.
+    runs-on: xcode-27
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: mobile
+    outputs:
+      # NAME+NUMBER once TestFlight has the build.
+      shipped: ${{ steps.shipped.outputs.version }}
+      # Whether it is a Shorebird release (one patches can target).
+      shorebird: ${{ steps.cfg.outputs.shorebird }}
+    env:
+      NAME: ${{ needs.version.outputs.version }}
+      BASE_NUMBER: ${{ needs.version.outputs.number }}
+      SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
+      TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Xcode
+        run: xcodebuild -version
+
+      # cargokit builds crates/link-mobile with CARGOKIT_TOOLCHAIN (a local
+      # patch; it would use whatever "stable" is otherwise), so release and
+      # patch builds use the same compiler.
+      - name: Rust (version from rust-toolchain.toml)
+        run: |
+          channel="$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' ../rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal --target aarch64-apple-ios
+          echo "CARGOKIT_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
+
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      # Shorebird allows one release per version, so "Re-run failed jobs" (which
+      # reuses the version job's number) builds as NUMBER + attempt - 1: still
+      # unique and still increasing.
+      - name: Build number for this attempt
+        run: echo "NUMBER=$((BASE_NUMBER + GITHUB_RUN_ATTEMPT - 1))" >> "$GITHUB_ENV"
+
+      - name: What is set up
+        id: cfg
+        env:
+          ASC_KEY: ${{ secrets.APP_STORE_CONNECT_KEY }}
+        run: |
+          shorebird=false
+          if ! grep -qE '^app_id: *[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12} *$' shorebird.yaml; then
+            echo "::warning::mobile/shorebird.yaml has no Shorebird app_id: building with plain Flutter, so this build can't get patches (docs/RELEASING.md)."
+          elif [ -z "$SHOREBIRD_TOKEN" ]; then
+            echo "::warning::Secret SHOREBIRD_TOKEN is not set: building with plain Flutter, so this build can't get patches (docs/RELEASING.md)."
+          else
+            shorebird=true
+          fi
+          asc=false
+          if [ -n "$ASC_KEY" ] && [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_ISSUER_ID" ] && [ -n "$TEAM_ID" ]; then
+            asc=true
+            echo "ASC_KEY_PATH=$RUNNER_TEMP/AuthKey_$ASC_KEY_ID.p8" >> "$GITHUB_ENV"
+            (umask 077; printf '%s' "$ASC_KEY" > "$RUNNER_TEMP/AuthKey_$ASC_KEY_ID.p8")
+          else
+            echo "::warning::App Store Connect secrets (APP_STORE_CONNECT_KEY_ID, APP_STORE_CONNECT_ISSUER_ID, APP_STORE_CONNECT_KEY, APPLE_TEAM_ID) aren't all set: the IPA is only ad-hoc signed and nothing goes to TestFlight (docs/RELEASING.md)."
+          fi
+          echo "shorebird=$shorebird" >> "$GITHUB_OUTPUT"
+          echo "asc=$asc" >> "$GITHUB_OUTPUT"
+
+      - name: Is there an App Store Connect app to upload to?
+        id: store
+        if: steps.cfg.outputs.asc == 'true'
+        env:
+          STORE_UPLOAD: ${{ github.event_name != 'workflow_dispatch' || inputs.store_upload }}
+        run: |
+          upload=false
+          if ! result="$(python3 ../scripts/store-check.py appstore "$BUNDLE_ID")"; then
+            echo "::warning::Couldn't ask App Store Connect about $BUNDLE_ID (see the log); not uploading."
+          elif [ "$result" != exists ]; then
+            echo "::warning::No upload to TestFlight: $result. Create the app in App Store Connect (bundle id $BUNDLE_ID); the IPA is a workflow artifact."
+          elif [ "$STORE_UPLOAD" = true ]; then
+            upload=true
+          else
+            echo "store_upload is off: exporting without uploading."
+          fi
+          echo "upload=$upload" >> "$GITHUB_OUTPUT"
+
+      - uses: shorebirdtech/setup-shorebird@2735756df02d15fa193960618e941c3d2f22d867 # v1.5.0
+        if: steps.cfg.outputs.shorebird == 'true'
+
+      # Archived unsigned: signing happens only at export (cloud-managed
+      # distribution signing), so a fresh runner doesn't mint a development
+      # certificate on every build.
+      - name: Archive (unsigned)
+        env:
+          SHOREBIRD: ${{ steps.cfg.outputs.shorebird }}
+          DEVELOPMENT_TEAM: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          args=(--build-name "$NAME" --build-number "$NUMBER" --no-tree-shake-icons)
+          if [ "$SHOREBIRD" = true ]; then
+            shorebird release ios --no-codesign --flutter-version="$FLUTTER_VERSION" -- "${args[@]}"
+          else
+            flutter build ipa --release --no-codesign "${args[@]}"
+          fi
+          rm -rf "$RUNNER_TEMP/Runner.xcarchive"
+          mv build/ios/archive/Runner.xcarchive "$RUNNER_TEMP/Runner.xcarchive"
+
+      # Export keeps the entitlements the archived app was signed with, and an
+      # unsigned archive has none, so ad-hoc sign it (nested frameworks first)
+      # with Runner.entitlements when the app has one. It has none today: the
+      # device-name entitlement needs Apple's approval first (docs/RELEASING.md).
+      - name: Ad-hoc sign the archive
+        run: |
+          app="$RUNNER_TEMP/Runner.xcarchive/Products/Applications/Runner.app"
+          find "$app/Frameworks" -maxdepth 1 \( -name '*.framework' -o -name '*.dylib' \) \
+            -exec codesign --force --sign - {} \;
+          if [ -f ios/Runner/Runner.entitlements ]; then
+            codesign --force --sign - --entitlements ios/Runner/Runner.entitlements "$app"
+          else
+            codesign --force --sign - "$app"
+          fi
+          codesign --verify --deep --strict "$app"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' -c 'Print :CFBundleVersion' \
+            -c 'Print :CFBundleIdentifier' "$app/Info.plist"
+
+      # Xcode's export log can name the signing certificate, whose subject is a
+      # personal name; it never reaches the log (filter below). Only the status
+      # and the IPA come out.
+      - name: Sign and export
+        env:
+          ASC: ${{ steps.cfg.outputs.asc }}
+          UPLOAD: ${{ steps.store.outputs.upload }}
+        run: |
+          mkdir -p ../dist
+          ipa="../dist/sai-rs-$NAME-$NUMBER.ipa"
+          if [ "$ASC" != true ]; then
+            # No signing credentials: package the ad-hoc signed app as an IPA.
+            rm -rf "$RUNNER_TEMP/Payload" && mkdir -p "$RUNNER_TEMP/Payload"
+            cp -R "$RUNNER_TEMP/Runner.xcarchive/Products/Applications/Runner.app" "$RUNNER_TEMP/Payload/"
+            out="$(cd ../dist && pwd)/sai-rs-$NAME-$NUMBER-adhoc.ipa"
+            (cd "$RUNNER_TEMP" && zip -qry "$out" Payload)
+            echo "Archived sai-rs $NAME ($NUMBER); ad-hoc signed IPA only (no App Store Connect secrets)." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # export_to DESTINATION OUTDIR: sign for the App Store (automatic, cloud-managed).
+          export_to() {
+            cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>$1</string>
+            <key>teamID</key><string>$TEAM_ID</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+            <key>uploadSymbols</key><true/>
+          </dict>
+          </plist>
+          EOF
+            xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/Runner.xcarchive" \
+              -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+              -exportPath "$2" -allowProvisioningUpdates \
+              -authenticationKeyPath "$ASC_KEY_PATH" -authenticationKeyID "$ASC_KEY_ID" \
+              -authenticationKeyIssuerID "$ASC_ISSUER_ID" 2>&1 \
+              | sed -E 's/((Apple|iPhone) (Distribution|Development|Developer))[^"(]*/\1: [redacted] /g'
+          }
+          export_to export "$RUNNER_TEMP/export"
+          cp "$RUNNER_TEMP"/export/*.ipa "$ipa"
+          if [ "$UPLOAD" = true ]; then
+            export_to upload "$RUNNER_TEMP/upload"
+            echo "Uploaded sai-rs $NAME ($NUMBER) to App Store Connect; it shows in TestFlight once processed." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Exported sai-rs $NAME ($NUMBER), App Store signed; not uploaded." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Shipped
+        id: shipped
+        if: steps.store.outputs.upload == 'true'
+        run: echo "version=$NAME+$NUMBER" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: ios
+          path: dist/*.ipa
+          if-no-files-found: error
+
+      - name: Remove the key
+        if: always()
+        run: rm -f "$RUNNER_TEMP"/AuthKey_*.p8
+
+  # Tags each Shorebird release that reached TestFlight as
+  # shorebird/ios/<NAME+NUMBER>. patch.yml patches the newest tagged ones, so dry
+  # runs and failed uploads (releases no phone has) are never patched. Tags pushed
+  # with GITHUB_TOKEN start no workflows.
+  shorebird-shipped:
+    needs: ios
+    if: always() && needs.ios.outputs.shipped != '' && needs.ios.outputs.shorebird == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Tag the shipped release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.ios.outputs.shipped }}
+        run: |
+          ref="refs/tags/shorebird/ios/$VERSION"
+          if gh api "repos/$GITHUB_REPOSITORY/git/$ref" --silent 2>/dev/null; then
+            echo "$ref already exists"
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="$ref" -f sha="$GITHUB_SHA" --silent
+            echo "Tagged $ref" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+  # Tag releases go to App Store review once TestFlight has processed the build
+  # (asc-submit.py reconcile). An older version waiting for review or in review is
+  # pulled, unless it has to be reviewed (scripts/review-required.sh: native changes
+  # no patch can bring to the App Store's live version); then this build waits in
+  # TestFlight and submit.yml's hourly reconcile submits it once that one is live.
+  # A failed submission is a warning; the hourly reconcile tries again.
+  app-store-review:
+    needs: ios
+    if: startsWith(github.ref, 'refs/tags/v') && needs.ios.outputs.shipped != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+      # scripts/review-required.sh: what can't reach the App Store's live version as a patch
+      NATIVE_TAG_PREFIX: shorebird
+      NATIVE_CHECK: scripts/shorebird-native-check.sh
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Submit for App Store review
+        env:
+          ASC_KEY: ${{ secrets.APP_STORE_CONNECT_KEY }}
+          RELEASE: ${{ needs.ios.outputs.shipped }}
+        run: |
+          export ASC_KEY_PATH="$RUNNER_TEMP/AuthKey_$ASC_KEY_ID.p8"
+          (umask 077; printf '%s' "$ASC_KEY" > "$ASC_KEY_PATH")
+          set +e
+          python3 scripts/asc-submit.py reconcile "$BUNDLE_ID" "$RELEASE" --wait 90 | tee -a "$GITHUB_STEP_SUMMARY"
+          status="${PIPESTATUS[0]}"
+          set -e
+          rm -f "$ASC_KEY_PATH"
+          if [ "$status" != 0 ]; then
+            echo "::warning::$RELEASE wasn't submitted for App Store review (see the log); submit.yml's hourly reconcile tries again."
+          fi
 
   publish:
     needs: [version, linux, windows, macos]

@@ -1,0 +1,131 @@
+name: patch
+
+# Shorebird patches for the phone app (mobile/): Dart-only changes reach installed
+# iPhones without a store build or review. Phones download a patch in the
+# background and apply it on the next launch.
+#
+# Patches can't change native code. For this app that's the Rust core
+# (crates/link*, Cargo.toml/Cargo.lock: the lib embeds the workspace version),
+# mobile/rust_builder, mobile/ios, plugins (mobile/pubspec.lock), assets,
+# shorebird.yaml and the Flutter version. scripts/shorebird-native-check.sh
+# refuses those before building; Shorebird refuses a native diff itself too. Those
+# need a `v*` tag instead.
+#
+#   gh workflow run patch.yml                                   # newest shipped + App Store live
+#   gh workflow run patch.yml -f release_version=0.7.0+29900000 # one release
+#   gh workflow run patch.yml -f track=staging                  # staging devices only
+#
+# "latest" patches the newest release that reached TestFlight (release.yml tags
+# it shorebird/ios/<NAME+NUMBER>; dry runs and failed uploads aren't tagged) and,
+# when older, the newest build of the version the App Store has live, so App
+# Store installs get the fix too while a newer version waits for review.
+#
+# skip_native_check leaves the decision to Shorebird alone: use it when the
+# check lists only files that don't reach the phone's binary (say Cargo.lock
+# moved for a desktop-only dependency).
+#
+# Secret: SHOREBIRD_TOKEN (Shorebird console API key, "Release and patch only").
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: "Release to patch (e.g. 0.7.0+29900000), or latest"
+        default: latest
+      track:
+        description: "Shorebird track: stable (every phone) or staging"
+        type: choice
+        options: [stable, staging]
+        default: stable
+      skip_native_check:
+        description: "Skip scripts/shorebird-native-check.sh (Shorebird still refuses native diffs)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: patch-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+# flutter-action needs a Flutter on PATH; shorebird patch builds with the Flutter
+# its release used.
+env:
+  FLUTTER_VERSION: "3.47.9"
+  BUNDLE_ID: com.project96.sairs
+  SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
+  RELEASE_VERSION: ${{ inputs.release_version || 'latest' }}
+  TRACK: ${{ inputs.track || 'stable' }}
+
+# Actions are pinned to commits (tag in the comment); bump them deliberately.
+jobs:
+  targets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      targets: ${{ steps.t.outputs.targets }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - id: t
+        run: |
+          [ -n "$SHOREBIRD_TOKEN" ] || { echo "::error::Secret SHOREBIRD_TOKEN is not set (docs/RELEASING.md)."; exit 1; }
+          grep -qE '^app_id: *[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12} *$' mobile/shorebird.yaml \
+            || { echo "::error::mobile/shorebird.yaml has no Shorebird app_id (docs/RELEASING.md)."; exit 1; }
+          if [ "$RELEASE_VERSION" = latest ]; then
+            versions="$(scripts/native-release-targets.sh ios "$BUNDLE_ID" shorebird)"
+          else
+            versions="$RELEASE_VERSION"
+          fi
+          for v in $versions; do  # one per line
+            [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+\+[0-9]+$ ]] || { echo "::error::Release version '$v' isn't NAME+NUMBER."; exit 1; }
+          done
+          echo "targets=$(python3 -c 'import json,sys; print(json.dumps(sys.stdin.read().split()))' <<<"$versions")" >> "$GITHUB_OUTPUT"
+          echo "iOS releases to patch: $(tr '\n' ' ' <<<"$versions")" >> "$GITHUB_STEP_SUMMARY"
+
+  ios:
+    needs: targets
+    # The release's image: Shorebird links a patch against its release, so it
+    # needs the release's Xcode (release.yml).
+    runs-on: xcode-27
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ${{ fromJSON(needs.targets.outputs.targets) }}
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Nothing native changed since the release
+        if: ${{ !inputs.skip_native_check }}
+        run: ../scripts/shorebird-native-check.sh ios "${{ matrix.release }}"
+
+      # Same compiler as the release (the native check covers rust-toolchain.toml).
+      - name: Rust (version from rust-toolchain.toml)
+        run: |
+          channel="$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' ../rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal --target aarch64-apple-ios
+          echo "CARGOKIT_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
+
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - uses: shorebirdtech/setup-shorebird@2735756df02d15fa193960618e941c3d2f22d867 # v1.5.0
+
+      # Built as release.yml built the release (same build name, number and team):
+      # Shorebird compares the compiled app against it.
+      - name: Shorebird patch
+        env:
+          VERSION: ${{ matrix.release }}
+          DEVELOPMENT_TEAM: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          name="${VERSION%+*}" number="${VERSION#*+}"
+          shorebird patch ios --no-codesign --release-version="$VERSION" --track="$TRACK" -- \
+            --build-name "$name" --build-number "$number" --no-tree-shake-icons
+          echo "Patched iOS release $VERSION ($TRACK track)" >> "$GITHUB_STEP_SUMMARY"
