@@ -54,6 +54,10 @@ jobs:
   submit:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    # shell: bash adds pipefail, so asc-submit.py failing fails its `| tee` step.
+    defaults:
+      run:
+        shell: bash
     env:
       BUNDLE_ID: com.project96.sairs
       ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}

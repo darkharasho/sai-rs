@@ -54,7 +54,6 @@ permissions:
 env:
   FLUTTER_VERSION: "3.47.9"
   BUNDLE_ID: com.project96.sairs
-  SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
   RELEASE_VERSION: ${{ inputs.release_version || 'latest' }}
   TRACK: ${{ inputs.track || 'stable' }}
 
@@ -65,9 +64,14 @@ jobs:
     timeout-minutes: 5
     outputs:
       targets: ${{ steps.t.outputs.targets }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - id: t
+        env:
+          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
         run: |
           [ -n "$SHOREBIRD_TOKEN" ] || { echo "::error::Secret SHOREBIRD_TOKEN is not set (docs/RELEASING.md)."; exit 1; }
           grep -qE '^app_id: *[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12} *$' mobile/shorebird.yaml \
@@ -95,13 +99,16 @@ jobs:
         release: ${{ fromJSON(needs.targets.outputs.targets) }}
     defaults:
       run:
+        shell: bash
         working-directory: mobile
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: Nothing native changed since the release
         if: ${{ !inputs.skip_native_check }}
-        run: ../scripts/shorebird-native-check.sh ios "${{ matrix.release }}"
+        env:
+          RELEASE: ${{ matrix.release }}
+        run: ../scripts/shorebird-native-check.sh ios "$RELEASE"
 
       # Same compiler as the release (the native check covers rust-toolchain.toml).
       - name: Rust (version from rust-toolchain.toml)
@@ -123,6 +130,7 @@ jobs:
       - name: Shorebird patch
         env:
           VERSION: ${{ matrix.release }}
+          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
           DEVELOPMENT_TEAM: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           name="${VERSION%+*}" number="${VERSION#*+}"

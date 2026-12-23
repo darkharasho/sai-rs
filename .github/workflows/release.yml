@@ -19,7 +19,7 @@ on:
         description: "Comma-separated subset of linux,windows,macos,ios, or all"
         default: all
       store_upload:
-        description: "iOS: upload to TestFlight (off: only archive and export the IPA)"
+        description: "iOS: upload to TestFlight, then it's tagged and goes on to App Store review (main only; off: only build the IPA)"
         type: boolean
         default: false
 
@@ -365,6 +365,8 @@ jobs:
     timeout-minutes: 90
     defaults:
       run:
+        # shell: bash adds pipefail, so a failing command in a pipe fails the step.
+        shell: bash
         working-directory: mobile
     outputs:
       # NAME+NUMBER once TestFlight has the build.
@@ -374,7 +376,6 @@ jobs:
     env:
       NAME: ${{ needs.version.outputs.version }}
       BASE_NUMBER: ${{ needs.version.outputs.number }}
-      SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
       TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
       ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
       ASC_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
@@ -409,6 +410,7 @@ jobs:
         id: cfg
         env:
           ASC_KEY: ${{ secrets.APP_STORE_CONNECT_KEY }}
+          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
         run: |
           shorebird=false
           if ! grep -qE '^app_id: *[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12} *$' shorebird.yaml; then
@@ -429,22 +431,32 @@ jobs:
           echo "shorebird=$shorebird" >> "$GITHUB_OUTPUT"
           echo "asc=$asc" >> "$GITHUB_OUTPUT"
 
+      # signed: App Store signing at export (needs the secrets and the app
+      # record; otherwise the ad-hoc IPA). upload: TestFlight, which also means a
+      # shorebird/ios tag and App Store review, so only from tags, or from main
+      # when a manual run asks for it.
       - name: Is there an App Store Connect app to upload to?
         id: store
         if: steps.cfg.outputs.asc == 'true'
         env:
           STORE_UPLOAD: ${{ github.event_name != 'workflow_dispatch' || inputs.store_upload }}
         run: |
-          upload=false
+          signed=false upload=false
           if ! result="$(python3 ../scripts/store-check.py appstore "$BUNDLE_ID")"; then
-            echo "::warning::Couldn't ask App Store Connect about $BUNDLE_ID (see the log); not uploading."
+            echo "::warning::Couldn't ask App Store Connect about $BUNDLE_ID (see the log); ad-hoc IPA only."
           elif [ "$result" != exists ]; then
-            echo "::warning::No upload to TestFlight: $result. Create the app in App Store Connect (bundle id $BUNDLE_ID); the IPA is a workflow artifact."
-          elif [ "$STORE_UPLOAD" = true ]; then
-            upload=true
+            echo "::warning::No App Store Connect app: $result. Create it (bundle id $BUNDLE_ID); until then the IPA is ad-hoc signed and nothing goes to TestFlight."
           else
-            echo "store_upload is off: exporting without uploading."
+            signed=true
+            if [ "$STORE_UPLOAD" != true ]; then
+              echo "store_upload is off: exporting without uploading."
+            elif [ "$GITHUB_REF_TYPE" = tag ] || [ "$GITHUB_REF" = refs/heads/main ]; then
+              upload=true
+            else
+              echo "::warning::store_upload is only allowed on tags and main (this is $GITHUB_REF): exporting without uploading."
+            fi
           fi
+          echo "signed=$signed" >> "$GITHUB_OUTPUT"
           echo "upload=$upload" >> "$GITHUB_OUTPUT"
 
       - uses: shorebirdtech/setup-shorebird@2735756df02d15fa193960618e941c3d2f22d867 # v1.5.0
@@ -456,6 +468,7 @@ jobs:
       - name: Archive (unsigned)
         env:
           SHOREBIRD: ${{ steps.cfg.outputs.shorebird }}
+          SHOREBIRD_TOKEN: ${{ steps.cfg.outputs.shorebird == 'true' && secrets.SHOREBIRD_TOKEN || '' }}
           DEVELOPMENT_TEAM: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           args=(--build-name "$NAME" --build-number "$NUMBER" --no-tree-shake-icons)
@@ -485,23 +498,24 @@ jobs:
           /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' -c 'Print :CFBundleVersion' \
             -c 'Print :CFBundleIdentifier' "$app/Info.plist"
 
-      # Xcode's export log can name the signing certificate, whose subject is a
-      # personal name; it never reaches the log (filter below). Only the status
-      # and the IPA come out.
+      # Xcode's export output can name the signing certificate and the team, and
+      # for an individual account both are a personal name. So it goes to a file
+      # in $RUNNER_TEMP that is never printed or uploaded: the log gets a status
+      # line, and on failure only the `error:` lines with every quoted or
+      # bracketed string blanked out.
       - name: Sign and export
         env:
-          ASC: ${{ steps.cfg.outputs.asc }}
+          SIGNED: ${{ steps.store.outputs.signed }}
           UPLOAD: ${{ steps.store.outputs.upload }}
         run: |
           mkdir -p ../dist
-          ipa="../dist/sai-rs-$NAME-$NUMBER.ipa"
-          if [ "$ASC" != true ]; then
-            # No signing credentials: package the ad-hoc signed app as an IPA.
+          if [ "$SIGNED" != true ]; then
+            # No App Store signing: package the ad-hoc signed app as an IPA.
             rm -rf "$RUNNER_TEMP/Payload" && mkdir -p "$RUNNER_TEMP/Payload"
             cp -R "$RUNNER_TEMP/Runner.xcarchive/Products/Applications/Runner.app" "$RUNNER_TEMP/Payload/"
             out="$(cd ../dist && pwd)/sai-rs-$NAME-$NUMBER-adhoc.ipa"
             (cd "$RUNNER_TEMP" && zip -qry "$out" Payload)
-            echo "Archived sai-rs $NAME ($NUMBER); ad-hoc signed IPA only (no App Store Connect secrets)." >> "$GITHUB_STEP_SUMMARY"
+            echo "Archived sai-rs $NAME ($NUMBER); ad-hoc signed IPA only (see the warnings)." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           # export_to DESTINATION OUTDIR: sign for the App Store (automatic, cloud-managed).
@@ -520,15 +534,22 @@ jobs:
           </dict>
           </plist>
           EOF
-            xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/Runner.xcarchive" \
+            local log="$RUNNER_TEMP/xcodebuild-$1.log"
+            if xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/Runner.xcarchive" \
               -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
               -exportPath "$2" -allowProvisioningUpdates \
               -authenticationKeyPath "$ASC_KEY_PATH" -authenticationKeyID "$ASC_KEY_ID" \
-              -authenticationKeyIssuerID "$ASC_ISSUER_ID" 2>&1 \
-              | sed -E 's/((Apple|iPhone) (Distribution|Development|Developer))[^"(]*/\1: [redacted] /g'
+              -authenticationKeyIssuerID "$ASC_ISSUER_ID" >"$log" 2>&1; then
+              echo "xcodebuild -exportArchive ($1): succeeded"
+            else
+              echo "::error::xcodebuild -exportArchive ($1) failed. Its errors, names blanked out:"
+              grep -E 'error:' "$log" | head -20 \
+                | sed -E 's/"[^"]*"/"…"/g; s/“[^”]*”/“…”/g; s/'"'"'[^'"'"']*'"'"'/'"'"'…'"'"'/g; s/\([^)]*\)/(…)/g; s/\[[^]]*\]/[…]/g; s/<[^>]*>/<…>/g; s/((Apple|iPhone|iOS|Mac) (Distribution|Development|Developer)):[^,;]*/\1: …/g; s/([Tt]eam) [^,.;:]+/\1 …/g' || true
+              return 1
+            fi
           }
           export_to export "$RUNNER_TEMP/export"
-          cp "$RUNNER_TEMP"/export/*.ipa "$ipa"
+          cp "$RUNNER_TEMP"/export/*.ipa "../dist/sai-rs-$NAME-$NUMBER.ipa"
           if [ "$UPLOAD" = true ]; then
             export_to upload "$RUNNER_TEMP/upload"
             echo "Uploaded sai-rs $NAME ($NUMBER) to App Store Connect; it shows in TestFlight once processed." >> "$GITHUB_STEP_SUMMARY"
@@ -541,15 +562,18 @@ jobs:
         if: steps.store.outputs.upload == 'true'
         run: echo "version=$NAME+$NUMBER" >> "$GITHUB_OUTPUT"
 
+      # The IPA only when it didn't go to TestFlight (dry runs and degraded builds).
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        if: steps.store.outputs.upload != 'true'
         with:
           name: ios
           path: dist/*.ipa
           if-no-files-found: error
+          retention-days: 7
 
-      - name: Remove the key
+      - name: Remove the key and the export logs
         if: always()
-        run: rm -f "$RUNNER_TEMP"/AuthKey_*.p8
+        run: rm -f "$RUNNER_TEMP"/AuthKey_*.p8 "$RUNNER_TEMP"/xcodebuild-*.log
 
   # Tags each Shorebird release that reached TestFlight as
   # shorebird/ios/<NAME+NUMBER>. patch.yml patches the newest tagged ones, so dry
@@ -562,6 +586,9 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: write
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Tag the shipped release
         env:
@@ -587,6 +614,9 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') && needs.ios.outputs.shipped != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 100
+    defaults:
+      run:
+        shell: bash
     env:
       ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
       ASC_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}

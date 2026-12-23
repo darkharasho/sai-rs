@@ -11,8 +11,11 @@
 
 A manual run (Actions → release → Run workflow) builds and signs everything but
 doesn't publish. Use it to try the pipeline. `platforms` picks a subset
-(`linux,windows,macos,ios`); `store_upload` sends the iOS build to TestFlight
-(off by default):
+(`linux,windows,macos,ios`). `store_upload` (off by default) sends the iOS build
+to TestFlight, which is as good as releasing it: the build gets a `shorebird/ios`
+tag, so patches target it and `submit.yml`'s hourly reconcile sends it to App
+Store review. So it's honoured only on `main` (and tags); elsewhere the run warns
+and only exports:
 
 ```sh
 gh workflow run release.yml -f platforms=ios -f store_upload=false
@@ -96,7 +99,8 @@ App Store catching up on its own.
     export (`xcodebuild -exportArchive -allowProvisioningUpdates`, automatic
     signing with the App Store Connect API key: Xcode makes the distribution
     certificate and profile) and uploads it to TestFlight.
-  - The IPA is always the `ios` workflow artifact.
+  - When the build doesn't go to TestFlight, the IPA is the `ios` workflow
+    artifact (kept 7 days).
   - `shorebird-shipped` tags the build `shorebird/ios/<version>+<build>` once
     TestFlight has it. Dry runs and failed uploads get no tag, so they're never
     patched.
@@ -128,7 +132,7 @@ saying what's missing:
 | --- | --- |
 | Shorebird `app_id` or `SHOREBIRD_TOKEN` | plain `flutter build ipa`: no patches can reach that build, and it isn't tagged |
 | App Store Connect secrets | the IPA is only ad-hoc signed; no upload |
-| the App Store Connect app record | App Store signed IPA, no upload (`store-check.py`) |
+| the App Store Connect app record | ad-hoc signed IPA, no upload (`store-check.py`) |
 
 ### One-time setup (darkharasho)
 
@@ -155,9 +159,12 @@ Before the next `v*` tag can reach TestFlight:
 
    Set each with `gh secret set <NAME> -R darkharasho/sai-rs` (it reads the
    value from stdin, so it never lands in shell history or logs).
-4. Try it: `gh workflow run release.yml -f platforms=ios -f store_upload=true`
-   uploads a build to TestFlight without a tag (it gets a `shorebird/ios` tag,
-   but no App Store review).
+4. Try it without uploading, from any branch:
+   `gh workflow run release.yml --ref <branch> -f platforms=ios -f store_upload=false`
+   now makes an App Store signed IPA (the `ios` artifact, kept 7 days). A run
+   from `main` with `store_upload=true` uploads to TestFlight, gets a
+   `shorebird/ios` tag, and the hourly reconcile then sends it to App Store
+   review, so only do that with a build you'd ship.
 
 ### Device name
 
@@ -182,5 +189,7 @@ Runner target); the release job signs with that file when it exists.
 | `SHOREBIRD_TOKEN` | iOS: Shorebird API key, same as FamChat's |
 
 The Windows verify step prints only the signature status. Never print the
-certificate subject in logs or release notes. The iOS export filters signing
-identity names out of Xcode's log for the same reason.
+certificate subject in logs or release notes. For the same reason the iOS
+export writes Xcode's output (certificate and team names) to a file that is
+never printed or uploaded; the log shows only a status line, or on failure the
+`error:` lines with every quoted or bracketed string blanked out.
