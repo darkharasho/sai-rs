@@ -211,6 +211,17 @@ jobs:
           $sig = Get-AuthenticodeSignature target\release\sai-rs.exe
           Write-Host "sai-rs.exe: $($sig.Status)"
           if ($sig.Status -ne 'Valid') { Write-Error "sai-rs.exe is not validly signed"; exit 1 }
+      # A fresh Windows install has no Visual C++ runtime; both exes must carry it.
+      - name: Check exes need no Visual C++ runtime DLL
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          foreach ($exe in 'sai-rs.exe', 'sai-assist.exe') {
+            $deps = & $dumpbin.FullName /dependents "target\release\$exe" | Out-String
+            if ($deps -match '(?i)(vcruntime|msvcp)\d+') { Write-Error "$exe depends on $($Matches[0]).dll"; exit 1 }
+            Write-Host "${exe}: no VC runtime dependency"
+          }
       - name: Sign sai-assist.exe
         uses: Azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
         with:
