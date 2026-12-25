@@ -135,6 +135,11 @@ pub struct Ui {
     pub custom_titlebar: bool,
     /// "dark" | "light" | "system" (follows the OS appearance).
     pub theme: String,
+    /// Keep running with an icon in the system tray when the last window
+    /// closes (chats keep working; the icon brings the windows back).
+    pub tray: bool,
+    /// Start sai-rs when the user logs in (in the tray when `tray` is on).
+    pub launch_at_login: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -252,6 +257,8 @@ impl Default for Ui {
             font_size: 13.,
             custom_titlebar: true,
             theme: "dark".into(),
+            tray: false,
+            launch_at_login: false,
         }
     }
 }
@@ -392,6 +399,8 @@ pub const TEMPLATE: &str = r#"# sai-rs settings. Every key is optional; delete w
 font_size = 13        # UI text size; labels and titles scale from it
 custom_titlebar = true  # false = the system title bar (restart to apply)
 theme = "dark"        # dark | light | system (follows the OS)
+tray = false          # keep running in the system tray when the last window closes
+launch_at_login = false  # start sai-rs when you log in (in the tray when tray = true)
 
 [editor]
 font_size = 12.5

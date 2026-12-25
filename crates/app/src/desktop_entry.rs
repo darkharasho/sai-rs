@@ -204,7 +204,7 @@ fn entry(exec: &Path) -> String {
 
 /// Quote a path for an `Exec=` line (desktop entry spec: double quotes,
 /// with `"`, `` ` ``, `$` and `\` escaped; `%` doubled).
-fn quote_exec(path: &Path) -> String {
+pub(crate) fn quote_exec(path: &Path) -> String {
     let mut out = String::from("\"");
     for c in path.to_string_lossy().chars() {
         match c {

@@ -210,6 +210,31 @@ pub fn freeze(cx: &mut App) {
     r.0.borrow_mut().frozen = true;
 }
 
+/// Keep every working chat running whatever lets go of it (windows
+/// closing to the tray), until its work is over.
+pub fn hold_live(cx: &mut App) {
+    let Some(r) = cx.try_global::<Resume>().cloned() else {
+        return;
+    };
+    for model in Projects::list(cx) {
+        let ids: Vec<String> = {
+            let m = model.read(cx);
+            m.chat_ids()
+                .filter(|id| m.core(id).is_some_and(|c| c.live()))
+                .map(str::to_string)
+                .collect()
+        };
+        for id in ids {
+            if r.0.borrow().held.contains_key(&id) {
+                continue;
+            }
+            if let Some(lease) = model.read(cx).lease(&id) {
+                r.0.borrow_mut().held.insert(id, (model.clone(), lease));
+            }
+        }
+    }
+}
+
 /// Whether quitting now would resume chats next time (for the quit
 /// dialog's wording).
 pub fn will_resume(cx: &App) -> bool {
@@ -419,5 +444,44 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(!journal.exists());
+    }
+
+    /// Closing windows to the tray: a working chat outlives its window's
+    /// hold, and is let go once its turn ends.
+    #[gpui::test]
+    fn held_live_chats_outlive_their_window(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(dir.path()).unwrap();
+        let root = base.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        cx.update(|cx| {
+            cx.set_global(Projects::default());
+            init_at(base.join("resume.json"), Duration::ZERO, cx);
+        });
+        let (model, agent) = project(&root, cx);
+        let id = model.update(cx, |m, cx| {
+            let id = m.new_chat(ProviderKind::Claude, None, cx);
+            m.send(&id, "work".into(), None, cx).unwrap();
+            id
+        });
+        let window = model.read_with(cx, |m, _| m.lease(&id).unwrap());
+        cx.update(hold_live);
+        // The window goes.
+        drop(window);
+        model.update(cx, |m, cx| m.release(&id, cx));
+        cx.run_until_parked();
+        assert!(
+            model.read_with(cx, |m, _| m.core(&id).is_some_and(|c| c.live())),
+            "still working"
+        );
+        // Its turn ends: nothing holds it any more.
+        let tx = agent.borrow().clone().unwrap();
+        tx.try_send(ChatEvent::TurnDone {
+            usage: None,
+            stop_reason: None,
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(model.read_with(cx, |m, _| m.core(&id).is_none()), "let go");
     }
 }

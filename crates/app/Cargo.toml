@@ -44,6 +44,12 @@ unicode-width = "0.2"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
+# The tray icon (close to tray). On Linux the StatusNotifierItem D-Bus
+# backend (ksni), not GTK's AppIndicator, so it needs no GTK loop and no
+# second GTK beside WebKitGTK's.
+tray-icon = { version = "0.29", default-features = false, features = ["ksni"] }
+# PNG decoding: the X11 window icon and the tray icon.
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -52,8 +58,6 @@ libc = "0.2"
 junction = "2"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_SystemInformation"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

@@ -260,6 +260,8 @@ fn save_all(shells: &[Entity<Shell>], cx: &mut App) -> bool {
 fn finish_quit(all: &[WindowHandle<Host>], cx: &mut App) {
     // Before anything stops: the chats working now resume next start.
     crate::resume::freeze(cx);
+    // A new version starting now must not hand itself to this one.
+    crate::tray::shutdown(cx);
     for h in all {
         let _ = h.update(cx, |h, _, cx| {
             for s in h.shells.clone() {
@@ -419,6 +421,12 @@ impl Host {
     /// What closing `shells` of this window loses. When that closes the
     /// last window, the app quits, so it's a quit's loss.
     fn loss_closing(&self, shells: &[Entity<Shell>], cx: &App) -> Loss {
+        // Closing to the tray: chats keep running, sai-rs keeps going.
+        if crate::tray::active(cx) {
+            let mut loss = Loss::of(shells, cx);
+            loss.chats = ChatLoss::default();
+            return loss;
+        }
         let me = self.window;
         let last_window = !hosts(cx)
             .into_iter()
@@ -433,6 +441,11 @@ impl Host {
     /// Save sessions and the open-workspace list before the window goes.
     fn before_close(&mut self, cx: &mut Context<Self>) {
         self.closing = true;
+        let tray = crate::tray::active(cx);
+        if tray {
+            // Its chats keep working with no window showing them.
+            crate::resume::hold_live(cx);
+        }
         for s in self.shells.clone() {
             s.update(cx, |s, cx| s.save_session_now(cx));
         }
@@ -442,7 +455,7 @@ impl Host {
         let others = hosts(cx)
             .into_iter()
             .any(|h| AnyWindowHandle::from(h) != me);
-        if !others {
+        if !others && !tray {
             crate::resume::freeze(cx);
         }
         self.save_with(others.then_some(me), cx);

@@ -7,6 +7,7 @@
 mod account;
 mod actions;
 mod app_settings;
+mod autostart;
 mod canvas_view;
 mod chat_core;
 mod chat_view;
@@ -23,6 +24,7 @@ mod git_panel;
 mod host;
 mod http;
 mod image_view;
+mod instance;
 mod link_host;
 mod notifications;
 mod onboarding;
@@ -41,6 +43,7 @@ mod shell;
 mod swarm;
 mod terminal_view;
 mod titlebar;
+mod tray;
 mod updater;
 // Drives offscreen (native Wayland) panes; uses Linux-only webview APIs.
 #[cfg(all(debug_assertions, target_os = "linux"))]
@@ -127,7 +130,14 @@ fn main() {
     #[cfg(target_os = "linux")]
     desktop_entry::ensure_installed();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // From the login entry: come up in the tray (when it's on), no window.
+    let background = args.iter().any(|a| a == autostart::BACKGROUND);
+    // A copy already running in the tray takes this launch over.
+    if args.first().map(String::as_str) != Some("web") && instance::forward(&args) {
+        return;
+    }
+    args.retain(|a| a != autostart::BACKGROUND);
     let cwd = std::env::current_dir().unwrap_or_default();
     let mut targets = open_files::targets(&args);
     // Launched bare from a desktop entry: reopen last time's workspaces.
@@ -215,6 +225,10 @@ fn main() {
             link_host::init(cx);
             // Chats that were working when sai-rs last ended carry on.
             resume::init(cx);
+            tray::init(cx);
+            autostart::init(cx);
+            // Started at login with the tray on: stay there until asked.
+            let hidden = background && tray::active(cx);
             onboarding::init(cx);
             cx.on_action(|_: &actions::Quit, cx| host::quit(cx, |cx| cx.quit()));
             cx.on_action(|_: &actions::OpenFolder, cx| {
@@ -261,81 +275,85 @@ fn main() {
                 }
             }
 
-            let backend: gpui::SharedString = if forced_x11 { "x11" } else { "native" }.into();
-            let opening = workspace::open(
-                root,
-                move |shell, window, cx| {
-                    shell.backend = backend;
-                    if !notices.is_empty() {
-                        let message = notices.join(" · ");
-                        // Shown like an agent's `notify` call.
-                        let (reply, _) = async_channel::bounded(1);
-                        let notice = sai_bridge::ToolCall {
-                            window: None,
-                            name: "notify".into(),
-                            args: serde_json::json!({ "message": message }),
-                            reply,
-                        };
-                        shell.handle_tool(&notice, window, cx);
-                    }
-                    match mode {
-                        Mode::Web => {
-                            // Linux debug builds: `SAI_RS_WEB_SELFTEST=1` drives a test page instead.
-                            #[cfg(all(debug_assertions, target_os = "linux"))]
-                            if std::env::var_os("SAI_RS_WEB_SELFTEST").is_some_and(|v| v == "1") {
-                                shell.open_web(WebContent::Html(web_selftest::PAGE.into()), "Selftest", window, cx);
-                                web_selftest::run(cx.entity(), window.window_handle(), cx);
-                                return;
-                            }
-                            shell.open_web(WebContent::Html(WEB_SPIKE_HTML.into()), "Web demo", window, cx);
-                            // Debug builds: `SAI_RS_OPEN_IMAGES=a.png:b.png` also opens image
-                            // tabs, for checking them headless.
-                            #[cfg(debug_assertions)]
-                            if let Some(paths) = std::env::var_os("SAI_RS_OPEN_IMAGES") {
-                                for p in std::env::split_paths(&paths) {
-                                    shell.open_image(&p.to_string_lossy(), window, cx);
+            if !hidden {
+                let backend: gpui::SharedString = if forced_x11 { "x11" } else { "native" }.into();
+                let opening = workspace::open(
+                    root,
+                    move |shell, window, cx| {
+                        shell.backend = backend;
+                        if !notices.is_empty() {
+                            let message = notices.join(" · ");
+                            // Shown like an agent's `notify` call.
+                            let (reply, _) = async_channel::bounded(1);
+                            let notice = sai_bridge::ToolCall {
+                                window: None,
+                                name: "notify".into(),
+                                args: serde_json::json!({ "message": message }),
+                                reply,
+                            };
+                            shell.handle_tool(&notice, window, cx);
+                        }
+                        match mode {
+                            Mode::Web => {
+                                // Linux debug builds: `SAI_RS_WEB_SELFTEST=1` drives a test page instead.
+                                #[cfg(all(debug_assertions, target_os = "linux"))]
+                                if std::env::var_os("SAI_RS_WEB_SELFTEST").is_some_and(|v| v == "1") {
+                                    shell.open_web(WebContent::Html(web_selftest::PAGE.into()), "Selftest", window, cx);
+                                    web_selftest::run(cx.entity(), window.window_handle(), cx);
+                                    return;
+                                }
+                                shell.open_web(WebContent::Html(WEB_SPIKE_HTML.into()), "Web demo", window, cx);
+                                // Debug builds: `SAI_RS_OPEN_IMAGES=a.png:b.png` also opens image
+                                // tabs, for checking them headless.
+                                #[cfg(debug_assertions)]
+                                if let Some(paths) = std::env::var_os("SAI_RS_OPEN_IMAGES") {
+                                    for p in std::env::split_paths(&paths) {
+                                        shell.open_image(&p.to_string_lossy(), window, cx);
+                                    }
                                 }
                             }
-                        }
-                        Mode::Open { paths, bench: false } => {
-                            for path in &paths {
-                                shell.open_file(path, window, cx);
-                            }
-                        }
-                        Mode::Open { paths, bench: true } => {
-                            let Some(path) = paths.first() else { return };
-                            let path = path.display().to_string();
-                            let t0 = std::time::Instant::now();
-                            match sai_buffer::Buffer::open(&path) {
-                                Ok(buffer) => {
-                                    println!(
-                                        "open: {} MiB, {} lines in {:.0} ms (rss {:.0} MiB, {:.0} ms since start)",
-                                        buffer.len_bytes() / (1024 * 1024),
-                                        buffer.line_count(),
-                                        t0.elapsed().as_secs_f64() * 1e3,
-                                        rss_mib(),
-                                        process_start.elapsed().as_secs_f64() * 1e3,
-                                    );
-                                    let editor = cx.new(|cx| editor_view::Editor::new(buffer, true, cx));
-                                    shell.add_editor(editor, window, cx);
+                            Mode::Open { paths, bench: false } => {
+                                for path in &paths {
+                                    shell.open_file(path, window, cx);
                                 }
-                                Err(e) => eprintln!("can't open {path}: {e}"),
                             }
+                            Mode::Open { paths, bench: true } => {
+                                let Some(path) = paths.first() else { return };
+                                let path = path.display().to_string();
+                                let t0 = std::time::Instant::now();
+                                match sai_buffer::Buffer::open(&path) {
+                                    Ok(buffer) => {
+                                        println!(
+                                            "open: {} MiB, {} lines in {:.0} ms (rss {:.0} MiB, {:.0} ms since start)",
+                                            buffer.len_bytes() / (1024 * 1024),
+                                            buffer.line_count(),
+                                            t0.elapsed().as_secs_f64() * 1e3,
+                                            rss_mib(),
+                                            process_start.elapsed().as_secs_f64() * 1e3,
+                                        );
+                                        let editor = cx.new(|cx| editor_view::Editor::new(buffer, true, cx));
+                                        shell.add_editor(editor, window, cx);
+                                    }
+                                    Err(e) => eprintln!("can't open {path}: {e}"),
+                                }
+                            }
+                            Mode::Project => {}
                         }
-                        Mode::Project => {}
+                    },
+                    cx,
+                );
+                cx.spawn(async move |cx| {
+                    let host = opening.await?;
+                    if restore {
+                        host.update(cx, |host, window, cx| host.restore_saved(window, cx))?;
+                        cx.update(workspace::restore_windows);
                     }
-                },
-                cx,
-            );
-            cx.spawn(async move |cx| {
-                let host = opening.await?;
-                if restore {
-                    host.update(cx, |host, window, cx| host.restore_saved(window, cx))?;
-                    cx.update(workspace::restore_windows);
-                }
-                gpui::Result::<()>::Ok(())
-            })
-            .detach();
-            cx.activate(true);
+                    gpui::Result::<()>::Ok(())
+                })
+                .detach();
+            }
+            if !hidden {
+                cx.activate(true);
+            }
         });
 }

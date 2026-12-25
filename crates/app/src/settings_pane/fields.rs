@@ -185,6 +185,18 @@ pub const SECTIONS: &[Section] = &[
             restart(toggle("ui", "custom_titlebar", "Custom title bar", |s| {
                 s.ui.custom_titlebar
             })),
+            hint(
+                toggle("ui", "tray", "Keep running in the tray", |s| s.ui.tray),
+                "Closing the last window leaves sai-rs running with an icon in the \
+                 system tray: chats keep working and paired devices stay connected. \
+                 The icon brings the windows back; quit from its menu.",
+            ),
+            hint(
+                toggle("ui", "launch_at_login", "Start when you log in", |s| {
+                    s.ui.launch_at_login
+                }),
+                "Starts in the tray when that's on, otherwise with its windows.",
+            ),
         ],
     },
     Section {
