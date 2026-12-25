@@ -39,3 +39,79 @@ panic = "unwind"
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# Rarely run code (D-Bus, tray, TLS, odd image formats): small over fast.
+[profile.release.package.exr]
+opt-level = "s"
+[profile.release.package.tiff]
+opt-level = "s"
+[profile.release.package.image-webp]
+opt-level = "s"
+[profile.release.package.gif]
+opt-level = "s"
+[profile.release.package.qoi]
+opt-level = "s"
+[profile.release.package.moxcms]
+opt-level = "s"
+[profile.release.package.pxfm]
+opt-level = "s"
+[profile.release.package.zune-jpeg]
+opt-level = "s"
+[profile.release.package.fax]
+opt-level = "s"
+[profile.release.package.weezl]
+opt-level = "s"
+[profile.release.package.oo7]
+opt-level = "s"
+[profile.release.package.zbus]
+opt-level = "s"
+[profile.release.package.zbus_names]
+opt-level = "s"
+[profile.release.package.zbus_xml]
+opt-level = "s"
+[profile.release.package.zvariant]
+opt-level = "s"
+[profile.release.package.ksni]
+opt-level = "s"
+[profile.release.package.notify-rust]
+opt-level = "s"
+[profile.release.package.mdns-sd]
+opt-level = "s"
+[profile.release.package.atspi-common]
+opt-level = "s"
+[profile.release.package.atspi-proxies]
+opt-level = "s"
+[profile.release.package.accesskit_unix]
+opt-level = "s"
+[profile.release.package.accesskit_atspi_common]
+opt-level = "s"
+[profile.release.package.schemars]
+opt-level = "s"
+[profile.release.package.toml_edit]
+opt-level = "s"
+[profile.release.package.toml_parser]
+opt-level = "s"
+[profile.release.package.toml]
+opt-level = "s"
+[profile.release.package.rustls]
+opt-level = "s"
+[profile.release.package.rustls-webpki]
+opt-level = "s"
+[profile.release.package.tungstenite]
+opt-level = "s"
+[profile.release.package.ureq]
+opt-level = "s"
+[profile.release.package.ureq-proto]
+opt-level = "s"
+[profile.release.package.qrcode]
+opt-level = "s"
+[profile.release.package.sai-github]
+opt-level = "s"
+[profile.release.package.sai-link]
+opt-level = "s"
+[profile.release.package.sai-bridge]
+opt-level = "s"
+[profile.release.package.sai-settings]
+opt-level = "s"
+[profile.release.package.sai-remote]
+opt-level = "s"
