@@ -1,0 +1,423 @@
+//! Chats pick up where they left off after sai-rs restarts.
+//!
+//! A journal (`<data>/resume.json`) always lists the chats whose agent is
+//! working, with their queued messages. It's rewritten whenever a chat
+//! starts or stops working, so it's right however sai-rs ends: a quit, a
+//! restart into an update, a crash or the machine shutting down. Quitting
+//! freezes it first, so the teardown (which stops every agent) doesn't
+//! empty it.
+//!
+//! On the next start each listed chat is opened from its log and sent a
+//! note saying sai-rs restarted mid-turn and to carry on; its provider
+//! session resumes, so it keeps its context (and its worktree). Its queued
+//! messages follow. A resumed chat is held until its work is over, like a
+//! chat a paired device started, so it runs without a window showing it.
+//!
+//! `chat.resume_after_restart` (on by default) turns this off.
+
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::Duration,
+};
+
+use gpui::{App, Entity, EntityId, Global, Subscription};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    app_settings::AppSettings,
+    chat_core::ChatLease,
+    project_model::{ProjectEvent, ProjectModel, Projects},
+};
+
+/// What a resumed chat is told first.
+pub const NOTE: &str = "sai-rs restarted (it was closed, updated or crashed) while you were working, which stopped your last turn partway. Pick up where you left off: check what was already done (files, commands, git state) before redoing anything, then finish the task.";
+
+/// How long after start chats resume: windows open first, so a resumed
+/// chat shows in its window and its tool calls have somewhere to go.
+const DELAY: Duration = Duration::from_millis(1500);
+
+/// A chat that was working.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Entry {
+    pub chat_id: String,
+    pub project: PathBuf,
+    /// Its log, to open it from.
+    pub log: PathBuf,
+    /// Messages waiting for its turn to end, oldest first.
+    #[serde(default)]
+    pub queued: Vec<String>,
+}
+
+#[derive(Default)]
+struct State {
+    path: PathBuf,
+    /// Quitting: the journal stays as it was.
+    frozen: bool,
+    watched: HashSet<EntityId>,
+    subs: Vec<Subscription>,
+    /// Resumed chats held until their work is over.
+    held: HashMap<String, (Entity<ProjectModel>, ChatLease)>,
+    /// The last journal written, to skip writing the same again.
+    last: Option<Vec<Entry>>,
+}
+
+#[derive(Clone, Default)]
+struct Resume(Rc<RefCell<State>>);
+
+impl Global for Resume {}
+
+fn journal_path() -> PathBuf {
+    sai_settings::data_dir().join("resume.json")
+}
+
+/// Read a journal; missing or unreadable is empty.
+pub fn read(path: &Path) -> Vec<Entry> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn write(path: &Path, entries: &[Entry]) {
+    let r = if entries.is_empty() {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    } else {
+        serde_json::to_vec_pretty(entries)
+            .map_err(std::io::Error::other)
+            .and_then(|b| sai_settings::write_atomic(path, &b))
+    };
+    if let Err(e) = r {
+        eprintln!("sai-rs: couldn't write {}: {e}", path.display());
+    }
+}
+
+fn enabled(cx: &App) -> bool {
+    cx.try_global::<AppSettings>()
+        .is_none_or(|s| s.file.settings.chat.resume_after_restart)
+}
+
+/// Every chat working now that has a log to come back to.
+pub fn working(cx: &App) -> Vec<Entry> {
+    let mut out = Vec::new();
+    for model in Projects::list(cx) {
+        let m = model.read(cx);
+        for id in m.chat_ids() {
+            let Some(core) = m.core(id) else { continue };
+            let Some(log) = core.log_path.clone() else {
+                continue;
+            };
+            if !core.live() {
+                continue;
+            }
+            let mut queued = core.transcript.injected.clone();
+            queued.extend(core.queued.iter().cloned());
+            out.push(Entry {
+                chat_id: core.chat_id.clone(),
+                project: core.project.clone(),
+                log,
+                queued,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.chat_id.cmp(&b.chat_id));
+    out
+}
+
+/// Start keeping the journal and resume what the last run left. Call once,
+/// after `Projects` exists.
+pub fn init(cx: &mut App) {
+    init_at(journal_path(), DELAY, cx);
+}
+
+pub(crate) fn init_at(path: PathBuf, delay: Duration, cx: &mut App) {
+    let left = read(&path);
+    let r = Resume::default();
+    r.0.borrow_mut().path = path;
+    cx.set_global(r.clone());
+    watch_new(&r, cx);
+    let weak = Rc::downgrade(&r.0);
+    cx.observe_global::<Projects>(move |cx| {
+        if let Some(st) = weak.upgrade() {
+            watch_new(&Resume(st), cx);
+        }
+    })
+    .detach();
+    // Until they resume, the chats stay in the journal (a crash before
+    // then loses nothing).
+    if left.is_empty() || !enabled(cx) {
+        r.0.borrow_mut().last = Some(left.clone());
+        if !enabled(cx) {
+            write(&r.0.borrow().path, &[]);
+        }
+        return;
+    }
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(delay).await;
+        cx.update(|cx| resume_all(left, cx));
+    })
+    .detach();
+}
+
+fn watch_new(r: &Resume, cx: &mut App) {
+    for model in Projects::list(cx) {
+        if !r.0.borrow_mut().watched.insert(model.entity_id()) {
+            continue;
+        }
+        let weak = Rc::downgrade(&r.0);
+        let sub = cx.subscribe(&model, move |model, ev: &ProjectEvent, cx| {
+            let Some(st) = weak.upgrade() else { return };
+            let r = Resume(st);
+            match ev {
+                ProjectEvent::Status { chat_id } => {
+                    let_go_if_done(&r, &model, chat_id, cx);
+                    save(&r, cx);
+                }
+                ProjectEvent::Queued { .. } | ProjectEvent::ChatsChanged => save(&r, cx),
+                _ => {}
+            }
+        });
+        r.0.borrow_mut().subs.push(sub);
+    }
+}
+
+/// Write the journal (unless frozen or unchanged).
+fn save(r: &Resume, cx: &App) {
+    if r.0.borrow().frozen {
+        return;
+    }
+    let now = if enabled(cx) { working(cx) } else { Vec::new() };
+    let mut st = r.0.borrow_mut();
+    if st.last.as_ref() == Some(&now) {
+        return;
+    }
+    write(&st.path, &now);
+    st.last = Some(now);
+}
+
+/// sai-rs is quitting: write the journal one last time (the chats working
+/// right now) and keep it from changing while everything stops.
+pub fn freeze(cx: &mut App) {
+    let Some(r) = cx.try_global::<Resume>().cloned() else {
+        return;
+    };
+    save(&r, cx);
+    r.0.borrow_mut().frozen = true;
+}
+
+/// Whether quitting now would resume chats next time (for the quit
+/// dialog's wording).
+pub fn will_resume(cx: &App) -> bool {
+    cx.has_global::<Resume>() && enabled(cx)
+}
+
+fn let_go_if_done(r: &Resume, model: &Entity<ProjectModel>, id: &str, cx: &mut App) {
+    let done = model.read(cx).core(id).is_none_or(|c| !c.live());
+    if !done {
+        return;
+    }
+    let held = r.0.borrow_mut().held.remove(id);
+    if let Some((model, lease)) = held {
+        drop(lease);
+        model.update(cx, |m, cx| m.release(id, cx));
+    }
+}
+
+fn resume_all(entries: Vec<Entry>, cx: &mut App) {
+    let Some(r) = cx.try_global::<Resume>().cloned() else {
+        return;
+    };
+    for e in entries {
+        resume_one(&r, e, cx);
+    }
+}
+
+fn resume_one(r: &Resume, e: Entry, cx: &mut App) {
+    if !e.log.exists() || !e.project.is_dir() {
+        return;
+    }
+    let model = Projects::get_or_create(&e.project, cx);
+    watch_new(r, cx);
+    let open = model.update(cx, |m, cx| m.open_chat(&e.log, cx));
+    let r = r.clone();
+    cx.spawn(async move |cx| {
+        let id = match open.await {
+            Ok(id) if id == e.chat_id => id,
+            Ok(_) | Err(_) => return,
+        };
+        cx.update(|cx| {
+            // Running again already (a window or a device sent it something).
+            if model.read(cx).core(&id).is_some_and(|c| c.live()) {
+                return;
+            }
+            let Some(lease) = model.read(cx).lease(&id) else {
+                return;
+            };
+            r.0.borrow_mut()
+                .held
+                .insert(id.clone(), (model.clone(), lease));
+            let sent = model.update(cx, |m, cx| m.send(&id, NOTE.to_string(), None, cx));
+            if sent.is_ok() {
+                model.update(cx, |m, cx| {
+                    for q in e.queued {
+                        m.queue(&id, q, cx);
+                    }
+                });
+            }
+            let_go_if_done(&r, &model, &id, cx);
+            save(&r, cx);
+        });
+    })
+    .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use gpui::TestAppContext;
+    use sai_chat::{ChatEvent, ProviderKind};
+
+    use super::*;
+    use crate::project_model::test_support::ScriptedSession;
+
+    #[test]
+    fn journal_roundtrips_and_empty_removes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resume.json");
+        assert!(read(&path).is_empty());
+        let e = Entry {
+            chat_id: "c1".into(),
+            project: "/p".into(),
+            log: "/p/c1.jsonl".into(),
+            queued: vec!["next".into()],
+        };
+        write(&path, std::slice::from_ref(&e));
+        assert_eq!(read(&path), vec![e]);
+        write(&path, &[]);
+        assert!(!path.exists());
+        std::fs::write(&path, "{").unwrap();
+        assert!(read(&path).is_empty(), "a corrupt journal is empty");
+    }
+
+    /// The latest scripted agent's event sender.
+    type Agent = Rc<RefCell<Option<async_channel::Sender<ChatEvent>>>>;
+
+    /// A project model whose agents are scripted; returns it and the
+    /// latest agent's event sender.
+    fn project(root: &Path, cx: &mut TestAppContext) -> (Entity<ProjectModel>, Agent) {
+        let agent: Agent = Rc::default();
+        let a = agent.clone();
+        let chats = root.join("chats");
+        let root = root.to_path_buf();
+        let model = cx.update(|cx| {
+            let model = Projects::get_or_create(&root, cx);
+            model.update(cx, |m, _| {
+                m.chats_dir = chats;
+                m.start_override = Some(Box::new(move || {
+                    let (tx, rx) = async_channel::unbounded();
+                    *a.borrow_mut() = Some(tx);
+                    (
+                        Box::new(ScriptedSession::default()) as Box<dyn sai_chat::Session>,
+                        rx,
+                    )
+                }));
+            });
+            model
+        });
+        (model, agent)
+    }
+
+    #[gpui::test]
+    fn a_working_chat_is_journaled_and_resumed(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(dir.path()).unwrap();
+        let root = base.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        let journal = base.join("resume.json");
+        cx.update(|cx| {
+            cx.set_global(Projects::default());
+            init_at(journal.clone(), Duration::ZERO, cx);
+        });
+        let (model, agent) = project(&root, cx);
+        let id = model.update(cx, |m, cx| {
+            let id = m.new_chat(ProviderKind::Claude, None, cx);
+            m.send(&id, "build it".into(), None, cx).unwrap();
+            m.queue(&id, "then test it".into(), cx);
+            id
+        });
+        // Something has to hold it, as a window would.
+        let lease = model.read_with(cx, |m, _| m.lease(&id).unwrap());
+        cx.run_until_parked();
+        let j = read(&journal);
+        assert_eq!(j.len(), 1, "{j:?}");
+        assert_eq!(j[0].chat_id, id);
+        assert_eq!(j[0].project, root);
+        assert_eq!(j[0].queued, vec!["then test it".to_string()]);
+        // Quitting freezes it: stopping the agent leaves it listed.
+        cx.update(freeze);
+        drop(lease);
+        model.update(cx, |m, cx| m.release(&id, cx));
+        cx.run_until_parked();
+        assert_eq!(read(&journal).len(), 1, "kept for the next start");
+        drop(agent.borrow_mut().take());
+
+        // The next start: a fresh app state resumes it.
+        cx.update(|cx| {
+            cx.set_global(Projects::default());
+            init_at(journal.clone(), Duration::ZERO, cx);
+        });
+        let (model, _agent) = project(&root, cx);
+        cx.run_until_parked();
+        model.read_with(cx, |m, _| {
+            let c = m.core(&id).expect("reopened and held");
+            assert!(c.transcript.busy, "working again");
+            let users: Vec<&str> = c
+                .transcript
+                .items
+                .iter()
+                .filter_map(|i| match i {
+                    sai_chat::Item::User(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(users.last().copied(), Some(NOTE), "{users:?}");
+            assert_eq!(c.queued, vec!["then test it".to_string()]);
+        });
+        // Still listed while it works.
+        assert_eq!(read(&journal).len(), 1);
+    }
+
+    #[gpui::test]
+    fn off_means_nothing_resumes(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(dir.path()).unwrap();
+        let journal = base.join("resume.json");
+        let settings = base.join("settings.toml");
+        std::fs::write(&settings, "[chat]\nresume_after_restart = false\n").unwrap();
+        write(
+            &journal,
+            &[Entry {
+                chat_id: "c1".into(),
+                project: base.clone(),
+                log: base.join("c1.jsonl"),
+                queued: Vec::new(),
+            }],
+        );
+        cx.update(|cx| {
+            cx.set_global(AppSettings {
+                file: sai_settings::SettingsFile::load(settings),
+                keymap_errors: Vec::new(),
+            });
+            cx.set_global(Projects::default());
+            init_at(journal.clone(), Duration::ZERO, cx);
+        });
+        cx.run_until_parked();
+        assert!(!journal.exists());
+    }
+}

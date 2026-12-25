@@ -955,7 +955,19 @@ mod tests {
         assert!(working.text.starts_with("WORKING"), "{}", working.text);
         assert!(working.text.contains("> say hi"), "{}", working.text);
         let tx = agent.borrow().clone().unwrap();
-        tx.try_send(ChatEvent::TextDelta { text: "hi!".into() })
+        tx.try_send(ChatEvent::TextDelta { text: "hi".into() })
+            .unwrap();
+        cx.run_until_parked();
+        // Read while the reply is still streaming…
+        let partial = tool(
+            cx,
+            "peer_chat_read",
+            json!({"machine": "workstation", "chat_id": id}),
+        );
+        assert!(partial.text.starts_with("WORKING"), "{}", partial.text);
+        assert!(partial.text.ends_with("hi"), "{}", partial.text);
+        // …and its end isn't lost: the reply is read again, whole.
+        tx.try_send(ChatEvent::TextDelta { text: "!".into() })
             .unwrap();
         tx.try_send(ChatEvent::TurnDone {
             usage: None,

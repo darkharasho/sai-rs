@@ -7,6 +7,7 @@
 //! linkctl new-chat <project> <provider>  chat.new
 //! linkctl send <chat> <text>             chat.send
 //! linkctl watch <topic>                  subscribe and print events as JSON lines
+//! linkctl req <op> [json args]           any request, its answer as JSON
 //! ```
 //!
 //! State lives in `$SAI_LINK_HOME` (default `~/.local/share/sai-link-cli`).
@@ -39,7 +40,7 @@ fn home() -> PathBuf {
 fn usage() -> ExitCode {
     eprintln!(
         "usage: linkctl pair <code|qr> | list | projects | new-chat <project> <provider> | \
-         send <chat> <text> | watch <topic>"
+         send <chat> <text> | watch <topic> | req <op> [json]"
     );
     ExitCode::from(2)
 }
@@ -182,6 +183,11 @@ fn main() -> ExitCode {
             json!({"chat_id": chat, "text": text.join(" ")}),
         ),
         ["watch", topic] => watch(&dir, topic),
+        ["req", op, rest @ ..] => match serde_json::from_str::<Value>(&rest.join(" ")) {
+            Ok(args) => request(&dir, op, args),
+            Err(_) if rest.is_empty() => request(&dir, op, json!({})),
+            Err(e) => fail(format!("bad json args: {e}")),
+        },
         _ => usage(),
     }
 }

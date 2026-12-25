@@ -43,6 +43,8 @@ struct Loss {
     files: Vec<SharedString>,
     /// Live chats that would stop.
     chats: ChatLoss,
+    /// Quitting, and they resume when sai-rs starts again.
+    resumes: bool,
 }
 
 impl Loss {
@@ -76,6 +78,7 @@ impl Loss {
         loss.files
             .extend(unsaved_device_files(cx).into_iter().map(SharedString::from));
         loss.chats = chats_lost(None, cx);
+        loss.resumes = crate::resume::will_resume(cx);
         loss
     }
 
@@ -92,7 +95,7 @@ impl Loss {
             }
             parts.push(format!("Unsaved changes: {}.", names.join(", ")));
         }
-        if let Some(line) = chats_line(self.chats) {
+        if let Some(line) = chats_line(self.chats, self.resumes) {
             parts.push(line);
         }
         parts.join("\n")
@@ -101,7 +104,7 @@ impl Loss {
 
 /// "2 running chats will be stopped, including 1 a paired device
 /// started. Their history is kept."
-fn chats_line(c: ChatLoss) -> Option<String> {
+fn chats_line(c: ChatLoss, resumes: bool) -> Option<String> {
     let remote = match c.remote {
         0 => String::new(),
         1 if c.chats == 1 => " a paired device started".into(),
@@ -109,10 +112,16 @@ fn chats_line(c: ChatLoss) -> Option<String> {
         1 => ", including 1 a paired device started,".into(),
         n => format!(", including {n} paired devices started,"),
     };
-    Some(match c.chats {
-        0 => return None,
-        1 => format!("A running chat{remote} will be stopped. Its history is kept."),
-        n => format!("{n} running chats{remote} will be stopped. Their history is kept."),
+    Some(match (c.chats, resumes) {
+        (0, _) => return None,
+        (1, false) => format!("A running chat{remote} will be stopped. Its history is kept."),
+        (n, false) => format!("{n} running chats{remote} will be stopped. Their history is kept."),
+        (1, true) => format!(
+            "A running chat{remote} will pause and pick up where it left off when sai-rs starts again."
+        ),
+        (n, true) => format!(
+            "{n} running chats{remote} will pause and pick up where they left off when sai-rs starts again."
+        ),
     })
 }
 
@@ -249,6 +258,8 @@ fn save_all(shells: &[Entity<Shell>], cx: &mut App) -> bool {
 }
 
 fn finish_quit(all: &[WindowHandle<Host>], cx: &mut App) {
+    // Before anything stops: the chats working now resume next start.
+    crate::resume::freeze(cx);
     for h in all {
         let _ = h.update(cx, |h, _, cx| {
             for s in h.shells.clone() {
@@ -431,6 +442,9 @@ impl Host {
         let others = hosts(cx)
             .into_iter()
             .any(|h| AnyWindowHandle::from(h) != me);
+        if !others {
+            crate::resume::freeze(cx);
+        }
         self.save_with(others.then_some(me), cx);
     }
 
@@ -721,7 +735,7 @@ mod tests {
 
     #[test]
     fn chats_line_names_device_started_chats() {
-        let l = |chats, remote| chats_line(ChatLoss { chats, remote });
+        let l = |chats, remote| chats_line(ChatLoss { chats, remote }, false);
         assert_eq!(l(0, 0), None);
         assert_eq!(
             l(1, 0).unwrap(),
@@ -744,6 +758,15 @@ mod tests {
             l(3, 2).unwrap(),
             "3 running chats, including 2 paired devices started, will be stopped. \
              Their history is kept."
+        );
+        let r = |chats| chats_line(ChatLoss { chats, remote: 0 }, true);
+        assert_eq!(
+            r(1).unwrap(),
+            "A running chat will pause and pick up where it left off when sai-rs starts again."
+        );
+        assert_eq!(
+            r(2).unwrap(),
+            "2 running chats will pause and pick up where they left off when sai-rs starts again."
         );
     }
 }

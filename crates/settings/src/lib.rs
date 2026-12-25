@@ -226,6 +226,9 @@ pub struct Chat {
     pub notifications: String,
     /// Show background tasks in one line that cycles through them.
     pub marquee_background_tasks: bool,
+    /// Chats still working when sai-rs quits, restarts into an update or
+    /// crashes pick up where they left off when it starts again.
+    pub resume_after_restart: bool,
     pub claude_args: Vec<String>,
     pub codex_args: Vec<String>,
     pub antigravity_args: Vec<String>,
@@ -309,6 +312,7 @@ impl Default for Chat {
             send_while_busy: "inject".into(),
             notifications: "unfocused".into(),
             marquee_background_tasks: false,
+            resume_after_restart: true,
             claude_args: Vec::new(),
             codex_args: Vec::new(),
             antigravity_args: Vec::new(),
@@ -430,6 +434,7 @@ worktrees = true     # run each chat in its own git worktree
 send_while_busy = "inject"  # queue | inject | interrupt: Enter while the agent works (inject = it reads the message at its next step without stopping; queues where the provider can't). ctrl/cmd-enter interrupts, or injects when this is interrupt
 notifications = "unfocused"  # off | unfocused | always: desktop notifications when a turn ends or a chat needs you
 marquee_background_tasks = false  # show background tasks in one line that cycles through them
+resume_after_restart = true  # chats still working when sai-rs quits, updates or crashes continue when it starts again
 
 [update]
 check = true          # look for new releases on start and every 6 hours

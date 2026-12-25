@@ -15,7 +15,7 @@ use std::{
 };
 
 use sai_bridge::ToolResult;
-use sai_chat::{ApprovalState, Item};
+use sai_chat::{ApprovalState, Item, ToolStatus};
 use sai_link::{
     LinkClient, Pairing, PairingStore, PeerKind,
     proto::{features, ops},
@@ -36,11 +36,44 @@ const TEXT_MAX: usize = 60_000;
 /// Tool output shown per tool call in a read.
 const TOOL_OUT: usize = 400;
 
+/// Most read positions kept in `peer-cursors.json`.
+const CURSORS_MAX: usize = 200;
+
 /// Open connections to paired computers, and how far each chat was read.
 #[derive(Default)]
 struct Pool {
     clients: Mutex<HashMap<[u8; 32], Arc<LinkClient>>>,
-    cursors: Mutex<HashMap<(String, String), u64>>,
+    /// Serializes `peer-cursors.json` reads and writes.
+    cursors: Mutex<()>,
+}
+
+/// How far a chat on `machine` was read, kept in the link folder so it
+/// survives a restart (a resumed chat reads on from where it was).
+fn cursor_get(dir: &Path, machine: &str, chat: &str) -> u64 {
+    let _g = lock(&pool().cursors);
+    read_cursors(dir)
+        .into_iter()
+        .find(|(m, c, _)| m == machine && c == chat)
+        .map_or(0, |(_, _, n)| n)
+}
+
+fn cursor_set(dir: &Path, machine: &str, chat: &str, at: u64) {
+    let _g = lock(&pool().cursors);
+    let mut all = read_cursors(dir);
+    all.retain(|(m, c, _)| !(m == machine && c == chat));
+    // Newest first; the oldest fall off.
+    all.insert(0, (machine.to_string(), chat.to_string(), at));
+    all.truncate(CURSORS_MAX);
+    if let Ok(b) = serde_json::to_vec(&all) {
+        let _ = sai_settings::write_atomic(&dir.join("peer-cursors.json"), &b);
+    }
+}
+
+fn read_cursors(dir: &Path) -> Vec<(String, String, u64)> {
+    std::fs::read(dir.join("peer-cursors.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
 }
 
 fn pool() -> &'static Pool {
@@ -360,7 +393,7 @@ fn start(dir: &Path, root: Option<&Path>, args: &Value) -> Result<String, String
     let r = c.request(ops::AGENT_START, req, START)?;
     let id = r.get("chat_id").and_then(Value::as_str).unwrap_or_default();
     let os = c.host_info().os;
-    lock(&pool().cursors).insert((target.name.clone(), id.to_string()), 0);
+    cursor_set(dir, &target.name, id, 0);
     let mut out = format!("Started on {} ({os}): chat_id {id}", target.name);
     if let Some(b) = r.get("branch").and_then(Value::as_str) {
         out.push_str(&format!(", in its own worktree on branch {b}"));
@@ -440,6 +473,58 @@ fn render(items: &[Item]) -> String {
     out
 }
 
+/// A chat's items from `start` on, and what it's doing.
+struct Snap {
+    items: Vec<Item>,
+    total: u64,
+    busy: bool,
+    needs: Option<String>,
+    preparing: Option<String>,
+    error: Option<String>,
+}
+
+/// Every item from `start`, page by page. A chat reloaded from its log can
+/// have fewer items than were read before (`start` past the end): then the
+/// last item is read again, so its final message isn't missed.
+fn fetch(c: &LinkClient, id: &str, start: u64) -> Result<Snap, String> {
+    let mut from = start;
+    let mut items = Vec::new();
+    let mut rewound = false;
+    loop {
+        let r = c.request(
+            ops::AGENT_READ,
+            json!({ "chat_id": id, "from": from }),
+            QUICK,
+        )?;
+        let total = r.get("total").and_then(Value::as_u64).unwrap_or(0);
+        let text = |k: &str| r.get(k).and_then(Value::as_str).map(str::to_string);
+        if text("preparing").is_none() && text("error").is_none() && from > total && !rewound {
+            rewound = true;
+            from = total.saturating_sub(1);
+            continue;
+        }
+        let got: Vec<Item> = r
+            .get("items")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        items.extend(got);
+        let next = r.get("next").and_then(Value::as_u64).unwrap_or(total);
+        if next < total && next > from {
+            from = next;
+            continue; // More pages.
+        }
+        return Ok(Snap {
+            items,
+            total,
+            busy: r.get("busy").and_then(Value::as_bool).unwrap_or(false),
+            needs: text("needs"),
+            preparing: text("preparing"),
+            error: text("error"),
+        });
+    }
+}
+
 fn read(dir: &Path, args: &Value) -> Result<String, String> {
     let machine = need(args, "machine")?;
     let id = need(args, "chat_id")?;
@@ -451,52 +536,46 @@ fn read(dir: &Path, args: &Value) -> Result<String, String> {
     let all = desktops(dir);
     let p = find(&all, machine)?.clone();
     let c = client(dir, &p)?;
-    let key = (p.name.clone(), id.to_string());
-    let mut from = lock(&pool().cursors).get(&key).copied().unwrap_or(0);
+    let start = cursor_get(dir, &p.name, id);
     let end = Instant::now() + Duration::from_secs(wait);
-    let mut items: Vec<Item> = Vec::new();
-    let (busy, needs) = loop {
-        let r = c.request(
-            ops::AGENT_READ,
-            json!({ "chat_id": id, "from": from }),
-            QUICK,
-        )?;
-        let got: Vec<Item> = r
-            .get("items")
-            .cloned()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
-        items.extend(got);
-        from = r.get("next").and_then(Value::as_u64).unwrap_or(from);
-        let total = r.get("total").and_then(Value::as_u64).unwrap_or(from);
-        let busy = r.get("busy").and_then(Value::as_bool).unwrap_or(false);
-        let needs = r.get("needs").and_then(Value::as_str).map(str::to_string);
-        let preparing = r
-            .get("preparing")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        if let Some(e) = r.get("error").and_then(Value::as_str) {
+    let snap = loop {
+        let snap = fetch(&c, id, start)?;
+        if let Some(e) = &snap.error {
             return Err(format!(
                 "FAILED: the chat on {} couldn't start: {e}",
                 p.name
             ));
         }
-        if from < total {
-            continue; // More pages already there.
-        }
-        let waiting = busy || preparing.is_some();
-        if !waiting || needs.is_some() || Instant::now() >= end {
-            if let Some(stage) = preparing {
+        let waiting = snap.busy || snap.preparing.is_some();
+        if !waiting || snap.needs.is_some() || Instant::now() >= end {
+            if let Some(stage) = &snap.preparing {
                 return Ok(format!(
                     "PREPARING: {} is {stage}; the chat starts when that's done. Read again (with wait_s) to follow it.",
                     p.name
                 ));
             }
-            break (busy, needs);
+            break snap;
         }
         std::thread::sleep(POLL);
     };
-    lock(&pool().cursors).insert(key, from);
+    // Mid-turn the last item may still change (a reply streaming, a tool
+    // running): read it again next time.
+    let open = snap.busy
+        && matches!(
+            snap.items.last(),
+            Some(Item::Assistant(_) | Item::Thinking(_))
+                | Some(Item::Tool {
+                    status: ToolStatus::Running,
+                    ..
+                })
+        );
+    let next = if open {
+        snap.total.saturating_sub(1)
+    } else {
+        snap.total
+    };
+    cursor_set(dir, &p.name, id, next);
+    let (items, busy, needs) = (snap.items, snap.busy, snap.needs);
     let status = match (&needs, busy) {
         (Some(n), _) => format!(
             "WAITING: the chat on {} needs an {n}; its owner answers it there (on that desktop or a paired phone), not you.",
@@ -651,5 +730,21 @@ mod tests {
     fn clip_keeps_the_end() {
         assert_eq!(clip("abcdef", 3), "…def");
         assert_eq!(clip("abc", 3), "abc");
+    }
+
+    #[test]
+    fn read_positions_survive_and_stay_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        assert_eq!(cursor_get(d, "venus", "c1"), 0);
+        cursor_set(d, "venus", "c1", 12);
+        cursor_set(d, "titan", "c1", 3);
+        assert_eq!(cursor_get(d, "venus", "c1"), 12);
+        assert_eq!(cursor_get(d, "titan", "c1"), 3);
+        for i in 0..(CURSORS_MAX + 10) {
+            cursor_set(d, "venus", &format!("x{i}"), 1);
+        }
+        assert_eq!(read_cursors(d).len(), CURSORS_MAX);
+        assert_eq!(cursor_get(d, "venus", "c1"), 0, "the oldest fell off");
     }
 }

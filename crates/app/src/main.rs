@@ -33,6 +33,7 @@ mod project_model;
 mod prompt;
 mod provider_auth;
 mod reply_layout;
+mod resume;
 mod search_panel;
 mod session;
 mod settings_pane;
@@ -212,6 +213,8 @@ fn main() {
             cx.set_global(project_model::Projects::default());
             // Serve chats to paired devices (sai link), once one is paired.
             link_host::init(cx);
+            // Chats that were working when sai-rs last ended carry on.
+            resume::init(cx);
             onboarding::init(cx);
             cx.on_action(|_: &actions::Quit, cx| host::quit(cx, |cx| cx.quit()));
             cx.on_action(|_: &actions::OpenFolder, cx| {

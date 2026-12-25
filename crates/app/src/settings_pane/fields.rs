@@ -307,6 +307,12 @@ pub const SECTIONS: &[Section] = &[
                 "Background tasks in one cycling line",
                 |s| s.chat.marquee_background_tasks,
             ),
+            toggle(
+                "chat",
+                "resume_after_restart",
+                "Resume working chats after a restart",
+                |s| s.chat.resume_after_restart,
+            ),
             toggle("chat", "auto_title", "Summarized chat titles", |s| {
                 s.chat.auto_title
             }),
