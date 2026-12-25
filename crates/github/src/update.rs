@@ -310,10 +310,40 @@ fn replace_file(src: &Path, dest: &Path) -> io::Result<()> {
     })
 }
 
+const MOVE_TO_APPLICATIONS: &str = "macOS is running sai-rs from a read-only copy, so it can't replace itself. Quit sai-rs, drag it into Applications in Finder, and open it from there.";
+
+/// macOS runs a downloaded app that Finder hasn't moved yet from a
+/// read-only copy at a random path (App Translocation); the bundle the
+/// user has isn't reachable from there.
+fn translocated(bundle: &Path) -> bool {
+    bundle
+        .components()
+        .any(|c| c.as_os_str() == "AppTranslocation")
+}
+
+/// Why the bundle couldn't be moved aside, in words that say what to do.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn bundle_error(bundle: &Path, e: io::Error) -> io::Error {
+    match e.kind() {
+        // Opened straight from the disk image.
+        io::ErrorKind::ReadOnlyFilesystem => err(MOVE_TO_APPLICATIONS),
+        io::ErrorKind::PermissionDenied => err(format!(
+            "macOS didn't let sai-rs replace {} ({e}). Allow sai-rs under System Settings → Privacy & Security → App Management, or install the new version by hand.",
+            bundle.display()
+        )),
+        _ => err(format!("can't replace {}: {e}", bundle.display())),
+    }
+}
+
 /// Download, verify and install `release`. Returns the program to start for
 /// the new version.
 pub fn install(release: &Release) -> io::Result<PathBuf> {
     let install = current_install()?;
+    if let Install::MacBundle(bundle) = &install
+        && translocated(bundle)
+    {
+        return Err(err(MOVE_TO_APPLICATIONS));
+    }
     let work = work_dir()?;
     let result = fetch_and_apply(release, &install, &work);
     let _ = fs::remove_dir_all(&work);
@@ -356,7 +386,7 @@ fn apply(install: &Install, archive: &Path, work: &Path) -> io::Result<PathBuf> 
             let new = find(&out, "sai-rs.app").ok_or_else(|| err("no sai-rs.app in the update"))?;
             let old = bundle.with_extension("app.old");
             let _ = fs::remove_dir_all(&old);
-            fs::rename(bundle, &old)?;
+            fs::rename(bundle, &old).map_err(|e| bundle_error(bundle, e))?;
             if let Err(e) = fs::rename(&new, bundle)
                 .or_else(|_| run(Command::new("ditto").arg(&new).arg(bundle)))
             {
@@ -480,6 +510,19 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn mac_bundles_that_cant_be_replaced_say_what_to_do() {
+        assert!(translocated(Path::new(
+            "/private/var/folders/x/T/AppTranslocation/1B2C/d/sai-rs.app"
+        )));
+        let app = Path::new("/Applications/sai-rs.app");
+        assert!(!translocated(app));
+        let say = |k: io::ErrorKind| bundle_error(app, k.into()).to_string();
+        assert!(say(io::ErrorKind::ReadOnlyFilesystem).contains("drag it into Applications"));
+        assert!(say(io::ErrorKind::PermissionDenied).contains("App Management"));
+        assert!(say(io::ErrorKind::NotFound).contains("/Applications/sai-rs.app"));
+    }
 
     #[test]
     fn download_streams_and_hashes() {

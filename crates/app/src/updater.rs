@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use gpui::{App, BorrowAppContext, Global, SharedString, actions};
+use gpui::{App, BorrowAppContext, Global, PromptLevel, SharedString, actions};
 use sai_github::update::{self, Release};
 
 use crate::app_settings::AppSettings;
@@ -141,11 +141,16 @@ fn install(cx: &mut App) {
     });
     cx.spawn(async move |cx| {
         let version = release.version.clone();
+        let page = release.url.clone();
         let res = cx
             .background_executor()
             .spawn(async move { update::install(&release) })
             .await;
         cx.update(|cx| {
+            if let Err(e) = &res {
+                eprintln!("sai-rs: update to {version} failed: {e}");
+                show_failure(&e.to_string(), page, cx);
+            }
             set(cx, |s| {
                 s.busy = false;
                 match res {
@@ -158,6 +163,34 @@ fn install(cx: &mut App) {
                 }
             })
         });
+    })
+    .detach();
+}
+
+/// Say why an update the user asked for didn't install. The status bar
+/// alone isn't enough: other messages there come before it.
+fn show_failure(why: &str, page: String, cx: &mut App) {
+    let Some(window) = cx
+        .active_window()
+        .or_else(|| cx.windows().into_iter().next())
+    else {
+        return;
+    };
+    let Ok(answer) = window.update(cx, |_, window, cx| {
+        window.prompt(
+            PromptLevel::Warning,
+            "sai-rs couldn't update",
+            Some(why),
+            &["Open Download Page", "Close"],
+            cx,
+        )
+    }) else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        if answer.await == Ok(0) {
+            cx.update(|cx| cx.open_url(&page));
+        }
     })
     .detach();
 }
