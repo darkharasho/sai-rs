@@ -1,5 +1,7 @@
-//! Settings › Devices: the devices paired over sai link, revoking them, and
-//! pairing a new one (a QR and a 9-digit code, then the owner's Allow).
+//! Settings › Devices: the devices paired over sai link, revoking them,
+//! pairing a new one (a QR and a 9-digit code, then the owner's Allow), and
+//! pairing this computer with another one (typing that one's code), after
+//! which agents can hand chats between them (see `crate::swarm`).
 //!
 //! The switch and the name above the list are ordinary settings rows
 //! ([`FIELDS`]); this view is the list and the pairing panel.
@@ -7,12 +9,17 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    Context, FontWeight, HighlightStyle, IntoElement, Render, SharedString, StyledText,
-    Subscription, Task, Window, div, prelude::*, px,
+    Context, Entity, Focusable, FontWeight, HighlightStyle, IntoElement, Render, SharedString,
+    StyledText, Subscription, Task, Window, div, prelude::*, px,
 };
-use sai_link::{Pairing, PairingOffer, PairingRequest, Path, Peer, PeerKind};
+use sai_link::{
+    Confirm, ConfirmCancel, Pairing, PairingOffer, PairingRequest, Path, Peer, PeerKind,
+};
 use sai_theme::{Theme, space};
-use sai_ui::{Tone, TypeExt, button, label, small_button};
+use sai_ui::{
+    Tone, TypeExt, button, label, small_button,
+    text_input::{InputEvent, TextInput},
+};
 
 use super::fields::{Field, hint, text, toggle};
 use crate::link_host::{self, LinkHostEvent, LinkUi, PairingReply};
@@ -69,10 +76,40 @@ struct Panel {
     _tick: Task<()>,
 }
 
+/// Where "Pair a computer" is.
+enum JoinStage {
+    /// Typing the other computer's code.
+    Code,
+    Connecting,
+    /// Both screens show `sas`: Matches or Cancel.
+    Check {
+        sas: String,
+        confirm: Option<Box<Confirm>>,
+    },
+    /// Matches was clicked: the other computer's owner has to Allow.
+    Waiting(ConfirmCancel),
+}
+
+/// The open "Pair a computer" panel.
+struct Join {
+    input: Entity<TextInput>,
+    stage: JoinStage,
+    error: Option<String>,
+    /// Bumped per attempt: news from an older one is ignored.
+    attempt: u64,
+    _sub: Subscription,
+}
+
+enum JoinMsg {
+    Offered(Result<(String, Box<Confirm>), String>),
+    Done(Result<Pairing, String>),
+}
+
 pub struct Devices {
     pairings: Vec<Pairing>,
     peers: Vec<(Peer, Path)>,
     panel: Option<Panel>,
+    join: Option<Join>,
     /// Hears the open offer; replacing or dropping it ignores the old one.
     pairing: Option<Task<()>>,
     outcome: Option<Outcome>,
@@ -104,6 +141,7 @@ impl Devices {
             pairings: Vec::new(),
             peers: Vec::new(),
             panel: None,
+            join: None,
             pairing: None,
             outcome: None,
             revoking: None,
@@ -240,6 +278,163 @@ impl Devices {
             link_host::cancel_pairing(cx);
         }
         cx.notify();
+    }
+
+    /// Open "Pair a computer": this computer joins another one with the
+    /// code that one shows under Pair a device.
+    pub fn open_join(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.outcome = None;
+        let input = cx.new(|cx| TextInput::new("123 456 789", cx));
+        let sub = cx.subscribe(&input, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Submit) {
+                this.join_submit(cx);
+            }
+        });
+        window.focus(&input.focus_handle(cx), cx);
+        self.join = Some(Join {
+            input,
+            stage: JoinStage::Code,
+            error: None,
+            attempt: 0,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    /// Dial the other computer's pairing room with the typed code.
+    pub fn join_submit(&mut self, cx: &mut Context<Self>) {
+        let Some(j) = &mut self.join else { return };
+        if !matches!(j.stage, JoinStage::Code) {
+            return;
+        }
+        let code = j.input.read(cx).text().to_string();
+        if sai_link::normalize_code(&code).is_err() {
+            j.error = Some("Type all 9 digits of the other computer's code.".into());
+            cx.notify();
+            return;
+        }
+        j.error = None;
+        j.stage = JoinStage::Connecting;
+        j.attempt += 1;
+        let attempt = j.attempt;
+        let dir = link_host::link_dir(cx);
+        let name = crate::app_settings::AppSettings::get(cx)
+            .link
+            .display_name();
+        let relay = sai_link::relay_url();
+        let (tx, rx) = async_channel::bounded(1);
+        let spawned = std::thread::Builder::new()
+            .name("link-join".into())
+            .spawn(move || {
+                let r = sai_link::pair_with_code(&dir, &relay, &code, &name, PeerKind::Desktop)
+                    .map(|(_, sas, confirm)| (sas, Box::new(confirm)))
+                    .map_err(|e| e.to_string());
+                let _ = tx.send_blocking(JoinMsg::Offered(r));
+            });
+        if let Err(e) = spawned {
+            j.stage = JoinStage::Code;
+            j.error = Some(e.to_string());
+        }
+        self.hear_join(rx, attempt, cx);
+        cx.notify();
+    }
+
+    fn hear_join(
+        &mut self,
+        rx: async_channel::Receiver<JoinMsg>,
+        attempt: u64,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            if let Ok(msg) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| this.join_heard(msg, attempt, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn join_heard(&mut self, msg: JoinMsg, attempt: u64, cx: &mut Context<Self>) {
+        let Some(j) = &mut self.join else {
+            // Closed meanwhile: let the other side go.
+            if let JoinMsg::Offered(Ok((_, c))) = msg {
+                (*c).cancel();
+            }
+            return;
+        };
+        if j.attempt != attempt {
+            if let JoinMsg::Offered(Ok((_, c))) = msg {
+                (*c).cancel();
+            }
+            return;
+        }
+        match msg {
+            JoinMsg::Offered(Ok((sas, confirm))) => {
+                j.stage = JoinStage::Check {
+                    sas,
+                    confirm: Some(confirm),
+                };
+            }
+            JoinMsg::Offered(Err(e)) | JoinMsg::Done(Err(e)) => {
+                j.stage = JoinStage::Code;
+                j.error = Some(if e.contains("cancelled") {
+                    "Cancelled.".into()
+                } else {
+                    format!(
+                        "That didn't work: {e}. Check the code on the other computer and try again."
+                    )
+                });
+            }
+            JoinMsg::Done(Ok(p)) => {
+                self.join = None;
+                self.outcome = Some(Outcome::Paired(p.name));
+                link_host::joined_computer(cx);
+                self.refresh(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// The words match: confirm and wait for the other owner's Allow.
+    pub fn join_matches(&mut self, cx: &mut Context<Self>) {
+        let Some(j) = &mut self.join else { return };
+        let JoinStage::Check { confirm, .. } = &mut j.stage else {
+            return;
+        };
+        let Some(confirm) = confirm.take() else {
+            return;
+        };
+        j.stage = JoinStage::Waiting(confirm.canceller());
+        let attempt = j.attempt;
+        let (tx, rx) = async_channel::bounded(1);
+        let _ = std::thread::Builder::new()
+            .name("link-join-confirm".into())
+            .spawn(move || {
+                let r = (*confirm).matches().map_err(|e| e.to_string());
+                let _ = tx.send_blocking(JoinMsg::Done(r));
+            });
+        self.hear_join(rx, attempt, cx);
+        cx.notify();
+    }
+
+    /// Close "Pair a computer", ending any attempt.
+    pub fn join_cancel(&mut self, cx: &mut Context<Self>) {
+        if let Some(j) = self.join.take() {
+            match j.stage {
+                JoinStage::Check {
+                    confirm: Some(c), ..
+                } => (*c).cancel(),
+                JoinStage::Waiting(c) => c.cancel(),
+                _ => {}
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_agents(&mut self, public: [u8; 32], allow: bool, cx: &mut Context<Self>) {
+        if let Err(e) = link_host::set_agent_chats(cx, &public, allow) {
+            self.error = Some(format!("Couldn't change it: {e}").into());
+        }
+        self.refresh(cx);
     }
 
     pub fn ask_revoke(&mut self, public: [u8; 32], cx: &mut Context<Self>) {
@@ -415,6 +610,15 @@ impl Devices {
         }
         let public = p.public;
         let confirming = self.revoking == Some(public);
+        let desktop = p.kind == PeerKind::Desktop;
+        let agents = p.may_start_agent_chats;
+        if desktop {
+            meta.push_str(if agents {
+                " · its agents may start chats here"
+            } else {
+                " · its agents can't start chats here"
+            });
+        }
         div()
             .py(px(space::S))
             .flex()
@@ -452,6 +656,19 @@ impl Devices {
                             )
                             .child(div().caption(t).text_color(t.faint).child(meta)),
                     )
+                    .when(desktop && !confirming, |d| {
+                        d.child(
+                            small_button(
+                                t,
+                                ("device-agents", ix),
+                                if agents { "AGENTS ON" } else { "AGENTS OFF" },
+                                if agents { Tone::Primary } else { Tone::Normal },
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| this.toggle_agents(public, !agents, cx),
+                            )),
+                        )
+                    })
                     .when(!confirming, |d| {
                         d.child(
                             small_button(t, ("device-revoke", ix), "REVOKE", Tone::Normal)
@@ -484,6 +701,83 @@ impl Devices {
                         ),
                 )
             })
+    }
+
+    fn join_panel(&self, t: &Theme, j: &Join, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = match &j.stage {
+            JoinStage::Code => div()
+                .flex()
+                .flex_col()
+                .gap(px(space::S))
+                .child(div().prose(t).text_color(t.muted).child(
+                    "On the other computer, open Settings › Devices and click Pair a device. \
+                     Type the 9-digit code it shows. Both computers can then hand agent chats \
+                     to each other, once each owner turns AGENTS ON for the other.",
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(space::XS))
+                        .items_center()
+                        .child(
+                            div()
+                                .w(px(160.))
+                                .px(px(space::S))
+                                .py(px(space::XXS))
+                                .border_1()
+                                .border_color(t.line)
+                                .bg(t.bg)
+                                .text_color(t.fg)
+                                .child(j.input.clone()),
+                        )
+                        .child(
+                            button(t, "join-go", "PAIR", Tone::Primary)
+                                .on_click(cx.listener(|this, _, _, cx| this.join_submit(cx))),
+                        ),
+                )
+                .into_any_element(),
+            JoinStage::Connecting => div()
+                .text_color(t.muted)
+                .child("Connecting to the other computer…")
+                .into_any_element(),
+            JoinStage::Check { sas, .. } => div()
+                .flex()
+                .flex_col()
+                .gap(px(space::M))
+                .child(div().text_color(t.fg).child(emphasised(
+                    format!("Check that the other computer shows {sas}."),
+                    &[sas],
+                )))
+                .child(div().title(t).text_color(t.accent).child(sas.clone()))
+                .child(
+                    div().flex().child(
+                        button(t, "join-matches", "MATCHES", Tone::Primary)
+                            .on_click(cx.listener(|this, _, _, cx| this.join_matches(cx))),
+                    ),
+                )
+                .into_any_element(),
+            JoinStage::Waiting(_) => div()
+                .text_color(t.muted)
+                .child("Waiting for the other computer's owner to click Allow…")
+                .into_any_element(),
+        };
+        div()
+            .mt(px(space::M))
+            .p(px(space::M))
+            .flex()
+            .flex_col()
+            .gap(px(space::M))
+            .border_1()
+            .border_color(t.line_strong)
+            .child(label(t, "pair a computer", t.muted))
+            .child(body)
+            .children(j.error.clone().map(|e| div().text_color(t.red).child(e)))
+            .child(
+                div().flex().child(
+                    button(t, "join-cancel", "CANCEL", Tone::Normal)
+                        .on_click(cx.listener(|this, _, _, cx| this.join_cancel(cx))),
+                ),
+            )
     }
 
     fn panel(&self, t: &Theme, p: &Panel, cx: &mut Context<Self>) -> impl IntoElement {
@@ -607,6 +901,10 @@ impl Render for Devices {
             .panel
             .as_ref()
             .map(|p| self.panel(&t, p, cx).into_any_element());
+        let join = self
+            .join
+            .as_ref()
+            .map(|j| self.join_panel(&t, j, cx).into_any_element());
         div()
             .pt(px(space::L))
             .flex()
@@ -622,8 +920,14 @@ impl Render for Devices {
                     .child(label(&t, "paired", t.fg))
                     .child(label(&t, self.pairings.len().to_string(), t.faint))
                     .child(div().flex_1())
-                    .when(self.panel.is_none(), |d| {
+                    .when(self.panel.is_none() && self.join.is_none(), |d| {
                         d.child(
+                            small_button(&t, "pair-computer", "PAIR A COMPUTER", Tone::Normal)
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.open_join(window, cx)),
+                                ),
+                        )
+                        .child(
                             small_button(&t, "pair-device", "PAIR A DEVICE", Tone::Primary)
                                 .on_click(cx.listener(|this, _, _, cx| this.pair(cx))),
                         )
@@ -659,6 +963,7 @@ impl Render for Devices {
                 outcome.map(|(text, color)| div().pt(px(space::S)).text_color(color).child(text)),
             )
             .children(panel)
+            .children(join)
     }
 }
 

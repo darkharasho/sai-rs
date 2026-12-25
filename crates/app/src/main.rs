@@ -37,6 +37,7 @@ mod search_panel;
 mod session;
 mod settings_pane;
 mod shell;
+mod swarm;
 mod terminal_view;
 mod titlebar;
 mod updater;
@@ -236,6 +237,12 @@ fn main() {
                     cx.set_global(Bridge(info));
                     cx.spawn(async move |cx| {
                         while let Ok(call) = calls.recv().await {
+                            // `peer_*` calls wait on other computers: run each on
+                            // its own thread so other tool calls keep flowing.
+                            if sai_bridge::is_peer(&call.name) {
+                                cx.update(|cx| swarm::run_tool(call, cx));
+                                continue;
+                            }
                             let result = cx.update(|cx| match workspace::target(call.window, cx) {
                                 Some((w, shell)) => w
                                     .update(cx, |_, window, cx| {

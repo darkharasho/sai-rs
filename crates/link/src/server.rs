@@ -582,6 +582,20 @@ impl LinkServer {
         lock(&self.inner.store).list().to_vec()
     }
 
+    /// Change a stored pairing (say, its permissions). False when there is
+    /// none with that key.
+    pub fn update_pairing(
+        &self,
+        public: &[u8; 32],
+        f: impl FnOnce(&mut Pairing),
+    ) -> io::Result<bool> {
+        let changed = lock(&self.inner.store).update(public, f)?;
+        if changed {
+            self.inner.host.peers_changed();
+        }
+        Ok(changed)
+    }
+
     /// Re-read the pairings file (after editing it directly).
     pub fn reload_pairings(&self) -> io::Result<()> {
         let s = PairingStore::load(&self.inner.dir)?;

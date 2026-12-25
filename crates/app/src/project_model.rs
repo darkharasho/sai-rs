@@ -670,7 +670,10 @@ impl ProjectModel {
         let opts = StartOptions {
             cwd: core.cwd.clone(),
             resume: core.transcript.session_id.clone(),
-            model: (!model.is_empty()).then(|| model.clone()),
+            model: core
+                .model
+                .clone()
+                .or_else(|| (!model.is_empty()).then(|| model.clone())),
             approvals: core.session_mode,
             extra_args,
             extra_dirs: self.extra_dirs.clone(),

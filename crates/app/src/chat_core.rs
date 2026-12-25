@@ -213,6 +213,9 @@ pub struct ChatCore {
     /// This chat's approval mode, set by a remote client; `None` follows
     /// the `chat.approvals` setting.
     pub(crate) approvals: Option<ApprovalMode>,
+    /// Model this chat's agent runs, instead of the provider's setting
+    /// (an agent on another desktop asked for one).
+    pub(crate) model: Option<String>,
 }
 
 impl ChatCore {
@@ -242,6 +245,7 @@ impl ChatCore {
             reset_due: false,
             created: log::now_secs(),
             approvals: None,
+            model: None,
         }
     }
 

@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, io, path::Path};
 
-use crate::{checked, diff_text, run};
+use crate::{checked, diff_text, git_env, run};
 
 fn p(path: &Path) -> io::Result<&str> {
     path.to_str()
@@ -202,6 +202,45 @@ pub fn work_since(worktree: &Path, main_head: &str) -> io::Result<WorkSummary> {
         added,
         removed,
     })
+}
+
+/// One patch of everything the worktree has done since it forked from
+/// `main_head`: commits, uncommitted edits and untracked files together,
+/// ready for `git apply` (binary files included). The worktree's own index
+/// is left alone: a throwaway index collects the files.
+pub fn patch_since(worktree: &Path, main_head: &str) -> io::Result<String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let base = checked(run(worktree, &["merge-base", "HEAD", main_head])?)?
+        .trim()
+        .to_string();
+    let index = std::env::temp_dir().join(format!(
+        "sai-patch-index-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let idx = p(&index)?.to_string();
+    let git = |args: &[&str]| -> io::Result<String> {
+        checked(
+            git_env(worktree, &[("GIT_INDEX_FILE", idx.as_str())])
+                .args(args)
+                .output()?,
+        )
+    };
+    let r = git(&["read-tree", "HEAD"])
+        .and_then(|_| git(&["add", "-A"]))
+        .and_then(|_| {
+            git(&[
+                "diff",
+                "--cached",
+                "--binary",
+                "--no-color",
+                "--no-ext-diff",
+                &base,
+            ])
+        });
+    let _ = std::fs::remove_file(&index);
+    r
 }
 
 /// Diff of one file against `base`, falling back to an untracked-file diff.
@@ -613,5 +652,33 @@ mod tests {
         let canon = |p: PathBuf| dunce::canonicalize(p).unwrap();
         assert_eq!(canon(common_dir(&wt).unwrap()), canon(repo.join(".git")));
         assert_eq!(canon(common_dir(&repo).unwrap()), canon(repo.join(".git")));
+    }
+
+    #[test]
+    fn patch_since_carries_commits_edits_and_new_files() {
+        let (_g, repo, wt) = repo();
+        let main = head(&repo).unwrap();
+        worktree_add(&repo, &wt, "sai/patch").unwrap();
+        std::fs::write(wt.join("a.txt"), "two\n").unwrap();
+        ok(&wt, &["commit", "-q", "-am", "two"]);
+        std::fs::write(wt.join("a.txt"), "three\n").unwrap();
+        std::fs::write(wt.join("new.txt"), "fresh\n").unwrap();
+        let patch = patch_since(&wt, &main).unwrap();
+        assert!(patch.contains("+three"), "{patch}");
+        assert!(
+            patch.contains("new.txt") && patch.contains("+fresh"),
+            "{patch}"
+        );
+        // The worktree's own index is untouched: new.txt is still untracked.
+        let st = checked(run(&wt, &["status", "--porcelain"]).unwrap()).unwrap();
+        assert!(st.contains("?? new.txt"), "{st}");
+        // And it applies to main.
+        let file = repo.join("p.diff");
+        std::fs::write(&file, &patch).unwrap();
+        ok(&repo, &["apply", file.to_str().unwrap()]);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+            "three\n"
+        );
     }
 }

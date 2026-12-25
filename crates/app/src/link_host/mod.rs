@@ -33,6 +33,7 @@ use sai_link::{
 };
 use serde_json::{Value, json};
 
+mod agents;
 mod attachments;
 mod files;
 mod git;
@@ -105,8 +106,16 @@ fn meta(cx: &mut App) -> &mut LinkMeta {
     cx.global_mut::<LinkMeta>()
 }
 
+/// The name this desktop shows paired devices.
+fn meta_name(cx: &App) -> String {
+    cx.try_global::<LinkMeta>()
+        .map(|m| m.name.lock().unwrap_or_else(|p| p.into_inner()).clone())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "this computer".into())
+}
+
 /// Where pairings are stored.
-fn link_dir(cx: &App) -> PathBuf {
+pub(crate) fn link_dir(cx: &App) -> PathBuf {
     cx.try_global::<LinkMeta>()
         .and_then(|m| m.dir.clone())
         .unwrap_or_else(|| sai_settings::data_dir().join("link"))
@@ -552,6 +561,34 @@ pub fn revoke(cx: &mut App, public: &[u8; 32]) -> io::Result<bool> {
     Ok(r)
 }
 
+/// This computer paired itself with another one (Settings › Devices ›
+/// Pair a computer), which wrote the pairing to the link folder: the
+/// running server takes it in, and link turns on, so the other computer
+/// can reach this one too (the pairing is mutual).
+pub fn joined_computer(cx: &mut App) {
+    if let Some(s) = cx.try_global::<LinkHandle>().and_then(|h| h.0.as_ref())
+        && let Err(e) = s.reload_pairings()
+    {
+        eprintln!("sai-rs: couldn't reload pairings: {e}");
+    }
+    pairing_ended(true, cx);
+    if !running(cx) {
+        start(cx);
+    }
+    LinkUi::global(cx).update(cx, |_, cx| cx.emit(LinkHostEvent::PeersChanged));
+}
+
+/// Let a paired computer's agents start chats here, or stop them.
+pub fn set_agent_chats(cx: &mut App, public: &[u8; 32], allow: bool) -> io::Result<bool> {
+    let set = |p: &mut Pairing| p.may_start_agent_chats = allow;
+    let r = match cx.try_global::<LinkHandle>().and_then(|h| h.0.as_ref()) {
+        Some(s) => s.update_pairing(public, set),
+        None => PairingStore::load(&link_dir(cx))?.update(public, set),
+    }?;
+    LinkUi::global(cx).update(cx, |_, cx| cx.emit(LinkHostEvent::PeersChanged));
+    Ok(r)
+}
+
 /// Paired devices: the running server's, else as stored.
 pub fn pairings(cx: &App) -> Vec<Pairing> {
     match cx.try_global::<LinkHandle>().and_then(|h| h.0.as_ref()) {
@@ -645,6 +682,7 @@ fn start_server(
                 features::SEARCH,
                 features::BUFFER_REVERT,
                 features::PUSH,
+                features::AGENTS,
             ]
             .map(String::from)
             .to_vec(),
@@ -1384,6 +1422,7 @@ fn request(st: &Shared, peer: &Peer, op: &str, args: Value, reply: Reply, cx: &m
         | ops::GIT_SWITCH
         | ops::GIT_PULL
         | ops::GIT_PUSH => git::request(st, op, &args, reply, cx),
+        _ if agents::handles(op) => agents::request(st, peer, op, args, reply, cx),
         _ => {
             let _ = reply.send(Err(format!("unknown op: {op}")));
         }
@@ -1824,7 +1863,7 @@ pub(super) mod tests {
         /// The device's identity folder and its pairing with the desktop,
         /// to connect again ([`Fx::reconnect`]).
         pub(super) dev: PathBuf,
-        desktop: Pairing,
+        pub(super) desktop: Pairing,
         /// The desktop's folder (its pairings).
         pub(super) desk: PathBuf,
     }

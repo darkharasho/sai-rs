@@ -219,6 +219,18 @@ impl PairingStore {
         Ok(true)
     }
 
+    /// Change the pairing with key `public` in place. False when there is
+    /// none.
+    pub fn update(&mut self, public: &[u8; 32], f: impl FnOnce(&mut Pairing)) -> io::Result<bool> {
+        let mut next = self.items.clone();
+        let Some(p) = next.iter_mut().find(|p| &p.public == public) else {
+            return Ok(false);
+        };
+        f(p);
+        self.commit(next)?;
+        Ok(true)
+    }
+
     pub fn touch(&mut self, public: &[u8; 32], now: u64) -> io::Result<()> {
         let mut next = self.items.clone();
         if let Some(p) = next.iter_mut().find(|p| &p.public == public) {
@@ -350,7 +362,13 @@ mod tests {
         s.add(pairing("old", 1)).unwrap();
         s.add(pairing("new", 1)).unwrap();
         s.touch(&[1; 32], 42).unwrap();
+        assert!(
+            s.update(&[1; 32], |p| p.may_start_agent_chats = true)
+                .unwrap()
+        );
+        assert!(!s.update(&[9; 32], |_| {}).unwrap());
         let s = PairingStore::load(tmp.path()).unwrap();
+        assert!(s.list()[0].may_start_agent_chats);
         assert_eq!(s.list().len(), 1);
         assert_eq!(s.list()[0].name, "new");
         assert_eq!(s.list()[0].last_seen, Some(42));

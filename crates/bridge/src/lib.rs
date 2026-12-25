@@ -8,7 +8,10 @@
 //! over a channel and answered when it replies.
 
 mod http;
+mod peer;
 mod remote;
+
+pub use peer::is_peer;
 
 use std::{
     io,
@@ -71,6 +74,7 @@ pub fn tools() -> Value {
     let mut all = base_tools();
     if let Some(list) = all.as_array_mut() {
         list.extend(remote::tools());
+        list.extend(peer::tools());
     }
     all
 }
@@ -192,7 +196,7 @@ fn respond(
             "protocolVersion": msg.pointer("/params/protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL_VERSION),
             "capabilities": { "tools": {} },
             "serverInfo": { "name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION") },
-            "instructions": "sai-rs editor tools: show HTML, Mermaid diagrams and web pages in editor tabs, and keep live Markdown canvases (plans, checklists) the user can tick, and follow GitHub Actions runs in live chat cards. remote_* tools work on another person's computer with their consent: they run sai-assist, read you a 9-digit code, call remote_connect with it and click Allow; then remote_run (PowerShell on Windows, sh elsewhere), remote_read_file, remote_write_file, remote_list_dir and remote_system_info act as their user while they watch every step. Tell them what you are about to do, keep changes small, and call remote_disconnect when done.",
+            "instructions": "sai-rs editor tools: show HTML, Mermaid diagrams and web pages in editor tabs, and keep live Markdown canvases (plans, checklists) the user can tick, and follow GitHub Actions runs in live chat cards. remote_* tools work on another person's computer with their consent: they run sai-assist, read you a 9-digit code, call remote_connect with it and click Allow; then remote_run (PowerShell on Windows, sh elsewhere), remote_read_file, remote_write_file, remote_list_dir and remote_system_info act as their user while they watch every step. Tell them what you are about to do, keep changes small, and call remote_disconnect when done. peer_* tools hand work to the user's own other computers paired with sai-rs (peer_list, peer_chat_start, peer_chat_read, peer_diff): use them for work that needs another OS or more power, or to run pieces in parallel.",
         }),
         "ping" => json!({}),
         "tools/list" => json!({ "tools": tools() }),

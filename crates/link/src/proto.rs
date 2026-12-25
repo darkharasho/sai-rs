@@ -142,6 +142,12 @@ pub mod ops {
     pub const PUSH_ENABLE: &str = "push.enable";
     pub const PUSH_DISABLE: &str = "push.disable";
     pub const PUSH_STATE: &str = "push.state";
+    /// What this desktop is (OS, hardware, providers, projects) for agents
+    /// on paired desktops choosing where to run work.
+    pub const PEER_INFO: &str = "peer.info";
+    pub const AGENT_START: &str = "agent.start";
+    pub const AGENT_READ: &str = "agent.read";
+    pub const AGENT_DIFF: &str = "agent.diff";
 }
 
 /// Subscription topics. `project/<root>`, `chat/<id>`,
@@ -214,6 +220,9 @@ pub mod features {
     /// The desktop serves `push.enable`, `push.disable` and `push.state`,
     /// and sends notifications through the relay while the device is away.
     pub const PUSH: &str = "push";
+    /// The desktop serves `peer.info` and the `agent.*` ops: agents on
+    /// paired desktops may start chats here (when its owner allows).
+    pub const AGENTS: &str = "agents";
 }
 
 #[cfg(test)]

@@ -321,10 +321,10 @@ MUST be ignored (not an error). Fields marked optional may be absent or
 - `features` (absent means none): strings; this version defines `chat`,
   `workspaces`, `notify`, `files`, `buffer`, `canvas`, `chat_unqueue`,
   `attachments`, `term`, `buffer_edit`, `git`, `search`,
-  `buffer_revert` and `push`. A side hides what the other doesn't list and ignores
+  `buffer_revert`, `push` and `agents`. A side hides what the other doesn't list and ignores
   unknown names. `files`, `buffer`, `canvas`, `chat_unqueue`,
   `attachments`, `term`, `buffer_edit`, `git`, `search`,
-  `buffer_revert` and `push` were added later
+  `buffer_revert`, `push` and `agents` were added later
   (phase 2a and after) without a version bump: a desktop without them
   answers their ops and topics with `unknown op` and `unknown topic`.
   `chat_unqueue` means the desktop serves `chat.unqueue` (it comes with
@@ -335,7 +335,8 @@ MUST be ignored (not an error). Fields marked optional may be absent or
   `git.*` ops and `git/<root>` topics; `search` that it serves
   `search/<root>` topics; `buffer_revert` that it serves `buffer.revert`
   (it comes with `buffer_edit`); `push` that it serves the `push.*` ops
-  and sends notifications through the relay. Devices send no features.
+  and sends notifications through the relay; `agents` that it serves
+  `peer.info` and the `agent.*` ops. Devices send no features.
 
 Each side sends exactly one `hello`: the device first, then the desktop
 (sections 4.4 and 5).
@@ -861,6 +862,47 @@ Delivery is best effort: at most 10 pushes per device a minute, no
 retries; a relay answer of `401` or `404` (its JSON `{error}`) drops that
 device's values; `503` pauses all pushing for a while, and `429` or no
 answer pauses pushing to that device.
+
+**Agents.** A desktop paired with another desktop (the device side sent
+`kind: desktop` when pairing) can hand it agent chats: the swarm feature
+(docs/superpowers/specs/2026-12-24-swarm-design.md). Both keep the pairing
+in the same store their server reads, so it works both ways: each side may
+connect to the other as a device. All need feature `agents`.
+
+- `peer.info {}`: what this desktop is. Any paired device may ask. Returns
+  `{name, os, arch, cpus, memory_mb, providers, busy, accepts_agents,
+  projects}`: `memory_mb` is total memory (0 when unknown), `providers` the
+  ids of installed provider CLIs, `busy` the number of chats with a turn
+  running, `accepts_agents` whether the asking device may use the
+  `agent.*` ops, and `projects` the open then recent projects (at most 60)
+  as `{root, name, repo}`, where `name` is the folder name and `repo` the
+  normalized `origin` URL (`host/owner/repo`, lowercase, no scheme, user,
+  port or `.git`) or `null`.
+- The `agent.*` ops answer `ok:false` unless the device is a paired
+  `desktop` whose pairing allows agent chats (`may_start_agent_chats`,
+  set by this desktop's owner; off by default).
+- `agent.start {prompt, repo?, name?, provider?, model?, effort?,
+  approval_mode?}`: start a chat in the project whose `repo` matches (when
+  `repo` is given), else whose folder name matches `name`, and send it
+  `prompt`. `effort` is `low`, `medium` or `high`; when `model` is absent
+  it picks Claude's `haiku`, `sonnet` or `opus`. The approval mode is the
+  one asked for, but never looser than this desktop's default (`ask` <
+  `auto-edits` < `bypass`); without one, the default. In a git repository
+  the chat runs in its own chat worktree (it fails rather than run in the
+  owner's checkout). The chat's `origin` is `<device name> · agent`.
+  Returns `{chat_id, project, branch, approval_mode}` (`branch` is `null`
+  outside git).
+- `agent.read {chat_id, from?}`: the chat's items from index `from`
+  (default 0; at most 300), as `{busy, working, needs, items, next,
+  total}`. `needs` is `approval` or `question` while the chat waits on its
+  owner, else `null`; `next` is the index to read from next.
+- `agent.diff {chat_id}`: everything the chat's worktree changed since it
+  forked from the project's `HEAD`, commits, edits and untracked files
+  together, as one `git apply`-able patch with binary hunks:
+  `{patch, branch, truncated}`. Patches over 4 MiB are cut and
+  `truncated` is `true`. A chat without a worktree is an error.
+
+Follow-ups and stops use `chat.send` and `chat.interrupt`.
 
 Unknown chat or project, and bad args, return `ok:false` with an error text.
 

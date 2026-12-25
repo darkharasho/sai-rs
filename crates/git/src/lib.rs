@@ -58,7 +58,7 @@ pub(crate) fn git(dir: &Path) -> Command {
     git_env(dir, &[])
 }
 
-fn git_env(dir: &Path, extra: &[(&str, &str)]) -> Command {
+pub(crate) fn git_env(dir: &Path, extra: &[(&str, &str)]) -> Command {
     // Literal pathspecs: a path is a file name, never a glob or `:(top)`
     // magic that could reach outside the folder it is given in.
     let mut env = vec![
