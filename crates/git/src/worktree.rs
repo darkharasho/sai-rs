@@ -756,6 +756,7 @@ mod tests {
                 other.to_str().unwrap(),
             ],
         );
+        ok(&other, &["config", "core.autocrlf", "false"]);
         ok(&other, &["config", "user.email", "t@example.com"]);
         ok(&other, &["config", "user.name", "t"]);
         ok(&other, &["config", "commit.gpgsign", "false"]);

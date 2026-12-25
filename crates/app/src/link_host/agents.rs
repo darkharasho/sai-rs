@@ -1440,6 +1440,7 @@ mod tests {
             ],
         );
         for r in [&fx.root, &titan_root] {
+            git(r, &["config", "core.autocrlf", "false"]);
             git(r, &["config", "user.email", "t@example.com"]);
             git(r, &["config", "user.name", "t"]);
             git(r, &["config", "commit.gpgsign", "false"]);
