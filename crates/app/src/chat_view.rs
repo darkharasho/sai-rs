@@ -741,11 +741,13 @@ impl ChatView {
         cx.notify();
     }
 
-    /// An approval is waiting on the user.
+    /// An approval is waiting on the user in any of the project's chats,
+    /// whether or not this pane holds it (see [`Self::busy`]).
     pub fn needs_approval(&self, cx: &App) -> bool {
-        std::iter::once(&self.chat.chat_id)
-            .chain(self.parked.keys())
-            .any(|id| self.core_of(id, cx).transcript.waiting_on_user())
+        let m = self.project.read(cx);
+        m.chat_ids()
+            .filter_map(|id| m.core(id))
+            .any(|c| c.transcript.waiting_on_user())
     }
 
     /// The question waiting on an answer, if any.
@@ -763,12 +765,14 @@ impl ChatView {
             })
     }
 
-    /// This chat, or one switched away from, is running a turn or has
-    /// background work going.
+    /// Any of the project's chats is running a turn or has background work
+    /// going: this pane's, or one that works without it (resumed after a
+    /// restart, or started from a paired device).
     pub fn busy(&self, cx: &App) -> bool {
-        std::iter::once(&self.chat.chat_id)
-            .chain(self.parked.keys())
-            .any(|id| self.core_of(id, cx).transcript.working())
+        let m = self.project.read(cx);
+        m.chat_ids()
+            .filter_map(|id| m.core(id))
+            .any(|c| c.transcript.working())
     }
 
     /// The project, and the chats this pane holds a lease on (one each):
@@ -826,6 +830,8 @@ impl ChatView {
                     // Running without this view (another window, or a
                     // remote client): its row in the list changed.
                     cx.emit(ChatViewEvent::StatusChanged);
+                    // The workspace squares observe this view.
+                    cx.notify();
                 }
                 self.announce_statuses(cx);
             }
@@ -1907,3 +1913,78 @@ mod rail;
 mod state;
 mod watch;
 mod worktree;
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::Cell, rc::Rc};
+
+    use gpui::{AppContext, TestAppContext};
+
+    use super::*;
+    use crate::project_model::test_support::ScriptedSession;
+
+    /// A chat working in the project without this pane (resumed after a
+    /// restart, or started from a device) counts as the workspace's, and
+    /// the pane tells its observers (the workspace squares) when it starts
+    /// and stops.
+    #[gpui::test]
+    fn a_chat_the_pane_doesnt_hold_shows_as_busy(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let (tx, rx) = async_channel::unbounded();
+        let model = cx.new(|_| {
+            let mut m = ProjectModel::new(root.clone());
+            m.chats_dir = root.join("chats");
+            m.start_override = Some(Box::new(move || {
+                let session = Box::new(ScriptedSession::default());
+                (session as Box<dyn sai_chat::Session>, rx.clone())
+            }));
+            m
+        });
+        let settings = root.join("settings.toml");
+        std::fs::write(&settings, "[chat]\nworktrees = false\nauto_title = false\n").unwrap();
+        cx.update(|cx| {
+            cx.set_global(sai_theme::Theme::dark());
+            cx.set_global(AppSettings {
+                file: sai_settings::SettingsFile::load(settings),
+                keymap_errors: Vec::new(),
+            });
+        });
+        let window =
+            cx.add_window(|window, cx| ChatView::new(model.clone(), root.clone(), window, cx));
+        let view = window.root(cx).unwrap();
+        // What the pane's observer last saw: (busy, needs approval).
+        let seen = Rc::new(Cell::new((false, false)));
+        let s = seen.clone();
+        let _sub = cx.update(|cx| {
+            cx.observe(&view, move |v, cx| {
+                let v = v.read(cx);
+                s.set((v.busy(cx), v.needs_approval(cx)));
+            })
+        });
+        let _lease = model.update(cx, |m, cx| {
+            let id = m.new_chat(ProviderKind::Claude, None, cx);
+            let lease = m.lease(&id).unwrap();
+            m.send(&id, "carry on".into(), None, cx).unwrap();
+            lease
+        });
+        cx.run_until_parked();
+        assert_eq!(seen.get(), (true, false), "working");
+        tx.try_send(ChatEvent::Approval {
+            id: "a1".into(),
+            title: "Allow?".into(),
+            detail: "touch x".into(),
+            tool: "Bash".into(),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(seen.get(), (true, true), "waiting on an approval");
+        tx.try_send(ChatEvent::TurnDone {
+            usage: None,
+            stop_reason: None,
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(seen.get(), (false, false), "done");
+    }
+}

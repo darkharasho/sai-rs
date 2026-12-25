@@ -137,11 +137,14 @@ fn main() {
     if args.first().map(String::as_str) != Some("web") && instance::forward(&args) {
         return;
     }
-    args.retain(|a| a != autostart::BACKGROUND);
+    // Restarted into an update: every workspace comes back.
+    let reopen = args.iter().any(|a| a == updater::REOPEN);
+    args.retain(|a| a != autostart::BACKGROUND && a != updater::REOPEN);
     let cwd = std::env::current_dir().unwrap_or_default();
     let mut targets = open_files::targets(&args);
-    // Launched bare from a desktop entry: reopen last time's workspaces.
-    let mut restore = false;
+    // Launched bare from a desktop entry, or restarted into an update:
+    // reopen last time's workspaces.
+    let mut restore = reopen;
     let (mode, root) = match args.first().map(String::as_str) {
         Some("web") => (Mode::Web, cwd.clone()),
         Some("open") if args.len() > 1 => {
@@ -174,7 +177,7 @@ fn main() {
             }
         }
         // Launched from a desktop entry (cwd is home or /): reopen the last project.
-        None if launched_from_desktop(&cwd) => {
+        None if reopen || launched_from_desktop(&cwd) => {
             restore = true;
             // cwd is `/` or home here, so fall back to home over the root.
             let last = workspace::recent()

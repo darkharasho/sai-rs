@@ -171,6 +171,10 @@ fn restart(cx: &mut App) {
     crate::host::quit(cx, restart_now);
 }
 
+/// Passed when restarting into an update: reopen last time's workspaces
+/// even though a project is named (the one to show).
+pub const REOPEN: &str = "--reopen";
+
 fn restart_now(cx: &mut App) {
     let Some(program) = cx.global::<UpdateState>().installed.clone() else {
         return;
@@ -190,6 +194,8 @@ fn restart_now(cx: &mut App) {
     if let Some(root) = root {
         cmd.arg(root);
     }
+    // And the other workspaces behind it.
+    cmd.arg(REOPEN);
     match cmd.spawn() {
         Ok(_) => cx.quit(),
         Err(e) => set(cx, |s| {
