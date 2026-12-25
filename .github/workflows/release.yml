@@ -151,9 +151,9 @@ jobs:
             install -Dm644 "assets/icons/icon_$s.png" "$assist/usr/share/icons/hicolor/${s}x${s}/apps/sai-assist.png"
           done
           desktop-file-validate "$assist/sai-assist.desktop"
-          ARCH=x86_64 ./appimagetool --no-appstream --runtime-file runtime-x86_64 "$assist" "dist/sai-assist-$VERSION-x86_64.AppImage"
-          # Same file under a fixed name, for releases/latest/download links.
-          cp "dist/sai-assist-$VERSION-x86_64.AppImage" dist/sai-assist-linux.AppImage
+          ARCH=x86_64 ./appimagetool --no-appstream --runtime-file runtime-x86_64 "$assist" dist/sai-assist-linux.AppImage
+          # Only under a fixed name (releases/latest/download links): see
+          # "Checksums" for why it can't end in -x86_64.AppImage.
       - name: Flatpak bundle
         run: |
           sudo apt-get install -y --no-install-recommends flatpak
@@ -382,9 +382,9 @@ jobs:
           xcrun stapler staple sai-assist.app
 
           mkdir -p dist
-          ditto -c -k --keepParent sai-assist.app "dist/sai-assist-$VERSION-macos-universal.zip"
-          # Same file under a fixed name, for releases/latest/download links.
-          cp "dist/sai-assist-$VERSION-macos-universal.zip" dist/sai-assist-macos.zip
+          ditto -c -k --keepParent sai-assist.app dist/sai-assist-macos.zip
+          # Only under a fixed name (releases/latest/download links): see
+          # "Checksums" for why it can't end in -macos-universal.zip.
 
           # The zip is what the in-app updater downloads.
           ditto -c -k --keepParent sai-rs.app "dist/sai-rs-$VERSION-macos-universal.zip"
@@ -732,6 +732,12 @@ jobs:
       - name: Checksums
         run: |
           cd dist
+          # Updaters before 0.5.5 take the first asset with their platform's
+          # ending, whatever it's called: anything but sai-rs named like that
+          # gets installed over sai-rs (or fails the update).
+          for f in *-x86_64.AppImage *-macos-universal.zip *-windows-x86_64.zip *-linux-x86_64.tar.gz; do
+            case "$f" in sai-rs-*) ;; *) echo "::error::$f would be taken for a sai-rs update"; exit 1 ;; esac
+          done
           sha256sum -- * > SHA256SUMS
           cat SHA256SUMS
       - name: Publish release
