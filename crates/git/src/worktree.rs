@@ -43,6 +43,66 @@ pub fn worktree_add(repo: &Path, path: &Path, branch: &str) -> io::Result<()> {
     checked(out).map(|_| ())
 }
 
+/// Check out a new `branch` made at commit `base` in a new worktree at
+/// `path`. An existing branch is reused as is.
+pub fn worktree_add_at(repo: &Path, path: &Path, branch: &str, base: &str) -> io::Result<()> {
+    let _ = run(repo, &["worktree", "prune"])?;
+    let path = p(path)?;
+    let out = if branch_exists(repo, branch)? {
+        run(repo, &["worktree", "add", path, branch])?
+    } else {
+        run(repo, &["worktree", "add", "-b", branch, path, base])?
+    };
+    checked(out).map(|_| ())
+}
+
+/// The full sha `rev` names, if it names a commit here.
+pub fn commit_of(repo: &Path, rev: &str) -> Option<String> {
+    let spec = format!("{rev}^{{commit}}");
+    let out = run(repo, &["rev-parse", "--verify", "--quiet", &spec]).ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// How many commits `range` (`a..b`, or `b --not …` args) holds.
+pub fn count_commits(repo: &Path, range: &[&str]) -> io::Result<usize> {
+    let mut args = vec!["rev-list", "--count"];
+    args.extend_from_slice(range);
+    Ok(checked(run(repo, &args)?)?.trim().parse().unwrap_or(0))
+}
+
+/// Write a bundle of `tip` (a ref name) to `out`, leaving out what
+/// `exclude` (revs, or `--remotes=origin`) already holds. Errors when that
+/// leaves nothing to send.
+pub fn bundle_create(repo: &Path, out: &Path, tip: &str, exclude: &[&str]) -> io::Result<()> {
+    let out = p(out)?;
+    let mut args = vec!["bundle", "create", "--quiet", out, tip];
+    if !exclude.is_empty() {
+        args.push("--not");
+        args.extend_from_slice(exclude);
+    }
+    checked(run(repo, &args)?).map(|_| ())
+}
+
+/// Fetch `src` (a ref in the bundle at `file`) into the local ref `dst`
+/// (forced).
+pub fn bundle_fetch(repo: &Path, file: &Path, src: &str, dst: &str) -> io::Result<()> {
+    let spec = format!("+{src}:{dst}");
+    checked(run(repo, &["fetch", "--quiet", p(file)?, &spec])?).map(|_| ())
+}
+
+/// Point `name` (a full ref) at `rev`.
+pub fn update_ref(repo: &Path, name: &str, rev: &str) -> io::Result<()> {
+    checked(run(repo, &["update-ref", name, rev])?).map(|_| ())
+}
+
+/// Remove the ref `name`, if it's there.
+pub fn delete_ref(repo: &Path, name: &str) {
+    let _ = run(repo, &["update-ref", "-d", name]);
+}
+
 /// Remove a worktree (even with changes). Ok if it is already gone.
 pub fn worktree_remove(repo: &Path, path: &Path) -> io::Result<()> {
     if path.exists() {
@@ -680,5 +740,51 @@ mod tests {
             std::fs::read_to_string(repo.join("a.txt")).unwrap(),
             "three\n"
         );
+    }
+
+    #[test]
+    fn bundles_carry_only_new_commits_between_clones() {
+        let (_g, repo, wt) = repo();
+        // A second clone, standing in for the other machine.
+        let other = wt.with_file_name("other");
+        ok(
+            repo.parent().unwrap(),
+            &[
+                "clone",
+                "-q",
+                repo.to_str().unwrap(),
+                other.to_str().unwrap(),
+            ],
+        );
+        ok(&other, &["config", "user.email", "t@example.com"]);
+        ok(&other, &["config", "user.name", "t"]);
+        ok(&other, &["config", "commit.gpgsign", "false"]);
+        // A commit only `repo` has.
+        std::fs::write(repo.join("b.txt"), "two\n").unwrap();
+        ok(&repo, &["add", "b.txt"]);
+        ok(&repo, &["commit", "-q", "-m", "local only"]);
+        let tip = head(&repo).unwrap();
+        update_ref(&repo, "refs/sai/out/t", &tip).unwrap();
+        let file = repo.with_file_name("b.bundle");
+        // Everything `other` has (its origin's main) stays out.
+        let base = commit_of(&other, "HEAD").unwrap();
+        assert_eq!(
+            count_commits(&repo, &["refs/sai/out/t", "--not", &base]).unwrap(),
+            1
+        );
+        bundle_create(&repo, &file, "refs/sai/out/t", &[&base]).unwrap();
+        bundle_fetch(&other, &file, "refs/sai/out/t", "refs/sai/base/t").unwrap();
+        assert_eq!(
+            commit_of(&other, "refs/sai/base/t").as_deref(),
+            Some(tip.as_str())
+        );
+        // And a worktree there starts from it.
+        let owt = other.with_file_name("other-wt");
+        worktree_add_at(&other, &owt, "sai/peer", "refs/sai/base/t").unwrap();
+        assert_eq!(std::fs::read_to_string(owt.join("b.txt")).unwrap(), "two\n");
+        // Nothing new: no bundle.
+        assert!(bundle_create(&repo, &file, "refs/sai/out/t", &[&tip]).is_err());
+        delete_ref(&repo, "refs/sai/out/t");
+        assert_eq!(commit_of(&repo, "refs/sai/out/t"), None);
     }
 }

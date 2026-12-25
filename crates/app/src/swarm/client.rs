@@ -27,7 +27,7 @@ use super::{Candidate, Effort, Facts, Needs, normalize_os, normalize_remote, ori
 /// How long a quick request may take.
 const QUICK: Duration = Duration::from_secs(15);
 /// `agent.start` makes a worktree before it answers.
-const START: Duration = Duration::from_secs(90);
+pub(super) const START: Duration = Duration::from_secs(90);
 /// Longest `peer_chat_read` wait.
 const WAIT_MAX: u64 = 600;
 const POLL: Duration = Duration::from_secs(2);
@@ -86,7 +86,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Paired computers (desktop pairings; the pairing is mutual).
-fn desktops(dir: &Path) -> Vec<Pairing> {
+pub(super) fn desktops(dir: &Path) -> Vec<Pairing> {
     PairingStore::load(dir)
         .map(|s| {
             s.list()
@@ -98,7 +98,7 @@ fn desktops(dir: &Path) -> Vec<Pairing> {
         .unwrap_or_default()
 }
 
-fn client(dir: &Path, p: &Pairing) -> Result<Arc<LinkClient>, String> {
+pub(super) fn client(dir: &Path, p: &Pairing) -> Result<Arc<LinkClient>, String> {
     let cached = lock(&pool().clients).get(&p.public).cloned();
     if let Some(c) = cached {
         if c.is_refused() {
@@ -116,7 +116,7 @@ fn client(dir: &Path, p: &Pairing) -> Result<Arc<LinkClient>, String> {
     Ok(c)
 }
 
-fn find<'a>(all: &'a [Pairing], name: &str) -> Result<&'a Pairing, String> {
+pub(super) fn find<'a>(all: &'a [Pairing], name: &str) -> Result<&'a Pairing, String> {
     let n = name.trim().to_lowercase();
     all.iter()
         .find(|p| p.name.to_lowercase() == n)
@@ -307,12 +307,24 @@ fn need<'a>(args: &'a Value, k: &str) -> Result<&'a str, String> {
 
 /// Run one `peer_*` tool. `dir` is the link folder (identity and
 /// pairings); `root` the calling chat's project.
-pub fn call(dir: &Path, root: Option<&Path>, name: &str, args: &Value) -> ToolResult {
+/// The chat that called a tool, which hears back when peer work ends.
+pub struct Asking<'a> {
+    pub chat_id: &'a str,
+    pub root: &'a Path,
+}
+
+pub fn call(
+    dir: &Path,
+    root: Option<&Path>,
+    asking: Option<&Asking>,
+    name: &str,
+    args: &Value,
+) -> ToolResult {
     let r = match name {
         "peer_list" => list(dir, root),
-        "peer_chat_start" => start(dir, root, args),
+        "peer_chat_start" => start(dir, root, asking, args),
         "peer_chat_read" => read(dir, args),
-        "peer_chat_send" => send(dir, args),
+        "peer_chat_send" => send(dir, asking, args),
         "peer_chat_stop" => stop(dir, args),
         "peer_diff" => diff(dir, root, args),
         _ => Err(format!("unknown tool: {name}")),
@@ -342,7 +354,12 @@ fn list(dir: &Path, root: Option<&Path>) -> Result<String, String> {
     Ok(out)
 }
 
-fn start(dir: &Path, root: Option<&Path>, args: &Value) -> Result<String, String> {
+fn start(
+    dir: &Path,
+    root: Option<&Path>,
+    asking: Option<&Asking>,
+    args: &Value,
+) -> Result<String, String> {
     let prompt = need(args, "prompt")?;
     let project = Project::of(root);
     if project.repo.is_none() && project.name.is_none() {
@@ -390,6 +407,20 @@ fn start(dir: &Path, root: Option<&Path>, args: &Value) -> Result<String, String
             req[k] = json!(v);
         }
     }
+    // The commit to start from (default HEAD), with what origin lacks.
+    let bundles = c
+        .host_info()
+        .features
+        .iter()
+        .any(|f| f == features::AGENT_BUNDLE);
+    let mut note = None;
+    if let (true, Some(root)) = (bundles, root)
+        && sai_git::repo_root(root).is_some()
+    {
+        let (base, n) = super::watch::outgoing_base(root, arg(args, "base").unwrap_or("HEAD"))?;
+        req["base"] = base;
+        note = n;
+    }
     let r = c.request(ops::AGENT_START, req, START)?;
     let id = r.get("chat_id").and_then(Value::as_str).unwrap_or_default();
     let os = c.host_info().os;
@@ -408,14 +439,34 @@ fn start(dir: &Path, root: Option<&Path>, args: &Value) -> Result<String, String
     if let Some(m) = r.get("approval_mode").and_then(Value::as_str) {
         out.push_str(&format!(", approvals: {m}"));
     }
-    out.push_str(&format!(
-        ".\nFollow it with peer_chat_read {{\"machine\": \"{}\", \"chat_id\": \"{id}\", \"wait_s\": 300}}; when it's done, peer_diff brings its changes here.",
-        target.name
-    ));
+    if let Some(a) = asking {
+        super::watch::arm(
+            dir,
+            super::watch::Watch {
+                machine: target.name.clone(),
+                chat_id: id.to_string(),
+                asking_chat: a.chat_id.to_string(),
+                root: a.root.to_path_buf(),
+                from: 0,
+            },
+        );
+        out.push_str(&format!(
+            ".\nIt runs in the background like a subagent: when its turn ends you get a message in this chat with its final report, and its commits land in the local branch `{}`. Don't poll; carry on with other work.",
+            super::watch::local_branch(&target.name, id)
+        ));
+    } else {
+        out.push_str(&format!(
+            ".\nFollow it with peer_chat_read {{\"machine\": \"{}\", \"chat_id\": \"{id}\", \"wait_s\": 300}}; when it's done, peer_diff brings its changes here.",
+            target.name
+        ));
+    }
+    if let Some(n) = note {
+        out.push_str(&format!("\n{n}"));
+    }
     Ok(out)
 }
 
-fn clip(s: &str, n: usize) -> String {
+pub(super) fn clip(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         return s.to_string();
     }
@@ -474,19 +525,19 @@ fn render(items: &[Item]) -> String {
 }
 
 /// A chat's items from `start` on, and what it's doing.
-struct Snap {
-    items: Vec<Item>,
-    total: u64,
-    busy: bool,
-    needs: Option<String>,
-    preparing: Option<String>,
-    error: Option<String>,
+pub(super) struct Snap {
+    pub(super) items: Vec<Item>,
+    pub(super) total: u64,
+    pub(super) busy: bool,
+    pub(super) needs: Option<String>,
+    pub(super) preparing: Option<String>,
+    pub(super) error: Option<String>,
 }
 
 /// Every item from `start`, page by page. A chat reloaded from its log can
 /// have fewer items than were read before (`start` past the end): then the
 /// last item is read again, so its final message isn't missed.
-fn fetch(c: &LinkClient, id: &str, start: u64) -> Result<Snap, String> {
+pub(super) fn fetch(c: &LinkClient, id: &str, start: u64) -> Result<Snap, String> {
     let mut from = start;
     let mut items = Vec::new();
     let mut rewound = false;
@@ -593,22 +644,47 @@ fn read(dir: &Path, args: &Value) -> Result<String, String> {
     Ok(format!("{status}\n\n{text}"))
 }
 
-fn send(dir: &Path, args: &Value) -> Result<String, String> {
+fn send(dir: &Path, asking: Option<&Asking>, args: &Value) -> Result<String, String> {
     let all = desktops(dir);
     let p = find(&all, need(args, "machine")?)?.clone();
     let id = need(args, "chat_id")?;
     let text = need(args, "message")?;
-    let r = client(dir, &p)?.request(
+    let c = client(dir, &p)?;
+    // Where this turn's items will start, for the report.
+    let from = c
+        .request(
+            ops::AGENT_READ,
+            json!({ "chat_id": id, "from": u64::MAX }),
+            QUICK,
+        )
+        .ok()
+        .and_then(|r| r.get("total").and_then(Value::as_u64))
+        .unwrap_or(0);
+    let r = c.request(
         ops::CHAT_SEND,
         json!({ "chat_id": id, "text": text }),
         QUICK,
     )?;
     let queued = r.get("queued").and_then(Value::as_bool).unwrap_or(false);
-    Ok(if queued {
+    let mut out = if queued {
         format!("Queued on {}: it goes once the running turn ends.", p.name)
     } else {
         format!("Sent to {}.", p.name)
-    })
+    };
+    if let Some(a) = asking {
+        super::watch::arm(
+            dir,
+            super::watch::Watch {
+                machine: p.name.clone(),
+                chat_id: id.to_string(),
+                asking_chat: a.chat_id.to_string(),
+                root: a.root.to_path_buf(),
+                from,
+            },
+        );
+        out.push_str(" You'll get a message here when it's done.");
+    }
+    Ok(out)
 }
 
 fn stop(dir: &Path, args: &Value) -> Result<String, String> {
@@ -616,6 +692,7 @@ fn stop(dir: &Path, args: &Value) -> Result<String, String> {
     let p = find(&all, need(args, "machine")?)?.clone();
     let id = need(args, "chat_id")?;
     client(dir, &p)?.request(ops::CHAT_INTERRUPT, json!({ "chat_id": id }), QUICK)?;
+    super::watch::disarm(dir, &p.name, id);
     Ok(format!("Stopped the running turn on {}.", p.name))
 }
 

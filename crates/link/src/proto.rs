@@ -148,6 +148,7 @@ pub mod ops {
     pub const AGENT_START: &str = "agent.start";
     pub const AGENT_READ: &str = "agent.read";
     pub const AGENT_DIFF: &str = "agent.diff";
+    pub const AGENT_BUNDLE: &str = "agent.bundle";
 }
 
 /// Subscription topics. `project/<root>`, `chat/<id>`,
@@ -226,6 +227,9 @@ pub mod features {
     /// `agent.start` clones a project it doesn't have (`clone_url`), and
     /// `agent.read` reports `preparing` and `error`.
     pub const AGENT_CLONE: &str = "agent_clone";
+    /// `agent.start` takes a `base` commit (with a bundle of commits the
+    /// desktop may lack), and the desktop serves `agent.bundle`.
+    pub const AGENT_BUNDLE: &str = "agent_bundle";
 }
 
 #[cfg(test)]

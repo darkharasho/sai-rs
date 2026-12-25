@@ -134,9 +134,47 @@ fn cwd_for(project: &Path, transcript: &Transcript) -> PathBuf {
 /// helper process starts. Inside the Flatpak this works too: the sandbox
 /// shares the host's network (`--share=network`), so host CLIs reach it.
 /// Without a window there's nowhere to show them, so no tools.
+/// Remove `mcp-bridge-<pid>-….json` files sai-rs runs that are gone left
+/// behind (one per chat session). Another running copy's are kept: on Linux
+/// its pid is alive; elsewhere only files older than two days go.
+pub fn sweep_bridge_configs() {
+    let dir = sai_settings::data_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let me = std::process::id();
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        let Some(rest) = name.strip_prefix("mcp-bridge-") else {
+            continue;
+        };
+        if !name.ends_with(".json") {
+            continue;
+        }
+        let pid: Option<u32> = rest.split('-').next().and_then(|p| p.parse().ok());
+        if pid == Some(me) {
+            continue;
+        }
+        let gone = if cfg!(target_os = "linux") {
+            pid.is_none_or(|p| !std::path::Path::new(&format!("/proc/{p}")).exists())
+        } else {
+            e.metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > std::time::Duration::from_secs(2 * 86_400))
+        };
+        if gone {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 fn bridge_args(
     provider: ProviderKind,
     window: Option<WindowId>,
+    chat: &str,
     cx: &App,
 ) -> (Vec<String>, Vec<(String, String)>) {
     let (Some(window), Some(crate::Bridge(info))) = (window, cx.try_global::<crate::Bridge>())
@@ -145,9 +183,11 @@ fn bridge_args(
     };
     match provider {
         ProviderKind::Claude => {
-            let path = sai_settings::data_dir()
-                .join(format!("mcp-bridge-{}-{window}.json", std::process::id()));
-            let json = sai_bridge::claude_mcp_config(info, window).to_string();
+            let path = sai_settings::data_dir().join(format!(
+                "mcp-bridge-{}-{window}-{chat}.json",
+                std::process::id()
+            ));
+            let json = sai_bridge::claude_mcp_config(info, window, Some(chat)).to_string();
             if sai_settings::write_private(&path, json.as_bytes()).is_err() {
                 return Default::default();
             }
@@ -157,7 +197,7 @@ fn bridge_args(
             )
         }
         ProviderKind::Codex => (
-            sai_bridge::codex_overrides(info, window),
+            sai_bridge::codex_overrides(info, window, Some(chat)),
             vec![(sai_bridge::TOKEN_ENV.into(), info.token.clone())],
         ),
         // agy only supports persistent `agy mcp add`; don't touch the user's config.
@@ -673,7 +713,7 @@ impl ProjectModel {
         if settings.style_hint {
             extra_args = sai_chat::style_hint::with_style_hint(core.provider, extra_args);
         }
-        let (bridge, mut env) = bridge_args(core.provider, window, cx);
+        let (bridge, mut env) = bridge_args(core.provider, window, &core.chat_id, cx);
         extra_args.extend(bridge);
         if core.cwd != core.project {
             env.extend(chat_worktree::build_env(&core.project));

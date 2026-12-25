@@ -137,6 +137,16 @@ pub struct Prepared {
 
 /// Create (and seed) the worktree for `chat_id`, at `at` or the default spot.
 pub fn prepare(project: &Path, chat_id: &str, at: Option<&Path>) -> io::Result<Prepared> {
+    prepare_from(project, chat_id, at, None)
+}
+
+/// [`prepare`], its branch made at commit `base` instead of `HEAD`.
+pub fn prepare_from(
+    project: &Path,
+    chat_id: &str,
+    at: Option<&Path>,
+    base: Option<&str>,
+) -> io::Result<Prepared> {
     let repo = repo_root(project)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "not a git repository"))?;
     let path = at.map_or_else(|| worktree_path(&repo, chat_id), Path::to_path_buf);
@@ -157,7 +167,10 @@ pub fn prepare(project: &Path, chat_id: &str, at: Option<&Path>) -> io::Result<P
             }
         }
     }
-    worktree_add(&repo, &path, &branch)?;
+    match base {
+        Some(b) => sai_git::worktree_add_at(&repo, &path, &branch, b)?,
+        None => worktree_add(&repo, &path, &branch)?,
+    }
     let _ = claim(&path);
     let _ = seed_local_files(&repo, &path);
     let cwd = cwd_in(project, &path);

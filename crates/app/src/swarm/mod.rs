@@ -12,6 +12,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 pub mod client;
+pub mod watch;
 
 /// Answer a `peer_*` tool call on its own thread, for the chat's project.
 pub fn run_tool(call: sai_bridge::ToolCall, cx: &mut gpui::App) {
@@ -21,7 +22,20 @@ pub fn run_tool(call: sai_bridge::ToolCall, cx: &mut gpui::App) {
     let spawned = std::thread::Builder::new()
         .name("peer-tool".into())
         .spawn(move || {
-            let r = client::call(&dir, root.as_deref(), &call.name, &call.args);
+            let asking = match (&call.chat, &root) {
+                (Some(c), Some(r)) => Some(client::Asking {
+                    chat_id: c,
+                    root: r,
+                }),
+                _ => None,
+            };
+            let r = client::call(
+                &dir,
+                root.as_deref(),
+                asking.as_ref(),
+                &call.name,
+                &call.args,
+            );
             let _ = call.reply.send_blocking(r);
         });
     if let Err(e) = spawned {

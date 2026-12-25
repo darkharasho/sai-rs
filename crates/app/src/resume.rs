@@ -62,6 +62,9 @@ struct State {
     held: HashMap<String, (Entity<ProjectModel>, ChatLease)>,
     /// The last journal written, to skip writing the same again.
     last: Option<Vec<Entry>>,
+    /// Resumed chats until their first real turn: where the note landed
+    /// in the transcript, and whether it was sent again already.
+    resumed: HashMap<String, (usize, bool)>,
 }
 
 #[derive(Clone, Default)]
@@ -235,16 +238,103 @@ pub fn hold_live(cx: &mut App) {
     }
 }
 
+/// Hand `text` to chat `chat_id` of `project` as its next message: queued
+/// after its turn if it's working, else sent now (opening it from its log
+/// first if no window has it), and held until that turn is over. How a
+/// peer chat's result reaches the chat that asked for it.
+pub fn deliver(project: PathBuf, chat_id: String, text: String, cx: &mut App) {
+    let Some(r) = cx.try_global::<Resume>().cloned() else {
+        return;
+    };
+    let found = Projects::list(cx)
+        .into_iter()
+        .find(|m| m.read(cx).core(&chat_id).is_some());
+    if let Some(model) = found {
+        if model.read(cx).core(&chat_id).is_some_and(|c| c.live()) {
+            model.update(cx, |m, cx| m.queue(&chat_id, text, cx));
+        } else {
+            send_held(&r, &model, &chat_id, text, cx);
+        }
+        return;
+    }
+    let log = sai_chat::log::chats_dir().join(format!("{chat_id}.jsonl"));
+    if !log.exists() || !project.is_dir() {
+        return;
+    }
+    let model = Projects::get_or_create(&project, cx);
+    watch_new(&r, cx);
+    let open = model.update(cx, |m, cx| m.open_chat(&log, cx));
+    cx.spawn(async move |cx| {
+        if let Ok(id) = open.await
+            && id == chat_id
+        {
+            cx.update(|cx| send_held(&r, &model, &id, text, cx));
+        }
+    })
+    .detach();
+}
+
+/// Send `text` to idle chat `id`, holding it until the turn is over.
+fn send_held(r: &Resume, model: &Entity<ProjectModel>, id: &str, text: String, cx: &mut App) {
+    if !r.0.borrow().held.contains_key(id)
+        && let Some(lease) = model.read(cx).lease(id)
+    {
+        r.0.borrow_mut()
+            .held
+            .insert(id.to_string(), (model.clone(), lease));
+    }
+    let _ = model.update(cx, |m, cx| m.send(id, text, None, cx));
+    let_go_if_done(r, model, id, cx);
+    save(r, cx);
+}
+
 /// Whether quitting now would resume chats next time (for the quit
 /// dialog's wording).
 pub fn will_resume(cx: &App) -> bool {
     cx.has_global::<Resume>() && enabled(cx)
 }
 
+/// Whether the agent said or did anything in `id` from item `from` on.
+fn answered(model: &Entity<ProjectModel>, id: &str, from: usize, cx: &App) -> bool {
+    use sai_chat::Item;
+    model.read(cx).core(id).is_some_and(|c| {
+        c.transcript.items.iter().skip(from).any(|i| {
+            matches!(
+                i,
+                Item::Assistant(_)
+                    | Item::Thinking(_)
+                    | Item::Tool { .. }
+                    | Item::Approval { .. }
+                    | Item::Question { .. }
+            )
+        })
+    })
+}
+
 fn let_go_if_done(r: &Resume, model: &Entity<ProjectModel>, id: &str, cx: &mut App) {
     let done = model.read(cx).core(id).is_none_or(|c| !c.live());
     if !done {
         return;
+    }
+    // Claude can swallow the note: a resumed session first runs its own
+    // notice that a background task didn't finish, ends that turn empty,
+    // and keeps the note queued until more input arrives. Send it again,
+    // once, on the same session.
+    let pending = r.0.borrow().resumed.get(id).copied();
+    if let Some((from, nudged)) = pending {
+        let alive = model.read(cx).core(id).is_some();
+        if !nudged && alive && !answered(model, id, from, cx) {
+            let at = model
+                .read(cx)
+                .core(id)
+                .map_or(from, |c| c.transcript.items.len());
+            r.0.borrow_mut().resumed.insert(id.to_string(), (at, true));
+            let sent = model.update(cx, |m, cx| m.send(id, NOTE.to_string(), None, cx));
+            if sent.is_ok() && model.read(cx).core(id).is_some_and(|c| c.live()) {
+                return;
+            }
+        }
+        r.0.borrow_mut().resumed.remove(id);
     }
     let held = r.0.borrow_mut().held.remove(id);
     if let Some((model, lease)) = held {
@@ -288,6 +378,11 @@ fn resume_one(r: &Resume, e: Entry, cx: &mut App) {
                 .insert(id.clone(), (model.clone(), lease));
             let sent = model.update(cx, |m, cx| m.send(&id, NOTE.to_string(), None, cx));
             if sent.is_ok() {
+                let at = model
+                    .read(cx)
+                    .core(&id)
+                    .map_or(0, |c| c.transcript.items.len());
+                r.0.borrow_mut().resumed.insert(id.clone(), (at, false));
                 model.update(cx, |m, cx| {
                     for q in e.queued {
                         m.queue(&id, q, cx);
@@ -483,5 +578,111 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         assert!(model.read_with(cx, |m, _| m.core(&id).is_none()), "let go");
+    }
+
+    /// Claude can swallow the note: a resumed session first runs its own
+    /// "background task didn't finish" notice, ends that turn empty, and
+    /// leaves the note queued until something else arrives. An empty first
+    /// turn gets the note once more.
+    #[gpui::test]
+    fn an_empty_first_turn_gets_the_note_again(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(dir.path()).unwrap();
+        let root = base.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        let journal = base.join("resume.json");
+        // A chat that was working, with a log to come back to.
+        cx.update(|cx| {
+            cx.set_global(Projects::default());
+            init_at(base.join("unused.json"), Duration::ZERO, cx);
+        });
+        let (model, _agent, _session) = project_calls(&root, cx);
+        let id = model.update(cx, |m, cx| {
+            let id = m.new_chat(ProviderKind::Claude, None, cx);
+            m.send(&id, "build it".into(), None, cx).unwrap();
+            id
+        });
+        let log = model.read_with(cx, |m, _| m.core(&id).unwrap().log_path.clone().unwrap());
+        write(
+            &journal,
+            &[Entry {
+                chat_id: id.clone(),
+                project: root.clone(),
+                log,
+                queued: Vec::new(),
+            }],
+        );
+        // The next start.
+        cx.update(|cx| {
+            cx.set_global(Projects::default());
+            init_at(journal.clone(), Duration::ZERO, cx);
+        });
+        let (model, agent, session) = project_calls(&root, cx);
+        cx.run_until_parked();
+        // Across every agent session (a turn that ends may end its session).
+        let notes = |s: &Rc<RefCell<Vec<ScriptedSession>>>| {
+            s.borrow()
+                .iter()
+                .flat_map(|s| s.calls())
+                .filter(|c| c.as_str() == format!("send {NOTE}"))
+                .count()
+        };
+        assert_eq!(notes(&session), 1);
+        // The swallowed turn: over at once, nothing said or done.
+        let tx = agent.borrow().clone().unwrap();
+        tx.try_send(ChatEvent::TurnDone {
+            usage: None,
+            stop_reason: None,
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(notes(&session), 2, "the note went again");
+        assert!(model.read_with(cx, |m, _| m.core(&id).is_some_and(|c| c.live())));
+        // A real turn this time (from the agent now running): then it's
+        // let go.
+        let tx = agent.borrow().clone().unwrap();
+        tx.try_send(ChatEvent::TextDelta {
+            text: "Picking up.".into(),
+        })
+        .unwrap();
+        tx.try_send(ChatEvent::TurnDone {
+            usage: None,
+            stop_reason: None,
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(notes(&session), 2, "only once more");
+        assert!(model.read_with(cx, |m, _| m.core(&id).is_none()), "let go");
+    }
+
+    /// `project`, also handing back the latest scripted session.
+    fn project_calls(
+        root: &Path,
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<ProjectModel>,
+        Agent,
+        Rc<RefCell<Vec<ScriptedSession>>>,
+    ) {
+        let agent: Agent = Rc::default();
+        let session: Rc<RefCell<Vec<ScriptedSession>>> = Rc::default();
+        let (a, s) = (agent.clone(), session.clone());
+        let chats = root.join("chats");
+        let root = root.to_path_buf();
+        let model = cx.update(|cx| {
+            let model = Projects::get_or_create(&root, cx);
+            model.update(cx, |m, _| {
+                m.chats_dir = chats;
+                m.start_override = Some(Box::new(move || {
+                    let (tx, rx) = async_channel::unbounded();
+                    *a.borrow_mut() = Some(tx);
+                    let fresh = ScriptedSession::default();
+                    s.borrow_mut().push(fresh.clone());
+                    (Box::new(fresh) as Box<dyn sai_chat::Session>, rx)
+                }));
+            });
+            model
+        });
+        (model, agent, session)
     }
 }

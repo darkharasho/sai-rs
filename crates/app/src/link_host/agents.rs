@@ -36,7 +36,7 @@ const PROJECTS_MAX: usize = 60;
 pub(super) fn handles(op: &str) -> bool {
     matches!(
         op,
-        ops::PEER_INFO | ops::AGENT_START | ops::AGENT_READ | ops::AGENT_DIFF
+        ops::PEER_INFO | ops::AGENT_START | ops::AGENT_READ | ops::AGENT_DIFF | ops::AGENT_BUNDLE
     )
 }
 
@@ -83,6 +83,7 @@ pub(super) fn request(st: &Shared, peer: &Peer, op: &str, args: Value, reply: Re
         ops::AGENT_START => agent_start(st, peer, args, reply, cx),
         ops::AGENT_READ => agent_read(st, args, reply, cx),
         ops::AGENT_DIFF => agent_diff(st, args, reply, cx),
+        ops::AGENT_BUNDLE => agent_bundle(st, peer, args, reply, cx),
         _ => {
             let _ = reply.send(Err(format!("unknown op: {op}")));
         }
@@ -333,6 +334,13 @@ fn agent_start(st: &Shared, peer: &Peer, args: Value, reply: Reply, cx: &mut App
         .get("clone_url")
         .and_then(Value::as_str)
         .map(|u| u.trim().to_string());
+    let base = match Base::from_args(&args) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = reply.send(Err(e));
+            return;
+        }
+    };
     if repo.is_none() && name.is_none() {
         let _ = reply.send(Err("say which project: repo or name".into()));
         return;
@@ -414,10 +422,14 @@ fn agent_start(st: &Shared, peer: &Peer, args: Value, reply: Reply, cx: &mut App
         let prepared = cx
             .background_executor()
             .spawn(async move {
-                if sai_git::repo_root(&r).is_none() {
+                let Some(repo) = sai_git::repo_root(&r) else {
                     return Ok(None);
-                }
-                chat_worktree::prepare(&r, &i, at.as_deref()).map(Some)
+                };
+                let from = match &base {
+                    Some(b) => Some(b.take(&repo, &i).map_err(std::io::Error::other)?),
+                    None => None,
+                };
+                chat_worktree::prepare_from(&r, &i, at.as_deref(), from.as_deref()).map(Some)
             })
             .await;
         let prepared = match prepared {
@@ -486,6 +498,248 @@ fn agent_start(st: &Shared, peer: &Peer, args: Value, reply: Reply, cx: &mut App
         }
     })
     .detach();
+}
+
+/// The commit an agent chat starts from, as the asking desktop sent it:
+/// its sha, and a bundle of the commits this desktop may lack (ones the
+/// asking side hadn't pushed).
+pub(super) struct Base {
+    sha: String,
+    bundle: Option<Vec<u8>>,
+    /// The bundle's ref to fetch.
+    bundle_ref: Option<String>,
+}
+
+/// Largest bundle either way.
+const BUNDLE_MAX: usize = 48 << 20;
+
+impl Base {
+    fn from_args(args: &Value) -> Result<Option<Base>, String> {
+        let Some(b) = args.get("base").filter(|b| !b.is_null()) else {
+            return Ok(None);
+        };
+        let sha = b
+            .get("sha")
+            .and_then(Value::as_str)
+            .filter(|s| s.len() >= 7 && s.len() <= 64 && s.chars().all(|c| c.is_ascii_hexdigit()))
+            .ok_or("bad base: sha")?
+            .to_string();
+        let bundle = match b.get("bundle").and_then(Value::as_str) {
+            Some(text) => {
+                use base64::Engine;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(text)
+                    .map_err(|_| "bad base: bundle")?;
+                if bytes.len() > BUNDLE_MAX {
+                    return Err("bad base: bundle too large".into());
+                }
+                Some(bytes)
+            }
+            None => None,
+        };
+        let bundle_ref = b
+            .get("ref")
+            .and_then(Value::as_str)
+            .filter(|r| r.starts_with("refs/sai/") && !r.contains(".."))
+            .map(str::to_string);
+        if bundle.is_some() && bundle_ref.is_none() {
+            return Err("bad base: a bundle needs its ref".into());
+        }
+        Ok(Some(Base {
+            sha,
+            bundle,
+            bundle_ref,
+        }))
+    }
+
+    /// Make sure `repo` has the commit (from the bundle, else from its
+    /// origin), and point `refs/sai/base/<chat>` at it: the worktree
+    /// starts there and `agent.bundle` sends back only what came after.
+    /// Returns that ref.
+    fn take(&self, repo: &std::path::Path, chat: &str) -> Result<String, String> {
+        let base_ref = format!("refs/sai/base/{chat}");
+        let fetch_origin = || {
+            let _ = sai_git::command(repo)
+                .args(["fetch", "--quiet", "origin"])
+                .output();
+        };
+        if sai_git::commit_of(repo, &self.sha).is_none() {
+            match (&self.bundle, &self.bundle_ref) {
+                (Some(bytes), Some(r)) => {
+                    let file = std::env::temp_dir()
+                        .join(format!("sai-base-{chat}-{}.bundle", std::process::id()));
+                    std::fs::write(&file, bytes).map_err(|e| e.to_string())?;
+                    let tmp = format!("refs/sai/in/{chat}");
+                    let mut got = sai_git::bundle_fetch(repo, &file, r, &tmp);
+                    if got.is_err() {
+                        // Its prerequisites are newer than what's here.
+                        fetch_origin();
+                        got = sai_git::bundle_fetch(repo, &file, r, &tmp);
+                    }
+                    let _ = std::fs::remove_file(&file);
+                    sai_git::delete_ref(repo, &tmp);
+                    got.map_err(|e| format!("couldn't take the asking computer's commits: {e}"))?;
+                }
+                _ => fetch_origin(),
+            }
+        }
+        if sai_git::commit_of(repo, &self.sha).is_none() {
+            return Err(format!(
+                "commit {} isn't on this computer or its origin",
+                &self.sha[..self.sha.len().min(12)]
+            ));
+        }
+        sai_git::update_ref(repo, &base_ref, &self.sha).map_err(|e| e.to_string())?;
+        Ok(base_ref)
+    }
+}
+
+/// Commit what the agent left uncommitted in its worktree, as `name`'s
+/// work (with a stand-in identity when git has none set up here).
+fn commit_leftovers(wt: &std::path::Path, name: &str) -> Result<(), String> {
+    let run = |args: &[&str]| -> Result<std::process::Output, String> {
+        sai_git::command(wt)
+            .args(args)
+            .output()
+            .map_err(|e| e.to_string())
+    };
+    let st = run(&["status", "--porcelain"])?;
+    if st.stdout.is_empty() {
+        return Ok(());
+    }
+    run(&["add", "-A"])?;
+    let msg = format!("sai: work from {name}");
+    let has_id = run(&["config", "user.email"]).is_ok_and(|o| !o.stdout.is_empty());
+    let out = if has_id {
+        run(&["commit", "-q", "--no-verify", "-m", &msg])?
+    } else {
+        run(&[
+            "-c",
+            "user.name=sai-rs",
+            "-c",
+            "user.email=sai-rs@localhost",
+            "commit",
+            "-q",
+            "--no-verify",
+            "-m",
+            &msg,
+        ])?
+    };
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// `agent.bundle`: the chat's commits since its base, as a bundle (what
+/// it left uncommitted is committed first).
+fn agent_bundle(st: &Shared, _peer: &Peer, args: Value, reply: Reply, cx: &mut App) {
+    let id = match str_arg(&args, "chat_id") {
+        Ok(id) => id,
+        Err(e) => {
+            let _ = reply.send(Err(e));
+            return;
+        }
+    };
+    let me = super::meta_name(cx);
+    let load = chat_model(st, &id, cx);
+    cx.spawn(async move |cx| {
+        let found = match load.await {
+            Err(e) => Err(e),
+            Ok(model) => cx.update(|cx| {
+                let r = model
+                    .read(cx)
+                    .core(&id)
+                    .ok_or_else(|| "unknown chat".to_string())
+                    .and_then(|c| {
+                        c.transcript
+                            .worktree
+                            .clone()
+                            .map(|w| (c.project.clone(), w))
+                            .ok_or_else(|| "that chat has no worktree".to_string())
+                    });
+                drop_if_unheld(&model, &id, cx);
+                r
+            }),
+        };
+        let r = match found {
+            Err(e) => Err(e),
+            Ok((project, wt)) => {
+                let id = id.clone();
+                cx.background_executor()
+                    .spawn(async move { bundle_back(&project, &wt.path, &wt.branch, &id, &me) })
+                    .await
+            }
+        };
+        let _ = reply.send(r);
+    })
+    .detach();
+}
+
+fn bundle_back(
+    project: &std::path::Path,
+    wt: &std::path::Path,
+    branch: &str,
+    chat: &str,
+    me: &str,
+) -> Result<Value, String> {
+    use base64::Engine;
+    let repo = sai_git::repo_root(project).ok_or("the project isn't a git repository")?;
+    commit_leftovers(wt, me)?;
+    let head = sai_git::commit_of(wt, "HEAD").ok_or("the worktree has no commit")?;
+    let base = sai_git::commit_of(&repo, &format!("refs/sai/base/{chat}"))
+        .or_else(|| {
+            let main = sai_git::head(&repo).ok()?;
+            let out = sai_git::command(wt)
+                .args(["merge-base", "HEAD", &main])
+                .output()
+                .ok()?;
+            out.status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        })
+        .ok_or("can't tell where the chat's work started")?;
+    let commits =
+        sai_git::count_commits(&repo, &[&format!("{base}..{head}")]).map_err(|e| e.to_string())?;
+    if commits == 0 {
+        return Ok(json!({ "commits": 0, "branch": branch, "base": base, "head": head }));
+    }
+    let out_ref = format!("refs/sai/out/{chat}");
+    sai_git::update_ref(&repo, &out_ref, &head).map_err(|e| e.to_string())?;
+    let file = std::env::temp_dir().join(format!("sai-out-{chat}-{}.bundle", std::process::id()));
+    let made = sai_git::bundle_create(&repo, &file, &out_ref, &[&base]);
+    sai_git::delete_ref(&repo, &out_ref);
+    made.map_err(|e| e.to_string())?;
+    let bytes = std::fs::read(&file).map_err(|e| e.to_string());
+    let _ = std::fs::remove_file(&file);
+    let bytes = bytes?;
+    if bytes.len() > BUNDLE_MAX {
+        return Err(format!(
+            "the chat's commits come to {} MiB, over the {} MiB a bundle may be; push branch {branch} from here instead",
+            bytes.len() >> 20,
+            BUNDLE_MAX >> 20
+        ));
+    }
+    let files = sai_git::command(&repo)
+        .args(["diff", "--name-only", &base, &head])
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Ok(json!({
+        "commits": commits,
+        "branch": branch,
+        "base": base,
+        "head": head,
+        "ref": out_ref,
+        "files": files,
+        "bundle": base64::engine::general_purpose::STANDARD.encode(bytes),
+    }))
 }
 
 /// The model holding chat `id`, loaded from its log if need be.
@@ -910,7 +1164,7 @@ mod tests {
             let (tx, rx) = std::sync::mpsc::channel();
             let (d, r, n) = (titan_dir.clone(), titan_root.clone(), name.to_string());
             std::thread::spawn(move || {
-                let _ = tx.send(crate::swarm::client::call(&d, Some(&r), &n, &args));
+                let _ = tx.send(crate::swarm::client::call(&d, Some(&r), None, &n, &args));
             });
             wait(cx, || rx.try_recv().ok())
         };
@@ -1153,5 +1407,140 @@ mod tests {
         assert!(!clones.join("demo").exists(), "no half clone left");
         titan.close();
         fx.stop(cx);
+    }
+
+    /// The subagent loop across machines: titan sends a job based on a
+    /// commit it never pushed; the peer's worktree has it; what the peer's
+    /// agent leaves comes back as a commit in a local branch, and the
+    /// asking chat is told.
+    #[gpui::test]
+    fn peer_work_comes_back_as_a_branch_and_a_message(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        settings(&fx, "bypass", cx);
+        let base = fx.desk.parent().unwrap().to_path_buf();
+        // A shared origin; this desktop's project and titan's are clones.
+        let origin = origin_repo(&base.join("origin").join("app"));
+        git(
+            &base,
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                fx.root.to_str().unwrap(),
+            ],
+        );
+        let titan_root = base.join("titan-src").join("app");
+        git(
+            &base,
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                titan_root.to_str().unwrap(),
+            ],
+        );
+        for r in [&fx.root, &titan_root] {
+            git(r, &["config", "user.email", "t@example.com"]);
+            git(r, &["config", "user.name", "t"]);
+            git(r, &["config", "commit.gpgsign", "false"]);
+        }
+        // Titan's commit that origin never got.
+        std::fs::write(titan_root.join("local.txt"), "only on titan\n").unwrap();
+        git(&titan_root, &["add", "local.txt"]);
+        git(&titan_root, &["commit", "-q", "-m", "unpushed"]);
+        let wts = fx.desk.with_file_name("worktrees");
+        cx.update(|cx| cx.set_global(WorktreesAt(wts.clone())));
+        let agent: Rc<RefCell<Option<async_channel::Sender<ChatEvent>>>> = Rc::default();
+        let a = agent.clone();
+        fx.model.update(cx, |m, _| {
+            m.start_override = Some(Box::new(move || {
+                let (tx, rx) = async_channel::unbounded();
+                *a.borrow_mut() = Some(tx);
+                (
+                    Box::new(ScriptedSession::default()) as Box<dyn sai_chat::Session>,
+                    rx,
+                )
+            }));
+        });
+        let titan = desktop_peer(&fx, true, cx);
+        titan.close();
+        let titan_dir = fx.desk.with_file_name("dev-titan");
+        PairingStore::load(&titan_dir)
+            .unwrap()
+            .add(fx.desktop.clone())
+            .unwrap();
+        let (ntx, nrx) = async_channel::unbounded();
+        crate::swarm::watch::set_notifier(ntx);
+        // Titan's agent hands the job over.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (d, r) = (titan_dir.clone(), titan_root.clone());
+        std::thread::spawn(move || {
+            let asking = crate::swarm::client::Asking {
+                chat_id: "asking-chat",
+                root: &r,
+            };
+            let _ = tx.send(crate::swarm::client::call(
+                &d,
+                Some(&r),
+                Some(&asking),
+                "peer_chat_start",
+                &json!({"prompt": "add c.txt", "machine": "workstation"}),
+            ));
+        });
+        let started = wait(cx, || rx.try_recv().ok());
+        assert!(!started.is_error, "{}", started.text);
+        assert!(started.text.contains("like a subagent"), "{}", started.text);
+        // The job's chat appears in this desktop's model for the project.
+        until(cx, |cx| {
+            fx.model.read_with(cx, |m, _| m.chat_ids().next().is_some())
+        });
+        let id = fx
+            .model
+            .read_with(cx, |m, _| m.chat_ids().next().map(str::to_string))
+            .unwrap();
+        until(cx, |cx| {
+            fx.model
+                .read_with(cx, |m, _| m.core(&id).is_some_and(|c| c.transcript.busy))
+        });
+        let wt = wts.join(&id);
+        assert_eq!(
+            std::fs::read_to_string(wt.join("local.txt")).unwrap(),
+            "only on titan\n",
+            "the peer started from titan's unpushed commit"
+        );
+        // The peer's agent works, leaves its change uncommitted, and ends.
+        std::fs::write(wt.join("c.txt"), "from the peer\n").unwrap();
+        let tx = agent.borrow().clone().unwrap();
+        tx.try_send(ChatEvent::TextDelta {
+            text: "Added c.txt.".into(),
+        })
+        .unwrap();
+        tx.try_send(ChatEvent::TurnDone {
+            usage: None,
+            stop_reason: None,
+        })
+        .unwrap();
+        let note = wait(cx, || nrx.try_recv().ok());
+        assert_eq!(note.chat_id, "asking-chat");
+        assert_eq!(note.project, titan_root);
+        assert!(note.text.contains("finished its turn"), "{}", note.text);
+        assert!(note.text.contains("Added c.txt."), "{}", note.text);
+        let branch = crate::swarm::watch::local_branch("workstation", &id);
+        assert!(note.text.contains(&branch), "{}", note.text);
+        // The commit is in titan's repo, on that branch, on top of its own.
+        let show = sai_git::command(&titan_root)
+            .args(["show", &format!("{branch}:c.txt")])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&show.stdout), "from the peer\n");
+        let log = sai_git::command(&titan_root)
+            .args(["log", "--format=%s", &branch])
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&log.stdout);
+        assert!(log.lines().nth(1) == Some("unpushed"), "{log}");
+        let root = fx.root.clone();
+        fx.stop(cx);
+        let _ = chat_worktree::remove_worktree(&root, &wt);
     }
 }

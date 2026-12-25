@@ -321,10 +321,10 @@ MUST be ignored (not an error). Fields marked optional may be absent or
 - `features` (absent means none): strings; this version defines `chat`,
   `workspaces`, `notify`, `files`, `buffer`, `canvas`, `chat_unqueue`,
   `attachments`, `term`, `buffer_edit`, `git`, `search`,
-  `buffer_revert`, `push`, `agents` and `agent_clone`. A side hides what the other doesn't list and ignores
+  `buffer_revert`, `push`, `agents`, `agent_clone` and `agent_bundle`. A side hides what the other doesn't list and ignores
   unknown names. `files`, `buffer`, `canvas`, `chat_unqueue`,
   `attachments`, `term`, `buffer_edit`, `git`, `search`,
-  `buffer_revert`, `push`, `agents` and `agent_clone` were added later
+  `buffer_revert`, `push`, `agents`, `agent_clone` and `agent_bundle` were added later
   (phase 2a and after) without a version bump: a desktop without them
   answers their ops and topics with `unknown op` and `unknown topic`.
   `chat_unqueue` means the desktop serves `chat.unqueue` (it comes with
@@ -338,7 +338,8 @@ MUST be ignored (not an error). Fields marked optional may be absent or
   and sends notifications through the relay; `agents` that it serves
   `peer.info` and the `agent.*` ops; `agent_clone` that `agent.start`
   clones a project it lacks (`clone_url`) and answers before the chat
-  starts. Devices send no features.
+  starts; `agent_bundle` that `agent.start` takes a `base` and the desktop
+  serves `agent.bundle`. Devices send no features.
 
 Each side sends exactly one `hello`: the device first, then the desktop
 (sections 4.4 and 5).
@@ -919,6 +920,21 @@ connect to the other as a device. All need feature `agents`.
   together, as one `git apply`-able patch with binary hunks:
   `{patch, branch, truncated}`. Patches over 4 MiB are cut and
   `truncated` is `true`. A chat without a worktree is an error.
+
+- With `agent_bundle`, `agent.start` also takes `base: {sha, bundle?,
+  ref?}`: the commit the chat's worktree starts from. `bundle` (standard
+  base64 of a `git bundle`, at most 48 MiB) carries the commits the asking
+  side's origin doesn't have, under `ref` (which starts `refs/sai/`). The
+  desktop fetches its origin if the bundle's prerequisites or the commit are
+  missing, fails if the commit still isn't there, and records it as
+  `refs/sai/base/<chat_id>`.
+- `agent.bundle {chat_id}` (feature `agent_bundle`): commits what the chat
+  left uncommitted in its worktree (as `sai: work from <desktop name>`,
+  with a stand-in identity if git has none), then returns
+  `{commits, branch, base, head, ref?, files?, bundle?}`: the commits from
+  the recorded base (else the merge-base with the project's `HEAD`) to the
+  worktree's `HEAD` as a bundle of `ref`, the files they touch, or
+  `commits: 0` when there are none.
 
 Follow-ups and stops use `chat.send` and `chat.interrupt`.
 

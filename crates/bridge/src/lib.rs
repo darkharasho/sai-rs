@@ -34,15 +34,21 @@ pub struct BridgeInfo {
 }
 
 impl BridgeInfo {
-    /// The MCP endpoint for one window's chats.
-    pub fn url(&self, window: u64) -> String {
-        format!("http://{}{}/{window}", self.addr, http::PATH)
+    /// The MCP endpoint for one window's chats, or for one chat in it
+    /// (its tool calls then say which chat made them).
+    pub fn url(&self, window: u64, chat: Option<&str>) -> String {
+        match chat {
+            Some(c) => format!("http://{}{}/{window}/{c}", self.addr, http::PATH),
+            None => format!("http://{}{}/{window}", self.addr, http::PATH),
+        }
     }
 }
 
 pub struct ToolCall {
     /// Window id from the request's URL, when known.
     pub window: Option<u64>,
+    /// The chat that made the call, when its endpoint names it.
+    pub chat: Option<String>,
     pub name: String,
     pub args: Value,
     pub reply: async_channel::Sender<ToolResult>,
@@ -157,6 +163,7 @@ pub fn serve() -> io::Result<(BridgeInfo, async_channel::Receiver<ToolCall>)> {
             let (reply, _) = async_channel::bounded(1);
             let _ = notices.send_blocking(ToolCall {
                 window: None,
+                chat: None,
                 name: "notify".into(),
                 args: json!({ "message": message }),
                 reply,
@@ -188,6 +195,7 @@ fn respond(
     msg: &Value,
     tx: &async_channel::Sender<ToolCall>,
     window: Option<u64>,
+    chat: Option<&str>,
 ) -> Option<Value> {
     let id = msg.get("id").cloned()?;
     let method = msg.get("method")?.as_str().unwrap_or("");
@@ -223,6 +231,7 @@ fn respond(
             let r = if tx
                 .send_blocking(ToolCall {
                     window,
+                    chat: chat.map(str::to_string),
                     name,
                     args,
                     reply,
@@ -250,12 +259,12 @@ fn respond(
 }
 
 /// Claude's `--mcp-config` JSON for this server.
-pub fn claude_mcp_config(info: &BridgeInfo, window: u64) -> Value {
+pub fn claude_mcp_config(info: &BridgeInfo, window: u64, chat: Option<&str>) -> Value {
     json!({
         "mcpServers": {
             SERVER_NAME: {
                 "type": "http",
-                "url": info.url(window),
+                "url": info.url(window, chat),
                 "headers": { "Authorization": format!("Bearer {}", info.token) },
             }
         }
@@ -265,11 +274,14 @@ pub fn claude_mcp_config(info: &BridgeInfo, window: u64) -> Value {
 /// Codex `-c` overrides for this server. Codex reads the token from
 /// [`TOKEN_ENV`], which the caller sets on its process, so the token stays
 /// off the command line.
-pub fn codex_overrides(info: &BridgeInfo, window: u64) -> Vec<String> {
+pub fn codex_overrides(info: &BridgeInfo, window: u64, chat: Option<&str>) -> Vec<String> {
     let q = |s: &str| serde_json::to_string(s).unwrap_or_default();
     vec![
         "-c".into(),
-        format!("mcp_servers.{SERVER_NAME}.url={}", q(&info.url(window))),
+        format!(
+            "mcp_servers.{SERVER_NAME}.url={}",
+            q(&info.url(window, chat))
+        ),
         "-c".into(),
         format!(
             "mcp_servers.{SERVER_NAME}.bearer_token_env_var={}",
@@ -653,7 +665,7 @@ mod tests {
             token: "t".into(),
         };
         assert_eq!(
-            claude_mcp_config(&info, 7),
+            claude_mcp_config(&info, 7, None),
             json!({"mcpServers":{"sai-rs":{
                 "type":"http",
                 "url":"http://127.0.0.1:5/mcp/7",
@@ -661,7 +673,7 @@ mod tests {
             }}})
         );
         assert_eq!(
-            codex_overrides(&info, 7),
+            codex_overrides(&info, 7, None),
             [
                 "-c",
                 "mcp_servers.sai-rs.url=\"http://127.0.0.1:5/mcp/7\"",

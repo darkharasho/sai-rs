@@ -225,6 +225,22 @@ fn main() {
             link_host::init(cx);
             // Chats that were working when sai-rs last ended carry on.
             resume::init(cx);
+            // Results of peer chats (swarm) reach the chats that asked.
+            {
+                let (tx, rx) = async_channel::unbounded::<swarm::watch::Delivery>();
+                swarm::watch::set_notifier(tx);
+                cx.spawn(async move |cx| {
+                    while let Ok(d) = rx.recv().await {
+                        cx.update(|cx| resume::deliver(d.project, d.chat_id, d.text, cx));
+                    }
+                })
+                .detach();
+                let dir = link_host::link_dir(cx);
+                std::thread::Builder::new()
+                    .name("peer-watch-restart".into())
+                    .spawn(move || swarm::watch::restart(&dir))
+                    .ok();
+            }
             tray::init(cx);
             autostart::init(cx);
             // Started at login with the tray on: stay there until asked.
@@ -252,6 +268,9 @@ fn main() {
                 }
                 Ok((info, calls)) => {
                     cx.set_global(Bridge(info));
+                    cx.background_executor()
+                        .spawn(async { project_model::sweep_bridge_configs() })
+                        .detach();
                     cx.spawn(async move |cx| {
                         while let Ok(call) = calls.recv().await {
                             // `peer_*` calls wait on other computers: run each on
@@ -287,6 +306,7 @@ fn main() {
                             let (reply, _) = async_channel::bounded(1);
                             let notice = sai_bridge::ToolCall {
                                 window: None,
+                                chat: None,
                                 name: "notify".into(),
                                 args: serde_json::json!({ "message": message }),
                                 reply,

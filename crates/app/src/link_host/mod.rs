@@ -690,6 +690,7 @@ fn start_server(
                 features::PUSH,
                 features::AGENTS,
                 features::AGENT_CLONE,
+                features::AGENT_BUNDLE,
             ]
             .map(String::from)
             .to_vec(),

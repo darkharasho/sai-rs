@@ -115,6 +115,28 @@ PREPARING) or the `error`. The picker accepts machines that would clone,
 behind ones that already have the project. AGENTS ON covers cloning too
 (my call: it only ever writes inside the clone folder).
 
+## Peers as subagents
+
+Added 2026-12-24 at the user's request ("other sai-rs instances linked can
+almost act like sub agents", option A of three): peer chats behave like a
+background subagent does for the asking agent.
+
+- `peer_chat_start` returns at once. A watcher here follows the peer chat
+  (`swarm/watch.rs`, kept in `<link dir>/peer-watches.json` across
+  restarts). When its turn ends, the asking chat gets a message (queued if
+  it's mid-turn, else sent, which starts a turn) with the peer's final
+  reply, errors, and where its commits went; when it waits on an approval
+  or question, a message says so (its owner answers there). The same for
+  `peer_chat_send`. `peer_chat_stop` ends the watch.
+- Code goes both ways as git bundles over the link, never through the
+  remote: the job carries the asking side's base commit (HEAD, or `base`,
+  e.g. a peer branch to review) plus whatever its origin lacks; the result
+  comes back as real commits (leftovers committed on the peer first) in the
+  local branch `peer/<machine>/<chat id prefix>`. Uncommitted changes here
+  don't go; the tool result says so.
+- The bridge URL names the chat (`/mcp/<window>/<chat>`), so a tool call
+  knows which chat to answer later.
+
 ## Testing
 
 - `sai-link`-level tests: a desktop pairs with another as `desktop` and both

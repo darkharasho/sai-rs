@@ -209,12 +209,24 @@ fn handle(
     // browser post here (DNS rebinding): ask for the token before reading
     // a body, and turn away pages from other origins.
     let path = target.split('?').next().unwrap_or("");
-    let window = match path.strip_prefix(PATH) {
-        Some("") | Some("/") => None,
-        Some(rest) => match rest.strip_prefix('/').and_then(|w| w.parse::<u64>().ok()) {
-            Some(w) => Some(w),
-            None => return Ok(Response::empty(404)),
-        },
+    // `/mcp`, `/mcp/<window>` or `/mcp/<window>/<chat id>`.
+    let (window, chat) = match path.strip_prefix(PATH) {
+        Some("") | Some("/") => (None, None),
+        Some(rest) => {
+            let mut parts = rest.trim_start_matches('/').splitn(2, '/');
+            let window = parts.next().and_then(|w| w.parse::<u64>().ok());
+            let chat = parts.next().map(str::to_string);
+            let chat_ok = chat.as_deref().is_none_or(|c| {
+                !c.is_empty()
+                    && c.len() <= 64
+                    && c.chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+            });
+            match window {
+                Some(w) if chat_ok => (Some(w), chat),
+                _ => return Ok(Response::empty(404)),
+            }
+        }
         None => return Ok(Response::empty(404)),
     };
     if origin.is_some_and(|o| !local_origin(&o)) {
@@ -265,10 +277,13 @@ fn handle(
     // Batches were in the 2025-03-26 revision only; answering them is cheap.
     let reply = match msg {
         Value::Array(msgs) => {
-            let out: Vec<Value> = msgs.iter().filter_map(|m| respond(m, tx, window)).collect();
+            let out: Vec<Value> = msgs
+                .iter()
+                .filter_map(|m| respond(m, tx, window, chat.as_deref()))
+                .collect();
             (!out.is_empty()).then_some(Value::Array(out))
         }
-        msg => respond(&msg, tx, window),
+        msg => respond(&msg, tx, window, chat.as_deref()),
     };
     Ok(match reply {
         Some(v) => Response::json(200, &v),
