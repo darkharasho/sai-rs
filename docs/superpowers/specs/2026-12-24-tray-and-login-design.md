@@ -31,7 +31,7 @@ Asked for on 2026-12-24; the calls below are mine.
   D-Bus, so no GTK loop and no second GTK next to WebKitGTK's. KDE shows it;
   GNOME needs the AppIndicator extension (Ubuntu has it on). The Flatpak
   gets `--talk-name=org.kde.StatusNotifierWatcher` and
-  `--own-name=org.kde.StatusNotifierItem-*`.
+  `--own-name=org.kde.*` (Flatpak takes wildcards only after a dot).
 
 ## Limits
 

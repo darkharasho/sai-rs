@@ -26,7 +26,7 @@ sed -e "s/@VERSION@/$version/" -e "s/@DATE@/$(date -u +%F)/" "$here/$id.metainfo
 
 # The editor works on your files and runs your tools on the host
 # (flatpak-spawn --host, via org.freedesktop.Flatpak). The tray icon is a
-# StatusNotifierItem (its watcher, and its own item name).
+# StatusNotifierItem (its watcher, and an `org.kde.*` name: Flatpak takes wildcards only after a dot).
 flatpak build-finish "$work/app" \
   --command=sai-rs \
   --share=ipc --share=network \
@@ -36,7 +36,7 @@ flatpak build-finish "$work/app" \
   --talk-name=org.freedesktop.secrets \
   --talk-name=org.freedesktop.Notifications \
   --talk-name=org.kde.StatusNotifierWatcher \
-  --own-name=org.kde.StatusNotifierItem-*
+  --own-name=org.kde.*
 
 flatpak build-export --update-appstream "$work/repo" "$work/app" stable
 flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo "$work/repo" "$out" "$id" stable
