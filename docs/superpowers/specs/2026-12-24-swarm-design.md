@@ -26,11 +26,11 @@ The user asked to dive in without a design round; the calls below are mine.
   owner's checkout.
 - The agent reads progress, sends follow-ups, stops it, and fetches the
   result as a patch it can apply here.
+- A machine without a clone clones the project itself and its agent sets
+  it up first (added 2026-12-24 at the user's request; see Cloning).
 
 ## Non-goals
 
-- Copying the repository to a machine that has no clone. The target needs
-  the project already (it's listed as missing otherwise).
 - Remote approvals answered by the asking agent. Approvals stay on the
   target (its desktop or a paired phone), as the link spec says.
 - A scheduler that splits a task by itself. The agent decides the pieces;
@@ -91,6 +91,29 @@ chats here** (`may_start_agent_chats`).
 
 These block, so the app runs them on their own thread and never on the UI
 thread. Connections to paired computers are kept open and reused.
+
+## Cloning
+
+When `agent.start` names a repository the target doesn't have, the asking
+side sends its own `origin` URL (`clone_url`; https or ssh only) and the
+target clones it with its own git credentials into `link.clone_dir`
+(Settings › Devices › Clone folder, default `~/sai-projects`), as the repo
+name, reusing an existing clone of the same repo there. Nothing prompts:
+a private repo the target can't reach fails with git's message. The fresh
+clone joins the target's recent projects, so later jobs find it.
+
+The chat's first message then starts with a note asking its agent to set
+the project up (toolchains, dependencies, a first build, per its README
+and CI config) before the task. Setup is the agent's job, not a fixed
+script: projects differ too much, and the agent can read them. It runs
+under the target's approval mode like everything else.
+
+Because cloning (and a big repo's worktree) can outlast a request,
+`agent.start` answers with the chat id first and prepares in the
+background; `agent.read` reports `preparing` (`peer_chat_read` says
+PREPARING) or the `error`. The picker accepts machines that would clone,
+behind ones that already have the project. AGENTS ON covers cloning too
+(my call: it only ever writes inside the clone folder).
 
 ## Testing
 

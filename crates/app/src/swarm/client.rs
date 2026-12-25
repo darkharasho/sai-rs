@@ -22,7 +22,7 @@ use sai_link::{
 };
 use serde_json::{Value, json};
 
-use super::{Candidate, Effort, Facts, Needs, normalize_os, pick, repo_of};
+use super::{Candidate, Effort, Facts, Needs, normalize_os, normalize_remote, origin_url, pick};
 
 /// How long a quick request may take.
 const QUICK: Duration = Duration::from_secs(15);
@@ -108,14 +108,24 @@ fn find<'a>(all: &'a [Pairing], name: &str) -> Result<&'a Pairing, String> {
 struct Probe {
     pairing: Pairing,
     info: Result<Value, String>,
+    /// It clones projects it doesn't have.
+    clones: bool,
 }
 
-fn probe(dir: &Path, p: &Pairing) -> Result<Value, String> {
-    let c = client(dir, p)?;
-    if !c.host_info().features.iter().any(|f| f == features::AGENTS) {
-        return Err(format!("{} runs an older sai-rs without swarm", p.name));
+fn probe(dir: &Path, p: &Pairing) -> (Result<Value, String>, bool) {
+    let c = match client(dir, p) {
+        Ok(c) => c,
+        Err(e) => return (Err(e), false),
+    };
+    let features = c.host_info().features;
+    if !features.iter().any(|f| f == features::AGENTS) {
+        return (
+            Err(format!("{} runs an older sai-rs without swarm", p.name)),
+            false,
+        );
     }
-    c.request(ops::PEER_INFO, json!({}), QUICK)
+    let clones = features.iter().any(|f| f == features::AGENT_CLONE);
+    (c.request(ops::PEER_INFO, json!({}), QUICK), clones)
 }
 
 /// Ask every paired computer at once.
@@ -125,8 +135,12 @@ fn probe_all(dir: &Path) -> Vec<Probe> {
         .map(|p| {
             let dir = dir.to_path_buf();
             std::thread::spawn(move || {
-                let info = probe(&dir, &p);
-                Probe { pairing: p, info }
+                let (info, clones) = probe(&dir, &p);
+                Probe {
+                    pairing: p,
+                    info,
+                    clones,
+                }
             })
         })
         .collect();
@@ -137,15 +151,27 @@ fn probe_all(dir: &Path) -> Vec<Probe> {
 struct Project {
     repo: Option<String>,
     name: Option<String>,
+    /// `origin` as configured here: what a machine without the project
+    /// clones (https or ssh only).
+    clone_url: Option<String>,
 }
 
 impl Project {
     fn of(root: Option<&Path>) -> Project {
+        let url = root.and_then(origin_url);
+        let repo = url.as_deref().and_then(normalize_remote);
+        let clone_url = url.filter(|u| {
+            repo.is_some()
+                && (u.starts_with("https://")
+                    || u.starts_with("ssh://")
+                    || (!u.contains("://") && u.contains('@')))
+        });
         Project {
-            repo: root.and_then(repo_of),
+            repo,
             name: root
                 .and_then(|r| r.file_name())
                 .map(|n| n.to_string_lossy().into_owned()),
+            clone_url,
         }
     }
 
@@ -170,6 +196,7 @@ impl Project {
 
 fn candidate(p: &Probe, project: &Project) -> Candidate {
     let info = p.info.as_ref().ok();
+    let has_project = info.is_some_and(|i| project.there(i).is_some());
     let facts = info
         .and_then(|i| serde_json::from_value::<Facts>(i.clone()).ok())
         .unwrap_or_default();
@@ -180,7 +207,8 @@ fn candidate(p: &Probe, project: &Project) -> Candidate {
             .and_then(|i| i.get("accepts_agents"))
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        has_project: info.is_some_and(|i| project.there(i).is_some()),
+        has_project,
+        can_clone: !has_project && p.clones && project.clone_url.is_some(),
         busy: info
             .and_then(|i| i.get("busy"))
             .and_then(Value::as_u64)
@@ -206,6 +234,9 @@ fn describe(p: &Probe, project: &Project) -> String {
             let f = &c.facts;
             let here = match project.there(i) {
                 Some(root) => format!("has this project at {root}"),
+                None if c.can_clone => {
+                    "no clone of this project yet (it clones and sets it up when given work)".into()
+                }
                 None => "no clone of this project".into(),
             };
             format!(
@@ -314,6 +345,7 @@ fn start(dir: &Path, root: Option<&Path>, args: &Value) -> Result<String, String
         "prompt": prompt,
         "repo": project.repo,
         "name": project.name,
+        "clone_url": project.clone_url,
         "effort": match effort {
             Effort::Low => "low",
             Effort::Medium => "medium",
@@ -332,6 +364,13 @@ fn start(dir: &Path, root: Option<&Path>, args: &Value) -> Result<String, String
     let mut out = format!("Started on {} ({os}): chat_id {id}", target.name);
     if let Some(b) = r.get("branch").and_then(Value::as_str) {
         out.push_str(&format!(", in its own worktree on branch {b}"));
+    }
+    if r.get("cloning").and_then(Value::as_bool).unwrap_or(false) {
+        out.push_str(
+            ". It had no copy of this project, so it is cloning it now; its agent sets the project up (toolchains, dependencies, a first build) before the task",
+        );
+    } else if r.get("preparing").and_then(Value::as_bool).unwrap_or(false) {
+        out.push_str(", in its own worktree (being made)");
     }
     if let Some(m) = r.get("approval_mode").and_then(Value::as_str) {
         out.push_str(&format!(", approvals: {m}"));
@@ -432,10 +471,27 @@ fn read(dir: &Path, args: &Value) -> Result<String, String> {
         let total = r.get("total").and_then(Value::as_u64).unwrap_or(from);
         let busy = r.get("busy").and_then(Value::as_bool).unwrap_or(false);
         let needs = r.get("needs").and_then(Value::as_str).map(str::to_string);
+        let preparing = r
+            .get("preparing")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if let Some(e) = r.get("error").and_then(Value::as_str) {
+            return Err(format!(
+                "FAILED: the chat on {} couldn't start: {e}",
+                p.name
+            ));
+        }
         if from < total {
             continue; // More pages already there.
         }
-        if !busy || needs.is_some() || Instant::now() >= end {
+        let waiting = busy || preparing.is_some();
+        if !waiting || needs.is_some() || Instant::now() >= end {
+            if let Some(stage) = preparing {
+                return Ok(format!(
+                    "PREPARING: {} is {stage}; the chat starts when that's done. Read again (with wait_s) to follow it.",
+                    p.name
+                ));
+            }
             break (busy, needs);
         }
         std::thread::sleep(POLL);
@@ -553,17 +609,20 @@ mod tests {
         let p = Project {
             repo: Some("github.com/x/one".into()),
             name: Some("zzz".into()),
+            clone_url: None,
         };
         assert_eq!(p.there(&info).as_deref(), Some("/a/one"));
         let p = Project {
             repo: None,
             name: Some("two".into()),
+            clone_url: None,
         };
         assert_eq!(p.there(&info).as_deref(), Some("/a/two"));
         // A repo that isn't there doesn't fall back to a same-named folder.
         let p = Project {
             repo: Some("github.com/x/two".into()),
             name: Some("two".into()),
+            clone_url: None,
         };
         assert_eq!(p.there(&info), None);
     }

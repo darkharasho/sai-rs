@@ -51,9 +51,28 @@ pub struct Link {
     /// How paired devices see this computer. Empty means its hostname
     /// (see [`Link::display_name`]).
     pub name: String,
+    /// Where repositories cloned for other computers' agents go (swarm).
+    /// Empty means `~/sai-projects` (see [`Link::clone_root`]).
+    pub clone_dir: String,
 }
 
 impl Link {
+    /// The folder fresh clones for agents on other computers go in: the
+    /// setting (`~` expanded), else `~/sai-projects`.
+    pub fn clone_root(&self) -> std::path::PathBuf {
+        let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+        let dir = self.clone_dir.as_str();
+        if dir.is_empty() {
+            home.join("sai-projects")
+        } else if dir == "~" {
+            home
+        } else if let Some(rest) = dir.strip_prefix("~/").or_else(|| dir.strip_prefix("~\\")) {
+            home.join(rest)
+        } else {
+            std::path::PathBuf::from(dir)
+        }
+    }
+
     /// The name devices see: `name`, or this computer's hostname. Looked up
     /// only when asked (on macOS that runs `scutil`), never at startup.
     pub fn display_name(&self) -> String {
@@ -331,6 +350,7 @@ impl Settings {
             self.git.commit_model = Git::default().commit_model;
         }
         self.link.name = self.link.name.trim().to_string();
+        self.link.clone_dir = self.link.clone_dir.trim().to_string();
     }
 }
 
@@ -420,6 +440,7 @@ commit_model = "haiku"  # the Claude model that writes commit messages
 [link]
 enabled = false  # serve chats to paired phones and computers (sai link); pairing turns it on
 name = ""        # how paired devices see this computer; empty = its hostname
+clone_dir = ""   # where repos cloned for other computers' agents go; empty = ~/sai-projects
 
 # Extra key bindings. "secondary" means cmd on macOS and ctrl elsewhere.
 # The command palette shows every action's id.
@@ -769,6 +790,10 @@ mod tests {
         assert_eq!(s.link.display_name(), "desk");
         let s = Settings::parse("[link]\nname = \"\"\n").unwrap();
         assert_eq!(s.link.display_name(), hostname());
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(s.link.clone_root(), home.join("sai-projects"));
+        let s = Settings::parse("[link]\nclone_dir = \" ~/src \"\n").unwrap();
+        assert_eq!(s.link.clone_root(), home.join("src"));
     }
 
     #[test]

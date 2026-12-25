@@ -475,7 +475,18 @@ impl ProjectModel {
         origin: Option<String>,
         cx: &mut Context<Self>,
     ) -> String {
-        let id = uuid::Uuid::new_v4().to_string();
+        self.new_chat_as(uuid::Uuid::new_v4().to_string(), provider, origin, cx)
+    }
+
+    /// [`Self::new_chat`] with an id chosen beforehand (an agent on another
+    /// computer was told it before the chat could be made).
+    pub fn new_chat_as(
+        &mut self,
+        id: String,
+        provider: ProviderKind,
+        origin: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> String {
         let mut core = ChatCore::new(id.clone(), provider, self.root.clone());
         core.origin = origin;
         self.chats.insert(id.clone(), core);

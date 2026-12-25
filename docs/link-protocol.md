@@ -321,10 +321,10 @@ MUST be ignored (not an error). Fields marked optional may be absent or
 - `features` (absent means none): strings; this version defines `chat`,
   `workspaces`, `notify`, `files`, `buffer`, `canvas`, `chat_unqueue`,
   `attachments`, `term`, `buffer_edit`, `git`, `search`,
-  `buffer_revert`, `push` and `agents`. A side hides what the other doesn't list and ignores
+  `buffer_revert`, `push`, `agents` and `agent_clone`. A side hides what the other doesn't list and ignores
   unknown names. `files`, `buffer`, `canvas`, `chat_unqueue`,
   `attachments`, `term`, `buffer_edit`, `git`, `search`,
-  `buffer_revert`, `push` and `agents` were added later
+  `buffer_revert`, `push`, `agents` and `agent_clone` were added later
   (phase 2a and after) without a version bump: a desktop without them
   answers their ops and topics with `unknown op` and `unknown topic`.
   `chat_unqueue` means the desktop serves `chat.unqueue` (it comes with
@@ -336,7 +336,9 @@ MUST be ignored (not an error). Fields marked optional may be absent or
   `search/<root>` topics; `buffer_revert` that it serves `buffer.revert`
   (it comes with `buffer_edit`); `push` that it serves the `push.*` ops
   and sends notifications through the relay; `agents` that it serves
-  `peer.info` and the `agent.*` ops. Devices send no features.
+  `peer.info` and the `agent.*` ops; `agent_clone` that `agent.start`
+  clones a project it lacks (`clone_url`) and answers before the chat
+  starts. Devices send no features.
 
 Each side sends exactly one `hello`: the device first, then the desktop
 (sections 4.4 and 5).
@@ -881,21 +883,37 @@ connect to the other as a device. All need feature `agents`.
 - The `agent.*` ops answer `ok:false` unless the device is a paired
   `desktop` whose pairing allows agent chats (`may_start_agent_chats`,
   set by this desktop's owner; off by default).
-- `agent.start {prompt, repo?, name?, provider?, model?, effort?,
-  approval_mode?}`: start a chat in the project whose `repo` matches (when
-  `repo` is given), else whose folder name matches `name`, and send it
-  `prompt`. `effort` is `low`, `medium` or `high`; when `model` is absent
+- `agent.start {prompt, repo?, name?, clone_url?, provider?, model?,
+  effort?, approval_mode?}`: start a chat in the project whose `repo`
+  matches (when `repo` is given), else whose folder name matches `name`,
+  and send it `prompt`. With `agent_clone`, a desktop that has no such
+  project clones `clone_url` (which must be an `https://`, `ssh://` or
+  `user@host:path` URL of `repo`; nothing else is cloned) into its clone
+  folder (`link.clone_dir`, default `~/sai-projects`) as `<repo name>`
+  (or `<repo name>-<owner>`, then numbered), reusing a clone of the same
+  repository already there, and adds it to its recent projects. Its own git
+  credentials are used and nothing prompts (`GIT_TERMINAL_PROMPT=0`, ssh in
+  batch mode). The first message of a chat in a fresh clone asks its agent
+  to set the project up (toolchains, dependencies, a first build) before
+  the task. `effort` is `low`, `medium` or `high`; when `model` is absent
   it picks Claude's `haiku`, `sonnet` or `opus`. The approval mode is the
   one asked for, but never looser than this desktop's default (`ask` <
   `auto-edits` < `bypass`); without one, the default. In a git repository
   the chat runs in its own chat worktree (it fails rather than run in the
   owner's checkout). The chat's `origin` is `<device name> · agent`.
-  Returns `{chat_id, project, branch, approval_mode}` (`branch` is `null`
-  outside git).
+  With `agent_clone` it answers once the project is known, before any
+  clone or worktree: `{chat_id, project, preparing: true, cloning,
+  approval_mode}`, where `cloning` says a clone is being made. The chat
+  exists once preparing is over; until then `agent.read` reports it.
+  (Without `agent_clone`, the answer comes after the chat started and is
+  `{chat_id, project, branch, approval_mode}`.)
 - `agent.read {chat_id, from?}`: the chat's items from index `from`
   (default 0; at most 300), as `{busy, working, needs, items, next,
-  total}`. `needs` is `approval` or `question` while the chat waits on its
-  owner, else `null`; `next` is the index to read from next.
+  total, preparing, error}`. `needs` is `approval` or `question` while the
+  chat waits on its owner, else `null`; `next` is the index to read from
+  next. `preparing` is what the desktop is doing before the chat starts
+  (say `cloning github.com/o/r into /home/u/sai-projects/r`), else `null`;
+  `error` why preparing failed, else `null` (then `items` is empty).
 - `agent.diff {chat_id}`: everything the chat's worktree changed since it
   forked from the project's `HEAD`, commits, edits and untracked files
   together, as one `git apply`-able patch with binary hunks:

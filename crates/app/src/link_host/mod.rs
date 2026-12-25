@@ -295,6 +295,8 @@ impl Host for AppHost {
 struct Sources {
     chats_dir: PathBuf,
     recent: fn() -> Vec<PathBuf>,
+    /// Adds a project to the recent ones (a fresh clone for an agent).
+    remember: fn(&Path),
 }
 
 /// A chat a device holds.
@@ -353,6 +355,8 @@ struct State {
     gits: git::Gits,
     /// Notifications to phones that are away.
     push: push::Push,
+    /// Agent chats being set up (cloned, worktree made) before they exist.
+    agent_prep: HashMap<String, agents::Prep>,
 }
 
 type Shared = Rc<RefCell<State>>;
@@ -410,6 +414,7 @@ fn start_once(cx: &mut App) {
     let sources = Sources {
         chats_dir: log::chats_dir(),
         recent: crate::workspace::recent,
+        remember: crate::workspace::remember,
     };
     let dir = link_dir(cx);
     let relay = sai_link::relay_url();
@@ -618,6 +623,7 @@ pub(crate) fn start_for_test(cx: &mut App, dir: PathBuf) -> u16 {
     let sources = Sources {
         chats_dir: dir.join("chats"),
         recent: Vec::new,
+        remember: |_| {},
     };
     let opts = sai_link::ServerOptions {
         relay_url: None,
@@ -683,6 +689,7 @@ fn start_server(
                 features::BUFFER_REVERT,
                 features::PUSH,
                 features::AGENTS,
+                features::AGENT_CLONE,
             ]
             .map(String::from)
             .to_vec(),
@@ -708,6 +715,7 @@ fn start_server(
         terms: term::Terms::default(),
         gits: git::Gits::default(),
         push,
+        agent_prep: HashMap::new(),
     }));
     watch_projects(&st, cx);
     cx.spawn(async move |cx| {
@@ -1973,6 +1981,7 @@ pub(super) mod tests {
             let sources = Sources {
                 chats_dir: chats.clone(),
                 recent: Vec::new,
+                remember: |_| {},
             };
             let desk = desk.clone();
             let d = desk.clone();
@@ -2812,6 +2821,7 @@ pub(super) mod tests {
                 sources: Sources {
                     chats_dir: fx.root.join("chats"),
                     recent: Vec::new,
+                    remember: |_| {},
                 },
                 ui: LinkUi::global(cx),
                 subs: HashMap::new(),
@@ -2826,6 +2836,7 @@ pub(super) mod tests {
                 terms: term::Terms::default(),
                 gits: git::Gits::default(),
                 push: push::Push::new(fx.desk.clone(), NO_RELAY.into()),
+                agent_prep: HashMap::new(),
             }))
         });
         let gone = Peer {

@@ -223,6 +223,9 @@ pub mod features {
     /// The desktop serves `peer.info` and the `agent.*` ops: agents on
     /// paired desktops may start chats here (when its owner allows).
     pub const AGENTS: &str = "agents";
+    /// `agent.start` clones a project it doesn't have (`clone_url`), and
+    /// `agent.read` reports `preparing` and `error`.
+    pub const AGENT_CLONE: &str = "agent_clone";
 }
 
 #[cfg(test)]

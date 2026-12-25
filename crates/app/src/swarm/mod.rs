@@ -126,16 +126,21 @@ pub fn normalize_remote(url: &str) -> Option<String> {
     (rest.contains('/') && !rest.starts_with('/')).then_some(rest)
 }
 
-/// The normalized `origin` of the repository at `dir` (runs git).
-pub fn repo_of(dir: &Path) -> Option<String> {
+/// The `origin` URL of the repository at `dir`, as configured (runs git).
+pub fn origin_url(dir: &Path) -> Option<String> {
     let out = sai_git::command(dir)
         .args(["remote", "get-url", "origin"])
         .output()
         .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    normalize_remote(&String::from_utf8_lossy(&out.stdout))
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|u| !u.is_empty())
+}
+
+/// The normalized `origin` of the repository at `dir` (runs git).
+pub fn repo_of(dir: &Path) -> Option<String> {
+    normalize_remote(&origin_url(dir)?)
 }
 
 /// How much a job asks of a machine.
@@ -190,6 +195,8 @@ pub struct Candidate {
     pub accepts: bool,
     /// It has a clone of the project the job is for.
     pub has_project: bool,
+    /// It doesn't, but would clone it.
+    pub can_clone: bool,
     pub facts: Facts,
     /// Chats working there now.
     pub busy: u32,
@@ -219,8 +226,8 @@ pub fn pick(cands: &[Candidate], needs: &Needs) -> Result<usize, String> {
                 Some("offline")
             } else if !c.accepts {
                 Some("doesn't let agents from here start chats")
-            } else if !c.has_project {
-                Some("has no clone of this project")
+            } else if !c.has_project && !c.can_clone {
+                Some("has no clone of this project and can't clone it")
             } else if os.as_deref().is_some_and(|o| o != c.facts.os) {
                 Some("wrong OS")
             } else if needs
@@ -244,20 +251,21 @@ pub fn pick(cands: &[Candidate], needs: &Needs) -> Result<usize, String> {
         })
         .map(|(i, _)| i)
         .collect();
+    // A machine that has the project beats one that would clone it first.
     let size = |c: &Candidate| (c.facts.cpus, c.facts.memory_mb);
     let best = match needs.effort {
-        Effort::High => fits
-            .iter()
-            .copied()
-            .max_by_key(|&i| (size(&cands[i]), std::cmp::Reverse(cands[i].busy))),
-        Effort::Medium => fits
-            .iter()
-            .copied()
-            .min_by_key(|&i| (cands[i].busy, std::cmp::Reverse(size(&cands[i])))),
-        Effort::Low => fits
-            .iter()
-            .copied()
-            .min_by_key(|&i| (cands[i].busy, size(&cands[i]))),
+        Effort::High => fits.iter().copied().max_by_key(|&i| {
+            let c = &cands[i];
+            (c.has_project, size(c), std::cmp::Reverse(c.busy))
+        }),
+        Effort::Medium => fits.iter().copied().min_by_key(|&i| {
+            let c = &cands[i];
+            (!c.has_project, c.busy, std::cmp::Reverse(size(c)))
+        }),
+        Effort::Low => fits.iter().copied().min_by_key(|&i| {
+            let c = &cands[i];
+            (!c.has_project, c.busy, size(c))
+        }),
     };
     best.ok_or_else(|| {
         if cands.is_empty() {
@@ -296,6 +304,7 @@ mod tests {
             online: true,
             accepts: true,
             has_project: true,
+            can_clone: false,
             facts: Facts {
                 os: os.into(),
                 arch: "x86_64".into(),
@@ -340,6 +349,19 @@ mod tests {
         assert!(e.contains("titan: offline"), "{e}");
         assert!(e.contains("venus: doesn't let agents"), "{e}");
         assert!(e.contains("mini: has no clone"), "{e}");
+        // One that would clone it fits, behind one that has it.
+        let mut cloner = cand("mini", "macos", 64, 128_000, 0);
+        cloner.has_project = false;
+        cloner.can_clone = true;
+        let has = cand("titan", "linux", 8, 16_000, 3);
+        let n = Needs::default();
+        assert_eq!(pick(&[cloner.clone(), has.clone()], &n), Ok(1));
+        assert_eq!(pick(&[cloner.clone()], &n), Ok(0));
+        let n = Needs {
+            effort: Effort::High,
+            ..Needs::default()
+        };
+        assert_eq!(pick(&[cloner, has], &n), Ok(1));
         assert!(
             pick(&[], &Needs::default())
                 .unwrap_err()

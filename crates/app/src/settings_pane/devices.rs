@@ -25,7 +25,7 @@ use super::fields::{Field, hint, text, toggle};
 use crate::link_host::{self, LinkHostEvent, LinkUi, PairingReply};
 
 /// The settings rows at the top of the page.
-pub static FIELDS: [Field; 2] = [
+pub static FIELDS: [Field; 3] = [
     hint(
         toggle("link", "enabled", "Allow paired devices to connect", |s| {
             s.link.enabled
@@ -38,6 +38,13 @@ pub static FIELDS: [Field; 2] = [
             s.link.display_name()
         }),
         "What paired devices call this computer.",
+    ),
+    hint(
+        text("link", "clone_dir", "Clone folder", "~/sai-projects", |s| {
+            s.link.clone_dir.clone()
+        }),
+        "Where this computer clones a project an agent on another computer \
+         sends work for, when it has no clone yet.",
     ),
 ];
 

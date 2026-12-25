@@ -185,6 +185,103 @@ fn find_project(roots: &[PathBuf], repo: Option<&str>, name: Option<&str>) -> Op
         .cloned()
 }
 
+/// An agent chat being set up: what it's doing, or why it failed.
+pub(super) struct Prep {
+    stage: String,
+    error: Option<String>,
+}
+
+fn set_prep(st: &Shared, id: &str, stage: Option<String>, error: Option<String>) {
+    let mut s = st.borrow_mut();
+    match (stage, error) {
+        (None, None) => {
+            s.agent_prep.remove(id);
+        }
+        (stage, error) => {
+            s.agent_prep.insert(
+                id.to_string(),
+                Prep {
+                    stage: stage.unwrap_or_default(),
+                    error,
+                },
+            );
+        }
+    }
+}
+
+/// A URL this desktop may clone for an agent: https, ssh or scp-like
+/// `user@host:path`, naming `repo`. No local paths, `file://` or `ext::`
+/// transports, and nothing git could read as an option.
+fn clone_url_ok(url: &str, repo: &str) -> bool {
+    let shape = url.starts_with("https://")
+        || url.starts_with("ssh://")
+        || (!url.contains("://") && url.split_once(':').is_some_and(|(a, _)| a.contains('@')));
+    #[cfg(test)]
+    let shape = shape || std::path::Path::new(url).is_absolute();
+    shape
+        && !url.starts_with('-')
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+        && (swarm::normalize_remote(url).as_deref() == Some(repo) || cfg!(test))
+}
+
+/// Where a fresh clone of `repo` goes under `base`: `<repo name>`, else
+/// `<repo name>-<owner>`, else numbered. An existing clone of the same
+/// repository there is reused (`true`).
+fn clone_dest(base: &std::path::Path, repo: &str) -> (PathBuf, bool) {
+    let mut parts = repo.rsplit('/');
+    let name = parts.next().unwrap_or("project").to_string();
+    let owner = parts.next().unwrap_or("repo").to_string();
+    let mut tries = vec![name.clone(), format!("{name}-{owner}")];
+    tries.extend((2..100).map(|n| format!("{name}-{n}")));
+    for t in tries {
+        let p = base.join(&t);
+        if !p.exists() {
+            return (p, false);
+        }
+        if swarm::repo_of(&p).as_deref() == Some(repo) {
+            return (p, true);
+        }
+    }
+    (
+        base.join(format!("{name}-{}", uuid::Uuid::new_v4().simple())),
+        false,
+    )
+}
+
+/// `git clone` `url` into `dest` (made here), non-interactively.
+fn clone_into(url: &str, dest: &std::path::Path) -> Result<(), String> {
+    let parent = dest.parent().ok_or("bad clone folder")?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("couldn't make {}: {e}", parent.display()))?;
+    let mut cmd = sai_git::command(parent);
+    // Never wait on a prompt nobody sees (host keys, passwords).
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+    let dest_s = dest.to_str().ok_or("clone folder isn't valid UTF-8")?;
+    let out = cmd
+        .args(["clone", "--quiet", "--", url, dest_s])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let _ = std::fs::remove_dir_all(dest);
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// What a fresh clone's first message starts with.
+const FRESH_CLONE: &str = "Note: this computer had no copy of this project, so sai-rs just cloned it for this task. Before the task, set the project up so it builds and its tests can run here: install the toolchains and dependencies it needs (check its README, CONTRIBUTING, lockfiles and CI config), and build it once. Say briefly what you installed. Then do the task:\n\n";
+
+/// How `agent.start` gets its project.
+enum Plan {
+    /// A project this desktop has.
+    Have(PathBuf),
+    /// Clone `url` to the path (`true`: a clone is already there).
+    Clone(String, PathBuf, bool),
+}
+
 fn agent_start(st: &Shared, peer: &Peer, args: Value, reply: Reply, cx: &mut App) {
     let prompt = match str_arg(&args, "prompt") {
         Ok(p) if !p.trim().is_empty() => p,
@@ -193,7 +290,9 @@ fn agent_start(st: &Shared, peer: &Peer, args: Value, reply: Reply, cx: &mut App
             return;
         }
     };
-    let settings = AppSettings::get(cx).chat.clone();
+    let all = AppSettings::get(cx);
+    let settings = all.chat.clone();
+    let clone_root = all.link.clone_root();
     let provider = match args.get("provider").and_then(Value::as_str) {
         Some(p) => match ProviderKind::from_id(p) {
             Some(k) => k,
@@ -230,102 +329,161 @@ fn agent_start(st: &Shared, peer: &Peer, args: Value, reply: Reply, cx: &mut App
         .and_then(Value::as_str)
         .map(|r| swarm::normalize_remote(r).unwrap_or_else(|| r.to_lowercase()));
     let name = args.get("name").and_then(Value::as_str).map(str::to_string);
+    let clone_url = args
+        .get("clone_url")
+        .and_then(Value::as_str)
+        .map(|u| u.trim().to_string());
     if repo.is_none() && name.is_none() {
         let _ = reply.send(Err("say which project: repo or name".into()));
         return;
     }
+    if let (Some(u), Some(r)) = (&clone_url, &repo)
+        && !clone_url_ok(u, r)
+    {
+        let _ = reply.send(Err(format!(
+            "won't clone {u}: not an https or ssh URL of {r}"
+        )));
+        return;
+    }
     let roots = known_roots(st, cx);
     let origin = format!("{} · agent", peer.name);
+    let mode_text = match mode {
+        ApprovalMode::Ask => "ask",
+        ApprovalMode::AutoEdits => "auto-edits",
+        ApprovalMode::Bypass => "bypass",
+    };
     let st = st.clone();
     cx.spawn(async move |cx| {
-        let (r, n) = (repo.clone(), name.clone());
-        let found = cx
+        let (r, n, u) = (repo.clone(), name.clone(), clone_url.clone());
+        let plan = cx
             .background_executor()
             .spawn(async move {
-                let root = find_project(&roots, r.as_deref(), n.as_deref())?;
-                let canonical = dunce::canonicalize(&root).unwrap_or(root);
-                let git = sai_git::repo_root(&canonical).is_some();
-                Some((canonical, git))
+                if let Some(root) = find_project(&roots, r.as_deref(), n.as_deref()) {
+                    return Some(Plan::Have(dunce::canonicalize(&root).unwrap_or(root)));
+                }
+                let (url, repo) = (u?, r?);
+                let (dest, there) = clone_dest(&clone_root, &repo);
+                Some(Plan::Clone(url, dest, there))
             })
             .await;
-        let Some((root, git)) = found else {
-            let what = repo.or(name).unwrap_or_default();
+        let Some(plan) = plan else {
+            let what = repo.clone().or(name).unwrap_or_default();
             let _ = reply.send(Err(format!(
-                "no project here matches {what}; open it in sai-rs on this computer first"
+                "no project here matches {what}, and no clone URL came with it; open it in sai-rs on this computer first"
             )));
             return;
         };
-        // Held by this lease while it's set up (a chat with no agent yet
-        // would otherwise go at its first change), then by the work hold.
-        let (model, id, lease) = cx.update(|cx| {
+        // The agent hears its chat id now; cloning and the worktree can take
+        // longer than a request may (`agent.read` says what's happening).
+        let id = uuid::Uuid::new_v4().to_string();
+        let (root, cloning) = match &plan {
+            Plan::Have(r) => (r.clone(), false),
+            Plan::Clone(_, d, there) => (d.clone(), !there),
+        };
+        let stage = if cloning {
+            format!("cloning {} into {}", repo.clone().unwrap_or_default(), root.display())
+        } else {
+            "making its worktree".to_string()
+        };
+        set_prep(&st, &id, Some(stage), None);
+        let _ = reply.send(Ok(json!({
+            "chat_id": id,
+            "project": root,
+            "preparing": true,
+            "cloning": cloning,
+            "approval_mode": mode_text,
+        })));
+        let fail = |e: String| set_prep(&st, &id, Some(String::new()), Some(e));
+        if let Plan::Clone(url, dest, false) = &plan {
+            let (u, d) = (url.clone(), dest.clone());
+            let r = cx
+                .background_executor()
+                .spawn(async move { clone_into(&u, &d) })
+                .await;
+            if let Err(e) = r {
+                return fail(format!("couldn't clone {url}: {e}"));
+            }
+        }
+        if let Plan::Clone(_, dest, _) = &plan {
+            let remember = st.borrow().sources.remember;
+            remember(dest);
+        }
+        let root = dunce::canonicalize(&root).unwrap_or(root);
+        let (r, i) = (root.clone(), id.clone());
+        let at = cx.update(|cx| worktree_at(&id, cx));
+        let prepared = cx
+            .background_executor()
+            .spawn(async move {
+                if sai_git::repo_root(&r).is_none() {
+                    return Ok(None);
+                }
+                chat_worktree::prepare(&r, &i, at.as_deref()).map(Some)
+            })
+            .await;
+        let prepared = match prepared {
+            Ok(p) => p,
+            // Never fall back to the owner's checkout.
+            Err(e) => return fail(format!("couldn't make a worktree for the chat: {e}")),
+        };
+        let prompt = if cloning {
+            format!("{FRESH_CLONE}{prompt}")
+        } else {
+            prompt
+        };
+        let sent = cx.update(|cx| {
             let model = Projects::get_or_create(&root, cx);
-            let id = model.update(cx, |m, cx| {
-                let id = m.new_chat(provider, Some(origin), cx);
+            // Tests never start a real provider CLI, even in a project
+            // made here (a fresh clone).
+            #[cfg(test)]
+            model.update(cx, |m, _| {
+                if m.start_override.is_none() {
+                    m.start_override = Some(Box::new(|| {
+                        let (_tx, rx) = async_channel::unbounded();
+                        std::mem::forget(_tx);
+                        (
+                            Box::new(crate::project_model::test_support::ScriptedSession::default())
+                                as Box<dyn sai_chat::Session>,
+                            rx,
+                        )
+                    }));
+                }
+            });
+            model.update(cx, |m, cx| {
+                m.new_chat_as(id.clone(), provider, Some(origin), cx);
                 if let Some(c) = m.core_mut(&id) {
                     c.approvals = Some(mode);
                     c.model = model_name;
                 }
-                id
             });
+            // Held while it's set up (a chat with no agent yet would go at
+            // its first change), then by the work hold.
             let lease = model.read(cx).lease(&id);
-            (model, id, lease)
-        });
-        let mut branch = None;
-        if git {
-            let (r, i) = (root.clone(), id.clone());
-            let at = cx.update(|cx| worktree_at(&id, cx));
-            let prepared = cx
-                .background_executor()
-                .spawn(async move { chat_worktree::prepare(&r, &i, at.as_deref()) })
-                .await;
-            match prepared {
-                Ok(p) => {
-                    branch = Some(p.branch.clone());
-                    cx.update(|cx| {
-                        model.update(cx, |m, cx| {
-                            if let Some(c) = m.core_mut(&id) {
-                                c.cwd = p.cwd.clone();
-                            }
-                            m.ensure_log(&id, cx);
-                            m.push(
-                                &id,
-                                ChatEvent::Worktree {
-                                    path: p.path,
-                                    branch: p.branch,
-                                },
-                                cx,
-                            );
-                        })
-                    });
+            model.update(cx, |m, cx| {
+                m.ensure_log(&id, cx);
+                if let Some(p) = prepared {
+                    if let Some(c) = m.core_mut(&id) {
+                        c.cwd = p.cwd.clone();
+                    }
+                    m.push(
+                        &id,
+                        ChatEvent::Worktree {
+                            path: p.path,
+                            branch: p.branch,
+                        },
+                        cx,
+                    );
                 }
-                Err(e) => {
-                    // Never fall back to the owner's checkout.
-                    drop(lease);
-                    cx.update(|cx| drop_if_unheld(&model, &id, cx));
-                    let _ = reply.send(Err(format!("couldn't make a worktree for the chat: {e}")));
-                    return;
-                }
-            }
-        }
-        let sent = cx.update(|cx| {
+            });
             let r = model.update(cx, |m, cx| m.send(&id, prompt, None, cx));
             hold_for_work(&st, &model, &id, cx);
             drop(lease);
             check_work(&st, &id, cx);
             r
         });
-        let _ = reply.send(sent.map(|()| {
-            json!({
-                "chat_id": id,
-                "project": root,
-                "branch": branch,
-                "approval_mode": match mode {
-                    ApprovalMode::Ask => "ask",
-                    ApprovalMode::AutoEdits => "auto-edits",
-                    ApprovalMode::Bypass => "bypass",
-                },
-            })
-        }));
+        match sent {
+            Ok(()) => set_prep(&st, &id, None, None),
+            Err(e) => fail(e),
+        }
     })
     .detach();
 }
@@ -347,6 +505,19 @@ fn agent_read(st: &Shared, args: Value, reply: Reply, cx: &mut App) {
         }
     };
     let from = args.get("from").and_then(Value::as_u64).unwrap_or(0) as usize;
+    if let Some(p) = st.borrow().agent_prep.get(&id) {
+        let _ = reply.send(Ok(json!({
+            "busy": false,
+            "working": false,
+            "needs": null,
+            "preparing": p.error.is_none().then_some(p.stage.as_str()),
+            "error": p.error,
+            "items": [],
+            "next": from,
+            "total": from,
+        })));
+        return;
+    }
     let load = chat_model(st, &id, cx);
     cx.spawn(async move |cx| {
         let r = match load.await {
@@ -364,6 +535,8 @@ fn agent_read(st: &Shared, args: Value, reply: Reply, cx: &mut App) {
                                 "busy": t.busy,
                                 "working": t.working(),
                                 "needs": t.waiting_on_user().then(|| needs_kind(Some(core))),
+                                "preparing": null,
+                                "error": null,
                                 "items": &t.items[start..end],
                                 "next": end,
                                 "total": t.items.len(),
@@ -526,10 +699,14 @@ mod tests {
     }
 
     fn settings(fx: &Fx, approvals: &str, cx: &mut TestAppContext) {
+        settings_with(fx, approvals, "", cx);
+    }
+
+    fn settings_with(fx: &Fx, approvals: &str, extra: &str, cx: &mut TestAppContext) {
         let path = fx._dir.path().join("settings.toml");
         std::fs::write(
             &path,
-            format!("[chat]\napprovals = \"{approvals}\"\nauto_title = false\n"),
+            format!("[chat]\napprovals = \"{approvals}\"\nauto_title = false\n{extra}"),
         )
         .unwrap();
         cx.update(|cx| {
@@ -616,7 +793,14 @@ mod tests {
         .unwrap();
         let id = r["chat_id"].as_str().unwrap().to_string();
         assert_eq!(r["approval_mode"], json!("auto-edits"), "capped: {r}");
-        let branch = r["branch"].as_str().unwrap().to_string();
+        assert_eq!(r["preparing"], json!(true));
+        assert_eq!(r["cloning"], json!(false));
+        // The worktree is made after the answer; then the chat starts.
+        until(cx, |cx| {
+            fx.model
+                .read_with(cx, |m, _| m.core(&id).is_some_and(|c| c.transcript.busy))
+        });
+        let branch = chat_worktree::branch_name(&id);
         let wt = wts.join(&id);
         fx.model.read_with(cx, |m, _| {
             let c = m.core(&id).expect("held while it works");
@@ -809,6 +993,153 @@ mod tests {
             "{}",
             bad.text
         );
+        fx.stop(cx);
+    }
+
+    #[test]
+    fn clone_urls_are_checked() {
+        // (Tests also accept absolute paths, for local origins.)
+        let r = "github.com/darkharasho/sai-rs";
+        assert!(clone_url_ok("https://github.com/darkharasho/sai-rs.git", r));
+        assert!(clone_url_ok("git@github.com:darkharasho/sai-rs.git", r));
+        assert!(clone_url_ok("ssh://git@github.com/darkharasho/sai-rs", r));
+        assert!(!clone_url_ok("ext::sh -c touch% /tmp/x", r));
+        assert!(!clone_url_ok("file:///etc", r));
+        assert!(!clone_url_ok("-uhttps://x", r));
+        assert!(!clone_url_ok("https://github.com/x/y z", r));
+    }
+
+    #[test]
+    fn clone_dest_reuses_or_steps_aside() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        assert_eq!(
+            clone_dest(base, "github.com/o/app"),
+            (base.join("app"), false)
+        );
+        std::fs::create_dir_all(base.join("app")).unwrap();
+        assert_eq!(
+            clone_dest(base, "github.com/o/app"),
+            (base.join("app-o"), false)
+        );
+    }
+
+    /// A git repo at `dir` with one commit; returns `dir`.
+    fn origin_repo(dir: &std::path::Path) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        git(dir, &["init", "-q", "-b", "main"]);
+        git(dir, &["config", "user.email", "t@example.com"]);
+        git(dir, &["config", "user.name", "t"]);
+        git(dir, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.join("README.md"), "# demo\n").unwrap();
+        git(dir, &["add", "README.md"]);
+        git(dir, &["commit", "-q", "-m", "init"]);
+        dir.to_path_buf()
+    }
+
+    #[gpui::test]
+    fn a_missing_project_is_cloned_and_set_up_first(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let clones = fx.desk.with_file_name("clones");
+        settings_with(
+            &fx,
+            "ask",
+            &format!("[link]\nclone_dir = {:?}\n", clones.to_str().unwrap()),
+            cx,
+        );
+        let origin = origin_repo(&fx.desk.with_file_name("origin/demo"));
+        let wts = fx.desk.with_file_name("worktrees");
+        cx.update(|cx| cx.set_global(WorktreesAt(wts.clone())));
+        let titan = desktop_peer(&fx, true, cx);
+        let r = ask(
+            cx,
+            &titan,
+            ops::AGENT_START,
+            json!({
+                "repo": "github.com/someone/demo",
+                "name": "demo",
+                "clone_url": origin.to_str().unwrap(),
+                "prompt": "run the tests",
+            }),
+        )
+        .unwrap();
+        assert_eq!(r["cloning"], json!(true), "{r}");
+        let id = r["chat_id"].as_str().unwrap().to_string();
+        let dest = clones.join("demo");
+        assert_eq!(r["project"], json!(dest));
+        // Scripted agents for whatever project the clone becomes.
+        let end = std::time::Instant::now() + T;
+        let model = loop {
+            cx.run_until_parked();
+            let found = cx.update(|cx| {
+                Projects::list(cx)
+                    .into_iter()
+                    .find(|m| m.read(cx).core(&id).is_some())
+            });
+            if let Some(m) = found {
+                break m;
+            }
+            assert!(std::time::Instant::now() < end, "the chat never started");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let read = ask(cx, &titan, ops::AGENT_READ, json!({"chat_id": id})).unwrap();
+        assert_eq!(read["preparing"], Value::Null, "{read}");
+        assert!(dest.join("README.md").exists(), "cloned");
+        model.read_with(cx, |m, _| {
+            let c = m.core(&id).unwrap();
+            assert_eq!(c.cwd, wts.join(&id), "in a worktree of the clone");
+            let first = c.transcript.items.iter().find_map(|i| match i {
+                sai_chat::Item::User(t) => Some(t.clone()),
+                _ => None,
+            });
+            let first = first.expect("the prompt went");
+            assert!(
+                first.starts_with("Note: this computer had no copy"),
+                "{first}"
+            );
+            assert!(first.ends_with("run the tests"), "{first}");
+        });
+        titan.close();
+        fx.stop(cx);
+        let _ = chat_worktree::remove_worktree(&dest, &wts.join(&id));
+    }
+
+    #[gpui::test]
+    fn a_failed_clone_is_reported(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        let clones = fx.desk.with_file_name("clones");
+        settings_with(
+            &fx,
+            "ask",
+            &format!("[link]\nclone_dir = {:?}\n", clones.to_str().unwrap()),
+            cx,
+        );
+        let titan = desktop_peer(&fx, true, cx);
+        let gone = fx.desk.with_file_name("no-such-origin");
+        let r = ask(
+            cx,
+            &titan,
+            ops::AGENT_START,
+            json!({
+                "repo": "github.com/someone/demo",
+                "clone_url": gone.to_str().unwrap(),
+                "prompt": "hi",
+            }),
+        )
+        .unwrap();
+        let id = r["chat_id"].as_str().unwrap().to_string();
+        let end = std::time::Instant::now() + T;
+        let err = loop {
+            let read = ask(cx, &titan, ops::AGENT_READ, json!({"chat_id": id})).unwrap();
+            if let Some(e) = read["error"].as_str() {
+                break e.to_string();
+            }
+            assert!(std::time::Instant::now() < end, "no error came: {read}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert!(err.contains("couldn't clone"), "{err}");
+        assert!(!clones.join("demo").exists(), "no half clone left");
+        titan.close();
         fx.stop(cx);
     }
 }
