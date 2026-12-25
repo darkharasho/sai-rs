@@ -27,7 +27,7 @@ gh workflow run release.yml -f platforms=ios -f store_upload=false
 | --- | --- | --- |
 | Linux x86_64 | `sai-rs-<v>-x86_64.AppImage`, `sai-rs-<v>-linux-x86_64.tar.gz`, debug info `sai-rs-<v>-linux-x86_64-debug.tar.gz` | none |
 | Linux x86_64 (Flatpak) | `sai-rs-<v>-x86_64.flatpak` (single-file bundle, `io.github.darkharasho.SaiRs`; updated by `flatpak update`, not the in-app updater) | none |
-| Windows x86_64 | `sai-rs-<v>-windows-x86_64.zip` | Azure Artifact Signing (`darkharasho-signing` / `public-trust`) |
+| Windows x86_64 | `sai-rs-<v>-windows-x86_64.zip` (the updater's source), `sai-rs-<v>-windows-x86_64-setup.exe` (per-user Inno Setup installer, `packaging/windows/sai-rs.iss`) | Azure Artifact Signing (`darkharasho-signing` / `public-trust`), exe and installer |
 | macOS universal | `sai-rs-<v>-macos-universal.dmg`, `.zip` | Developer ID, notarized and stapled |
 | sai-assist (helper app) | `sai-assist-<v>-windows-x86_64.exe` (signed like sai-rs.exe), `sai-assist-<v>-x86_64.AppImage`, `sai-assist-<v>-macos-universal.zip` (signed, notarized), plus unversioned copies `sai-assist-windows.exe`, `sai-assist-linux.AppImage`, `sai-assist-macos.zip` for `releases/latest/download/` links | as above |
 

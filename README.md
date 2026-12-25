@@ -73,7 +73,7 @@ Download the build for your platform from [**Releases**](https://github.com/dark
 | Platform | Build | Notes |
 |---|---|---|
 | **macOS** | `.dmg` | Universal build, notarized by Apple. Drag sai-rs to Applications. |
-| **Windows** | `.zip` | Unzip and run `sai-rs.exe`. The exe is signed. |
+| **Windows** | `-setup.exe` or `.zip` | Run the setup (no admin needed; adds a Start menu entry and an uninstaller), or unzip and run `sai-rs.exe`. Both are signed, and either way the app updates itself. |
 | **Linux** | `.AppImage` or tarball | `chmod +x` the AppImage. Needs GTK 3 and WebKitGTK 4.1 from your distro. |
 | **Linux (Flatpak)** | `.flatpak` | `flatpak install --user sai-rs-<version>-x86_64.flatpak` |
 

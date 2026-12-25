@@ -253,6 +253,39 @@ jobs:
           Copy-Item target\release\sai-assist.exe "dist\sai-assist-$env:VERSION-windows-x86_64.exe"
           Copy-Item target\release\sai-assist.exe dist\sai-assist-windows.exe
           Get-ChildItem dist
+      # A per-user setup.exe for first installs (Start menu entry,
+      # uninstaller); the zip stays the in-app updater's source.
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { Write-Error "couldn't install Inno Setup"; exit 1 }
+          }
+          & $iscc /Qp "/DAppVersion=$env:VERSION" packaging\windows\sai-rs.iss
+          if ($LASTEXITCODE -ne 0) { Write-Error "ISCC failed"; exit 1 }
+          Get-Item "dist\sai-rs-$env:VERSION-windows-x86_64-setup.exe"
+      - name: Sign the installer
+        uses: Azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: https://eus.codesigning.azure.net/
+          signing-account-name: darkharasho-signing
+          certificate-profile-name: public-trust
+          files: ${{ github.workspace }}\dist\sai-rs-${{ env.VERSION }}-windows-x86_64-setup.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Verify the installer is signed
+        shell: pwsh
+        run: |
+          $setup = "dist\sai-rs-$env:VERSION-windows-x86_64-setup.exe"
+          $sig = Get-AuthenticodeSignature $setup
+          Write-Host "installer: $($sig.Status)"
+          if ($sig.Status -ne 'Valid') { Write-Error "the installer is not validly signed"; exit 1 }
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
         with:
           name: windows
