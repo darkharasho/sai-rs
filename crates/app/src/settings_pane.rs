@@ -387,6 +387,9 @@ impl SettingsPane {
             .child(
                 div()
                     .flex_1()
+                    // Without this a long hint keeps its one-line width and
+                    // pushes the control out of the row; with it, it wraps.
+                    .min_w(px(0.))
                     .flex()
                     .flex_col()
                     .gap(px(space::XXS))
@@ -410,7 +413,7 @@ impl SettingsPane {
                     )
                     .children(f.hint.map(|h| div().prose(t).text_color(t.faint).child(h))),
             )
-            .child(self.control(f, t, cx))
+            .child(div().flex_none().child(self.control(f, t, cx)))
     }
 
     fn account(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
