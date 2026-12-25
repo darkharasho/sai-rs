@@ -236,6 +236,7 @@ fn main() {
                 })
                 .detach();
                 let dir = link_host::link_dir(cx);
+                swarm::presence::start(dir.clone());
                 std::thread::Builder::new()
                     .name("peer-watch-restart".into())
                     .spawn(move || swarm::watch::restart(&dir))

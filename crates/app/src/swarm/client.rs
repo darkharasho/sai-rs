@@ -138,7 +138,8 @@ pub(super) fn find<'a>(all: &'a [Pairing], name: &str) -> Result<&'a Pairing, St
 }
 
 /// What one computer said about itself, or why it couldn't.
-struct Probe {
+#[derive(Clone)]
+pub(super) struct Probe {
     pairing: Pairing,
     info: Result<Value, String>,
     /// It clones projects it doesn't have.
@@ -162,7 +163,7 @@ fn probe(dir: &Path, p: &Pairing) -> (Result<Value, String>, bool) {
 }
 
 /// Ask every paired computer at once.
-fn probe_all(dir: &Path) -> Vec<Probe> {
+pub(super) fn probe_all(dir: &Path) -> Vec<Probe> {
     let handles: Vec<_> = desktops(dir)
         .into_iter()
         .map(|p| {
@@ -181,7 +182,7 @@ fn probe_all(dir: &Path) -> Vec<Probe> {
 }
 
 /// The project here, as other machines find it.
-struct Project {
+pub(super) struct Project {
     repo: Option<String>,
     name: Option<String>,
     /// `origin` as configured here: what a machine without the project
@@ -190,7 +191,7 @@ struct Project {
 }
 
 impl Project {
-    fn of(root: Option<&Path>) -> Project {
+    pub(super) fn of(root: Option<&Path>) -> Project {
         let url = root.and_then(origin_url);
         let repo = url.as_deref().and_then(normalize_remote);
         let clone_url = url.filter(|u| {
@@ -227,7 +228,7 @@ impl Project {
     }
 }
 
-fn candidate(p: &Probe, project: &Project) -> Candidate {
+pub(super) fn candidate(p: &Probe, project: &Project) -> Candidate {
     let info = p.info.as_ref().ok();
     let has_project = info.is_some_and(|i| project.there(i).is_some());
     let facts = info
@@ -823,5 +824,60 @@ mod tests {
         }
         assert_eq!(read_cursors(d).len(), CURSORS_MAX);
         assert_eq!(cursor_get(d, "venus", "c1"), 0, "the oldest fell off");
+    }
+
+    fn probe(name: &str, os: &str, accepts: bool, projects: serde_json::Value) -> Probe {
+        Probe {
+            pairing: Pairing {
+                name: name.into(),
+                public: [name.len() as u8; 32],
+                kind: PeerKind::Desktop,
+                added: 1,
+                last_seen: None,
+                relay: None,
+                lan_addr: None,
+                may_open_workspaces: false,
+                may_start_agent_chats: false,
+            },
+            info: Ok(json!({
+                "os": os, "arch": "x86_64", "cpus": 16, "memory_mb": 16384,
+                "providers": ["claude"], "busy": 0, "accepts_agents": accepts,
+                "projects": projects,
+            })),
+            clones: true,
+        }
+    }
+
+    #[test]
+    fn the_swarm_block_lists_who_can_take_work() {
+        use super::super::presence::block_from;
+        let proj = Project {
+            repo: Some("github.com/x/app".into()),
+            name: Some("app".into()),
+            clone_url: Some("https://github.com/x/app.git".into()),
+        };
+        let has = json!([{ "root": "/src/app", "name": "app", "repo": "github.com/x/app" }]);
+        let seen = vec![
+            probe("venus", "linux", true, has),
+            probe("titan", "windows", true, json!([])),
+            probe("shut", "linux", false, json!([])),
+        ];
+        let b = block_from("prefer", &proj, &seen).unwrap();
+        assert!(
+            b.contains("- venus: linux x86_64, 16 cores, 16 GB, claude; has this project"),
+            "{b}"
+        );
+        assert!(b.contains("- titan: windows x86_64"), "{b}");
+        assert!(b.contains("would clone this project first"), "{b}");
+        assert!(!b.contains("shut"), "doesn't accept agents: {b}");
+        assert!(b.contains("Use them by default"), "{b}");
+        let s = block_from("suggest", &proj, &seen).unwrap();
+        assert!(
+            s.contains("you can dispatch") && !s.contains("by default"),
+            "{s}"
+        );
+        assert!(block_from("off", &proj, &seen).is_none());
+        // Nobody who can take it: no block at all.
+        assert!(block_from("prefer", &proj, &seen[2..]).is_none());
     }
 }

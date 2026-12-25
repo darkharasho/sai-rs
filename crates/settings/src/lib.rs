@@ -234,6 +234,10 @@ pub struct Chat {
     /// Chats still working when sai-rs quits, restarts into an update or
     /// crashes pick up where they left off when it starts again.
     pub resume_after_restart: bool,
+    /// How agents are told about paired computers they can hand work to
+    /// (swarm): `prefer` (peers do subagent-sized work by default),
+    /// `suggest` (the agent decides) or `off`.
+    pub swarm: String,
     pub claude_args: Vec<String>,
     pub codex_args: Vec<String>,
     pub antigravity_args: Vec<String>,
@@ -320,6 +324,7 @@ impl Default for Chat {
             notifications: "unfocused".into(),
             marquee_background_tasks: false,
             resume_after_restart: true,
+            swarm: "prefer".into(),
             claude_args: Vec::new(),
             codex_args: Vec::new(),
             antigravity_args: Vec::new(),
@@ -444,6 +449,7 @@ send_while_busy = "inject"  # queue | inject | interrupt: Enter while the agent 
 notifications = "unfocused"  # off | unfocused | always: desktop notifications when a turn ends or a chat needs you
 marquee_background_tasks = false  # show background tasks in one line that cycles through them
 resume_after_restart = true  # chats still working when sai-rs quits, updates or crashes continue when it starts again
+swarm = "prefer"     # prefer | suggest | off: how agents are told about your paired computers (prefer = they take subagent-sized work)
 
 [update]
 check = true          # look for new releases on start and every 6 hours

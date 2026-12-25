@@ -119,7 +119,15 @@ fn list(dir: &std::path::Path) -> ExitCode {
         let id = DesktopId::of(&p.public).0;
         match LinkClient::connect(dir.to_path_buf(), p.clone()) {
             Ok(c) => {
-                println!("{}\t{id}\tconnected over {:?}", p.name, c.path());
+                let h = c.host_info();
+                println!(
+                    "{}\t{id}\tconnected over {:?}\t{} {}\t{}",
+                    p.name,
+                    c.path(),
+                    h.os,
+                    h.app_version,
+                    h.features.join(",")
+                );
                 c.close();
             }
             Err(e) => {

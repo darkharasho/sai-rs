@@ -710,8 +710,26 @@ impl ProjectModel {
             ProviderKind::Antigravity => (&settings.antigravity_model, &settings.antigravity_args),
         };
         let mut extra_args = extra.clone();
+        // What sai-rs adds to the agent's instructions, in one piece.
+        let mut texts: Vec<String> = Vec::new();
         if settings.style_hint {
-            extra_args = sai_chat::style_hint::with_style_hint(core.provider, extra_args);
+            texts.push(sai_chat::style_hint::STYLE_HINT.to_string());
+        }
+        if core
+            .origin
+            .as_deref()
+            .is_some_and(|o| o.ends_with(" · agent"))
+        {
+            texts.push(crate::swarm::presence::WORKER.to_string());
+        } else if let Some(b) = crate::swarm::presence::block(&settings.swarm, &core.project) {
+            texts.push(b);
+        }
+        if !texts.is_empty() {
+            extra_args = sai_chat::style_hint::with_system_text(
+                core.provider,
+                extra_args,
+                &texts.join("\n\n"),
+            );
         }
         let (bridge, mut env) = bridge_args(core.provider, window, &core.chat_id, cx);
         extra_args.extend(bridge);

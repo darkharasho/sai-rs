@@ -10,7 +10,14 @@ pub const STYLE_HINT: &str = "Format replies for a narrow chat pane: open with a
 /// appended to any `--append-system-prompt` the user already set; Codex
 /// gets a `developer_instructions` override unless the user set one;
 /// Antigravity has no such hook and is left alone.
-pub fn with_style_hint(kind: ProviderKind, mut args: Vec<String>) -> Vec<String> {
+pub fn with_style_hint(kind: ProviderKind, args: Vec<String>) -> Vec<String> {
+    with_system_text(kind, args, STYLE_HINT)
+}
+
+/// Add `text` to the provider's system prompt the way [`with_style_hint`]
+/// adds its hint. Call once with everything sai-rs adds (Codex takes one
+/// `developer_instructions`).
+pub fn with_system_text(kind: ProviderKind, mut args: Vec<String>, text: &str) -> Vec<String> {
     match kind {
         ProviderKind::Claude => {
             const FLAG: &str = "--append-system-prompt";
@@ -19,14 +26,14 @@ pub fn with_style_hint(kind: ProviderKind, mut args: Vec<String>) -> Vec<String>
                 .position(|a| a == FLAG || a.starts_with("--append-system-prompt="));
             match at {
                 Some(i) if args[i] != FLAG => {
-                    args[i] = format!("{}\n\n{STYLE_HINT}", args[i]);
+                    args[i] = format!("{}\n\n{text}", args[i]);
                 }
                 Some(i) if i + 1 < args.len() => {
-                    args[i + 1] = format!("{}\n\n{STYLE_HINT}", args[i + 1]);
+                    args[i + 1] = format!("{}\n\n{text}", args[i + 1]);
                 }
                 _ => {
                     args.push("--append-system-prompt".into());
-                    args.push(STYLE_HINT.into());
+                    args.push(text.into());
                 }
             }
         }
@@ -41,7 +48,7 @@ pub fn with_style_hint(kind: ProviderKind, mut args: Vec<String>) -> Vec<String>
                         .is_some_and(|v| v.starts_with(KEY))
                 });
             if !set {
-                let quoted = serde_json::to_string(STYLE_HINT).unwrap_or_default();
+                let quoted = serde_json::to_string(text).unwrap_or_default();
                 args.push("-c".into());
                 args.push(format!("developer_instructions={quoted}"));
             }

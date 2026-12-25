@@ -12,6 +12,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 pub mod client;
+pub mod presence;
 pub mod watch;
 
 /// Answer a `peer_*` tool call on its own thread, for the chat's project.

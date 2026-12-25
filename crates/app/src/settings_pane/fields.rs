@@ -325,6 +325,18 @@ pub const SECTIONS: &[Section] = &[
                 "Resume working chats after a restart",
                 |s| s.chat.resume_after_restart,
             ),
+            hint(
+                choice(
+                    "chat",
+                    "swarm",
+                    "Paired computers as agents",
+                    &[("prefer", "PREFER"), ("suggest", "SUGGEST"), ("off", "OFF")],
+                    |s| s.chat.swarm.clone(),
+                ),
+                "Tells agents which paired computers are online. Prefer: they hand \
+                 subagent-sized work (tasks, reviews, long test runs, other OSes) to \
+                 them by default. Suggest: they decide.",
+            ),
             toggle("chat", "auto_title", "Summarized chat titles", |s| {
                 s.chat.auto_title
             }),
