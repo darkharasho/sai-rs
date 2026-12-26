@@ -4,10 +4,13 @@
    `Cargo.lock` follows, and commit.
 2. Tag and push: `git tag v<version> && git push origin v<version>`.
 3. `.github/workflows/release.yml` builds every platform. It publishes the GitHub
-   release (with generated notes and `SHA256SUMS`) only after all the desktop
-   platforms have built and passed their signing checks. The same tag sends the
-   phone app to TestFlight ([Phone app](#phone-app-ios)); the desktop release
-   never waits for it.
+   release (with generated notes and `SHA256SUMS`) once Linux and Windows have
+   built and passed their signing checks. The macOS files are added to it when
+   their build is done (`publish-macos`); until then Macs aren't offered the
+   update, and `sai-assist-macos.zip` is the last release's. If the macOS build
+   fails, the release stays up without it: `gh run rerun <id> --failed` adds it.
+   The same tag sends the phone app to TestFlight ([Phone app](#phone-app-ios));
+   the desktop release never waits for it.
 
 A manual run (Actions → release → Run workflow) builds and signs everything but
 doesn't publish. Use it to try the pipeline. `platforms` picks a subset
