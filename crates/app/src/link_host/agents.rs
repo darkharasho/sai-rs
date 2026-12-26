@@ -1245,6 +1245,10 @@ mod tests {
         let fx = setup(cx);
         settings(&fx, "bypass", cx);
         git(&fx.root, &["init", "-q"]);
+        // CI machines have no identity to commit as.
+        git(&fx.root, &["config", "user.name", "t"]);
+        git(&fx.root, &["config", "user.email", "t@example.com"]);
+        git(&fx.root, &["config", "commit.gpgsign", "false"]);
         std::fs::write(fx.root.join("a.txt"), "a").unwrap();
         git(&fx.root, &["add", "."]);
         git(&fx.root, &["commit", "-qm", "init"]);
