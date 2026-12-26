@@ -1867,6 +1867,9 @@ impl Render for Shell {
                             .inset_0()
                             .flex()
                             .justify_center()
+                            // Else the box around the palette reaches the
+                            // window's bottom and takes clicks below it.
+                            .items_start()
                             .pt(px(72.))
                             .occlude()
                             .on_mouse_down(

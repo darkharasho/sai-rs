@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 
 use gpui::{
-    AnyWindowHandle, App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent,
+    AnyWindowHandle, App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton,
     PromptButton, PromptHandle, PromptLevel, PromptResponse, RenderablePromptHandle, WeakEntity,
     Window, div, prelude::*, px,
 };
@@ -183,6 +183,11 @@ impl Render for Dialog {
             .items_center()
             .justify_center()
             .bg(t.scrim)
+            // Clicking outside answers like Escape.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |_, _, _, cx| cx.emit(PromptResponse(cancel))),
+            )
             .child(dialog)
     }
 }
