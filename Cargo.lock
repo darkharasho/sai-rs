@@ -6296,7 +6296,9 @@ version = "0.8.4"
 dependencies = [
  "alacritty_terminal",
  "async-channel",
+ "libc",
  "sai-host",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

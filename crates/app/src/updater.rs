@@ -1,8 +1,8 @@
 //! Checks GitHub releases for a newer sai-rs and installs it on request.
 
-use std::time::Duration;
+use std::{io, path::PathBuf, process::Command, sync::Arc, time::Duration};
 
-use gpui::{App, BorrowAppContext, Global, PromptLevel, SharedString, actions};
+use gpui::{App, BorrowAppContext, Global, PromptLevel, SharedString, Task, actions};
 use sai_github::update::{self, Release};
 
 use crate::app_settings::AppSettings;
@@ -25,12 +25,38 @@ const EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 pub struct UpdateState {
     pub available: Option<Release>,
     /// Program to start once an update is installed.
-    pub installed: Option<std::path::PathBuf>,
+    pub installed: Option<PathBuf>,
+    pub installed_version: Option<String>,
     pub busy: bool,
     pub status: Option<SharedString>,
 }
 
 impl Global for UpdateState {}
+
+type Check = dyn Fn() -> io::Result<Option<Release>> + Send + Sync;
+type Install = dyn Fn(&Release) -> io::Result<PathBuf> + Send + Sync;
+type Start = dyn Fn(&mut Command) -> io::Result<()> + Send + Sync;
+
+/// What reaches outside: GitHub, the installed copy and the new process.
+/// Tests put in their own.
+#[derive(Clone)]
+pub struct Backend {
+    pub check: Arc<Check>,
+    pub install: Arc<Install>,
+    pub start: Arc<Start>,
+}
+
+impl Global for Backend {}
+
+impl Default for Backend {
+    fn default() -> Self {
+        Self {
+            check: Arc::new(|| update::check(env!("CARGO_PKG_VERSION"))),
+            install: Arc::new(update::install),
+            start: Arc::new(|c| c.spawn().map(drop)),
+        }
+    }
+}
 
 impl UpdateState {
     /// Short label for the status bar, if there's anything to act on.
@@ -54,6 +80,7 @@ fn set(cx: &mut App, f: impl FnOnce(&mut UpdateState)) {
 
 pub fn init(cx: &mut App) {
     cx.set_global(UpdateState::default());
+    cx.set_global(Backend::default());
     // A Flatpak is read-only and updated by `flatpak update`.
     if sai_host::flatpak() {
         return;
@@ -80,36 +107,81 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
+/// Look for a newer release and keep it as [`UpdateState::available`].
+/// The caller makes sure nothing is underway.
+pub fn look(cx: &mut App) -> Task<Result<Option<Release>, String>> {
+    set(cx, |s| s.busy = true);
+    let check = cx.global::<Backend>().check.clone();
+    cx.spawn(async move |cx| {
+        let res = cx
+            .background_executor()
+            .spawn(async move { check() })
+            .await
+            .map_err(|e| e.to_string());
+        cx.update(|cx| {
+            set(cx, |s| {
+                s.busy = false;
+                if let Ok(Some(r)) = &res {
+                    s.status = Some(format!("sai-rs {} is available", r.version).into());
+                    s.available = Some(r.clone());
+                }
+            })
+        });
+        res
+    })
+}
+
+/// Download and install `release`; it runs once sai-rs restarts. The
+/// caller makes sure nothing is underway.
+pub fn fetch(release: Release, cx: &mut App) -> Task<Result<(), String>> {
+    set(cx, |s| {
+        s.busy = true;
+        s.status = Some(format!("Downloading sai-rs {}…", release.version).into());
+    });
+    let install = cx.global::<Backend>().install.clone();
+    cx.spawn(async move |cx| {
+        let version = release.version.clone();
+        let res = cx
+            .background_executor()
+            .spawn(async move { install(&release) })
+            .await
+            .map_err(|e| e.to_string());
+        cx.update(|cx| {
+            set(cx, |s| {
+                s.busy = false;
+                match &res {
+                    Ok(program) => {
+                        s.installed = Some(program.clone());
+                        s.status =
+                            Some(format!("sai-rs {version} installed; restart to use it").into());
+                        s.installed_version = Some(version);
+                    }
+                    Err(e) => s.status = Some(format!("Update failed: {e}").into()),
+                }
+            })
+        });
+        res.map(drop)
+    })
+}
+
 /// `manual` reports "up to date" and errors; background checks stay quiet.
 pub fn check(manual: bool, cx: &mut App) {
     let s = cx.global::<UpdateState>();
     if s.busy || s.installed.is_some() {
         return;
     }
-    set(cx, |s| {
-        s.busy = true;
-        if manual {
-            s.status = Some("Checking for updates…".into());
-        }
-    });
+    if manual {
+        set(cx, |s| s.status = Some("Checking for updates…".into()));
+    }
+    let look = look(cx);
     cx.spawn(async move |cx| {
-        let res = cx
-            .background_executor()
-            .spawn(async { update::check(env!("CARGO_PKG_VERSION")) })
-            .await;
+        let res = look.await;
         let found = matches!(res, Ok(Some(_)));
         cx.update(|cx| {
-            set(cx, |s| {
-                s.busy = false;
-                match res {
-                    Ok(Some(r)) => {
-                        s.status = Some(format!("sai-rs {} is available", r.version).into());
-                        s.available = Some(r);
-                    }
-                    Ok(None) if manual => s.status = Some("sai-rs is up to date".into()),
-                    Err(e) if manual => s.status = Some(format!("Update check failed: {e}").into()),
-                    _ => {}
-                }
+            set(cx, |s| match res {
+                Ok(None) if manual => s.status = Some("sai-rs is up to date".into()),
+                Err(e) if manual => s.status = Some(format!("Update check failed: {e}").into()),
+                _ => {}
             })
         });
         // "Up to date" and errors are answers to a click; let them fade.
@@ -135,34 +207,14 @@ fn install(cx: &mut App) {
         check(true, cx);
         return;
     };
-    set(cx, |s| {
-        s.busy = true;
-        s.status = Some(format!("Downloading sai-rs {}…", release.version).into());
-    });
+    let version = release.version.clone();
+    let page = release.url.clone();
+    let fetch = fetch(release, cx);
     cx.spawn(async move |cx| {
-        let version = release.version.clone();
-        let page = release.url.clone();
-        let res = cx
-            .background_executor()
-            .spawn(async move { update::install(&release) })
-            .await;
-        cx.update(|cx| {
-            if let Err(e) = &res {
-                eprintln!("sai-rs: update to {version} failed: {e}");
-                show_failure(&e.to_string(), page, cx);
-            }
-            set(cx, |s| {
-                s.busy = false;
-                match res {
-                    Ok(program) => {
-                        s.installed = Some(program);
-                        s.status =
-                            Some(format!("sai-rs {version} installed; restart to use it").into());
-                    }
-                    Err(e) => s.status = Some(format!("Update failed: {e}").into()),
-                }
-            })
-        });
+        if let Err(e) = fetch.await {
+            eprintln!("sai-rs: update to {version} failed: {e}");
+            cx.update(|cx| show_failure(&e, page, cx));
+        }
     })
     .detach();
 }
@@ -201,38 +253,58 @@ fn restart(cx: &mut App) {
         return;
     }
     // Unsaved files and running chats get asked about first.
-    crate::host::quit(cx, restart_now);
+    crate::host::quit(cx, |cx| {
+        let _ = restart_now(cx);
+    });
+}
+
+/// Restart into the installed update with nobody there: the caller saw
+/// nothing would be lost, and nothing is asked.
+pub fn restart_unasked(cx: &mut App) -> Result<(), String> {
+    crate::host::quit_unasked(cx, restart_now)
 }
 
 /// Passed when restarting into an update: reopen last time's workspaces
 /// even though a project is named (the one to show).
 pub const REOPEN: &str = "--reopen";
 
-fn restart_now(cx: &mut App) {
+fn restart_now(cx: &mut App) -> Result<(), String> {
     let Some(program) = cx.global::<UpdateState>().installed.clone() else {
-        return;
+        return Err("no update is installed".into());
     };
-    // Reopen the project that's in front.
-    let root = cx
+    let host = cx
         .active_window()
-        .and_then(|w| w.downcast::<crate::host::Host>())
-        .and_then(|w| {
-            w.read(cx)
-                .ok()
-                .map(|h| h.active_shell().read(cx).root.clone())
-        });
-    let mut cmd = std::process::Command::new(&program);
+        .into_iter()
+        .chain(cx.windows())
+        .find_map(|w| w.downcast::<crate::host::Host>());
+    // Reopen the project that's in front.
+    let root = host.and_then(|w| {
+        w.read(cx)
+            .ok()
+            .map(|h| h.active_shell().read(cx).root.clone())
+    });
+    let mut cmd = Command::new(&program);
     // The new version picks its own GTK scale and backend.
     sai_host::restore_env(&mut cmd, sai_host::child_env());
     if let Some(root) = root {
         cmd.arg(root);
     }
-    // And the other workspaces behind it.
-    cmd.arg(REOPEN);
-    match cmd.spawn() {
-        Ok(_) => cx.quit(),
-        Err(e) => set(cx, |s| {
-            s.status = Some(format!("Couldn't start the new version: {e}").into())
-        }),
+    // And the other workspaces behind it; or stay in the tray.
+    cmd.arg(if host.is_some() {
+        REOPEN
+    } else {
+        crate::autostart::BACKGROUND
+    });
+    let start = cx.global::<Backend>().start.clone();
+    match start(&mut cmd) {
+        Ok(()) => {
+            cx.quit();
+            Ok(())
+        }
+        Err(e) => {
+            let e = format!("Couldn't start the new version: {e}");
+            set(cx, |s| s.status = Some(e.clone().into()));
+            Err(e)
+        }
     }
 }

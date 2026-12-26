@@ -321,10 +321,10 @@ MUST be ignored (not an error). Fields marked optional may be absent or
 - `features` (absent means none): strings; this version defines `chat`,
   `workspaces`, `notify`, `files`, `buffer`, `canvas`, `chat_unqueue`,
   `attachments`, `term`, `buffer_edit`, `git`, `search`,
-  `buffer_revert`, `push`, `agents`, `agent_clone` and `agent_bundle`. A side hides what the other doesn't list and ignores
+  `buffer_revert`, `push`, `agents`, `agent_clone`, `agent_bundle` and `peer_update`. A side hides what the other doesn't list and ignores
   unknown names. `files`, `buffer`, `canvas`, `chat_unqueue`,
   `attachments`, `term`, `buffer_edit`, `git`, `search`,
-  `buffer_revert`, `push`, `agents`, `agent_clone` and `agent_bundle` were added later
+  `buffer_revert`, `push`, `agents`, `agent_clone`, `agent_bundle` and `peer_update` were added later
   (phase 2a and after) without a version bump: a desktop without them
   answers their ops and topics with `unknown op` and `unknown topic`.
   `chat_unqueue` means the desktop serves `chat.unqueue` (it comes with
@@ -339,7 +339,8 @@ MUST be ignored (not an error). Fields marked optional may be absent or
   `peer.info` and the `agent.*` ops; `agent_clone` that `agent.start`
   clones a project it lacks (`clone_url`) and answers before the chat
   starts; `agent_bundle` that `agent.start` takes a `base` and the desktop
-  serves `agent.bundle`. Devices send no features.
+  serves `agent.bundle`; `peer_update` that it serves `peer.update`. Devices
+  send no features.
 
 Each side sends exactly one `hello`: the device first, then the desktop
 (sections 4.4 and 5).
@@ -872,9 +873,15 @@ answer pauses pushing to that device.
 in the same store their server reads, so it works both ways: each side may
 connect to the other as a device. All need feature `agents`.
 
+- `peer.update {}` (feature `peer_update`): install the newest release and
+  restart into it. Any paired desktop may ask; phones may not. Returns
+  `{state: "current"}`, or `{state: "installing", version}` before the download
+  starts, after which the desktop drops the link and comes back on `version`.
+  An error says why not now (a chat is working, unsaved files…). If the install
+  fails afterwards, `peer.info`'s `update_error` says why.
 - `peer.info {}`: what this desktop is. Any paired device may ask. Returns
   `{name, os, arch, cpus, memory_mb, providers, busy, accepts_agents,
-  projects}`: `memory_mb` is total memory (0 when unknown), `providers` the
+  projects, update_error}`: `memory_mb` is total memory (0 when unknown), `providers` the
   ids of installed provider CLIs, `busy` the number of chats with a turn
   running, `accepts_agents` whether the asking device may use the
   `agent.*` ops, and `projects` the open then recent projects (at most 60)

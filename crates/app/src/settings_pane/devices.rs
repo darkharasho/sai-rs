@@ -6,12 +6,16 @@
 //! The switch and the name above the list are ordinary settings rows
 //! ([`FIELDS`]); this view is the list and the pairing panel.
 
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 use gpui::{
-    Context, Entity, Focusable, FontWeight, HighlightStyle, IntoElement, Render, SharedString,
+    App, Context, Entity, Focusable, FontWeight, HighlightStyle, IntoElement, Render, SharedString,
     StyledText, Subscription, Task, Window, div, prelude::*, px,
 };
+use sai_github::update::is_newer;
 use sai_link::{
     Confirm, ConfirmCancel, Pairing, PairingOffer, PairingRequest, Path, Peer, PeerKind,
 };
@@ -22,7 +26,10 @@ use sai_ui::{
 };
 
 use super::fields::{Field, hint, text, toggle};
-use crate::link_host::{self, LinkHostEvent, LinkUi, PairingReply};
+use crate::{
+    link_host::{self, LinkHostEvent, LinkUi, PairingReply},
+    swarm::client::{self, Runs},
+};
 
 /// The settings rows at the top of the page.
 pub static FIELDS: [Field; 3] = [
@@ -112,8 +119,26 @@ enum JoinMsg {
     Done(Result<Pairing, String>),
 }
 
+/// Where updating another computer is.
+#[derive(Clone, Debug, PartialEq)]
+enum Updating {
+    Asking,
+    Installing(String),
+    Done(String),
+    Failed(String),
+}
+
+impl Updating {
+    fn over(&self) -> bool {
+        matches!(self, Self::Done(_) | Self::Failed(_))
+    }
+}
+
 pub struct Devices {
     pairings: Vec<Pairing>,
+    /// What the paired computers that are online run.
+    runs: Vec<Runs>,
+    updating: HashMap<[u8; 32], Updating>,
     peers: Vec<(Peer, Path)>,
     panel: Option<Panel>,
     join: Option<Join>,
@@ -146,6 +171,8 @@ impl Devices {
         });
         let mut this = Self {
             pairings: Vec::new(),
+            runs: Vec::new(),
+            updating: HashMap::new(),
             peers: Vec::new(),
             panel: None,
             join: None,
@@ -165,7 +192,66 @@ impl Devices {
         if self.panel.is_none() {
             self.outcome = None;
         }
+        self.updating.retain(|_, u| !u.over());
         self.refresh(cx);
+        self.look_up_versions(cx);
+    }
+
+    /// Ask the paired computers what they run (connecting can take a while).
+    fn look_up_versions(&mut self, cx: &mut Context<Self>) {
+        if !self.pairings.iter().any(|p| p.kind == PeerKind::Desktop) {
+            return;
+        }
+        let dir = link_host::link_dir(cx);
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || tx.send_blocking(client::versions(&dir)));
+        cx.spawn(async move |this, cx| {
+            if let Ok(runs) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    this.runs = runs;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Have a paired computer install the newest release and restart.
+    pub fn update_computer(&mut self, public: [u8; 32], cx: &mut Context<Self>) {
+        if self.updating.get(&public).is_some_and(|u| !u.over()) {
+            return;
+        }
+        self.updating.insert(public, Updating::Asking);
+        cx.notify();
+        let dir = link_host::link_dir(cx);
+        let (tx, rx) = async_channel::unbounded();
+        std::thread::spawn(move || {
+            let on_way = tx.clone();
+            let r = client::update(&dir, &public, |v| {
+                let _ = on_way.send_blocking(Updating::Installing(v));
+            });
+            let _ = tx.send_blocking(match r {
+                Ok(Some(v)) => Updating::Done(format!("Updated to {v}.")),
+                Ok(None) => Updating::Done("Already on the newest release.".into()),
+                Err(e) => Updating::Failed(e),
+            });
+        });
+        cx.spawn(async move |this, cx| {
+            while let Ok(u) = rx.recv().await {
+                let r = this.update(cx, |this, cx| {
+                    let over = u.over();
+                    this.updating.insert(public, u);
+                    if over {
+                        this.look_up_versions(cx);
+                    }
+                    cx.notify();
+                });
+                if r.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Re-read the pairings and the connected devices.
@@ -486,6 +572,16 @@ fn group(code: &str) -> String {
         .join(" ")
 }
 
+/// The newest sai-rs known here: this one, or a release it found.
+fn newest(cx: &App) -> String {
+    let own = env!("CARGO_PKG_VERSION");
+    cx.try_global::<crate::updater::UpdateState>()
+        .and_then(|u| u.available.as_ref())
+        .map(|r| r.version.clone())
+        .filter(|v| is_newer(v, own))
+        .unwrap_or_else(|| own.into())
+}
+
 fn kind_tag(k: PeerKind) -> &'static str {
     match k {
         PeerKind::Phone => "PHONE",
@@ -619,6 +715,17 @@ impl Devices {
         let confirming = self.revoking == Some(public);
         let desktop = p.kind == PeerKind::Desktop;
         let agents = p.may_start_agent_chats;
+        let runs = self.runs.iter().find(|r| r.public == public);
+        let updating = self.updating.get(&public);
+        let behind = runs.is_some_and(|r| is_newer(&newest(cx), &r.version));
+        if let Some(r) = runs {
+            meta.push_str(&format!(" · sai-rs {}", r.version));
+            if behind && !r.updates {
+                meta.push_str(" (update it there)");
+            }
+        }
+        let can_update =
+            behind && runs.is_some_and(|r| r.updates) && updating.is_none_or(Updating::over);
         if desktop {
             meta.push_str(if agents {
                 " · its agents may start chats here"
@@ -661,8 +768,28 @@ impl Devices {
                                     )
                                     .when(live.is_some(), |d| d.child(label(t, "●", t.green))),
                             )
-                            .child(div().caption(t).text_color(t.faint).child(meta)),
+                            .child(div().caption(t).text_color(t.faint).child(meta))
+                            .children(updating.map(|u| {
+                                let (text, color) = match u {
+                                    Updating::Asking => ("Asking it to update…".into(), t.accent),
+                                    Updating::Installing(v) => (
+                                        format!("Installing {v}; it restarts by itself…"),
+                                        t.accent,
+                                    ),
+                                    Updating::Done(s) => (s.clone(), t.green),
+                                    Updating::Failed(s) => (s.clone(), t.red),
+                                };
+                                div().caption(t).text_color(color).child(text)
+                            })),
                     )
+                    .when(can_update && !confirming, |d| {
+                        d.child(
+                            small_button(t, ("device-update", ix), "UPDATE", Tone::Primary)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.update_computer(public, cx)
+                                })),
+                        )
+                    })
                     .when(desktop && !confirming, |d| {
                         d.child(
                             small_button(

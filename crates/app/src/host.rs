@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     AnyWindowHandle, App, AppContext, Context, Entity, EntityId, FocusHandle, Focusable,
-    IntoElement, ParentElement, PromptLevel, Render, SharedString, Styled, Subscription, Window,
-    WindowHandle, div,
+    InteractiveElement, IntoElement, ParentElement, PromptLevel, Render, SharedString, Styled,
+    Subscription, Window, WindowHandle, div,
 };
 
 use crate::project_model::{ChatLoss, Holding, Projects, chats_lost, unsaved_device_files};
@@ -226,6 +226,39 @@ fn quit_now(cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
     .detach();
 }
 
+fn quitting_now(cx: &App) -> Loss {
+    let shells: Vec<Entity<Shell>> = hosts(cx)
+        .iter()
+        .filter_map(|h| h.read(cx).ok().map(|h| h.shells.clone()))
+        .flatten()
+        .collect();
+    Loss::quitting(&shells, cx)
+}
+
+/// What quitting now would lose or interrupt, in a few words.
+pub fn would_lose(cx: &App) -> Option<String> {
+    let loss = quitting_now(cx);
+    match (loss.chats.chats, loss.files.is_empty()) {
+        (0, true) => None,
+        (0, false) => Some("it has unsaved files".into()),
+        (1, _) => Some("a chat is working".into()),
+        (n, _) => Some(format!("{n} chats are working")),
+    }
+}
+
+/// [`quit`] with nobody there to ask: only when nothing would be lost.
+/// Not from inside a window's update.
+pub fn quit_unasked(
+    cx: &mut App,
+    then: impl FnOnce(&mut App) -> Result<(), String>,
+) -> Result<(), String> {
+    if let Some(why) = would_lose(cx) {
+        return Err(why);
+    }
+    finish_quit(&hosts(cx), cx);
+    then(cx)
+}
+
 /// Save every unsaved file in `shells`, and the unsaved edits paired
 /// devices left. On a failure, says which files in their workspace (device
 /// edits: the first one) and returns false.
@@ -269,7 +302,10 @@ fn finish_quit(all: &[WindowHandle<Host>], cx: &mut App) {
             }
         });
     }
-    save_open(None, None, cx);
+    // With no window open (in the tray), the last one saved the list.
+    if !all.is_empty() {
+        save_open(None, None, cx);
+    }
 }
 
 /// Write the workspaces open in every window for the next launch: `first`,
@@ -696,7 +732,14 @@ impl Focusable for Host {
 
 impl Render for Host {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().child(self.active_shell().clone())
+        // Someone is here (see `unattended`).
+        div()
+            .size_full()
+            .on_mouse_move(|_, _, _| crate::unattended::touch())
+            .on_scroll(|_, _, _| crate::unattended::touch())
+            .capture_any_mouse_down(|_, _, _| crate::unattended::touch())
+            .capture_key_down(|_, _, _| crate::unattended::touch())
+            .child(self.active_shell().clone())
     }
 }
 

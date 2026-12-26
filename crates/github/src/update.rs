@@ -28,9 +28,9 @@ pub const REPO: &str = "darkharasho/sai-rs";
 pub struct Release {
     pub version: String,
     pub url: String,
-    asset_name: String,
-    asset_url: String,
-    sums_url: String,
+    pub asset_name: String,
+    pub asset_url: String,
+    pub sums_url: String,
 }
 
 /// How this copy was installed, which decides what to download and replace.

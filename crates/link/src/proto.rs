@@ -145,6 +145,8 @@ pub mod ops {
     /// What this desktop is (OS, hardware, providers, projects) for agents
     /// on paired desktops choosing where to run work.
     pub const PEER_INFO: &str = "peer.info";
+    /// Install the newest release and restart, asked by a paired desktop.
+    pub const PEER_UPDATE: &str = "peer.update";
     pub const AGENT_START: &str = "agent.start";
     pub const AGENT_READ: &str = "agent.read";
     pub const AGENT_DIFF: &str = "agent.diff";
@@ -230,6 +232,9 @@ pub mod features {
     /// `agent.start` takes a `base` commit (with a bundle of commits the
     /// desktop may lack), and the desktop serves `agent.bundle`.
     pub const AGENT_BUNDLE: &str = "agent_bundle";
+    /// The desktop serves `peer.update` (a copy that can't update itself,
+    /// like a Flatpak, leaves this out).
+    pub const PEER_UPDATE: &str = "peer_update";
 }
 
 #[cfg(test)]

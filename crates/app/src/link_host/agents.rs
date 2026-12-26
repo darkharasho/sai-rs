@@ -24,6 +24,7 @@ use crate::{
     chat_worktree,
     project_model::{ProjectModel, Projects},
     swarm::{self, Effort},
+    unattended::{self, Found},
 };
 
 /// Most transcript items one `agent.read` returns.
@@ -36,7 +37,12 @@ const PROJECTS_MAX: usize = 60;
 pub(super) fn handles(op: &str) -> bool {
     matches!(
         op,
-        ops::PEER_INFO | ops::AGENT_START | ops::AGENT_READ | ops::AGENT_DIFF | ops::AGENT_BUNDLE
+        ops::PEER_INFO
+            | ops::PEER_UPDATE
+            | ops::AGENT_START
+            | ops::AGENT_READ
+            | ops::AGENT_DIFF
+            | ops::AGENT_BUNDLE
     )
 }
 
@@ -74,6 +80,9 @@ fn refused(peer: &Peer, cx: &App) -> String {
 pub(super) fn request(st: &Shared, peer: &Peer, op: &str, args: Value, reply: Reply, cx: &mut App) {
     if op == ops::PEER_INFO {
         return peer_info(st, peer, reply, cx);
+    }
+    if op == ops::PEER_UPDATE {
+        return peer_update(peer, reply, cx);
     }
     if !allowed(peer, cx) {
         let _ = reply.send(Err(refused(peer, cx)));
@@ -116,11 +125,33 @@ fn busy_chats(cx: &App) -> usize {
         .sum()
 }
 
+/// Any paired computer may ask, with or without its agents allowed here:
+/// all it can do is bring this one to the newest release.
+fn peer_update(peer: &Peer, reply: Reply, cx: &mut App) {
+    if peer.kind != PeerKind::Desktop {
+        let _ = reply.send(Err("only a paired computer can ask for an update".into()));
+        return;
+    }
+    let me = super::meta_name(cx);
+    eprintln!("sai-rs: {} asked this computer to update", peer.name);
+    unattended::asked(
+        move |r| {
+            let _ = reply.send(match r {
+                Ok(Found::Current) => Ok(json!({"state": "current"})),
+                Ok(Found::Installing(v)) => Ok(json!({"state": "installing", "version": v})),
+                Err(why) => Err(format!("{me} can't update now: {why}")),
+            });
+        },
+        cx,
+    );
+}
+
 fn peer_info(st: &Shared, peer: &Peer, reply: Reply, cx: &mut App) {
     let roots = known_roots(st, cx);
     let accepts = allowed(peer, cx);
     let busy = busy_chats(cx);
     let name = super::meta_name(cx);
+    let update_error = unattended::last_error(cx);
     cx.background_executor()
         .spawn(async move {
             let facts = swarm::facts();
@@ -146,6 +177,7 @@ fn peer_info(st: &Shared, peer: &Peer, reply: Reply, cx: &mut App) {
                 "busy": busy,
                 "accepts_agents": accepts,
                 "projects": projects,
+                "update_error": update_error,
             })));
         })
         .detach();
@@ -208,6 +240,7 @@ fn set_prep(st: &Shared, id: &str, stage: Option<String>, error: Option<String>)
             );
         }
     }
+    unattended::set_preparing(s.agent_prep.values().filter(|p| p.error.is_none()).count());
 }
 
 /// A URL this desktop may clone for an agent: https, ssh or scp-like
@@ -1002,6 +1035,84 @@ mod tests {
         let info = ask(cx, &titan, ops::PEER_INFO, json!({})).unwrap();
         assert_eq!(info["accepts_agents"], json!(true));
         titan.close();
+        fx.stop(cx);
+    }
+
+    #[gpui::test]
+    fn a_paired_computer_asks_for_an_update(cx: &mut TestAppContext) {
+        use crate::unattended::tests::setup as updates;
+        let fx = setup(cx);
+        // `auto` is off, and its agents aren't allowed here.
+        settings(&fx, "ask", cx);
+        let titan = desktop_peer(&fx, false, cx);
+        let dir = fx._dir.path().to_path_buf();
+        let log = cx.update(|cx| updates(&dir, None, true, cx));
+        let e = ask(cx, &fx.client, ops::PEER_UPDATE, json!({})).unwrap_err();
+        assert!(e.contains("only a paired computer"), "{e}");
+        assert!(log.lock().unwrap().is_empty(), "a phone started nothing");
+        let r = ask(cx, &titan, ops::PEER_UPDATE, json!({})).unwrap();
+        assert_eq!(r, json!({"state": "current"}));
+
+        let log = cx.update(|cx| updates(&dir, Some("99.0.0"), false, cx));
+        unattended::set_preparing(1);
+        let e = ask(cx, &titan, ops::PEER_UPDATE, json!({})).unwrap_err();
+        assert!(e.contains("job from another computer"), "{e}");
+        unattended::set_preparing(0);
+        assert!(log.lock().unwrap().is_empty());
+
+        let r = ask(cx, &titan, ops::PEER_UPDATE, json!({})).unwrap();
+        assert_eq!(r, json!({"state": "installing", "version": "99.0.0"}));
+        let e = ask(cx, &titan, ops::PEER_UPDATE, json!({})).unwrap_err();
+        assert!(e.contains("already on its way"), "{e}");
+        // Installing fails, and the asker can find out why.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        let info = ask(cx, &titan, ops::PEER_INFO, json!({})).unwrap();
+        assert_eq!(info["update_error"], json!("disk full"));
+        titan.close();
+        fx.stop(cx);
+    }
+
+    /// The other side: what Settings › Devices does with UPDATE.
+    #[gpui::test]
+    fn updating_a_paired_computer_hears_how_it_went(cx: &mut TestAppContext) {
+        use crate::{swarm::client, unattended::tests::setup as updates};
+        let fx = setup(cx);
+        settings(&fx, "ask", cx);
+        desktop_peer(&fx, false, cx).close();
+        let me = fx.desk.with_file_name("dev-titan");
+        let mut workstation = fx.desktop.clone();
+        workstation.kind = PeerKind::Desktop;
+        let public = workstation.public;
+        PairingStore::load(&me).unwrap().add(workstation).unwrap();
+
+        let dir = me.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(client::versions(&dir)));
+        let runs = wait(cx, || rx.try_recv().ok());
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].version, env!("CARGO_PKG_VERSION"));
+        assert!(runs[0].updates);
+
+        let data = fx._dir.path().to_path_buf();
+        for (found, want) in [
+            (None, Ok(None)),
+            (Some("99.0.0"), Err("workstation: disk full".to_string())),
+        ] {
+            cx.update(|cx| updates(&data, found, false, cx));
+            let dir = me.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(client::update(&dir, &public, |_| {})));
+            let mut got = None;
+            until(cx, |cx| {
+                cx.executor()
+                    .advance_clock(std::time::Duration::from_secs(2));
+                got = rx.try_recv().ok();
+                got.is_some()
+            });
+            assert_eq!(got.unwrap(), want);
+        }
         fx.stop(cx);
     }
 

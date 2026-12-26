@@ -45,6 +45,7 @@ mod swarm;
 mod terminal_view;
 mod titlebar;
 mod tray;
+mod unattended;
 mod updater;
 // Drives offscreen (native Wayland) panes; uses Linux-only webview APIs.
 #[cfg(all(debug_assertions, target_os = "linux"))]
@@ -257,6 +258,7 @@ fn main() {
             }
             tray::init(cx);
             autostart::init(cx);
+            unattended::init(cx);
             // Started at login with the tray on: stay there until asked.
             let hidden = background && tray::active(cx);
             onboarding::init(cx);

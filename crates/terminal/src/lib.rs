@@ -148,6 +148,73 @@ pub struct Terminal {
     wake_pending: Arc<AtomicBool>,
     /// Scrollback search: the query, its compiled form, and the last match.
     search: Mutex<Option<(String, RegexSearch, Option<Match>)>>,
+    shell: ShellProc,
+}
+
+/// The shell's process, to tell whether it's running a command.
+struct ShellProc {
+    pid: Option<u32>,
+    /// The PTY's master side (its own handle: the I/O loop owns the PTY).
+    #[cfg(unix)]
+    pty: Option<std::fs::File>,
+}
+
+impl ShellProc {
+    fn of(pty: &tty::Pty) -> Self {
+        #[cfg(unix)]
+        return Self {
+            pid: Some(pty.child().id()),
+            pty: pty.file().try_clone().ok(),
+        };
+        #[cfg(windows)]
+        Self {
+            pid: pty.child_watcher().pid().map(|p| p.get()),
+        }
+    }
+
+    /// Something other than the shell has the terminal's foreground.
+    #[cfg(unix)]
+    fn running(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        let (Some(pid), Some(pty)) = (self.pid, &self.pty) else {
+            return false;
+        };
+        // SAFETY: `pty` is an open file for as long as `self` lives.
+        let front = unsafe { libc::tcgetpgrp(pty.as_raw_fd()) };
+        // Not above 0: the shell is gone.
+        front > 0 && front as u32 != pid
+    }
+
+    /// The shell has a child process.
+    #[cfg(windows)]
+    fn running(&self) -> bool {
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+            System::Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+                TH32CS_SNAPPROCESS,
+            },
+        };
+        let Some(pid) = self.pid else { return false };
+        // SAFETY: plain calls on a snapshot handle closed below, with a
+        // PROCESSENTRY32W whose dwSize is set as they require.
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == INVALID_HANDLE_VALUE {
+                return false;
+            }
+            let mut e: PROCESSENTRY32W = std::mem::zeroed();
+            e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut found = false;
+            let mut more = Process32FirstW(snap, &mut e) != 0;
+            while more && !found {
+                found = e.th32ParentProcessID == pid;
+                more = Process32NextW(snap, &mut e) != 0;
+            }
+            CloseHandle(snap);
+            found
+        }
+    }
 }
 
 fn rgb(c: Rgb) -> u32 {
@@ -275,6 +342,7 @@ impl Terminal {
             cell_height: 16,
         };
         let pty = tty::new(&options, window, 0)?;
+        let shell = ShellProc::of(&pty);
         let config = Config::default();
         let history_max = config.scrolling_history;
         let term = Arc::new(FairMutex::new(Term::new(config, &size, listener.clone())));
@@ -290,7 +358,14 @@ impl Terminal {
             wake_pending,
             search: Mutex::new(None),
             history_max,
+            shell,
         })
+    }
+
+    /// Whether the shell is running a command in the foreground (a job
+    /// sent to the background doesn't count).
+    pub fn running(&self) -> bool {
+        self.shell.running()
     }
 
     /// Call when handling a batch of events: output after this sends a
@@ -1260,5 +1335,23 @@ mod tests {
             url_at("https://en.wikipedia.org/wiki/Rust_(language) x", 10).as_deref(),
             Some("https://en.wikipedia.org/wiki/Rust_(language)")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn running_is_a_command_in_front_of_the_shell() {
+        let t = Terminal::spawn(std::env::temp_dir(), Some("/bin/sh".into()), 40, 10, &[]).unwrap();
+        let until = |want: bool| {
+            let end = Instant::now() + Duration::from_secs(10);
+            while t.running() != want {
+                assert!(Instant::now() < end, "running never became {want}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        until(false);
+        t.write(&b"sleep 30\r"[..]);
+        until(true);
+        t.write(&b"\x03"[..]);
+        until(false);
     }
 }

@@ -691,9 +691,12 @@ fn start_server(
                 features::AGENTS,
                 features::AGENT_CLONE,
                 features::AGENT_BUNDLE,
+                features::PEER_UPDATE,
             ]
+            .into_iter()
+            .filter(|f| *f != features::PEER_UPDATE || crate::unattended::possible())
             .map(String::from)
-            .to_vec(),
+            .collect(),
         },
         calls: tx.clone(),
         push: push.clone(),
@@ -1372,6 +1375,10 @@ type Reply = mpsc::Sender<Result<Value, String>>;
 
 fn request(st: &Shared, peer: &Peer, op: &str, args: Value, reply: Reply, cx: &mut App) {
     let args = if args.is_null() { json!({}) } else { args };
+    // Computers ask these on their own; anything else is someone's doing.
+    if !matches!(op, ops::PEER_INFO | ops::PEER_UPDATE | ops::AGENT_READ) {
+        crate::unattended::touch();
+    }
     match op {
         ops::WORKSPACES_LIST => {
             let task = workspaces_task(st, cx);

@@ -82,6 +82,13 @@ downloads the platform's asset, checks it against `SHA256SUMS`, and swaps the
 installed copy in place: the AppImage, the tarball's binary, the Windows exe, or
 the `.app` bundle. The chip then reads `restart to update`.
 
+With `[update] auto` on, a computer nobody is using does this by itself: it
+looks every hour, installs, and restarts once no chat, terminal command or
+unsaved file is in the way and sai-rs hasn't been used for 10 minutes. A paired
+computer can also ask for it (Settings › Devices, UPDATE). See
+`docs/superpowers/specs/2026-12-25-auto-update-design.md`. To try it, a debug
+build takes `SAI_RS_IDLE_SECS=5` along with `SAI_RS_UPDATE_FROM`.
+
 To try the updater against the latest release, run a build with
 `SAI_RS_UPDATE_FROM=0.0.1`. It then treats itself as 0.0.1.
 

@@ -34,11 +34,17 @@ pub struct Settings {
 pub struct Update {
     /// Look for a new release on start and every few hours.
     pub check: bool,
+    /// Install new releases and restart into them while nobody is using
+    /// sai-rs and nothing is running. For computers left on their own.
+    pub auto: bool,
 }
 
 impl Default for Update {
     fn default() -> Self {
-        Self { check: true }
+        Self {
+            check: true,
+            auto: false,
+        }
     }
 }
 
@@ -458,6 +464,7 @@ swarm = "prefer"     # prefer | suggest | off: how agents are told about your pa
 
 [update]
 check = true          # look for new releases on start and every 6 hours
+auto = false          # install them and restart when idle: nothing running, nobody here for 10 minutes
 
 [git]
 commit_model = "haiku"  # the Claude model that writes commit messages

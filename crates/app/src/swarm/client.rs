@@ -181,6 +181,92 @@ pub(super) fn probe_all(dir: &Path) -> Vec<Probe> {
     handles.into_iter().filter_map(|h| h.join().ok()).collect()
 }
 
+/// What a paired computer runs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Runs {
+    pub public: [u8; 32],
+    pub version: String,
+    /// It updates when asked ([`update`]).
+    pub updates: bool,
+}
+
+/// The version on every paired computer that's online.
+pub fn versions(dir: &Path) -> Vec<Runs> {
+    let handles: Vec<_> = desktops(dir)
+        .into_iter()
+        .map(|p| {
+            let dir = dir.to_path_buf();
+            std::thread::spawn(move || {
+                let info = client(&dir, &p).ok()?.host_info();
+                Some(Runs {
+                    public: p.public,
+                    version: info.app_version,
+                    updates: info.features.iter().any(|f| f == features::PEER_UPDATE),
+                })
+            })
+        })
+        .collect();
+    handles
+        .into_iter()
+        .filter_map(|h| h.join().ok().flatten())
+        .collect()
+}
+
+/// It looks for the release before it answers.
+const ASK_UPDATE: Duration = Duration::from_secs(60);
+/// Longest wait for a computer to come back on its new version.
+const UPDATE_MAX: Duration = Duration::from_secs(15 * 60);
+
+/// Ask a paired computer to update, and wait until it's back on the new
+/// version, which is returned (`None`: it had the newest already).
+/// `installing` hears the version once it's on its way in.
+pub fn update(
+    dir: &Path,
+    public: &[u8; 32],
+    installing: impl Fn(String),
+) -> Result<Option<String>, String> {
+    let all = desktops(dir);
+    let p = all
+        .iter()
+        .find(|p| p.public == *public)
+        .ok_or("it isn't paired any more")?;
+    let c = client(dir, p)?;
+    let before = c.host_info().app_version;
+    let r = c.request(ops::PEER_UPDATE, json!({}), ASK_UPDATE)?;
+    let Some(version) = r.get("version").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    installing(version.to_string());
+    let end = Instant::now() + UPDATE_MAX;
+    let mut online = true;
+    while Instant::now() < end {
+        std::thread::sleep(POLL);
+        // Gone while it restarts.
+        let Ok(c) = client(dir, p) else {
+            online = false;
+            continue;
+        };
+        online = true;
+        let now = c.host_info().app_version;
+        if now != before {
+            return Ok(Some(now));
+        }
+        if let Ok(info) = c.request(ops::PEER_INFO, json!({}), QUICK)
+            && let Some(e) = info.get("update_error").and_then(Value::as_str)
+        {
+            return Err(format!("{}: {e}", p.name));
+        }
+    }
+    Err(if online {
+        format!(
+            "{} has {version} but is busy; it restarts when it's done",
+            p.name
+        )
+    } else {
+        format!("{} went offline to update and isn't back", p.name)
+    })
+}
+
 /// The project here, as other machines find it.
 pub(super) struct Project {
     repo: Option<String>,

@@ -443,9 +443,17 @@ pub const SECTIONS: &[Section] = &[
     Section {
         title: "UPDATES",
         hint: None,
-        fields: &[toggle("update", "check", "Check for updates", |s| {
-            s.update.check
-        })],
+        fields: &[
+            toggle("update", "check", "Check for updates", |s| s.update.check),
+            hint(
+                toggle("update", "auto", "Update automatically when idle", |s| {
+                    s.update.auto
+                }),
+                "For a computer left on its own: when no chat or terminal is working, \
+                 nothing is unsaved and nobody has used sai-rs for 10 minutes, it installs \
+                 new versions and restarts. Not for Flatpak installs.",
+            ),
+        ],
     },
 ];
 
