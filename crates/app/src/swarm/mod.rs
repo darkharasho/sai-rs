@@ -20,8 +20,14 @@ pub mod watch;
 
 /// Answer a `peer_*` tool call on its own thread, for the chat's project.
 pub fn run_tool(call: sai_bridge::ToolCall, cx: &mut gpui::App) {
-    let root =
-        crate::workspace::target(call.window, cx).map(|(_, shell)| shell.read(cx).root.clone());
+    let (root, cwd) = crate::workspace::target(call.window, cx)
+        .map(|(_, shell)| {
+            let shell = shell.read(cx);
+            let cwd = call.chat.as_deref().and_then(|id| shell.chat_cwd(id, cx));
+            (shell.root.clone(), cwd)
+        })
+        .unzip();
+    let cwd: Option<std::path::PathBuf> = cwd.flatten();
     let dir = crate::link_host::link_dir(cx);
     let spawned = std::thread::Builder::new()
         .name("peer-tool".into())
@@ -30,6 +36,7 @@ pub fn run_tool(call: sai_bridge::ToolCall, cx: &mut gpui::App) {
                 (Some(c), Some(r)) => Some(client::Asking {
                     chat_id: c,
                     root: r,
+                    cwd: cwd.as_deref().unwrap_or(r),
                 }),
                 _ => None,
             };

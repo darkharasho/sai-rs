@@ -1753,10 +1753,17 @@ mod tests {
             git(r, &["config", "user.name", "t"]);
             git(r, &["config", "commit.gpgsign", "false"]);
         }
-        // Titan's commit that origin never got.
-        std::fs::write(titan_root.join("local.txt"), "only on titan\n").unwrap();
-        git(&titan_root, &["add", "local.txt"]);
-        git(&titan_root, &["commit", "-q", "-m", "unpushed"]);
+        // The asking chat works in its own worktree, with a commit neither
+        // origin nor the project's checkout has.
+        let titan_wt = base.join("titan-wt");
+        let wt_arg = titan_wt.to_str().unwrap();
+        git(
+            &titan_root,
+            &["worktree", "add", "-q", "-b", "sai/asking", wt_arg],
+        );
+        std::fs::write(titan_wt.join("local.txt"), "only on titan\n").unwrap();
+        git(&titan_wt, &["add", "local.txt"]);
+        git(&titan_wt, &["commit", "-q", "-m", "unpushed"]);
         let wts = fx.desk.with_file_name("worktrees");
         cx.update(|cx| cx.set_global(WorktreesAt(wts.clone())));
         let agent: Rc<RefCell<Option<async_channel::Sender<ChatEvent>>>> = Rc::default();
@@ -1782,11 +1789,12 @@ mod tests {
         crate::swarm::watch::set_notifier(ntx);
         // Titan's agent hands the job over.
         let (tx, rx) = std::sync::mpsc::channel();
-        let (d, r) = (titan_dir.clone(), titan_root.clone());
+        let (d, r, w) = (titan_dir.clone(), titan_root.clone(), titan_wt.clone());
         std::thread::spawn(move || {
             let asking = crate::swarm::client::Asking {
                 chat_id: "asking-chat",
                 root: &r,
+                cwd: &w,
             };
             let _ = tx.send(crate::swarm::client::call(
                 &d,
@@ -1869,6 +1877,7 @@ mod tests {
             let asking = crate::swarm::client::Asking {
                 chat_id: "asking-chat",
                 root: &r,
+                cwd: &r,
             };
             let _ = tx.send(crate::swarm::client::call(
                 &d,

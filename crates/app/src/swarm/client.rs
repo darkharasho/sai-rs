@@ -392,14 +392,23 @@ fn need<'a>(args: &'a Value, k: &str) -> Result<&'a str, String> {
     arg(args, k).ok_or_else(|| format!("missing `{k}`"))
 }
 
-/// Run one `peer_*` tool. `dir` is the link folder (identity and
-/// pairings); `root` the calling chat's project.
 /// The chat that called a tool, which hears back when peer work ends.
 pub struct Asking<'a> {
     pub chat_id: &'a str,
+    /// Its project.
     pub root: &'a Path,
+    /// Where it works: its own worktree, or `root`.
+    pub cwd: &'a Path,
 }
 
+/// The checkout a job starts from and a peer's change is applied to: the
+/// chat's own (the project's may be on another commit).
+fn checkout<'a>(root: Option<&'a Path>, asking: Option<&Asking<'a>>) -> Option<&'a Path> {
+    asking.map(|a| a.cwd).filter(|p| p.is_dir()).or(root)
+}
+
+/// Run one `peer_*` tool. `dir` is the link folder (identity and
+/// pairings); `root` the calling chat's project.
 pub fn call(
     dir: &Path,
     root: Option<&Path>,
@@ -413,7 +422,7 @@ pub fn call(
         "peer_chat_read" => read(dir, args),
         "peer_chat_send" => send(dir, asking, args),
         "peer_chat_stop" => stop(dir, args),
-        "peer_diff" => diff(dir, root, args),
+        "peer_diff" => diff(dir, checkout(root, asking), args),
         _ => Err(format!("unknown tool: {name}")),
     };
     match r {
@@ -501,10 +510,10 @@ fn start(
         .iter()
         .any(|f| f == features::AGENT_BUNDLE);
     let mut note = None;
-    if let (true, Some(root)) = (bundles, root)
-        && sai_git::repo_root(root).is_some()
+    if let (true, Some(from)) = (bundles, checkout(root, asking))
+        && sai_git::repo_root(from).is_some()
     {
-        let (base, n) = super::watch::outgoing_base(root, arg(args, "base").unwrap_or("HEAD"))?;
+        let (base, n) = super::watch::outgoing_base(from, arg(args, "base").unwrap_or("HEAD"))?;
         req["base"] = base;
         note = n;
     }

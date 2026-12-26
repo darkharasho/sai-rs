@@ -1,7 +1,9 @@
 //! Tool calls from agents over the sai-rs MCP bridge: previews, canvases,
 //! notifications and CI watches.
 
-use gpui::{Context, Window};
+use std::path::PathBuf;
+
+use gpui::{App, Context, Window};
 use sai_theme::Theme;
 use sai_webview::WebContent;
 
@@ -13,6 +15,12 @@ use super::{
 };
 
 impl Shell {
+    /// The folder chat `id` works in: its worktree, or the project.
+    pub fn chat_cwd(&self, id: &str, cx: &App) -> Option<PathBuf> {
+        let model = self.chat.read(cx).project_model().read(cx);
+        model.core(id).map(|c| c.cwd.clone())
+    }
+
     /// Run a tool call from an agent (via the MCP bridge).
     pub fn handle_tool(
         &mut self,
@@ -77,10 +85,7 @@ impl Shell {
                 let (path, suffix) = sai_ui::markdown::split_line_suffix(&path);
                 let line = call.args.get("line").and_then(|v| v.as_u64()).or(suffix);
                 // Relative to the folder the calling chat works in.
-                let cwd = call.chat.as_deref().and_then(|id| {
-                    let model = self.chat.read(cx).project_model().read(cx);
-                    model.core(id).map(|c| c.cwd.clone())
-                });
+                let cwd = call.chat.as_deref().and_then(|id| self.chat_cwd(id, cx));
                 let cwd = cwd.unwrap_or_else(|| self.active_root.clone());
                 let Some(file) = crate::file_refs::direct(path, &[&cwd, &self.root]) else {
                     return ToolResult::err(format!(
