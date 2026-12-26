@@ -137,6 +137,31 @@ background subagent does for the asking agent.
 - The bridge URL names the chat (`/mcp/<window>/<chat>`), so a tool call
   knows which chat to answer later.
 
+### In the UI
+
+A running job has a row above the asking chat's composer, in the strip
+background tasks use (`swarm/jobs.rs`, `PeerRows` in `chat_view/footer.rs`):
+
+```
+VENUS       Run the Linux tests       Running cargo test…   4m  ✕
+TITAN       Check the installer       Needs approval there  9m  ✕
+BACKGROUND  npm run dev                                  shell
+```
+
+- The watcher's 5-second poll feeds them, kept apart from the agent's own
+  background tasks (it replaces that list whole).
+- States: starting, preparing, what the agent is doing, needs an approval or
+  answer (red; still given on that computer or a phone), can't reach it.
+- ✕ stops the job after a confirm and tells the asking chat. If the computer
+  is out of reach it only stops waiting, and says so.
+- Clicking a row opens the job's transcript in a read-only tab.
+- The row goes when the result message arrives, and comes back after a
+  restart with the watch.
+- A chat waiting on a job counts as working in the background, in the chat
+  list and the workspace squares.
+- Chosen over a separate "Computers" panel, which you'd have to go look at.
+- Not included: these rows in the phone app; approving a job's requests here.
+
 ## Testing
 
 - `sai-link`-level tests: a desktop pairs with another as `desktop` and both

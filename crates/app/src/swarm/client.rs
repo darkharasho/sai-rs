@@ -449,6 +449,8 @@ fn start(
                 asking_chat: a.chat_id.to_string(),
                 root: a.root.to_path_buf(),
                 from: 0,
+                task: super::watch::task_line(prompt),
+                started: sai_chat::log::now_secs(),
             },
         );
         out.push_str(&format!(
@@ -681,6 +683,8 @@ fn send(dir: &Path, asking: Option<&Asking>, args: &Value) -> Result<String, Str
                 asking_chat: a.chat_id.to_string(),
                 root: a.root.to_path_buf(),
                 from,
+                task: super::watch::task_line(text),
+                started: sai_chat::log::now_secs(),
             },
         );
         out.push_str(" You'll get a message here when it's done.");
@@ -695,6 +699,22 @@ fn stop(dir: &Path, args: &Value) -> Result<String, String> {
     client(dir, &p)?.request(ops::CHAT_INTERRUPT, json!({ "chat_id": id }), QUICK)?;
     super::watch::disarm(dir, &p.name, id);
     Ok(format!("Stopped the running turn on {}.", p.name))
+}
+
+/// Stop the running turn of a peer chat.
+pub(super) fn interrupt(dir: &Path, machine: &str, id: &str) -> Result<(), String> {
+    let all = desktops(dir);
+    let p = find(&all, machine)?;
+    client(dir, p)?
+        .request(ops::CHAT_INTERRUPT, json!({ "chat_id": id }), QUICK)
+        .map(|_| ())
+}
+
+/// A peer chat's items from `start` on (for its transcript tab).
+pub(super) fn snapshot(dir: &Path, machine: &str, id: &str, start: u64) -> Result<Snap, String> {
+    let all = desktops(dir);
+    let p = find(&all, machine)?;
+    fetch(&*client(dir, p)?, id, start)
 }
 
 fn apply(root: &Path, patch: &str) -> Result<(), String> {

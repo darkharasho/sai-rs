@@ -32,10 +32,12 @@ use crate::{
     chat_worktree::{self, Plan},
     notifications,
     project_model::{Answered, ProjectEvent, ProjectModel},
+    swarm::jobs,
 };
 
 use cards::{is_activity, run_start};
-use footer::{BackgroundRows, LiveLine};
+pub(crate) use footer::activity;
+use footer::{BackgroundRows, LiveLine, PeerRows};
 use messages::BlockCache;
 use state::{BusySend, ChatState, Held, WITH_INJECTED};
 use watch::{Watch, is_watch};
@@ -139,6 +141,9 @@ pub struct ChatView {
     /// Dashes down the transcript's edge, one per question.
     rail: Entity<rail::QuestionRail>,
     bg_rows: Entity<BackgroundRows>,
+    peer_rows: Entity<PeerRows>,
+    /// The project's chats waiting on other computers, as last announced.
+    peer_chats: Vec<String>,
     /// Parsed markdown blocks per assistant item of the shown chat.
     md_blocks: HashMap<usize, BlockCache>,
 }
@@ -182,6 +187,12 @@ pub enum ChatViewEvent {
     /// Type a command into a terminal and run it.
     RunInTerminal {
         command: String,
+    },
+    /// Show the transcript of a job on another computer.
+    OpenPeer {
+        machine: String,
+        chat_id: String,
+        task: String,
     },
     /// A chat got its summarized title (the chat list should redraw).
     TitleChanged,
@@ -305,6 +316,7 @@ impl ChatView {
             cx.subscribe(&project, |this, _, ev: &ProjectEvent, cx| {
                 this.on_project_event(ev, cx)
             }),
+            cx.observe_global::<jobs::PeerJobs>(|this, cx| this.on_peer_jobs(cx)),
             // The window closed: its chats go, their agents stopped, unless
             // another holder (another window, a remote client) has them.
             cx.on_release(move |this, cx| {
@@ -358,6 +370,10 @@ impl ChatView {
             painted: Default::default(),
             timer: None,
         });
+        let peer_rows = cx.new(|_| PeerRows {
+            chat: me.downgrade(),
+            timer: None,
+        });
         Self {
             focus: cx.focus_handle(),
             project,
@@ -389,6 +405,8 @@ impl ChatView {
             live,
             rail,
             bg_rows,
+            peer_rows,
+            peer_chats: Vec::new(),
             md_blocks: HashMap::new(),
             showed_no_provider: false,
         }
@@ -766,13 +784,31 @@ impl ChatView {
     }
 
     /// Any of the project's chats is running a turn or has background work
-    /// going: this pane's, or one that works without it (resumed after a
-    /// restart, or started from a paired device).
+    /// going, here or on another computer: this pane's, or one that works
+    /// without it (resumed after a restart, or started from a paired device).
     pub fn busy(&self, cx: &App) -> bool {
         let m = self.project.read(cx);
         m.chat_ids()
             .filter_map(|id| m.core(id))
             .any(|c| c.transcript.working())
+            || jobs::of_project(&self.root, cx).next().is_some()
+    }
+
+    /// Jobs on other computers started, moved on or ended.
+    fn on_peer_jobs(&mut self, cx: &mut Context<Self>) {
+        let mut chats: Vec<String> = jobs::of_project(&self.root, cx)
+            .map(|j| j.watch.asking_chat.clone())
+            .collect();
+        chats.sort();
+        chats.dedup();
+        let any = !chats.is_empty() || !self.peer_chats.is_empty();
+        if chats != self.peer_chats {
+            self.peer_chats = chats;
+            cx.emit(ChatViewEvent::StatusChanged);
+        }
+        if any {
+            cx.notify();
+        }
     }
 
     /// The project, and the chats this pane holds a lease on (one each):
@@ -788,18 +824,21 @@ impl ChatView {
     /// What the chat with this id is doing, if it's open or running out
     /// of view (for the chat list).
     pub fn chat_status(&self, chat_id: &str, cx: &App) -> Option<ChatStatus> {
-        let Some(core) = self.project.read(cx).core(chat_id) else {
-            // Finished out of view: its agent is gone, only the mark is left.
-            return self
-                .completed
-                .contains(chat_id)
-                .then_some(ChatStatus::Complete);
-        };
-        core.status().or_else(|| {
-            self.completed
-                .contains(chat_id)
-                .then_some(ChatStatus::Complete)
-        })
+        // Without a core it's not open, or finished out of view: its agent
+        // is gone, only the marks are left.
+        self.project
+            .read(cx)
+            .core(chat_id)
+            .and_then(ChatCore::status)
+            .or_else(|| {
+                let waiting = jobs::of_chat(chat_id, cx).next().is_some();
+                waiting.then_some(ChatStatus::Background)
+            })
+            .or_else(|| {
+                self.completed
+                    .contains(chat_id)
+                    .then_some(ChatStatus::Complete)
+            })
     }
 
     /// The workspace's folders changed. An idle session restarts on the
@@ -1986,5 +2025,68 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         assert_eq!(seen.get(), (false, false), "done");
+    }
+
+    /// A chat waiting on another computer shows as working in the
+    /// background, and its workspace as busy, until the job is over.
+    #[gpui::test]
+    fn a_job_on_another_computer_shows_as_background(cx: &mut TestAppContext) {
+        use crate::swarm::watch::{Job, JobState, Watch as PeerWatch};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let model = cx.new(|_| {
+            let mut m = ProjectModel::new(root.clone());
+            m.chats_dir = root.join("chats");
+            m
+        });
+        let settings = root.join("settings.toml");
+        std::fs::write(&settings, "").unwrap();
+        cx.update(|cx| {
+            cx.set_global(sai_theme::Theme::dark());
+            cx.set_global(AppSettings {
+                file: sai_settings::SettingsFile::load(settings),
+                keymap_errors: Vec::new(),
+            });
+        });
+        let window =
+            cx.add_window(|window, cx| ChatView::new(model.clone(), root.clone(), window, cx));
+        let view = window.root(cx).unwrap();
+        let announced = Rc::new(Cell::new(0));
+        let n = announced.clone();
+        let _sub = cx.update(|cx| {
+            cx.subscribe(&view, move |_, ev: &ChatViewEvent, _| {
+                if matches!(ev, ChatViewEvent::StatusChanged) {
+                    n.set(n.get() + 1);
+                }
+            })
+        });
+        let job = |root: &Path, state| Job {
+            watch: PeerWatch {
+                machine: "Venus".into(),
+                chat_id: "there".into(),
+                asking_chat: "here".into(),
+                root: root.to_path_buf(),
+                from: 0,
+                task: "Run the tests".into(),
+                started: 1,
+            },
+            state,
+        };
+        let set = |jobs: Vec<Job>, cx: &mut TestAppContext| {
+            cx.update(|cx| cx.set_global(jobs::PeerJobs(jobs)));
+            cx.run_until_parked();
+            view.read_with(cx, |v, cx| (v.busy(cx), v.chat_status("here", cx)))
+        };
+        let other = set(vec![job(Path::new("/other"), JobState::Starting)], cx);
+        assert!(!other.0, "another project's job");
+        assert_eq!(announced.get(), 0);
+        let on = (true, Some(ChatStatus::Background));
+        assert_eq!(set(vec![job(&root, JobState::Starting)], cx), on);
+        assert_eq!(announced.get(), 1);
+        let needs = JobState::NeedsOwner("approval".into());
+        assert_eq!(set(vec![job(&root, needs)], cx), on);
+        assert_eq!(announced.get(), 1, "the chat list has nothing new");
+        assert_eq!(set(vec![], cx), (false, None));
+        assert_eq!(announced.get(), 2);
     }
 }

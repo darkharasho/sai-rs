@@ -14,7 +14,10 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -32,6 +35,8 @@ const EVERY: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(5)
 };
+/// A computer silent this long shows as out of reach.
+const OFFLINE_AFTER: Duration = Duration::from_secs(20);
 /// A computer gone this long ends the watch.
 const GIVE_UP: Duration = Duration::from_secs(24 * 3600);
 /// Largest bundle sent with a job.
@@ -50,6 +55,83 @@ pub struct Watch {
     pub root: PathBuf,
     /// Transcript index the current turn's items start at.
     pub from: u64,
+    /// What was asked, in a line (for its row in the UI).
+    #[serde(default)]
+    pub task: String,
+    /// When, in seconds since the Unix epoch; 0 when unknown.
+    #[serde(default)]
+    pub started: u64,
+}
+
+/// The first line of a prompt with something in it, for [`Watch::task`].
+pub fn task_line(prompt: &str) -> String {
+    prompt
+        .lines()
+        .map(|l| l.trim().trim_start_matches('#').trim())
+        .find(|l| !l.is_empty())
+        .unwrap_or_default()
+        .chars()
+        .take(200)
+        .collect()
+}
+
+/// What a watched chat is doing.
+#[derive(Clone, Debug, PartialEq)]
+pub enum JobState {
+    /// Not looked at yet.
+    Starting,
+    /// Its project or worktree is being made ready.
+    Preparing(String),
+    Working(String),
+    /// Its owner has to answer an approval or a question there.
+    NeedsOwner(String),
+    /// The computer hasn't answered for a while.
+    Offline,
+}
+
+/// A running watch, as the UI shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Job {
+    pub watch: Watch,
+    pub state: JobState,
+}
+
+static JOBS: Mutex<Vec<Job>> = Mutex::new(Vec::new());
+static CHANGED: OnceLock<async_channel::Sender<()>> = OnceLock::new();
+
+/// The jobs running now, oldest first.
+pub fn jobs() -> Vec<Job> {
+    lock(&JOBS).clone()
+}
+
+/// Gets a signal whenever [`jobs`] changes. Set once at start.
+pub fn set_changed(tx: async_channel::Sender<()>) {
+    let _ = CHANGED.set(tx);
+}
+
+fn changed() {
+    if let Some(tx) = CHANGED.get() {
+        // A full channel already has a signal waiting.
+        let _ = tx.try_send(());
+    }
+}
+
+/// Note what `w` is doing, unless something else watches that chat now.
+fn set_state(w: &Watch, generation: u64, state: JobState) {
+    {
+        let mut all = lock(&JOBS);
+        if !current(w, generation) {
+            return;
+        }
+        let Some(j) = all.iter_mut().find(|j| j.watch.key() == w.key()) else {
+            return;
+        };
+        if j.state == state {
+            return;
+        }
+        j.state = state;
+    }
+    changed();
 }
 
 impl Watch {
@@ -137,11 +219,42 @@ pub fn arm(dir: &Path, w: Watch) {
 /// Stop watching a peer chat.
 pub fn disarm(dir: &Path, machine: &str, chat_id: &str) {
     let key = (machine.to_string(), chat_id.to_string());
-    lock(running()).remove(&key);
+    {
+        // Same order as `set_state`: jobs, then generations.
+        let mut jobs = lock(&JOBS);
+        lock(running()).remove(&key);
+        jobs.retain(|j| j.watch.key() != key);
+    }
+    changed();
     let _g = lock(&FILE);
     let mut all = load(dir);
     all.retain(|x| x.key() != key);
     store(dir, &all);
+}
+
+/// The user stopped a job from its row. `reachable` is false when its
+/// computer is out of reach: then it's only let go of here. The asking
+/// chat is told either way, so its agent doesn't wait for a result.
+pub fn stop(dir: &Path, w: &Watch, reachable: bool) -> Result<(), String> {
+    // Let go first: the watcher would report the stopped turn as finished.
+    disarm(dir, &w.machine, &w.chat_id);
+    if reachable && let Err(e) = super::client::interrupt(dir, &w.machine, &w.chat_id) {
+        arm(dir, w.clone());
+        return Err(e);
+    }
+    let how = if reachable {
+        "The user stopped"
+    } else {
+        "The computer is out of reach and the user stopped waiting for"
+    };
+    deliver(
+        w,
+        format!(
+            "[sai-rs] {how} the chat on {} (chat_id {}). No result is coming; what it did so far is still on that computer. Don't start it again unless they ask.",
+            w.machine, w.chat_id
+        ),
+    );
+    Ok(())
 }
 
 /// Pick up the watches the last run left.
@@ -151,13 +264,26 @@ pub fn restart(dir: &Path) {
     }
 }
 
+/// Never reused, so a watch let go of and armed again can't be mistaken
+/// for the old one by its thread.
+static NEXT: AtomicU64 = AtomicU64::new(1);
+
 fn spawn(dir: PathBuf, w: Watch) {
     let generation = {
-        let mut r = lock(running());
-        let g = r.get(&w.key()).map_or(1, |g| g + 1);
-        r.insert(w.key(), g);
+        let mut jobs = lock(&JOBS);
+        let g = NEXT.fetch_add(1, Ordering::Relaxed);
+        lock(running()).insert(w.key(), g);
+        let job = Job {
+            watch: w.clone(),
+            state: JobState::Starting,
+        };
+        match jobs.iter_mut().find(|j| j.watch.key() == w.key()) {
+            Some(j) => *j = job,
+            None => jobs.push(job),
+        }
         g
     };
+    changed();
     let _ = std::thread::Builder::new()
         .name("peer-watch".into())
         .spawn(move || run(&dir, w, generation));
@@ -205,6 +331,9 @@ fn run(dir: &Path, w: Watch, generation: u64) {
                     done(dir, &w, generation);
                     return;
                 }
+                if last_seen.elapsed() > OFFLINE_AFTER {
+                    set_state(&w, generation, JobState::Offline);
+                }
                 continue;
             }
         };
@@ -220,10 +349,19 @@ fn run(dir: &Path, w: Watch, generation: u64) {
             done(dir, &w, generation);
             return;
         }
-        if snap.preparing.is_some() {
+        if let Some(stage) = snap.preparing {
+            set_state(&w, generation, JobState::Preparing(stage));
             continue;
         }
         if let Some(needs) = &snap.needs {
+            set_state(
+                &w,
+                generation,
+                JobState::NeedsOwner(match needs.as_str() {
+                    "question" => "an answer".into(),
+                    n => n.to_string(),
+                }),
+            );
             if !told_waiting {
                 told_waiting = true;
                 deliver(&w, waiting_text(&w, needs, &snap.items));
@@ -232,12 +370,19 @@ fn run(dir: &Path, w: Watch, generation: u64) {
         }
         if snap.busy {
             told_waiting = false;
+            let doing =
+                crate::chat_view::activity(snap.items.last()).unwrap_or_else(|| "Working…".into());
+            set_state(&w, generation, JobState::Working(doing));
             continue;
         }
         if !current(&w, generation) {
             return;
         }
         let commits = take_commits(&c, &w);
+        if !current(&w, generation) {
+            // Stopped or replaced while its commits came over.
+            return;
+        }
         deliver(&w, done_text(&w, &snap.items, &commits));
         done(dir, &w, generation);
         return;
@@ -474,6 +619,8 @@ mod tests {
             asking_chat: "a1".into(),
             root: "/p".into(),
             from: 0,
+            task: "build it".into(),
+            started: 7,
         };
         {
             let _g = lock(&FILE);
@@ -486,6 +633,21 @@ mod tests {
     }
 
     #[test]
+    fn watches_from_older_versions_load() {
+        let w: Watch = serde_json::from_str(
+            r#"{"machine":"v","chat_id":"c","asking_chat":"a","root":"/p","from":3}"#,
+        )
+        .unwrap();
+        assert_eq!((w.task.as_str(), w.started), ("", 0));
+    }
+
+    #[test]
+    fn tasks_are_the_first_line_with_text() {
+        assert_eq!(task_line("\n\n## Run the tests\nand more"), "Run the tests");
+        assert_eq!(task_line("  \n"), "");
+    }
+
+    #[test]
     fn done_text_carries_the_last_reply() {
         let w = Watch {
             machine: "venus".into(),
@@ -493,6 +655,8 @@ mod tests {
             asking_chat: "a1".into(),
             root: "/p".into(),
             from: 0,
+            task: "build it".into(),
+            started: 7,
         };
         let items = vec![
             Item::User("go".into()),

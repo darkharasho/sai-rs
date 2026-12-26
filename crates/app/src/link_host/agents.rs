@@ -879,7 +879,7 @@ mod tests {
         tests::{Fx, T, setup, until, wait},
     };
     use super::*;
-    use crate::project_model::test_support::ScriptedSession;
+    use crate::{project_model::test_support::ScriptedSession, swarm::watch::JobState};
 
     #[test]
     fn approval_never_looser_than_the_desktops() {
@@ -1509,6 +1509,15 @@ mod tests {
             "only on titan\n",
             "the peer started from titan's unpushed commit"
         );
+        // Titan shows it as a running job.
+        let job = wait(cx, || {
+            crate::swarm::watch::jobs()
+                .into_iter()
+                .find(|j| j.watch.chat_id == id && j.state != JobState::Starting)
+        });
+        assert_eq!(job.watch.asking_chat, "asking-chat");
+        assert_eq!(job.watch.task, "add c.txt");
+        assert!(matches!(job.state, JobState::Working(_)), "{:?}", job.state);
         // The peer's agent works, leaves its change uncommitted, and ends.
         std::fs::write(wt.join("c.txt"), "from the peer\n").unwrap();
         let tx = agent.borrow().clone().unwrap();
@@ -1526,6 +1535,10 @@ mod tests {
         assert_eq!(note.project, titan_root);
         assert!(note.text.contains("finished its turn"), "{}", note.text);
         assert!(note.text.contains("Added c.txt."), "{}", note.text);
+        wait(cx, || {
+            let left = crate::swarm::watch::jobs();
+            (!left.iter().any(|j| j.watch.chat_id == id)).then_some(())
+        });
         let branch = crate::swarm::watch::local_branch("workstation", &id);
         assert!(note.text.contains(&branch), "{}", note.text);
         // The commit is in titan's repo, on that branch, on top of its own.
@@ -1540,6 +1553,47 @@ mod tests {
             .unwrap();
         let log = String::from_utf8_lossy(&log.stdout);
         assert!(log.lines().nth(1) == Some("unpushed"), "{log}");
+        // A follow-up runs as a job too; stopping it from its row stops
+        // the peer's turn and tells the asking chat.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (d, r, chat) = (titan_dir.clone(), titan_root.clone(), id.clone());
+        std::thread::spawn(move || {
+            let asking = crate::swarm::client::Asking {
+                chat_id: "asking-chat",
+                root: &r,
+            };
+            let _ = tx.send(crate::swarm::client::call(
+                &d,
+                Some(&r),
+                Some(&asking),
+                "peer_chat_send",
+                &json!({"machine": "workstation", "chat_id": chat, "message": "now d.txt"}),
+            ));
+        });
+        let sent = wait(cx, || rx.try_recv().ok());
+        assert!(!sent.is_error, "{}", sent.text);
+        let job = wait(cx, || {
+            crate::swarm::watch::jobs()
+                .into_iter()
+                .find(|j| j.watch.chat_id == id && matches!(j.state, JobState::Working(_)))
+        });
+        assert_eq!(job.watch.task, "now d.txt");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::swarm::watch::stop(&titan_dir, &job.watch, true));
+        });
+        assert_eq!(wait(cx, || rx.try_recv().ok()), Ok(()));
+        let stopped = fx.model.read_with(cx, |m, _| {
+            m.core(&id).is_some_and(|c| c.transcript.stop_requested)
+        });
+        assert!(stopped, "the peer's turn was interrupted");
+        let note = wait(cx, || nrx.try_recv().ok());
+        assert!(note.text.contains("The user stopped"), "{}", note.text);
+        assert!(
+            !crate::swarm::watch::jobs()
+                .iter()
+                .any(|j| j.watch.chat_id == id)
+        );
         let root = fx.root.clone();
         fx.stop(cx);
         let _ = chat_worktree::remove_worktree(&root, &wt);

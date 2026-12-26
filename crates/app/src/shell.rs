@@ -31,6 +31,7 @@ use crate::{
     image_view::ImageView,
     palette::{Command, CommandPalette},
     search_panel::{SearchEvent, SearchPanel},
+    swarm::jobs::PeerView,
     terminal_view::TerminalView,
     titlebar,
 };
@@ -49,6 +50,8 @@ pub enum Tab {
     Diff(Entity<DiffView>),
     Image(Entity<ImageView>),
     Follow(Entity<FollowView>),
+    /// A job on another computer, read-only.
+    Peer(Entity<PeerView>),
     /// A file tab restored from the last session, read from disk the first
     /// time it's shown.
     Unloaded(PathBuf),
@@ -80,6 +83,7 @@ impl Tab {
             Tab::Diff(d) => d.read(cx).title().into(),
             Tab::Image(i) => i.read(cx).title().to_string().into(),
             Tab::Follow(_) => "Follow".into(),
+            Tab::Peer(p) => p.read(cx).title().into(),
         }
     }
 
@@ -96,6 +100,7 @@ impl Tab {
             Tab::Diff(d) => d.clone().into(),
             Tab::Image(i) => i.clone().into(),
             Tab::Follow(f) => f.clone().into(),
+            Tab::Peer(p) => p.clone().into(),
             Tab::Unloaded(_) => return None,
         })
     }
@@ -105,9 +110,12 @@ impl Tab {
             Tab::Editor(e) => e.read(cx).path().map(Path::to_path_buf),
             Tab::Canvas(c) => Some(c.read(cx).path().to_path_buf()),
             Tab::Unloaded(p) => Some(p.clone()),
-            Tab::Web { .. } | Tab::Terminal(_) | Tab::Diff(_) | Tab::Image(_) | Tab::Follow(_) => {
-                None
-            }
+            Tab::Web { .. }
+            | Tab::Terminal(_)
+            | Tab::Diff(_)
+            | Tab::Image(_)
+            | Tab::Follow(_)
+            | Tab::Peer(_) => None,
         }
     }
 
@@ -344,6 +352,11 @@ impl Shell {
                     }
                 }
                 ChatViewEvent::OpenImage { src } => this.open_image(src, window, cx),
+                ChatViewEvent::OpenPeer {
+                    machine,
+                    chat_id,
+                    task,
+                } => this.open_peer(machine, chat_id, task, window, cx),
                 ChatViewEvent::Preview { lang, code } => {
                     let html = match lang.to_ascii_lowercase().as_str() {
                         "mermaid" => mermaid_page(code, cx.global::<Theme>()),
@@ -1126,6 +1139,28 @@ impl Shell {
         .detach();
         self.tabs.push(Tab::Diff(view));
         let ix = self.tabs.len() - 1;
+        self.activate(ix, window, cx);
+    }
+
+    /// Show a job on another computer (its tab, if it has one).
+    fn open_peer(
+        &mut self,
+        machine: &str,
+        chat_id: &str,
+        task: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let open = self
+            .tabs
+            .iter()
+            .position(|t| matches!(t, Tab::Peer(p) if p.read(cx).is(machine, chat_id)));
+        let ix = open.unwrap_or_else(|| {
+            let (m, id, task) = (machine.into(), chat_id.into(), task.into());
+            self.tabs
+                .push(Tab::Peer(cx.new(|cx| PeerView::new(m, id, task, cx))));
+            self.tabs.len() - 1
+        });
         self.activate(ix, window, cx);
     }
 

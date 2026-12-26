@@ -4,6 +4,8 @@
 //! - this module: what a machine is (facts), which repository a folder is,
 //!   and picking a machine for a job.
 //! - [`client`]: the `peer_*` MCP tools, run on their own threads.
+//! - [`watch`]: follows the jobs and brings their results back.
+//! - [`jobs`]: shows them in the UI.
 //!
 //! The serving side (`peer.info`, `agent.*`) is `link_host::agents`.
 
@@ -12,6 +14,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 pub mod client;
+pub mod jobs;
 pub mod presence;
 pub mod watch;
 

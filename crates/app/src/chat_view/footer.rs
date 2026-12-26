@@ -17,9 +17,15 @@ use sai_ui::{
     text_input::{Backspace, Paste},
 };
 
-use crate::app_settings::AppSettings;
+use crate::{
+    app_settings::AppSettings,
+    swarm::{
+        jobs,
+        watch::{Job, JobState},
+    },
+};
 
-use super::{BusySend, ChatView, CycleProvider, StopTurn, approval_mode};
+use super::{BusySend, ChatView, ChatViewEvent, CycleProvider, StopTurn, approval_mode};
 
 fn fmt_tokens(n: u64) -> String {
     if n >= 1_000_000 {
@@ -114,6 +120,122 @@ impl BackgroundRows {
                 }
             }
         }));
+    }
+}
+
+/// How often the peer rows' running times are redrawn.
+const PEER_TICK: Duration = Duration::from_secs(10);
+
+/// Jobs this chat's agent has running on other computers, a row each: the
+/// computer, the task, what it's doing there and for how long. Clicking one
+/// opens its transcript. The timer runs only while the rows are drawn.
+pub(super) struct PeerRows {
+    pub(super) chat: gpui::WeakEntity<ChatView>,
+    pub(super) timer: Option<Task<()>>,
+}
+
+/// "45s", "4m", "1h 5m": how long ago `started` was.
+fn running_for(started: u64, now: u64) -> String {
+    let s = now.saturating_sub(started);
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m", s / 60),
+        _ => format!("{}h {}m", s / 3600, s % 3600 / 60),
+    }
+}
+
+impl Render for PeerRows {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = *cx.global::<Theme>();
+        let jobs: Vec<Job> = self
+            .chat
+            .upgrade()
+            .map(|c| {
+                let id = &c.read(cx).chat.chat_id;
+                jobs::of_chat(id, cx).cloned().collect()
+            })
+            .unwrap_or_default();
+        // One tick per draw: it stops when the rows aren't drawn.
+        self.timer = (!jobs.is_empty()).then(|| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(PEER_TICK).await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+        });
+        let now = sai_chat::log::now_secs();
+        div()
+            .flex()
+            .flex_col()
+            .children(jobs.into_iter().enumerate().map(|(i, job)| {
+                let (state, alert) = jobs::state_text(&job.state);
+                let task = if job.watch.task.is_empty() {
+                    job.watch.chat_id.clone()
+                } else {
+                    job.watch.task.clone()
+                };
+                let (open, stop) = (job.clone(), job.clone());
+                let (chat, chat2) = (self.chat.clone(), self.chat.clone());
+                div()
+                    .id(("peer-job", i))
+                    .px(px(space::M))
+                    .h(px(t.ty.row()))
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S))
+                    .border_b_1()
+                    .border_color(t.line)
+                    .caption(&t)
+                    .cursor_pointer()
+                    .hover(|d| d.bg(t.highlight))
+                    .on_click(move |_, _, cx| {
+                        let _ = chat.update(cx, |_, cx| {
+                            cx.emit(ChatViewEvent::OpenPeer {
+                                machine: open.watch.machine.clone(),
+                                chat_id: open.watch.chat_id.clone(),
+                                task: open.watch.task.clone(),
+                            })
+                        });
+                    })
+                    .child(label(&t, job.watch.machine.clone(), t.accent).flex_none())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_color(t.muted)
+                            .child(task),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(gpui::relative(0.45))
+                            .truncate()
+                            .text_color(if alert { t.red } else { t.faint })
+                            .child(state),
+                    )
+                    .when(job.watch.started > 0, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_color(t.faint)
+                                .child(running_for(job.watch.started, now)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(("stop-peer-job", i))
+                            .flex_none()
+                            .px(px(space::XS))
+                            .text_color(t.faint)
+                            .hover(|d| d.text_color(t.red))
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                let _ =
+                                    chat2.update(cx, |c, cx| c.stop_peer(stop.clone(), window, cx));
+                            })
+                            .child("✕"),
+                    )
+            }))
     }
 }
 
@@ -214,6 +336,26 @@ fn fmt_duration(d: Duration) -> String {
     }
 }
 
+/// What an agent is doing, going by its transcript's last item.
+pub(crate) fn activity(last: Option<&Item>) -> Option<String> {
+    Some(match last? {
+        Item::Tool {
+            name,
+            input,
+            status: ToolStatus::Running,
+            ..
+        } => tool_verb(name, &providers::summarize_input(name, input)),
+        Item::Thinking(_) => "Thinking…".to_string(),
+        Item::Assistant(_) => "Writing…".to_string(),
+        Item::Approval {
+            state: ApprovalState::Pending,
+            ..
+        } => "Waiting for your approval…".to_string(),
+        Item::Question { answers: None, .. } => "Waiting for your answer…".to_string(),
+        _ => return None,
+    })
+}
+
 /// What a running tool is doing, as a status-line verb.
 fn tool_verb(name: &str, summary: &str) -> String {
     let short: String = summary.chars().take(60).collect();
@@ -234,6 +376,48 @@ fn tool_verb(name: &str, summary: &str) -> String {
 }
 
 impl ChatView {
+    /// Ask, then stop a job on another computer.
+    fn stop_peer(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
+        let name = job.watch.machine.clone();
+        let reachable = job.state != JobState::Offline;
+        let (title, detail, go) = if reachable {
+            (
+                format!("Stop the job on {name}?"),
+                "Its agent stops where it is. What it did so far stays on that computer.",
+                "Stop",
+            )
+        } else {
+            (
+                format!("Stop waiting for {name}?"),
+                "It can't be reached, so the job may still be running there.",
+                "Stop Waiting",
+            )
+        };
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            &title,
+            Some(detail),
+            &[go, "Cancel"],
+            cx,
+        );
+        let dir = crate::link_host::link_dir(cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let stopped = cx
+                .background_executor()
+                .spawn(async move { crate::swarm::watch::stop(&dir, &job.watch, reachable) })
+                .await;
+            if let Err(e) = stopped {
+                let _ = this.update(cx, |this, cx| {
+                    this.notice(format!("Couldn't stop the job on {name}: {e}"), cx)
+                });
+            }
+        })
+        .detach();
+    }
+
     /// The delta-style status line above the composer: what the agent is
     /// doing right now, or how long the last turn took.
     fn live_line(&self, t: &Theme, cx: &App) -> Option<AnyElement> {
@@ -314,34 +498,19 @@ impl ChatView {
             .iter()
             .filter(|i| matches!(i, Item::Tool { .. }))
             .count();
-        let verb = match turn.last() {
-            Some(Item::Tool {
-                name,
-                input,
-                status: ToolStatus::Running,
-                ..
-            }) => tool_verb(name, &providers::summarize_input(name, input)),
-            Some(Item::Thinking(_)) => "Thinking…".to_string(),
-            Some(Item::Assistant(_)) => "Writing…".to_string(),
-            Some(Item::Approval {
-                state: ApprovalState::Pending,
-                ..
-            }) => "Waiting for your approval…".to_string(),
-            Some(Item::Question { answers: None, .. }) => "Waiting for your answer…".to_string(),
-            _ => {
-                const IDLE: [&str; 6] = [
-                    "Pondering",
-                    "Tinkering",
-                    "Percolating",
-                    "Noodling",
-                    "Brewing",
-                    "Mulling",
-                ];
-                let pick = (self.chat.chat_id.bytes().map(usize::from).sum::<usize>() + turn_start)
-                    % IDLE.len();
-                format!("{}…", IDLE[pick])
-            }
-        };
+        let verb = activity(turn.last()).unwrap_or_else(|| {
+            const IDLE: [&str; 6] = [
+                "Pondering",
+                "Tinkering",
+                "Percolating",
+                "Noodling",
+                "Brewing",
+                "Mulling",
+            ];
+            let pick = (self.chat.chat_id.bytes().map(usize::from).sum::<usize>() + turn_start)
+                % IDLE.len();
+            format!("{}…", IDLE[pick])
+        });
         const FRAMES: [&str; 6] = ["·", "✢", "✳", "✶", "✻", "✽"];
         let n = FRAMES.len() * 2 - 2;
         let step = (elapsed.as_millis() / 120) as usize % n;
@@ -488,6 +657,10 @@ impl ChatView {
             .flex_col()
             .children(self.auth_bar(t, cx))
             .children(comments_bar)
+            .when(
+                jobs::of_chat(&self.chat.chat_id, cx).next().is_some(),
+                |d| d.child(self.peer_rows.clone()),
+            )
             .when(!self.core(cx).transcript.background.is_empty(), |d| {
                 d.child(self.bg_rows.clone())
             })
@@ -733,6 +906,14 @@ impl ChatView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn job_times_read_short() {
+        assert_eq!(running_for(100, 145), "45s");
+        assert_eq!(running_for(100, 100 + 260), "4m");
+        assert_eq!(running_for(100, 100 + 3900), "1h 5m");
+        assert_eq!(running_for(100, 90), "0s", "the clock went back");
+    }
 
     #[test]
     fn cycle_steps_through_tasks_by_id() {

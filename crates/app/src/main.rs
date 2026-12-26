@@ -238,6 +238,7 @@ fn main() {
                     }
                 })
                 .detach();
+                swarm::jobs::init(cx);
                 let dir = link_host::link_dir(cx);
                 swarm::presence::start(dir.clone());
                 std::thread::Builder::new()
