@@ -106,13 +106,20 @@ fn run(ch: &mut SecureChannel, ctl: &ConnCtl, jobs: &Sender<Msg>, out: &Receiver
             }
             // A second hello, a late pair_confirm, unknown types: ignored.
             Ok(Some(_)) | Ok(None) => {}
-            Err(_) => return,
+            Err(e) => return ended(ctl, &e),
         }
         while let Ok(m) = out.try_recv() {
-            if send_msg(ch, &m).is_err() {
-                return;
+            if let Err(e) = send_msg(ch, &m) {
+                return ended(ctl, &e);
             }
         }
+    }
+}
+
+/// Log why a session ended, unless this side ended it.
+fn ended(ctl: &ConnCtl, e: &io::Error) {
+    if !ctl.killed() {
+        eprintln!("sai-link: a device's connection ended: {e}");
     }
 }
 

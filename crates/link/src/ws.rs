@@ -11,7 +11,7 @@ use tungstenite::{
     protocol::WebSocketConfig, stream::MaybeTlsStream,
 };
 
-use crate::wire::{Wire, aborted};
+use crate::wire::{Wire, aborted, aborted_by};
 
 pub(crate) type Ws = WebSocket<MaybeTlsStream<Sock>>;
 
@@ -111,6 +111,13 @@ fn other(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
+fn into_io(e: Error) -> io::Error {
+    match e {
+        Error::Io(e) => e,
+        e => other(e),
+    }
+}
+
 fn timed_out() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "link: handshake timed out")
 }
@@ -139,7 +146,8 @@ impl Sock {
 
 impl io::Read for Sock {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if let Some(left) = self.left()? {
+        let left = self.left()?;
+        if let Some(left) = left {
             self.tcp.set_read_timeout(Some(left))?;
         }
         self.tcp.read(buf)
@@ -306,8 +314,10 @@ pub(crate) enum Got {
     Idle,
     /// Only a control frame (ping or pong) arrived: the peer is alive.
     Alive,
-    /// The connection ended; the close code if the peer sent one.
+    /// The peer closed the connection; its close code if it sent one.
     Closed(Option<u16>),
+    /// The connection failed, or ended without a close frame.
+    Failed(io::Error),
 }
 
 /// One read, waiting at most [`POLL`].
@@ -329,7 +339,7 @@ pub(crate) fn read(ws: &mut Ws) -> Got {
         {
             Got::Idle
         }
-        Err(_) => Got::Closed(None),
+        Err(e) => Got::Failed(into_io(e)),
     }
 }
 
@@ -386,9 +396,9 @@ impl Wire for WsWire {
                 "link: frame over 1 MiB",
             ));
         }
-        if ws.send(Message::binary(frame.to_vec())).is_err() {
+        if let Err(e) = ws.send(Message::binary(frame.to_vec())) {
             self.ws = None;
-            return Err(aborted());
+            return Err(aborted_by(&into_io(e)));
         }
         Ok(())
     }
@@ -423,6 +433,10 @@ impl Wire for WsWire {
                 Got::Closed(_) => {
                     self.ws = None;
                     return Err(aborted());
+                }
+                Got::Failed(e) => {
+                    self.ws = None;
+                    return Err(aborted_by(&e));
                 }
             }
         }
@@ -460,7 +474,7 @@ pub(crate) mod tests {
             let mut ws = accept(tcp, Duration::from_secs(5)).unwrap();
             while !stop.load(Ordering::SeqCst) {
                 if answer {
-                    if let Got::Closed(_) = read(&mut ws) {
+                    if let Got::Closed(_) | Got::Failed(_) = read(&mut ws) {
                         break;
                     }
                 } else {

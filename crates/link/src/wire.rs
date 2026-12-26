@@ -23,6 +23,14 @@ pub(crate) fn aborted() -> io::Error {
     io::Error::new(io::ErrorKind::ConnectionAborted, "link: peer closed")
 }
 
+/// [`aborted`] that says what went wrong, for logs.
+pub(crate) fn aborted_by(e: &io::Error) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        format!("link: connection failed: {e}"),
+    )
+}
+
 /// One end of an in-memory wire. Dropping or closing it closes both
 /// directions for the peer.
 #[derive(Debug)]

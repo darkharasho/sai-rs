@@ -443,7 +443,8 @@ impl Io {
         while !self.shared.closed() {
             match conn.as_mut() {
                 Some(ch) => {
-                    if !self.step(ch) {
+                    if let Err(e) = self.step(ch) {
+                        eprintln!("sai-link: connection to the desktop lost: {e}");
                         ch.close();
                         conn = None;
                         self.shared.set_connected(None);
@@ -599,12 +600,10 @@ impl Io {
         true
     }
 
-    /// One round on a live connection; false when it's gone.
-    fn step(&mut self, ch: &mut SecureChannel) -> bool {
-        match recv_msg(ch, Some(POLL)) {
-            Ok(Some(m)) => self.incoming(m),
-            Ok(None) => {}
-            Err(_) => return false,
+    /// One round on a live connection; why it's gone when it is.
+    fn step(&mut self, ch: &mut SecureChannel) -> io::Result<()> {
+        if let Some(m) = recv_msg(ch, Some(POLL))? {
+            self.incoming(m);
         }
         loop {
             let c = match self.cmds.try_recv() {
@@ -645,11 +644,9 @@ impl Io {
                     m
                 }
                 #[cfg(test)]
-                Cmd::DropTransport => return false,
+                Cmd::DropTransport => return Err(io::Error::other("dropped by a test")),
             };
-            if send_msg(ch, &m).is_err() {
-                return false;
-            }
+            send_msg(ch, &m)?;
         }
         let gone: Vec<u64> = self
             .subs
@@ -659,11 +656,9 @@ impl Io {
             .collect();
         for id in gone {
             self.subs.remove(&id);
-            if send_msg(ch, &Msg::Unsub { sub: id }).is_err() {
-                return false;
-            }
+            send_msg(ch, &Msg::Unsub { sub: id })?;
         }
-        true
+        Ok(())
     }
 
     fn incoming(&mut self, m: Msg) {

@@ -25,7 +25,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use tungstenite::Message;
 
-use crate::wire::aborted;
+use crate::wire::{aborted, aborted_by};
 use crate::ws::{self, Got, Ws, WsWire};
 use crate::{DesktopId, Identity, Wire};
 
@@ -118,6 +118,7 @@ fn control(
                 ));
             }
             Got::Closed(_) => return Err(aborted()),
+            Got::Failed(e) => return Err(aborted_by(&e)),
         }
     }
 }
@@ -372,6 +373,10 @@ fn host_loop(mut socket: Ws, events: Sender<Ev>, stop: Arc<AtomicBool>, keepaliv
                 }
             }
             Got::Closed(code) => break code,
+            Got::Failed(e) => {
+                eprintln!("sai-link: relay host socket failed: {e}");
+                break None;
+            }
         }
     };
     // Every channel ends with the socket.
