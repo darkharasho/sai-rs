@@ -218,16 +218,6 @@ pub enum ChatViewEvent {
     },
 }
 
-const IMAGE_EXTS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "avif",
-];
-
-fn is_image_path(p: &str) -> bool {
-    let p = p.split(['?', '#']).next().unwrap_or(p);
-    p.rsplit_once('.')
-        .is_some_and(|(_, e)| IMAGE_EXTS.contains(&e.to_ascii_lowercase().as_str()))
-}
-
 impl gpui::EventEmitter<ChatViewEvent> for ChatView {}
 
 impl ChatView {
@@ -244,7 +234,7 @@ impl ChatView {
             });
         let Some(local) = local else {
             if (target.starts_with("https://") || target.starts_with("http://"))
-                && is_image_path(target)
+                && crate::image_view::is_image_path(target)
             {
                 cx.emit(ChatViewEvent::OpenImage {
                     src: target.to_string(),
@@ -287,13 +277,7 @@ impl ChatView {
     }
 
     fn show_file(&mut self, path: PathBuf, line: Option<u64>, cx: &mut Context<Self>) {
-        if is_image_path(&path.to_string_lossy()) {
-            cx.emit(ChatViewEvent::OpenImage {
-                src: path.to_string_lossy().into_owned(),
-            });
-        } else {
-            cx.emit(ChatViewEvent::OpenFile { path, line });
-        }
+        cx.emit(ChatViewEvent::OpenFile { path, line });
     }
 
     pub fn new(

@@ -81,7 +81,13 @@ impl Tab {
             Tab::Canvas(c) => c.read(cx).title().into(),
             Tab::Terminal(t) => t.read(cx).title().into(),
             Tab::Diff(d) => d.read(cx).title().into(),
-            Tab::Image(i) => i.read(cx).title().to_string().into(),
+            Tab::Image(i) => {
+                let i = i.read(cx);
+                match i.path().and_then(crate::chat_worktree::tab_tag) {
+                    Some(tag) => format!("{tag} · {}", i.title()).into(),
+                    None => i.title().to_string().into(),
+                }
+            }
             Tab::Follow(_) => "Follow".into(),
             Tab::Peer(p) => p.read(cx).title().into(),
         }
@@ -110,12 +116,10 @@ impl Tab {
             Tab::Editor(e) => e.read(cx).path().map(Path::to_path_buf),
             Tab::Canvas(c) => Some(c.read(cx).path().to_path_buf()),
             Tab::Unloaded(p) => Some(p.clone()),
-            Tab::Web { .. }
-            | Tab::Terminal(_)
-            | Tab::Diff(_)
-            | Tab::Image(_)
-            | Tab::Follow(_)
-            | Tab::Peer(_) => None,
+            Tab::Image(i) => i.read(cx).path().map(Path::to_path_buf),
+            Tab::Web { .. } | Tab::Terminal(_) | Tab::Diff(_) | Tab::Follow(_) | Tab::Peer(_) => {
+                None
+            }
         }
     }
 
@@ -898,6 +902,12 @@ impl Shell {
                 Ok(())
             }
         }) {
+            Ok(()) if crate::image_view::is_image_file(path) => {
+                self.tree.reveal(path);
+                let tab = self.image_tab(path.to_path_buf(), cx);
+                self.tabs.push(tab);
+                self.activate(self.tabs.len() - 1, window, cx);
+            }
             Ok(()) => {
                 let path = path.to_path_buf();
                 let editor = cx.new(|cx| Editor::open(path, cx));
@@ -905,6 +915,31 @@ impl Shell {
             }
             Err(e) => self.set_notice(format!("Can't open {}: {e}", path.display()), cx),
         }
+    }
+
+    /// A tab showing the image file at `path`.
+    fn image_tab(&self, path: PathBuf, cx: &mut Context<Self>) -> Tab {
+        let me = cx.entity().downgrade();
+        let open_text: crate::image_view::OpenText = std::rc::Rc::new(move |path, window, cx| {
+            let _ = me.update(cx, |this, cx| this.open_text(path, window, cx));
+        });
+        Tab::Image(cx.new(|cx| ImageView::open(path, open_text, cx)))
+    }
+
+    /// Open a file's text whatever kind of file it is (an SVG's source),
+    /// beside its image tab.
+    fn open_text(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.tabs.iter().position(|t| {
+            matches!(t, Tab::Editor(e) if e.read(cx).path()
+                .is_some_and(|p| crate::editor_view::same_file(p, path)))
+        });
+        if let Some(ix) = open {
+            self.activate(ix, window, cx);
+            return;
+        }
+        let path = path.to_path_buf();
+        let editor = cx.new(|cx| Editor::open(path, cx));
+        self.add_editor(editor, window, cx);
     }
 
     /// Open a file with the cursor on `line`.
@@ -915,7 +950,15 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_file(path, window, cx);
+        // A line of an SVG is a line of its text.
+        let svg = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+        if line.is_some() && svg && path.is_file() {
+            self.open_text(path, window, cx);
+        } else {
+            self.open_file(path, window, cx);
+        }
         if let (Some(line), Some(Tab::Editor(e))) = (line, self.tabs.get(self.active)) {
             e.update(cx, |e, cx| e.goto_line(line, cx));
         }
@@ -963,6 +1006,11 @@ impl Shell {
 
     /// Open an image (a local path or an http(s) URL) in a new tab.
     pub fn open_image(&mut self, src: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let file = Path::new(src);
+        if file.is_absolute() && file.is_file() && crate::image_view::is_image_file(file) {
+            self.open_file(file, window, cx);
+            return;
+        }
         match ImageView::new(src, Some(&self.root)) {
             Some(view) => {
                 let view = cx.new(|_| view);
@@ -1301,6 +1349,10 @@ impl Shell {
             return;
         };
         let path = path.clone();
+        if path.is_file() && crate::image_view::is_image_file(&path) {
+            self.tabs[self.active] = self.image_tab(path, cx);
+            return;
+        }
         match sai_buffer::Buffer::open(&path) {
             Ok(buffer) => {
                 let editor = cx.new(|cx| Editor::new(buffer, false, cx));

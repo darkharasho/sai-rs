@@ -87,6 +87,7 @@ Change settings in the settings pane or in a plain, commented `settings.toml`. S
 ### Also included
 
 - **Editor:** a rope-backed buffer, tree-sitter highlighting, multiple cursors, find and replace, and soft wrap
+- **Images:** PNG, JPEG, GIF, WebP, SVG and more open in a tab and redraw when the file changes; an SVG's text is one click away
 - **Terminal:** scrollback search, clickable links and mouse support for htop, vim and tmux
 - **Chat list:** rename, stop, archive or delete chats from the right-click menu; deleted chats can be restored for 30 days, and idle ones can archive themselves
 - **Agent tools:** agents can open files in the editor, render HTML and Mermaid diagrams in tabs, open web pages, follow GitHub Actions runs in live chat cards, and keep Markdown canvases with checkboxes you can tick

@@ -51,8 +51,8 @@ impl Shell {
         })
     }
 
-    /// A chat worktree was merged or discarded: close its clean editor tabs
-    /// and its diff tabs. After a merge, an editor tab is swapped for the
+    /// A chat worktree was merged or discarded: close its clean editor tabs,
+    /// image tabs and diff tabs. After a merge, a file's tab is swapped for the
     /// same file in the main checkout (`main`) when that exists.
     pub(super) fn close_worktree_tabs(
         &mut self,
@@ -77,6 +77,10 @@ impl Shell {
                             .filter(|m| m.is_file())
                     })
                 }
+                Tab::Image(i) => i.read(cx).path().filter(|p| under(p)).map(|p| {
+                    main.and_then(|m| crate::chat_worktree::relocate(p, dir, m))
+                        .filter(|m| m.is_file())
+                }),
                 Tab::Diff(d) if under(d.read(cx).root()) => Some(None),
                 _ => None,
             };
@@ -92,12 +96,17 @@ impl Shell {
                     if let Some(to) = &open {
                         open_paths.push(to.clone());
                     }
-                    open.and_then(|to| sai_buffer::Buffer::open(&to).ok())
-                        .map(|buffer| {
-                            let editor = cx.new(|cx| Editor::new(buffer, false, cx));
-                            cx.observe(&editor, |_, _, cx| cx.notify()).detach();
-                            Tab::Editor(editor)
-                        })
+                    match open {
+                        Some(to) if matches!(tab, Tab::Image(_)) => Some(self.image_tab(to, cx)),
+                        open => {
+                            open.and_then(|to| sai_buffer::Buffer::open(&to).ok())
+                                .map(|buffer| {
+                                    let editor = cx.new(|cx| Editor::new(buffer, false, cx));
+                                    cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+                                    Tab::Editor(editor)
+                                })
+                        }
+                    }
                 }
             };
             if let Some(tab) = tab {

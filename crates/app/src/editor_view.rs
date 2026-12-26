@@ -205,7 +205,7 @@ type BracketCache = (Option<(usize, u64)>, Option<(usize, usize)>);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DiskStamp {
     mtime: SystemTime,
-    len: u64,
+    pub(crate) len: u64,
 }
 
 /// Files under this size reparse on the UI thread (it takes well under a
