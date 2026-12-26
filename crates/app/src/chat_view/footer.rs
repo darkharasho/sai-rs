@@ -4,8 +4,8 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Context, Focusable, MouseButton, SharedString, Task, Window, canvas, div,
-    prelude::*, px,
+    AnyElement, App, Context, Div, Focusable, MouseButton, SharedString, Stateful, Task, Window,
+    canvas, div, prelude::*, px,
 };
 use sai_chat::{
     ApprovalMode, ApprovalState, Item, ProviderKind, ToolStatus, auth::AuthStatus, providers,
@@ -128,10 +128,147 @@ const PEER_TICK: Duration = Duration::from_secs(10);
 
 /// Jobs this chat's agent has running on other computers, a row each: the
 /// computer, the task, what it's doing there and for how long. Clicking one
-/// opens its transcript. The timer runs only while the rows are drawn.
+/// opens its transcript. With `chat.marquee_background_tasks` on, one line
+/// cycles through them, but a job that needs someone keeps its own row. The
+/// timer runs only while the rows are drawn.
 pub(super) struct PeerRows {
-    pub(super) chat: gpui::WeakEntity<ChatView>,
-    pub(super) timer: Option<Task<()>>,
+    chat: gpui::WeakEntity<ChatView>,
+    timer: Option<Task<()>>,
+    /// The job on the cycling line, and since when.
+    shown: Option<(String, Instant)>,
+    /// The pointer is on the cycling line: it holds still, so a click (on
+    /// its ✕, say) lands on the job it was meant for.
+    hovered: bool,
+}
+
+/// What names a job among a chat's.
+fn job_key(job: &Job) -> String {
+    format!("{}/{}", job.watch.machine, job.watch.chat_id)
+}
+
+/// The jobs with a row each, and those that take turns on one line.
+fn split_jobs(jobs: Vec<Job>, cycle: bool) -> (Vec<Job>, Vec<Job>) {
+    if !cycle {
+        return (jobs, Vec::new());
+    }
+    let (mut own, turns): (Vec<Job>, Vec<Job>) =
+        jobs.into_iter().partition(|j| jobs::state_text(&j.state).1);
+    if turns.len() > 1 {
+        (own, turns)
+    } else {
+        own.extend(turns);
+        (own, Vec::new())
+    }
+}
+
+impl PeerRows {
+    pub(super) fn new(chat: gpui::WeakEntity<ChatView>) -> Self {
+        Self {
+            chat,
+            timer: None,
+            shown: None,
+            hovered: false,
+        }
+    }
+
+    /// Which of `turns` the cycling line shows now, and for how long yet.
+    /// Goes by the clock: a redraw in between neither skips nor holds it.
+    fn turn(&mut self, turns: &[Job], now: Instant) -> (usize, Duration) {
+        let keys: Vec<String> = turns.iter().map(job_key).collect();
+        let ids: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let at = self
+            .shown
+            .as_ref()
+            .and_then(|(k, _)| ids.iter().position(|i| i == k));
+        if let (Some(i), Some((_, since))) = (at, &self.shown) {
+            let shown_for = now.saturating_duration_since(*since);
+            if self.hovered {
+                return (i, CYCLE);
+            }
+            if shown_for < CYCLE {
+                return (i, CYCLE - shown_for);
+            }
+        }
+        let i = next_index(&ids, self.shown.as_ref().map(|(k, _)| k.as_str()));
+        self.shown = Some((keys[i].clone(), now));
+        (i, CYCLE)
+    }
+
+    fn row(&self, i: usize, job: Job, count: Option<(usize, usize)>, t: &Theme) -> Stateful<Div> {
+        let (state, alert) = jobs::state_text(&job.state);
+        let task = if job.watch.task.is_empty() {
+            job.watch.chat_id.clone()
+        } else {
+            job.watch.task.clone()
+        };
+        let (open, stop) = (job.clone(), job.clone());
+        let (chat, chat2) = (self.chat.clone(), self.chat.clone());
+        div()
+            .id(("peer-job", i))
+            .px(px(space::M))
+            .h(px(t.ty.row()))
+            .flex()
+            .items_center()
+            .gap(px(space::S))
+            .border_b_1()
+            .border_color(t.line)
+            .caption(t)
+            .cursor_pointer()
+            .hover(|d| d.bg(t.highlight))
+            .on_click(move |_, _, cx| {
+                let _ = chat.update(cx, |_, cx| {
+                    cx.emit(ChatViewEvent::OpenPeer {
+                        machine: open.watch.machine.clone(),
+                        chat_id: open.watch.chat_id.clone(),
+                        task: open.watch.task.clone(),
+                    })
+                });
+            })
+            .child(label(t, job.watch.machine.clone(), t.accent).flex_none())
+            .children(count.map(|(i, n)| {
+                div()
+                    .flex_none()
+                    .text_color(t.faint)
+                    .child(format!("{i}/{n}"))
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_color(t.muted)
+                    .child(task),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .max_w(gpui::relative(0.45))
+                    .truncate()
+                    .text_color(if alert { t.red } else { t.faint })
+                    .child(state),
+            )
+            .when(job.watch.started > 0, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_color(t.faint)
+                        .child(running_for(job.watch.started, sai_chat::log::now_secs())),
+                )
+            })
+            .child(
+                div()
+                    .id(("stop-peer-job", i))
+                    .flex_none()
+                    .px(px(space::XS))
+                    .text_color(t.faint)
+                    .hover(|d| d.text_color(t.red))
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        let _ = chat2.update(cx, |c, cx| c.stop_peer(stop.clone(), window, cx));
+                    })
+                    .child("✕"),
+            )
+    }
 }
 
 /// "45s", "4m", "1h 5m": how long ago `started` was.
@@ -155,87 +292,35 @@ impl Render for PeerRows {
                 jobs::of_chat(id, cx).cloned().collect()
             })
             .unwrap_or_default();
+        let any = !jobs.is_empty();
+        let (own, turns) = split_jobs(jobs, AppSettings::get(cx).chat.marquee_background_tasks);
+        let turn = (!turns.is_empty()).then(|| self.turn(&turns, Instant::now()));
+        if turn.is_none() {
+            (self.shown, self.hovered) = (None, false);
+        }
         // One tick per draw: it stops when the rows aren't drawn.
-        self.timer = (!jobs.is_empty()).then(|| {
+        let next = turn.map_or(PEER_TICK, |(_, left)| left.min(PEER_TICK));
+        self.timer = any.then(|| {
             cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(PEER_TICK).await;
+                cx.background_executor().timer(next).await;
                 let _ = this.update(cx, |_, cx| cx.notify());
             })
         });
-        let now = sai_chat::log::now_secs();
-        div()
-            .flex()
-            .flex_col()
-            .children(jobs.into_iter().enumerate().map(|(i, job)| {
-                let (state, alert) = jobs::state_text(&job.state);
-                let task = if job.watch.task.is_empty() {
-                    job.watch.chat_id.clone()
-                } else {
-                    job.watch.task.clone()
-                };
-                let (open, stop) = (job.clone(), job.clone());
-                let (chat, chat2) = (self.chat.clone(), self.chat.clone());
-                div()
-                    .id(("peer-job", i))
-                    .px(px(space::M))
-                    .h(px(t.ty.row()))
-                    .flex()
-                    .items_center()
-                    .gap(px(space::S))
-                    .border_b_1()
-                    .border_color(t.line)
-                    .caption(&t)
-                    .cursor_pointer()
-                    .hover(|d| d.bg(t.highlight))
-                    .on_click(move |_, _, cx| {
-                        let _ = chat.update(cx, |_, cx| {
-                            cx.emit(ChatViewEvent::OpenPeer {
-                                machine: open.watch.machine.clone(),
-                                chat_id: open.watch.chat_id.clone(),
-                                task: open.watch.task.clone(),
-                            })
-                        });
-                    })
-                    .child(label(&t, job.watch.machine.clone(), t.accent).flex_none())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_color(t.muted)
-                            .child(task),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .max_w(gpui::relative(0.45))
-                            .truncate()
-                            .text_color(if alert { t.red } else { t.faint })
-                            .child(state),
-                    )
-                    .when(job.watch.started > 0, |d| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .text_color(t.faint)
-                                .child(running_for(job.watch.started, now)),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id(("stop-peer-job", i))
-                            .flex_none()
-                            .px(px(space::XS))
-                            .text_color(t.faint)
-                            .hover(|d| d.text_color(t.red))
-                            .on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                let _ =
-                                    chat2.update(cx, |c, cx| c.stop_peer(stop.clone(), window, cx));
-                            })
-                            .child("✕"),
-                    )
-            }))
+        let mut rows: Vec<_> = own
+            .into_iter()
+            .enumerate()
+            .map(|(i, job)| self.row(i, job, None, &t).into_any_element())
+            .collect();
+        if let Some((i, _)) = turn {
+            let line = self
+                .row(usize::MAX, turns[i].clone(), Some((i + 1, turns.len())), &t)
+                .on_hover(cx.listener(|this, on: &bool, _, cx| {
+                    this.hovered = *on;
+                    cx.notify();
+                }));
+            rows.push(line.into_any_element());
+        }
+        div().flex().flex_col().children(rows)
     }
 }
 
@@ -927,6 +1012,56 @@ mod tests {
         assert_eq!(running_for(100, 100 + 260), "4m");
         assert_eq!(running_for(100, 100 + 3900), "1h 5m");
         assert_eq!(running_for(100, 90), "0s", "the clock went back");
+    }
+
+    #[test]
+    fn jobs_take_turns_unless_one_needs_you() {
+        let job = |machine: &str, state| Job {
+            watch: crate::swarm::watch::Watch {
+                machine: machine.into(),
+                chat_id: "c".into(),
+                asking_chat: "a".into(),
+                root: "/p".into(),
+                from: 0,
+                task: String::new(),
+                started: 0,
+            },
+            state,
+        };
+        let names =
+            |j: &[Job]| -> Vec<String> { j.iter().map(|j| j.watch.machine.clone()).collect() };
+        let all = vec![
+            job("a", JobState::Working("Reading…".into())),
+            job("b", JobState::NeedsOwner("approval".into())),
+            job("c", JobState::Starting),
+        ];
+        let (own, turns) = split_jobs(all.clone(), true);
+        assert_eq!(
+            (names(&own), names(&turns)),
+            (vec!["b".into()], vec!["a".into(), "c".into()])
+        );
+        let (own, turns) = split_jobs(all.clone(), false);
+        assert_eq!((own.len(), turns.len()), (3, 0));
+        // Nothing to take turns with.
+        let (own, turns) = split_jobs(all[..2].to_vec(), true);
+        assert_eq!((own.len(), turns.len()), (2, 0));
+
+        let turns = [all[0].clone(), all[2].clone()];
+        let mut rows = PeerRows::new(gpui::WeakEntity::new_invalid());
+        let t0 = Instant::now();
+        assert_eq!(rows.turn(&turns, t0), (0, CYCLE));
+        // Redrawn early: the same job, for the time it has left.
+        let (i, left) = rows.turn(&turns, t0 + CYCLE / 3);
+        assert_eq!((i, left), (0, CYCLE - CYCLE / 3));
+        assert_eq!(rows.turn(&turns, t0 + CYCLE).0, 1);
+        rows.hovered = true;
+        assert_eq!(
+            rows.turn(&turns, t0 + CYCLE * 5).0,
+            1,
+            "held under the pointer"
+        );
+        rows.hovered = false;
+        assert_eq!(rows.turn(&turns, t0 + CYCLE * 5).0, 0, "wraps");
     }
 
     #[test]

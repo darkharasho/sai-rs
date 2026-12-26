@@ -237,7 +237,8 @@ pub struct Chat {
     /// agent asks for one: `off`, `unfocused` (only while the window isn't
     /// focused) or `always`.
     pub notifications: String,
-    /// Show background tasks in one line that cycles through them.
+    /// Show background tasks in one line that cycles through them, and jobs
+    /// on other computers in another.
     pub marquee_background_tasks: bool,
     /// Chats still working when sai-rs quits, restarts into an update or
     /// crashes pick up where they left off when it starts again.
@@ -458,7 +459,7 @@ style_hint = true     # ask the agent for a lead line and short ## sections
 worktrees = true     # run each chat in its own git worktree
 send_while_busy = "inject"  # queue | inject | interrupt: Enter while the agent works (inject = it reads the message at its next step without stopping; queues where the provider can't). ctrl/cmd-enter interrupts, or injects when this is interrupt
 notifications = "unfocused"  # off | unfocused | always: desktop notifications when a turn ends or a chat needs you
-marquee_background_tasks = false  # show background tasks in one line that cycles through them
+marquee_background_tasks = false  # show background tasks, and jobs on other computers, in one line each that cycles through them
 resume_after_restart = true  # chats still working when sai-rs quits, updates or crashes continue when it starts again
 swarm = "prefer"     # prefer | suggest | off: how agents are told about your paired computers (prefer = they take subagent-sized work)
 

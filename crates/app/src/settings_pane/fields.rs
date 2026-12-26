@@ -316,7 +316,7 @@ pub const SECTIONS: &[Section] = &[
             toggle(
                 "chat",
                 "marquee_background_tasks",
-                "Background tasks in one cycling line",
+                "Background tasks and jobs in one cycling line",
                 |s| s.chat.marquee_background_tasks,
             ),
             toggle(

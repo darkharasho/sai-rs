@@ -386,10 +386,7 @@ impl ChatView {
             painted: Default::default(),
             timer: None,
         });
-        let peer_rows = cx.new(|_| PeerRows {
-            chat: me.downgrade(),
-            timer: None,
-        });
+        let peer_rows = cx.new(|_| PeerRows::new(me.downgrade()));
         Self {
             focus: cx.focus_handle(),
             project,
