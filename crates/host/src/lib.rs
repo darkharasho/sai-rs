@@ -35,11 +35,52 @@ pub fn command(program: impl AsRef<OsStr>, env: &[(&str, &str)]) -> Command {
         cmd.args(args);
         return cmd;
     }
-    let mut cmd = Command::new(program);
+    let mut cmd = match cfg!(windows).then(|| shim_target(Path::new(&program))) {
+        Some(Some((program, args))) => {
+            let mut cmd = Command::new(program);
+            cmd.args(args);
+            cmd
+        }
+        _ => Command::new(program),
+    };
     restore_env(&mut cmd, child_env());
     cmd.envs(env.iter().copied());
     no_window(&mut cmd);
     cmd
+}
+
+/// What an npm `.cmd` shim runs: the program and its leading args. Windows
+/// refuses to pass a batch file an argument with a line break (the system
+/// prompt and title prompt have them), so the shim has to be skipped.
+/// `None` if `program` isn't a shim this can read.
+fn shim_target(program: &Path) -> Option<(PathBuf, Vec<OsString>)> {
+    let ext = program.extension()?.to_str()?;
+    if !ext.eq_ignore_ascii_case("cmd") && !ext.eq_ignore_ascii_case("bat") {
+        return None;
+    }
+    let dir = program.parent()?;
+    let text = std::fs::read_to_string(program).ok()?;
+    // The line that runs it ends in `"%dp0%\path\to\target" %*`.
+    let target = text.lines().find_map(|line| {
+        let quoted = line.trim_end().strip_suffix("%*")?.trim_end();
+        let (_, path) = quoted.strip_suffix('"')?.rsplit_once('"')?;
+        path.strip_prefix("%dp0%")
+            .or_else(|| path.strip_prefix("%~dp0"))
+    })?;
+    let mut path = dir.to_path_buf();
+    path.extend(target.split(['\\', '/']).filter(|p| !p.is_empty()));
+    if !path.is_file() {
+        return None;
+    }
+    match path.extension()?.to_str()? {
+        "exe" => Some((path, Vec::new())),
+        "js" | "cjs" | "mjs" => {
+            let own = dir.join("node.exe");
+            let node = if own.is_file() { own } else { "node".into() };
+            Some((node, vec![path.into()]))
+        }
+        _ => None,
+    }
 }
 
 /// On Windows, start `cmd` without a console window. The app has none of
@@ -517,6 +558,64 @@ mod tests {
             ("GDK_SCALE".into(), None),
             ("GDK_BACKEND".into(), Some("wayland".into())),
         ]
+    }
+
+    fn shim(name: &str, target: &str, line: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("sai-shim-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let target = dir.join("node_modules").join("pkg").join(target);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, "").unwrap();
+        let cmd = dir.join("tool.cmd");
+        std::fs::write(&cmd, format!("@ECHO off\r\nSETLOCAL\r\n{line}\r\n")).unwrap();
+        (cmd, target)
+    }
+
+    #[test]
+    fn npm_shims_are_skipped() {
+        let (cmd, exe) = shim(
+            "exe",
+            "tool.exe",
+            r#""%dp0%\node_modules\pkg\tool.exe"   %*"#,
+        );
+        assert_eq!(shim_target(&cmd), Some((exe.clone(), vec![])));
+        assert_eq!(shim_target(&exe), None);
+
+        let (cmd, js) = shim(
+            "js",
+            "tool.js",
+            r#"endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_modules\pkg\tool.js" %*"#,
+        );
+        assert_eq!(
+            shim_target(&cmd),
+            Some(("node".into(), vec![js.clone().into()]))
+        );
+        let node = cmd.with_file_name("node.exe");
+        std::fs::write(&node, "").unwrap();
+        assert_eq!(shim_target(&cmd), Some((node, vec![js.into()])));
+
+        std::fs::write(&cmd, "@echo hello %*\r\n").unwrap();
+        assert_eq!(shim_target(&cmd), None);
+        for name in ["exe", "js"] {
+            let dir = std::env::temp_dir().join(format!("sai-shim-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// A batch file can't be given a line break; what it runs can.
+    #[cfg(windows)]
+    #[test]
+    fn a_shim_takes_an_argument_with_line_breaks() {
+        let (cmd, exe) = shim(
+            "run",
+            "tool.exe",
+            r#""%dp0%\node_modules\pkg\tool.exe"   %*"#,
+        );
+        std::fs::copy(r"C:\Windows\System32\where.exe", &exe).unwrap();
+        let arg = "one\n\ntwo";
+        assert!(Command::new(&cmd).arg(arg).output().is_err());
+        assert!(command(&cmd, &[]).arg(arg).output().is_ok());
+        let _ = std::fs::remove_dir_all(cmd.parent().unwrap());
     }
 
     #[test]
