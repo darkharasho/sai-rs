@@ -99,13 +99,18 @@ fn rss_mib() -> f64 {
         .unwrap_or(0.)
 }
 
+fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
 /// No project was named and the working directory isn't one either.
 fn launched_from_desktop(cwd: &std::path::Path) -> bool {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from);
     let canon = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    cwd.parent().is_none() || home.is_some_and(|h| canon(&h) == canon(cwd))
+    cwd.parent().is_none()
+        || home().is_some_and(|h| canon(&h) == canon(cwd))
+        || workspace::launch_dir(cwd)
 }
 
 /// The running bridge, for chat sessions to hand to provider CLIs.
@@ -178,14 +183,14 @@ fn main() {
                 )
             }
         }
-        // Launched from a desktop entry (cwd is home or /): reopen the last project.
+        // Launched from a desktop entry or shortcut: reopen the last project.
         None if reopen || launched_from_desktop(&cwd) => {
             restore = true;
-            // cwd is `/` or home here, so fall back to home over the root.
+            // cwd isn't a project here, so fall back to home.
             let last = workspace::recent()
                 .into_iter()
                 .next()
-                .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+                .or_else(home)
                 .filter(|p| workspace::usable_root(p))
                 .unwrap_or(cwd.clone());
             (Mode::Project, last)

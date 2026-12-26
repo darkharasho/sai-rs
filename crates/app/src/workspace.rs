@@ -23,9 +23,30 @@ fn recent_path() -> PathBuf {
 
 /// Whether we'll treat `dir` as a project. The filesystem root is excluded: it
 /// is never one, and on macOS a Finder launch leaves the process cwd at `/`, so
-/// it otherwise lands in the recents on first run and sticks there.
+/// it otherwise lands in the recents on first run and sticks there. So are the
+/// folders Windows starts it in (see [`launch_dir`]).
 pub fn usable_root(dir: &Path) -> bool {
-    dir.parent().is_some() && dir.is_dir()
+    dir.parent().is_some() && dir.is_dir() && !launch_dir(dir)
+}
+
+/// Whether `dir` is only where Windows starts sai-rs: a shortcut runs it in
+/// its own install folder, and the login entry in the system folder.
+pub fn launch_dir(dir: &Path) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let exe = std::env::current_exe().ok();
+    is_launch_dir(
+        dir,
+        exe.as_deref().and_then(Path::parent),
+        std::env::var_os("SystemRoot").as_deref().map(Path::new),
+    )
+}
+
+fn is_launch_dir(dir: &Path, app: Option<&Path>, system: Option<&Path>) -> bool {
+    let real = |p: &Path| dunce::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let dir = real(dir);
+    app.is_some_and(|a| real(a) == dir) || system.is_some_and(|s| dir.starts_with(real(s)))
 }
 
 /// Whether `dir` is one of the app's chat worktrees: a chat's own copy of
@@ -286,6 +307,25 @@ mod tests {
         let mut same = same_project(&new.join("app"));
         assert!(same(&old.join("app")) && same(&new.join("app")));
         assert!(!same(&new) && !same(&base.join("gone")));
+    }
+
+    #[test]
+    fn folders_the_app_is_started_in_are_not_projects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = |n: &str| {
+            let d = tmp.path().join(n);
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        };
+        let (app, system) = (dir("Programs/sai-rs"), dir("Windows"));
+        let is = |d: &Path| is_launch_dir(d, Some(&app), Some(&system));
+        assert!(is(&app));
+        // However it's written: Windows has a second form for resolved paths.
+        assert!(is(&std::fs::canonicalize(&app).unwrap()));
+        assert!(is(&dir("Windows/System32")));
+        assert!(!is(&dir("src/sai-rs")));
+        assert!(!is(&dir("Programs/sai-rs/project")));
+        assert!(!is_launch_dir(&app, None, None));
     }
 
     #[test]
