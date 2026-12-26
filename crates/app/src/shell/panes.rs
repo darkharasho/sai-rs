@@ -3,6 +3,7 @@
 use gpui::{Context, Window, div, prelude::*, px, svg};
 use sai_theme::{Theme, space};
 use sai_ui::TypeExt;
+use sai_ui::{Icon, icon};
 use sai_ui::{keycap, panel_header};
 
 use crate::actions::*;
@@ -71,7 +72,12 @@ impl Shell {
                                 cx.stop_propagation();
                                 this.close_tab_at(ix, window, cx);
                             }))
-                            .child(if dirty { "●" } else { "✕" }),
+                            .items_center()
+                            .child(if dirty {
+                                "●".into_any_element()
+                            } else {
+                                icon(t, Icon::Close).into_any_element()
+                            }),
                     )
             }))
     }
@@ -105,7 +111,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .body(t)
-                    .child("«"),
+                    .child(icon(t, Icon::ChevronsLeft)),
             )
             .child(div().text_color(t.accent).child("07"))
             .child(
@@ -176,7 +182,7 @@ impl Shell {
                             .on_click(|_, window, cx| {
                                 window.dispatch_action(Box::new(ToggleRightPane), cx)
                             })
-                            .child("»"),
+                            .child(icon(t, Icon::ChevronsRight)),
                     ),
             )
             .child(

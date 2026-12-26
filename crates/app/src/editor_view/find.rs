@@ -4,11 +4,11 @@
 use std::ops::Range;
 
 use gpui::{
-    AnyElement, Context, Entity, Focusable, MouseButton, SharedString, Subscription, Window, div,
-    prelude::*, px,
+    AnyElement, Context, Entity, Focusable, MouseButton, Subscription, Window, div, prelude::*, px,
 };
 use sai_theme::{Theme, space};
 use sai_ui::TypeExt;
+use sai_ui::{Icon, caret, icon};
 use sai_ui::{InputEvent, TextInput, keycap, label};
 
 use super::{Editor, dirty::DirtyLines};
@@ -325,7 +325,7 @@ impl Editor {
                 .text_color(t.fg)
                 .child(input.clone())
         };
-        let button = |id: &'static str, text: SharedString, on: bool| {
+        let button = |id: &'static str, face: AnyElement, on: bool| {
             div()
                 .id(id)
                 .h(px(t.ty.row()))
@@ -339,7 +339,7 @@ impl Editor {
                 .when(on, |d| d.bg(t.accent))
                 .when(!on, |d| d.hover(|d| d.bg(t.highlight)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(text)
+                .child(face)
         };
         let no_match = !f.query_text.is_empty() && f.matches.is_empty();
         Some(
@@ -363,7 +363,7 @@ impl Editor {
                         .child(
                             button(
                                 "find-toggle-replace",
-                                if f.show_replace { "▾" } else { "▸" }.into(),
+                                caret(t, f.show_replace).into_any_element(),
                                 false,
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -375,16 +375,24 @@ impl Editor {
                         )
                         .child(field(&f.query).when(no_match, |d| d.border_color(t.red)))
                         .child(
-                            button("find-case", "Aa".into(), f.case_sensitive)
+                            button("find-case", "Aa".into_any_element(), f.case_sensitive)
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_case(cx))),
                         )
                         .child(
-                            button("find-prev", "↑".into(), false)
-                                .on_click(cx.listener(|this, _, _, cx| this.step(false, cx))),
+                            button(
+                                "find-prev",
+                                icon(t, Icon::ArrowUp).into_any_element(),
+                                false,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.step(false, cx))),
                         )
                         .child(
-                            button("find-next", "↓".into(), false)
-                                .on_click(cx.listener(|this, _, _, cx| this.step(true, cx))),
+                            button(
+                                "find-next",
+                                icon(t, Icon::ArrowDown).into_any_element(),
+                                false,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.step(true, cx))),
                         )
                         .child(
                             div()
@@ -394,9 +402,12 @@ impl Editor {
                         )
                         .child(div().flex_1())
                         .child(keycap(t, "esc"))
-                        .child(button("find-close", "✕".into(), false).on_click(
-                            cx.listener(|this, _, window, cx| this.close_find(window, cx)),
-                        )),
+                        .child(
+                            button("find-close", icon(t, Icon::Close).into_any_element(), false)
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.close_find(window, cx)),
+                                ),
+                        ),
                 )
                 .when(f.show_replace, |d| {
                     d.child(
@@ -407,7 +418,7 @@ impl Editor {
                             .pl(px(28.))
                             .child(field(&f.replace))
                             .child(
-                                button("replace-one", "Replace".into(), false)
+                                button("replace-one", "Replace".into_any_element(), false)
                                     .border_1()
                                     .border_color(t.line)
                                     .on_click(
@@ -415,7 +426,7 @@ impl Editor {
                                     ),
                             )
                             .child(
-                                button("replace-all", "All".into(), false)
+                                button("replace-all", "All".into_any_element(), false)
                                     .border_1()
                                     .border_color(t.line)
                                     .on_click(cx.listener(|this, _, _, cx| this.replace_all(cx))),

@@ -3,6 +3,7 @@
 use gpui::{Context, MouseButton, Window, div, prelude::*, px};
 use sai_theme::{Theme, space};
 use sai_ui::TypeExt;
+use sai_ui::caret;
 use sai_ui::{keycap, label};
 
 use crate::{actions::*, file_tree, host::WsState, titlebar};
@@ -92,7 +93,7 @@ impl Shell {
                                 this.open_recent(&OpenRecent, window, cx)
                             }))
                             .child(project)
-                            .child(div().text_color(t.faint).caption(t).child("▾")),
+                            .child(caret(t, true).text_color(t.faint)),
                     )
                     // One square per other open workspace, coloured by state.
                     .when(!others.is_empty(), |d| {

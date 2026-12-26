@@ -17,6 +17,7 @@ use gpui::{
 use sai_git::{Change, FileStatus, Status};
 use sai_theme::{Theme, space};
 use sai_ui::TypeExt;
+use sai_ui::{Icon, caret, icon};
 use sai_ui::{InputEvent, TextInput, Tone, button, label, segment, small_button};
 
 actions!(
@@ -556,7 +557,7 @@ impl GitPanel {
                             cx.stop_propagation();
                             this.discard(&disc, window, cx);
                         }))
-                        .child("↺"),
+                        .child(icon(t, Icon::Undo)),
                 )
             })
             .child(
@@ -571,7 +572,14 @@ impl GitPanel {
                         cx.stop_propagation();
                         this.toggle_stage(&toggle, cx);
                     }))
-                    .child(if staged_section { "−" } else { "+" }),
+                    .child(icon(
+                        t,
+                        if staged_section {
+                            Icon::Minus
+                        } else {
+                            Icon::Plus
+                        },
+                    )),
             )
     }
 }
@@ -650,7 +658,10 @@ impl GitPanel {
                             .text_color(t.faint)
                             .hover(|s| s.text_color(t.fg))
                             .on_click(cx.listener(|this, _, _, cx| this.stage_all(cx)))
-                            .child("+ all"),
+                            .flex()
+                            .items_center()
+                            .child(icon(t, Icon::Plus))
+                            .child("all"),
                     )
                 })
                 .into_any_element(),
@@ -744,7 +755,7 @@ impl Render for GitPanel {
                             .on_click(|_, window, cx| {
                                 window.dispatch_action(Box::new(crate::actions::SwitchBranch), cx)
                             })
-                            .child(div().text_color(t.accent).child("⎇"))
+                            .child(icon(&t, Icon::Branch).text_color(t.accent))
                             .child(
                                 div()
                                     .min_w(px(0.))
@@ -752,7 +763,7 @@ impl Render for GitPanel {
                                     .text_color(t.fg)
                                     .child(branch),
                             )
-                            .child(div().text_color(t.faint).caption(&t).child("▾")),
+                            .child(caret(&t, true).text_color(t.faint)),
                     )
                     .child(div().text_color(t.faint).child(sync))
                     .child(div().flex_1())

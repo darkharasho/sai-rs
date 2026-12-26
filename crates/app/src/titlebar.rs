@@ -14,6 +14,7 @@ use gpui::{
 };
 use sai_theme::Theme;
 use sai_ui::TypeExt;
+use sai_ui::{Icon, icon};
 
 pub const HEIGHT: f32 = 32.;
 
@@ -111,7 +112,7 @@ pub fn window_buttons(t: &Theme, window: &Window) -> Option<AnyElement> {
     }
     let controls = window.window_controls();
     let maximized = window.is_maximized();
-    let button = |id: &'static str, glyph: &'static str, area: WindowControlArea, danger: bool| {
+    let button = |id: &'static str, i: Icon, area: WindowControlArea, danger: bool| {
         div()
             .id(id)
             .w(px(40.))
@@ -131,7 +132,7 @@ pub fn window_buttons(t: &Theme, window: &Window) -> Option<AnyElement> {
                 }
             })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(glyph)
+            .child(icon(t, i))
     };
     Some(
         div()
@@ -141,7 +142,7 @@ pub fn window_buttons(t: &Theme, window: &Window) -> Option<AnyElement> {
             .border_color(t.line)
             .when(controls.minimize, |d| {
                 d.child(
-                    button("win-min", "—", WindowControlArea::Min, false)
+                    button("win-min", Icon::Minus, WindowControlArea::Min, false)
                         .on_click(|_, window, _| window.minimize_window()),
                 )
             })
@@ -149,7 +150,7 @@ pub fn window_buttons(t: &Theme, window: &Window) -> Option<AnyElement> {
                 d.child(
                     button(
                         "win-max",
-                        if maximized { "❐" } else { "□" },
+                        if maximized { Icon::Restore } else { Icon::Box },
                         WindowControlArea::Max,
                         false,
                     )
@@ -157,7 +158,7 @@ pub fn window_buttons(t: &Theme, window: &Window) -> Option<AnyElement> {
                 )
             })
             .child(
-                button("win-close", "✕", WindowControlArea::Close, true)
+                button("win-close", Icon::Close, WindowControlArea::Close, true)
                     .on_click(|_, window, cx| crate::host::close_window(window, cx)),
             )
             .into_any_element(),

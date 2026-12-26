@@ -4,6 +4,7 @@
 //! becomes nested divs; inline styling becomes text runs so a paragraph is
 //! still one wrapped text element. Links are clickable.
 
+use crate::icon::{Icon, icon_sized};
 use std::{ops::Range, rc::Rc};
 
 /// Called with the byte offset of a task marker's `[` when it's clicked.
@@ -557,7 +558,7 @@ impl<'a> Builder<'a> {
                             .when(done, |d| d.bg(t.accent))
                             .text_size(px(size * 0.7))
                             .text_color(t.accent_ink)
-                            .when(done, |d| d.child("✓"))
+                            .when(done, |d| d.child(icon_sized(Icon::Check, size * 0.8)))
                             .when_some(cb, |d, cb| {
                                 d.cursor_pointer()
                                     .on_click(move |_, window, cx| cb(offset, window, cx))
@@ -815,6 +816,9 @@ impl<'a> Builder<'a> {
         let button = |id: SharedString, text: &'static str, color: Rgba| {
             div()
                 .id(id)
+                .flex()
+                .items_center()
+                .gap(px(3.))
                 .px(px(6.))
                 .cursor_pointer()
                 .text_color(color)
@@ -878,16 +882,19 @@ impl<'a> Builder<'a> {
                                 .when_some(run, |d, f| {
                                     let cmd = command_text(&code);
                                     d.child(
-                                        button(id("run"), "RUN ▸", t.accent)
+                                        button(id("run"), "RUN", t.accent)
+                                            .child(icon_sized(Icon::Play, self.base_size - 2.))
                                             .on_click(move |_, window, cx| f(&cmd, window, cx)),
                                     )
                                 })
                                 .when_some(preview, |d, f| {
                                     let (lang, code) = (lang.clone(), code.clone());
                                     d.child(
-                                        button(id("preview"), "PREVIEW ↗", t.accent).on_click(
-                                            move |_, window, cx| f(&lang, &code, window, cx),
-                                        ),
+                                        button(id("preview"), "PREVIEW", t.accent)
+                                            .child(icon_sized(Icon::External, self.base_size - 2.))
+                                            .on_click(move |_, window, cx| {
+                                                f(&lang, &code, window, cx)
+                                            }),
                                     )
                                 })
                                 .child(copy()),

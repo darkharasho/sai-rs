@@ -40,6 +40,7 @@ use offscreen::{OffscreenView, PageEvent};
 pub use offscreen::{frame::snap_to_device, gtk_scale};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use sai_theme::{FONT_MONO, Theme};
+use sai_ui::{Icon, icon};
 use sai_ui::{InputEvent, TextInput};
 use wry::{
     Rect, WebView, WebViewBuilder,
@@ -984,7 +985,7 @@ impl Render for WebPane {
         let t = *cx.global::<Theme>();
         let this = cx.entity();
         let address = self.address.clone();
-        let tool = |id: &'static str, glyph: &'static str| {
+        let tool = |id: &'static str, i: Icon| {
             div()
                 .id(id)
                 .w(px(24.))
@@ -996,7 +997,7 @@ impl Render for WebPane {
                 .cursor_pointer()
                 .hover(|d| d.bg(t.highlight).text_color(t.fg))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(glyph)
+                .child(icon(&t, i))
         };
         let bar = div()
             .flex_none()
@@ -1011,14 +1012,17 @@ impl Render for WebPane {
             .font_family(FONT_MONO)
             .text_size(px(12.))
             .child(
-                tool("web-back", "‹")
+                tool("web-back", Icon::ChevronLeft)
                     .on_click(cx.listener(|this, _, _, _| this.script("history.back()"))),
             )
             .child(
-                tool("web-fwd", "›")
+                tool("web-fwd", Icon::ChevronRight)
                     .on_click(cx.listener(|this, _, _, _| this.script("history.forward()"))),
             )
-            .child(tool("web-reload", "↻").on_click(cx.listener(|this, _, _, _| this.reload())))
+            .child(
+                tool("web-reload", Icon::Reload)
+                    .on_click(cx.listener(|this, _, _, _| this.reload())),
+            )
             .child(
                 div()
                     .flex_1()
@@ -1035,7 +1039,8 @@ impl Render for WebPane {
             )
             .child({
                 let content = self.content.clone();
-                tool("web-external", "↗").on_click(move |_, _, cx| open_externally(&content, cx))
+                tool("web-external", Icon::External)
+                    .on_click(move |_, _, cx| open_externally(&content, cx))
             });
         let fallback = match &self.state {
             State::Unsupported(msg) => Some(msg.clone()),

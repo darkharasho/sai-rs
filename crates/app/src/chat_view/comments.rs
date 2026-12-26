@@ -6,6 +6,7 @@ use gpui::{
 };
 use sai_theme::{Theme, space};
 use sai_ui::TypeExt;
+use sai_ui::{Icon, icon};
 use sai_ui::{InputEvent, TextInput, label};
 
 use super::ChatView;
@@ -236,7 +237,10 @@ impl ChatView {
                                     this.list.scroll_to_reveal_item(r);
                                     cx.notify();
                                 }))
-                                .child("reply ↓"),
+                                .flex()
+                                .items_center()
+                                .child("reply")
+                                .child(icon(t, Icon::ArrowDown)),
                         )
                     })
                     .child(div().flex_1())
@@ -251,7 +255,7 @@ impl ChatView {
                                 .on_click(
                                     cx.listener(move |this, _, _, cx| this.delete_comment(ci, cx)),
                                 )
-                                .child("✕"),
+                                .child(icon(t, Icon::Close)),
                         )
                     }),
             )

@@ -12,6 +12,7 @@ use sai_chat::{
 };
 use sai_theme::{Theme, space};
 use sai_ui::TypeExt;
+use sai_ui::{Icon, icon};
 use sai_ui::{
     keycap, label,
     text_input::{Backspace, Paste},
@@ -266,7 +267,7 @@ impl PeerRows {
                         cx.stop_propagation();
                         let _ = chat2.update(cx, |c, cx| c.stop_peer(stop.clone(), window, cx));
                     })
-                    .child("✕"),
+                    .child(icon(t, Icon::Close)),
             )
     }
 }
@@ -786,7 +787,7 @@ impl ChatView {
                                 this.with_model(cx, |m, id, cx| m.unqueue(id, i, cx));
                                 cx.notify();
                             }))
-                            .child("✕"),
+                            .child(icon(t, Icon::Close)),
                     )
             }))
             .children(worktree_card)
@@ -839,7 +840,7 @@ impl ChatView {
                             .child(div().text_color(auth_color).child("●"))
                             .child(label(t, self.core(cx).provider.label(), t.fg))
                             .when(can_switch, |d| {
-                                d.child(div().text_color(t.faint).child("⇄"))
+                                d.child(icon(t, Icon::Swap).text_color(t.faint))
                             }),
                     )
                     .child(
@@ -881,7 +882,7 @@ impl ChatView {
                             .cursor_pointer()
                             .hover(|d| d.bg(t.highlight))
                             .on_click(cx.listener(|this, _, _, cx| this.pick_attachments(cx)))
-                            .child(div().text_color(t.faint).child("+"))
+                            .child(icon(t, Icon::Attach).text_color(t.faint))
                             .child(label(t, "Attach", t.muted)),
                     )
                     .children(meter.map(|(used, window)| {

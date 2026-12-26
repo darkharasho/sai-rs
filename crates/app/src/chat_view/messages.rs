@@ -5,6 +5,7 @@ use gpui::{AnyElement, App, Context, SharedString, div, prelude::*, px};
 use sai_chat::Item;
 use sai_theme::{Theme, space};
 use sai_ui::TypeExt;
+use sai_ui::{Icon, icon};
 use sai_ui::{label, markdown};
 
 use super::{ChatView, ChatViewEvent};
@@ -375,7 +376,7 @@ impl ChatView {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.start_comment(ix, bi, quote.clone(), window, cx)
                         }))
-                        .child("+"),
+                        .child(icon(t, Icon::Plus)),
                 )
                 .into_any_element(),
         );

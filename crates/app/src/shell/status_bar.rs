@@ -3,6 +3,7 @@
 use gpui::{App, SharedString, div, prelude::*, px};
 use sai_theme::{Theme, space};
 use sai_ui::TypeExt;
+use sai_ui::{Icon, icon};
 
 use crate::{actions::*, app_settings::AppSettings};
 
@@ -21,7 +22,7 @@ impl Shell {
             .git
             .read(cx)
             .branch()
-            .map(|b| SharedString::from(format!("⎇ {b}")));
+            .map(|b| SharedString::from(b.to_string()));
         let seg = |s: SharedString| {
             div()
                 .h_full()
@@ -55,7 +56,12 @@ impl Shell {
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSettings), cx))
                     .child(p)
             }))
-            .children(branch.map(seg))
+            .children(branch.map(|b| {
+                seg(b)
+                    .gap(px(space::XS))
+                    .flex_row_reverse()
+                    .child(icon(t, Icon::Branch))
+            }))
             .children(
                 // The newest message wins: a notice lasts a few seconds, the
                 // editor's status until the next keystroke.
@@ -120,6 +126,8 @@ impl Shell {
                     .hover(|s| s.bg(t.raised))
                     .tooltip(sai_ui::Tooltip::text(tip, None))
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenDevices), cx))
+                    .gap(px(space::XS))
+                    .child(icon(t, Icon::Swap))
                     .child(text)
             }))
             .children(pos.map(seg))
@@ -144,7 +152,7 @@ impl Shell {
     }
 }
 
-/// The connected-devices chip: `⇄ 2` (devices, not connections: one
+/// The connected-devices chip: `2` after an icon (devices, not connections: one
 /// device on the LAN and the relay at once is one) and a tooltip naming each
 /// device once with its paths, or nothing with no device connected.
 fn link_chip(peers: &[(sai_link::Peer, sai_link::Path)]) -> Option<(SharedString, String)> {
@@ -174,7 +182,7 @@ fn link_chip(peers: &[(sai_link::Peer, sai_link::Path)]) -> Option<(SharedString
         })
         .collect::<Vec<_>>()
         .join("\n");
-    Some((format!("⇄ {}", devices.len()).into(), tip))
+    Some((devices.len().to_string().into(), tip))
 }
 
 #[cfg(test)]
@@ -200,7 +208,7 @@ mod tests {
             (peer("iPad", 2), Path::Relay),
         ])
         .unwrap();
-        assert_eq!(text.as_ref(), "⇄ 2");
+        assert_eq!(text.as_ref(), "2");
         assert_eq!(tip, "Pixel 9 · LAN\niPad · relay");
     }
 
@@ -217,7 +225,7 @@ mod tests {
             (third, Path::Relay),
         ])
         .unwrap();
-        assert_eq!(text.as_ref(), "⇄ 2");
+        assert_eq!(text.as_ref(), "2");
         assert_eq!(tip, "Pixel 9 · LAN, relay\niPad · relay");
     }
 

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use gpui::{Context, Focusable, Window, div, prelude::*, px, relative, uniform_list};
 use sai_theme::{Theme, space};
 use sai_ui::TypeExt;
+use sai_ui::{Icon, icon};
 use sai_ui::{keycap, panel_header};
 
 use crate::actions::*;
@@ -107,7 +108,7 @@ impl Shell {
                     .cursor_pointer()
                     .caption(t)
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSettings), cx))
-                    .child("⚙")
+                    .child(icon(t, Icon::Settings))
                     .child("SET")
             })
     }
@@ -191,7 +192,7 @@ impl Shell {
                                     let _ =
                                         shell.update(cx, |this, cx| this.remove_folder(&dir, cx));
                                 })
-                                .child("×")
+                                .child(icon(&t, Icon::Close))
                         });
                         div()
                             .id(("tree", ix))
@@ -217,11 +218,23 @@ impl Shell {
                                     cx,
                                 )
                             })
-                            .child(div().w(px(8.)).text_color(t.faint).child(if r.is_dir {
-                                if r.expanded { "▾" } else { "▸" }
-                            } else {
-                                ""
-                            }))
+                            .child(
+                                icon(
+                                    &t,
+                                    match (r.folder, r.is_dir, r.expanded) {
+                                        (true, _, true) => Icon::ChevronDown,
+                                        (true, _, false) => Icon::ChevronRight,
+                                        (_, true, true) => Icon::FolderOpen,
+                                        (_, true, false) => Icon::Folder,
+                                        _ => Icon::File,
+                                    },
+                                )
+                                .text_color(if on {
+                                    t.accent
+                                } else {
+                                    t.faint
+                                }),
+                            )
                             .child(
                                 div()
                                     .when(r.folder, |d| d.flex_1().overflow_hidden())

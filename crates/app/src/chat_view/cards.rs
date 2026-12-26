@@ -5,6 +5,7 @@ use gpui::{AnyElement, App, Context, SharedString, Window, div, prelude::*, px};
 use sai_chat::{ApprovalState, Item, Question, ToolStatus, providers, restart};
 use sai_theme::{Theme, space};
 use sai_ui::TypeExt;
+use sai_ui::{Icon, caret, icon};
 use sai_ui::{keycap, label};
 
 use super::{ChatView, footer::capitalize, watch::is_watch};
@@ -302,13 +303,9 @@ impl ChatView {
                     .flex()
                     .items_center()
                     .gap(px(space::S))
-                    .child(div().text_color(t.accent).child("↻"))
+                    .child(icon(t, Icon::Reload).text_color(t.accent))
                     .child(restart::LABEL)
-                    .child(
-                        div()
-                            .text_color(t.faint)
-                            .child(if open { "▾" } else { "▸" }),
-                    ),
+                    .child(caret(t, open).text_color(t.faint)),
             )
             .when(open, |d| d.child(div().text_color(t.faint).child(text)));
         // As wide as its text, not the column.
@@ -352,11 +349,7 @@ impl ChatView {
             .text_color(t.muted)
             .hover(|d| d.text_color(t.fg))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_run(head, cx)))
-            .child(
-                div()
-                    .text_color(t.faint)
-                    .child(if open { "▾" } else { "▸" }),
-            )
+            .child(div().text_color(t.faint).child(caret(t, open)))
             .child(if summary.is_empty() {
                 "Working".to_string()
             } else {
@@ -433,10 +426,10 @@ impl ChatView {
                 for (oi, o) in q.options.iter().enumerate() {
                     let on = chosen.is_some_and(|c| c.contains(&oi));
                     let mark = match (q.multi_select, on) {
-                        (true, true) => "■",
-                        (true, false) => "□",
-                        (false, true) => "●",
-                        (false, false) => "○",
+                        (true, true) => Icon::BoxChecked,
+                        (true, false) => Icon::Box,
+                        (false, true) => Icon::RadioOn,
+                        (false, false) => Icon::Radio,
                     };
                     let qid = id.to_string();
                     block = block.child(
@@ -456,9 +449,11 @@ impl ChatView {
                             .child(
                                 div()
                                     .flex_none()
-                                    .w(px(12.))
+                                    .h(px(t.ty.body_line()))
+                                    .flex()
+                                    .items_center()
                                     .text_color(if on { t.accent } else { t.faint })
-                                    .child(mark),
+                                    .child(icon(t, mark)),
                             )
                             // Label over its description, both wrapping.
                             .child(
@@ -590,7 +585,8 @@ impl ChatView {
                             .flex()
                             .gap(px(space::S))
                             .text_color(t.faint)
-                            .child("✻")
+                            .items_center()
+                            .child(icon(&t, Icon::Brain))
                             .child(div().text_color(t.muted).child("Thought")),
                     )
                     .child(connector(
@@ -652,6 +648,7 @@ impl ChatView {
                             .hover(|d| d.bg(t.highlight))
                             .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx)))
                             .child(div().flex_none().text_color(color).child("●"))
+                            .child(icon(&t, sai_ui::icon::tool_icon(name)).text_color(t.muted))
                             .child(
                                 div()
                                     .flex_1()

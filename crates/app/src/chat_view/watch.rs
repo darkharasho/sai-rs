@@ -258,7 +258,7 @@ impl ChatView {
                             t,
                             card::tag(t, "run", Tone::Neutral),
                             what,
-                            Some("show ↻".into()),
+                            Some("show".into()),
                         )),
                 )
                 .into_any_element();
@@ -295,7 +295,7 @@ impl ChatView {
         let took = run.started.map(|s| fmt_dur(end.saturating_sub(s)));
         let open = !run.state.done() || self.chat.expanded.contains(&ix);
         let url = run.url.clone();
-        let open_link = card::action(t, "open ↗")
+        let open_link = card::action(t, "open")
             .id(("watch-open", ix))
             .on_click(move |_, _, cx| sai_webview::open_url(&url, cx));
         let title = div()

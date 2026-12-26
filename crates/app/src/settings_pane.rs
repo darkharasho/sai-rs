@@ -12,6 +12,7 @@ use gpui::{
 use sai_settings::SettingValue;
 use sai_theme::{Theme, space};
 use sai_ui::TypeExt;
+use sai_ui::{Icon, icon};
 use sai_ui::{InputEvent, TextInput, Tone, button, keycap, label, segment};
 
 use crate::{actions::OpenSettingsFile, app_settings::AppSettings};
@@ -301,23 +302,21 @@ impl SettingsPane {
                 };
                 let int = *int;
                 let button = |dir: i32, cx: &mut Context<Self>| {
-                    seg(
-                        t,
-                        id(if dir > 0 { "up" } else { "down" }),
-                        if dir > 0 { "+" } else { "−" },
-                        false,
-                    )
-                    .w(px(24.))
-                    .justify_center()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let next = step(n, &f.kind, dir);
-                        let v = if int {
-                            SettingValue::Int(next as i64)
-                        } else {
-                            SettingValue::Float(next)
-                        };
-                        this.write(f, v, cx);
-                    }))
+                    seg(t, id(if dir > 0 { "up" } else { "down" }), "", false)
+                        .w(px(24.))
+                        .px_0()
+                        .justify_center()
+                        .text_color(t.muted)
+                        .child(icon(t, if dir > 0 { Icon::Plus } else { Icon::Minus }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let next = step(n, &f.kind, dir);
+                            let v = if int {
+                                SettingValue::Int(next as i64)
+                            } else {
+                                SettingValue::Float(next)
+                            };
+                            this.write(f, v, cx);
+                        }))
                 };
                 div()
                     .flex()

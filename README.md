@@ -208,7 +208,7 @@ Debugging: `SAI_RS_PROVIDER_LOG=/tmp/provider.jsonl` appends every raw line the 
 | `crates/remote`, `crates/assist` | Remote help, and the `sai-assist` window |
 | `crates/bridge` | The MCP server/relay that gives agents sai-rs tools |
 | `crates/ui` | Shared widgets (text input, keycaps, labels, fuzzy matcher) |
-| `crates/theme` | Colours and bundled fonts (Lilex, IBM Plex Sans; OFL) |
+| `crates/theme` | Colours and bundled fonts (Lilex, IBM Plex Sans; OFL) and icons (Lucide; ISC) |
 | `crates/buffer` | Rope-backed text buffer |
 | `crates/webview` | OS webview panes (wry) placed inside GPUI layout |
 | `mobile` | The iPhone and iPad app (Flutter) |

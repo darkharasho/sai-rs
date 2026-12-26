@@ -58,7 +58,9 @@ fn base(
         })
         .when(tone == Tone::Primary, |d| d.cursor_pointer())
         .when(tone == Tone::Disabled, |d| d.border_color(t.line))
-        .child(label(t, text, ink))
+        .text_color(ink)
+        // An icon button has no text: its icon is added by the caller.
+        .when(!text.is_empty(), |d| d.child(label(t, text, ink)))
 }
 
 /// A row-height button (24 px at the default size).

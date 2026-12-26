@@ -12,6 +12,7 @@ use gpui::{
 use sai_git::{DiffLine, Hunk, LineKind};
 use sai_theme::{FONT_MONO, Theme, space};
 use sai_ui::label;
+use sai_ui::{Icon, icon};
 
 use crate::app_settings::AppSettings;
 
@@ -360,7 +361,7 @@ impl Render for DiffView {
                             .text_color(t.faint)
                             .hover(|d| d.text_color(t.fg))
                             .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
-                            .child("↻"),
+                            .child(icon(&t, Icon::Reload)),
                     ),
             )
             .children(

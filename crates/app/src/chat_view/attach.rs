@@ -15,6 +15,7 @@ use sai_chat::{
 use sai_theme::{Theme, space};
 use sai_ui::TypeExt;
 use sai_ui::label;
+use sai_ui::{Icon, icon};
 
 use super::{ChatView, ChatViewEvent};
 
@@ -195,7 +196,7 @@ impl ChatView {
                             }
                             cx.notify();
                         }))
-                        .child("✕"),
+                        .child(icon(t, Icon::Close)),
                 )
                 .into_any_element()
         });

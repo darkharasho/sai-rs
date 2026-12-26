@@ -11,6 +11,7 @@ use gpui::{
 use sai_chat::plugins::{self, Available, Catalog, Installed};
 use sai_theme::{Theme, space};
 use sai_ui::TypeExt;
+use sai_ui::{Icon, icon};
 use sai_ui::{InputEvent, TextInput, Tone, label, small_button};
 
 pub struct PluginsPanel {
@@ -303,7 +304,7 @@ impl Render for PluginsPanel {
                                             this.reload(cx);
                                         }
                                     }))
-                                    .child("↻"),
+                                    .child(icon(&t, Icon::Reload)),
                             ),
                     )
                     .child(
@@ -427,9 +428,10 @@ impl Render for PluginsPanel {
                                                                     small_button(
                                                                         &t,
                                                                         ("plugin-remove", ix),
-                                                                        "×",
+                                                                        "",
                                                                         Tone::Normal,
                                                                     )
+                                                                    .child(icon(&t, Icon::Close))
                                                                     .on_click(
                                                                         move |_, window, cx| {
                                                                             let _ = e3.update(

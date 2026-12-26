@@ -14,6 +14,10 @@ pub const FONT_MONO: &str = "Lilex";
 /// onboarding copy (bundled, OFL). Everything else is [`FONT_MONO`].
 pub const FONT_SANS: &str = "IBM Plex Sans";
 
+/// The icons (`sai_ui::icon`).
+pub const FONT_ICONS: &str = "lucide";
+pub const ICON_FONT: &[u8] = include_bytes!("../../../assets/fonts/lucide/lucide.ttf");
+
 /// Font files bundled into the binary.
 pub const FONTS: &[&[u8]] = &[
     include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf"),
@@ -21,6 +25,7 @@ pub const FONTS: &[&[u8]] = &[
     include_bytes!("../../../assets/fonts/lilex/Lilex-Italic.ttf"),
     include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"),
     include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf"),
+    ICON_FONT,
 ];
 
 /// Codepoint ranges the bundled Lilex covers (from `fc-query`). Other
@@ -181,6 +186,10 @@ impl TypeScale {
     /// The one heading per screen or dialog.
     pub fn lg(&self) -> f32 {
         self.anchor + 2.
+    }
+    /// Side of an icon in a row or button.
+    pub fn icon(&self) -> f32 {
+        self.anchor + 1.
     }
     /// Height of list rows, tabs, panel headers and the status bar.
     pub fn row(&self) -> f32 {

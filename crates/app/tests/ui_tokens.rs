@@ -11,6 +11,8 @@ const FIX_H: &str = "size text-holding boxes from t.ty (row/control/body_line), 
 const ALLOW: &[&str] = &[
     // The roles themselves.
     "crates/ui/src/text.rs",
+    // Icons: their own font, sized as squares.
+    "crates/ui/src/icon.rs",
     // Builds a `Font` per inline run; sized from the caller's base size.
     "crates/ui/src/markdown.rs",
     // The editor's text grid follows `editor.*` settings, not the UI scale.

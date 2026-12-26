@@ -13,6 +13,7 @@ use sai_terminal::{
 };
 use sai_theme::{FONT_MONO, Theme, space};
 use sai_ui::TypeExt;
+use sai_ui::{Icon, icon};
 
 use crate::app_settings::AppSettings;
 
@@ -472,7 +473,7 @@ impl TerminalView {
 
     fn find_bar(&self, t: &Theme, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let (input, _) = self.find.as_ref()?;
-        let button = |id: &'static str, glyph: &'static str| {
+        let button = |id: &'static str, i: Icon| {
             div()
                 .id(id)
                 .w(px(t.ty.row() - 2.))
@@ -484,7 +485,7 @@ impl TerminalView {
                 .cursor_pointer()
                 .hover(|d| d.bg(t.highlight).text_color(t.fg))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(glyph)
+                .child(icon(t, i))
         };
         Some(
             div()
@@ -519,11 +520,11 @@ impl TerminalView {
                         .child(input.clone()),
                 )
                 .child(
-                    button("term-find-older", "↑")
+                    button("term-find-older", Icon::ArrowUp)
                         .on_click(cx.listener(|this, _, _, cx| this.find_step(true, cx))),
                 )
                 .child(
-                    button("term-find-newer", "↓")
+                    button("term-find-newer", Icon::ArrowDown)
                         .on_click(cx.listener(|this, _, _, cx| this.find_step(false, cx))),
                 )
                 .children(

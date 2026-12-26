@@ -10,6 +10,7 @@ use gpui::{
 };
 use sai_chat::{archive, log::ChatSummary};
 use sai_theme::{Theme, space};
+use sai_ui::{Icon, caret, icon};
 use sai_ui::{
     TypeExt,
     context_menu::{self as cm, Entry, Item},
@@ -142,7 +143,8 @@ impl Shell {
                     .on_click(
                         cx.listener(|this, _, window, cx| this.new_chat(&NewChat, window, cx)),
                     )
-                    .child(label(t, "+ New chat", t.fg)),
+                    .child(icon(t, Icon::Plus))
+                    .child(label(t, "New chat", t.fg)),
             )
             .child(
                 div()
@@ -179,11 +181,7 @@ impl Shell {
                             this.chat_ui.archived_open = !this.chat_ui.archived_open;
                             cx.notify();
                         }))
-                        .child(div().w(px(8.)).text_color(t.faint).child(if open {
-                            "▾"
-                        } else {
-                            "▸"
-                        }))
+                        .child(caret(t, open).text_color(t.faint))
                         .child(label(t, "Archived", t.faint))
                         .child(
                             div()

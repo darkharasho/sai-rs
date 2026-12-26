@@ -5,6 +5,7 @@ pub mod button;
 pub mod card;
 pub mod context_menu;
 pub mod fuzzy;
+pub mod icon;
 pub mod markdown;
 pub mod selection;
 pub mod text;
@@ -12,6 +13,7 @@ pub mod text_input;
 pub mod tooltip;
 
 pub use button::{Tone, button, segment, small_button};
+pub use icon::{Icon, caret, icon};
 pub use text::TypeExt;
 pub use text_input::{InputEvent, TextInput};
 pub use tooltip::Tooltip;
