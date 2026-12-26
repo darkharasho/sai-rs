@@ -125,6 +125,9 @@ class FakeLinkApi implements LinkApi {
       links[desktopId] = l;
     }
     setupLink?.call(desktopId, l);
+    if (l.hostInfo.name == FakeLink.unnamed) {
+      l.rename(paired.firstWhere((p) => p.desktopId == desktopId).name);
+    }
     given.add(l);
     return l;
   }
@@ -255,11 +258,21 @@ class FakeLink implements LinkHandle {
     'buffer_revert',
   ];
 
+  /// The name until a test gives one: the link then uses its pairing's.
+  static const unnamed = 'studio';
+
   @override
   HostInfo hostInfo = const HostInfo(
-    name: 'studio',
+    name: unnamed,
     appVersion: '0.9.0',
     features: allFeatures,
+  );
+
+  /// The computer now calls itself [name].
+  void rename(String name) => hostInfo = HostInfo(
+    name: name,
+    appVersion: hostInfo.appVersion,
+    features: hostInfo.features,
   );
 
   bool closed = false;

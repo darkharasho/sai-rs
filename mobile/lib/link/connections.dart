@@ -26,6 +26,17 @@ enum ConnState {
   notPaired,
 }
 
+/// [p] called [name].
+PairingInfo _named(PairingInfo p, String name) => name.isEmpty || name == p.name
+    ? p
+    : PairingInfo(
+        desktopId: p.desktopId,
+        name: name,
+        publicB64: p.publicB64,
+        relay: p.relay,
+        lanAddr: p.lanAddr,
+      );
+
 /// One paired computer and its link.
 @immutable
 class MachineConnection {
@@ -35,6 +46,8 @@ class MachineConnection {
     this.link,
   });
 
+  /// Its pairing, under the name the computer last gave: it may have been
+  /// renamed since they were paired.
   final PairingInfo machine;
   final ConnState state;
 
@@ -270,7 +283,10 @@ class Connections extends Notifier<ConnectionsState> {
     // over with a fresh link.
     for (final p in list) {
       final m = state.of(p.desktopId);
-      if (m != null && m.machine != p) _drop(m.id, ConnState.connecting);
+      // Only its name differs: the same computer, renamed.
+      if (m != null && m.machine != _named(p, m.machine.name)) {
+        _drop(m.id, ConnState.connecting);
+      }
     }
     final old = {for (final m in state.machines) m.id: m};
     final ids = {for (final p in list) p.desktopId};
@@ -285,7 +301,9 @@ class Connections extends Notifier<ConnectionsState> {
       loaded: true,
       machines: [
         for (final p in list)
-          old[p.desktopId]?.copyWith(machine: p) ??
+          old[p.desktopId]?.copyWith(
+                machine: _named(p, old[p.desktopId]!.machine.name),
+              ) ??
               MachineConnection(
                 machine: p,
                 state: _running ? ConnState.connecting : ConnState.offline,
@@ -354,8 +372,11 @@ class Connections extends Notifier<ConnectionsState> {
       if (l != null) _open.add(l);
       _update(
         id,
-        (c) =>
-            c.copyWith(state: l == null ? failed : _stateOf(l), link: () => l),
+        (c) => c.copyWith(
+          machine: l == null ? null : _named(c.machine, l.hostInfo.name),
+          state: l == null ? failed : _stateOf(l),
+          link: () => l,
+        ),
       );
     }());
   }
@@ -375,7 +396,11 @@ class Connections extends Notifier<ConnectionsState> {
       final l = m.link;
       if (l != null) {
         final s = _stateOf(l);
-        if (s != m.state) _update(m.id, (c) => c.copyWith(state: s));
+        // The link reconnects by itself, and may find a new name.
+        final machine = _named(m.machine, l.hostInfo.name);
+        if (s != m.state || machine != m.machine) {
+          _update(m.id, (c) => c.copyWith(state: s, machine: machine));
+        }
       } else if (m.state == ConnState.offline &&
           _ticks - (_lastTry[m.id] ?? 0) >= retryTicks) {
         _connect(m.id);

@@ -233,9 +233,16 @@ fn pair_code_then_connect_roundtrip() {
     assert_eq!(list[0].desktop_id, did);
 
     no_relay(phone.path());
+    // Paired under a name the computer has since changed.
+    sai_link::PairingStore::load(phone.path())
+        .unwrap()
+        .update(&srv.public_key(), |p| p.name = "old name".into())
+        .unwrap();
     let link = connect(dev.clone(), did.clone(), Some(loopback(&srv))).unwrap();
     assert_eq!(link.path(), "lan");
     assert!(!link.is_refused());
+    let named = pairings(dev.clone()).unwrap();
+    assert_eq!(named[0].name, "workstation");
     // What the desktop's hello said, for the app to hide what it lacks.
     assert_eq!(
         link.host_info(),

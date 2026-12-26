@@ -256,7 +256,7 @@ void main() {
   });
 
   testWidgets('changed_pairing_starts_over', (tester) async {
-    final api = FakeLinkApi()..paired.add(FakeLinkApi.machine('d1', 'old'));
+    final api = FakeLinkApi()..paired.add(FakeLinkApi.machine('d1', 'studio'));
     await tester.pumpWidget(managed(api));
     await tester.pumpAndSettle();
     final c = containerIn(tester);
@@ -265,14 +265,42 @@ void main() {
     // the stored pairing changed.
     api.paired
       ..clear()
-      ..add(FakeLinkApi.machine('d1', 'new'));
+      ..add(
+        PairingInfo(
+          desktopId: 'd1',
+          name: 'studio',
+          publicB64: FakeLinkApi.machine('d1').publicB64,
+          relay: 'wss://relay.example',
+        ),
+      );
     await c.read(connectionsProvider.notifier).refresh();
     await tester.pumpAndSettle();
     expect(first.closeCalls, 1);
     final now = c.read(connectionsProvider).of('d1')!;
-    expect(now.machine.name, 'new');
+    expect(now.machine.relay, 'wss://relay.example');
     expect(now.state, ConnState.lan);
     expect(now.link, isNot(same(first)));
+  });
+
+  testWidgets('a_renamed_computer_shows_its_new_name', (tester) async {
+    final api = FakeLinkApi()..paired.add(FakeLinkApi.machine('d1', 'bass'));
+    final link = api.link('d1')..rename('saturn');
+    await tester.pumpWidget(managed(api));
+    await tester.pumpAndSettle();
+    final c = containerIn(tester);
+    String name() => c.read(connectionsProvider).of('d1')!.machine.name;
+    expect(name(), 'saturn');
+    // Reading the pairings again, still under the old name, neither brings
+    // it back nor reconnects.
+    await c.read(connectionsProvider.notifier).refresh();
+    await tester.pumpAndSettle();
+    expect(name(), 'saturn');
+    expect(link.closeCalls, 0);
+    // Renamed while connected: found when the link reconnects by itself.
+    link.rename('jupiter');
+    await tester.pump(const Duration(seconds: 5));
+    expect(name(), 'jupiter');
+    expect(link.closeCalls, 0);
   });
 
   testWidgets('resume_tries_a_refused_computer_again', (tester) async {

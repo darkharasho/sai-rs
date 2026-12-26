@@ -338,13 +338,14 @@ pub fn forget(dev: Device, desktop_id: String) -> Result<()> {
 /// the link reconnects on its own and resumes subscriptions.
 pub fn connect(dev: Device, desktop_id: String, lan_hint: Option<String>) -> Result<Link> {
     let id = dev.identity()?;
-    let s = store(&dev.dir()?)?;
-    let mut p = find(&s, &desktop_id)
+    let dir = dev.dir()?;
+    let mut p = find(&store(&dir)?, &desktop_id)
         .ok_or_else(|| kinded("not_paired", format!("not paired with {desktop_id}")))?;
     if let Some(h) = lan_hint.filter(|h| !h.is_empty()) {
         p.lan_addr = Some(h);
     }
     dev.announce();
+    let (public, known_as) = (p.public, p.name.clone());
     let client = LinkClient::connect_with(id, p).map_err(|e| {
         let kind = if e.kind() == io::ErrorKind::PermissionDenied {
             "not_paired"
@@ -353,6 +354,14 @@ pub fn connect(dev: Device, desktop_id: String, lan_hint: Option<String>) -> Res
         };
         kinded(kind, e)
     })?;
+    // Renamed since they were paired: remember it, to show while offline.
+    let name = client.host_info().name;
+    if !name.is_empty() && name != known_as {
+        let saved = store(&dir).and_then(|mut s| Ok(s.update(&public, |p| p.name = name)?));
+        if let Err(e) = saved {
+            eprintln!("sai link: couldn't save the computer's new name: {e}");
+        }
+    }
     Ok(Link {
         client,
         subs: Arc::default(),
