@@ -140,6 +140,26 @@ void main() {
     );
   });
 
+  testWidgets('restart_notes_in_a_row_are_one_card', (tester) async {
+    const note = '$restartNote while you were working. Pick up.';
+    final desk = ChatDesk(
+      snap([
+        item('user', 'go'),
+        item('user', note),
+        item('user', note),
+        item('user', note),
+        item('assistant', 'Picking up.'),
+      ]),
+    );
+    await openChat(tester, desk);
+    final card = find.text('Resumed after a restart');
+    expect(card, findsOneWidget);
+    expect(find.textContaining('Pick up.'), findsNothing);
+    await tester.tap(card);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Pick up.'), findsOneWidget);
+  });
+
   testWidgets('approval_allow_sends_respond', (tester) async {
     final desk = ChatDesk(
       snap([

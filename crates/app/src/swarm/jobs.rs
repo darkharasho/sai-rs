@@ -8,7 +8,7 @@ use std::{path::Path, time::Duration};
 use gpui::{
     App, Context, ListAlignment, ListState, SharedString, Task, Window, div, list, prelude::*, px,
 };
-use sai_chat::{ApprovalState, Item, ToolStatus, providers};
+use sai_chat::{ApprovalState, Item, ToolStatus, providers, restart};
 use sai_theme::{Theme, space};
 use sai_ui::{TypeExt, label, markdown};
 
@@ -181,7 +181,11 @@ impl PeerView {
                 .child(text.lines().next().unwrap_or("").to_string())
         };
         let md = |text: &str| markdown::render(text, format!("peer-{ix}"), t.ty.sm(), t);
+        if restart::is_repeat(&self.items, ix) {
+            return div().into_any_element();
+        }
         let body = match item {
+            _ if restart::is_note(item) => line(t.muted, format!("↻ {}", restart::LABEL)),
             Item::User(text) => div()
                 .px(px(space::M))
                 .py(px(space::S))

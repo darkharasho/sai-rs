@@ -2,7 +2,7 @@
 //! errors and notices.
 
 use gpui::{AnyElement, App, Context, SharedString, Window, div, prelude::*, px};
-use sai_chat::{ApprovalState, Item, Question, ToolStatus, providers};
+use sai_chat::{ApprovalState, Item, Question, ToolStatus, providers, restart};
 use sai_theme::{Theme, space};
 use sai_ui::TypeExt;
 use sai_ui::{keycap, label};
@@ -193,7 +193,11 @@ impl ChatView {
         let Some(item) = self.core(cx).transcript.items.get(ix) else {
             return div().into_any_element();
         };
-        let user = matches!(item, Item::User(_));
+        let resumed = restart::is_note(item);
+        if resumed && restart::is_repeat(&self.core(cx).transcript.items, ix) {
+            return div().into_any_element();
+        }
+        let user = matches!(item, Item::User(_)) && !resumed;
         let (speaker, body): (Option<(SharedString, gpui::Rgba)>, AnyElement) = if is_activity(item)
         {
             // A run of thinking and tool calls draws once, from its first item.
@@ -208,6 +212,10 @@ impl ChatView {
                 } if is_watch(name) => {
                     let (id, input) = (id.clone(), input.clone());
                     (None, self.watch_card(ix, &id, &input, &t, cx))
+                }
+                Item::User(text) if resumed => {
+                    let text = text.clone();
+                    (None, self.resumed_card(ix, text, &t, cx))
                 }
                 Item::User(_) => (Some(("You".into(), t.fg)), self.item_body(ix, cx)),
                 Item::Assistant(_) => {
@@ -261,6 +269,50 @@ impl ChatView {
         } else {
             row.into_any_element()
         }
+    }
+
+    /// sai-rs restarted and told the agent to carry on: one line, with what
+    /// it was told (`text`) when open.
+    fn resumed_card(
+        &self,
+        ix: usize,
+        text: String,
+        t: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let open = self.chat.expanded.contains(&ix);
+        let card = div()
+            .id(("resumed", ix))
+            .min_w(px(0.))
+            .max_w(px(t.ty.measure()))
+            .px(px(space::S))
+            .py(px(space::XS))
+            .flex()
+            .flex_col()
+            .gap(px(space::XS))
+            .border_1()
+            .border_color(t.line)
+            .cursor_pointer()
+            .hover(|d| d.border_color(t.line_strong))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx)))
+            .caption(t)
+            .text_color(t.muted)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S))
+                    .child(div().text_color(t.accent).child("↻"))
+                    .child(restart::LABEL)
+                    .child(
+                        div()
+                            .text_color(t.faint)
+                            .child(if open { "▾" } else { "▸" }),
+                    ),
+            )
+            .when(open, |d| d.child(div().text_color(t.faint).child(text)));
+        // As wide as its text, not the column.
+        div().flex().child(card).into_any_element()
     }
 
     /// The collapsed line for a run of thinking and tool calls, plus the

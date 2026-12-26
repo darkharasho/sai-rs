@@ -8,7 +8,8 @@
 //! empty it.
 //!
 //! On the next start each listed chat is opened from its log and sent a
-//! note saying sai-rs restarted mid-turn and to carry on; its provider
+//! note saying sai-rs restarted mid-turn and to carry on (drawn as a small
+//! card, `sai_chat::restart`); its provider
 //! session resumes, so it keeps its context (and its worktree). Its queued
 //! messages follow. A resumed chat is held until its work is over, like a
 //! chat a paired device started, so it runs without a window showing it.
@@ -24,6 +25,7 @@ use std::{
 };
 
 use gpui::{App, Entity, EntityId, Global, Subscription};
+use sai_chat::restart::NOTE;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -31,9 +33,6 @@ use crate::{
     chat_core::{ChatLease, from_agent},
     project_model::{ProjectEvent, ProjectModel, Projects},
 };
-
-/// What a resumed chat is told first.
-pub const NOTE: &str = "sai-rs restarted (it was closed, updated or crashed) while you were working, which stopped your last turn partway. Pick up where you left off: check what was already done (files, commands, git state) before redoing anything, then finish the task.";
 
 /// How long after start chats resume: windows open first, so a resumed
 /// chat shows in its window and its tool calls have somewhere to go.

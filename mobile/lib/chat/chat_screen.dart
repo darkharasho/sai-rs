@@ -234,6 +234,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
               return ChatItemView(
                 key: ValueKey(chat.firstIndex + ix),
                 item: items[ix],
+                previous: ix > 0 ? items[ix - 1] : null,
                 index: chat.firstIndex + ix,
                 chat: chat,
                 controller: ctl,

@@ -167,8 +167,16 @@ sealed class TextItem extends Item {
   Map<String, Object?> toJson() => {'kind': kind, 'value': text};
 }
 
+/// How the message starts that a chat gets when sai-rs restarted while it
+/// was working (`sai_chat::restart` on the desktop).
+const restartNote = 'sai-rs restarted (it was closed, updated or crashed)';
+
 class UserItem extends TextItem {
   UserItem(super.text);
+
+  /// Sent by sai-rs after a restart, not by the user: a small card.
+  bool get isRestartNote => text.startsWith(restartNote);
+
   @override
   String get kind => 'user';
 }

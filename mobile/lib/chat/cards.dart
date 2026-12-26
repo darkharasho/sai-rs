@@ -64,10 +64,14 @@ class ChatItemView extends StatelessWidget {
     required this.chat,
     required this.controller,
     this.speaker,
+    this.previous,
     this.dense = false,
   });
 
   final Item item;
+
+  /// The item before it, if loaded.
+  final Item? previous;
   final int index;
   final ChatState chat;
   final ChatController controller;
@@ -80,7 +84,20 @@ class ChatItemView extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = SaiTheme.of(context);
     final c = t.colors;
+    final item = this.item;
+    final resumed = item is UserItem && item.isRestartNote;
+    // Sent again before the agent did anything: one card stands for all.
+    if (resumed) {
+      final p = previous;
+      if (p is UserItem && p.isRestartNote) return const SizedBox.shrink();
+    }
     final body = switch (item) {
+      UserItem(:final text) when resumed => _Resumed(
+        text: text,
+        open: chat.expanded.contains('resumed:$index'),
+        onTap: () => controller.toggle('resumed:$index'),
+        dense: dense,
+      ),
       UserItem(:final text) => _Message(
         label: 'You',
         labelColor: c.fg,
@@ -140,7 +157,7 @@ class ChatItemView extends StatelessWidget {
         ),
       ),
     };
-    final band = item is UserItem;
+    final band = item is UserItem && !resumed;
     final tight = dense && (item is ToolItem || item is ThinkingItem);
     return Padding(
       padding: EdgeInsets.fromLTRB(
@@ -305,6 +322,65 @@ class _Line extends StatelessWidget {
       builder: (context, pressed) => ColoredBox(
         color: pressed ? c.highlight : const Color(0x00000000),
         child: Row(children: children),
+      ),
+    );
+  }
+}
+
+/// sai-rs restarted and told the agent to carry on: one line, with what it
+/// was told when opened.
+class _Resumed extends StatelessWidget {
+  const _Resumed({
+    required this.text,
+    required this.open,
+    required this.onTap,
+    this.dense = false,
+  });
+
+  final String text;
+  final bool open;
+  final VoidCallback onTap;
+  final bool dense;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = SaiTheme.of(context);
+    final c = t.colors;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        border: Border.all(color: c.line),
+        borderRadius: BorderRadius.circular(SaiSpace.radius),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: SaiSpace.s),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _Line(
+              onTap: onTap,
+              dense: dense,
+              children: [
+                SaiIcon(SaiIcons.retry, color: c.accent),
+                const SizedBox(width: SaiSpace.s),
+                Expanded(
+                  child: Text(
+                    'Resumed after a restart',
+                    style: t.caption.copyWith(color: c.muted),
+                  ),
+                ),
+                SaiIcon(
+                  open ? SaiIcons.chevronDown : SaiIcons.chevronRight,
+                  color: c.faint,
+                ),
+              ],
+            ),
+            if (open)
+              Padding(
+                padding: const EdgeInsets.only(bottom: SaiSpace.s),
+                child: Text(text, style: t.caption.copyWith(color: c.faint)),
+              ),
+          ],
+        ),
       ),
     );
   }
