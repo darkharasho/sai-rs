@@ -40,3 +40,11 @@ async-channel = "2"
 [dev-dependencies]
 tempfile = "3"
 sai-chat.workspace = true
+
+# WSAPoll: std has no way to wait for a socket without a receive timeout, and
+# on Windows those can lose data (see ws.rs).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }

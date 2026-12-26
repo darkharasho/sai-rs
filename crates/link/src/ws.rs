@@ -124,8 +124,8 @@ fn timed_out() -> io::Error {
 
 /// The TCP stream under every link WebSocket. While `deadline` is set (the
 /// handshake) each read and write gets only the time left until it, so a
-/// peer trickling bytes can't stretch the handshake; afterwards it is a
-/// plain stream with the socket's own timeouts.
+/// peer trickling bytes can't stretch the handshake; afterwards a read gets
+/// [`POLL`] and a write the socket's own timeout.
 #[derive(Debug)]
 pub(crate) struct Sock {
     tcp: TcpStream,
@@ -144,9 +144,42 @@ impl Sock {
     }
 }
 
+/// Wait until a read on `tcp` won't block (data, EOF or an error), or fail
+/// with `TimedOut`.
+///
+/// Windows only, in place of a receive timeout. `SO_RCVTIMEO` there works by
+/// cancelling the receive when time is up. If data is being delivered to it
+/// right then, `recv` fails with `WSA_IO_PENDING` (997) and that data is gone
+/// from the stream, so the connection can't go on. Waiting first means no
+/// receive is ever cancelled. Unix timeouts don't take data with them.
+#[cfg(windows)]
+fn wait_readable(tcp: &TcpStream, timeout: Duration) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        POLLRDNORM, SOCKET, SOCKET_ERROR, WSAPOLLFD, WSAPoll,
+    };
+    let mut fd = WSAPOLLFD {
+        fd: tcp.as_raw_socket() as SOCKET,
+        events: POLLRDNORM,
+        revents: 0,
+    };
+    // Rounded up, so a wait under 1 ms doesn't become a busy loop.
+    let ms = i32::try_from(timeout.as_micros().div_ceil(1000)).unwrap_or(i32::MAX);
+    // SAFETY: `fd` is one valid entry, and `tcp` keeps its socket open
+    // throughout the call.
+    match unsafe { WSAPoll(&mut fd, 1, ms) } {
+        0 => Err(io::ErrorKind::TimedOut.into()),
+        SOCKET_ERROR => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
+
 impl io::Read for Sock {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let left = self.left()?;
+        #[cfg(windows)]
+        wait_readable(&self.tcp, left.unwrap_or(POLL))?;
+        #[cfg(not(windows))]
         if let Some(left) = left {
             self.tcp.set_read_timeout(Some(left))?;
         }
@@ -213,6 +246,8 @@ fn arm(ws: &mut Ws) {
         _ => return,
     };
     sock.deadline = None;
+    // Windows waits in `wait_readable` instead.
+    #[cfg(not(windows))]
     let _ = sock.tcp.set_read_timeout(Some(POLL));
     let _ = sock.tcp.set_write_timeout(Some(Duration::from_secs(30)));
 }
@@ -548,4 +583,118 @@ pub(crate) mod tests {
         stop.store(true, Ordering::SeqCst);
         t.join().unwrap();
     }
+
+    /// Frames that land just as a read's wait runs out arrive whole and in
+    /// order. On Windows, a receive with a timeout (`SO_RCVTIMEO`) that is
+    /// given up while its data is being delivered fails with `WSA_IO_PENDING`
+    /// and the bytes are lost, so reads there must not use one.
+    ///
+    /// Chance rarely hits the race, so each pair aims for it: a
+    /// thread at a higher priority holds the reader's core past the end of
+    /// the read's wait, so the read gives up when the core is let go, and the
+    /// sender moves its frame earlier after a miss and later after a hit.
+    /// Other systems run the same exchange without holding the core.
+    #[test]
+    fn frames_arriving_as_a_read_times_out_are_not_lost() {
+        let end = Instant::now() + Duration::from_secs(4);
+        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+        // Each on its own core, leaving half the machine alone.
+        let pairs: Vec<_> = (0..(cores / 2).clamp(1, 8) as u32)
+            .map(|core| std::thread::spawn(move || close_calls(core, end)))
+            .collect();
+        let bad: Vec<_> = pairs.into_iter().filter_map(|p| p.join().err()).collect();
+        assert!(bad.is_empty(), "{} connections failed", bad.len());
+    }
+
+    fn spin_until(t: Instant) {
+        let left = t.saturating_duration_since(Instant::now());
+        std::thread::sleep(left.saturating_sub(Duration::from_millis(2)));
+        while Instant::now() < t {
+            std::hint::spin_loop();
+        }
+    }
+
+    /// One reader and one sender, a frame per read until `end`.
+    fn close_calls(core: u32, end: Instant) {
+        // Past the end of a POLL wait, which Windows can stretch by a system
+        // tick (15.6 ms).
+        const HOLD: Duration = Duration::from_millis(40);
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let (hold, holds) = std::sync::mpsc::channel::<Instant>();
+        let holder = std::thread::spawn(move || {
+            pin(core, true);
+            for start in holds {
+                std::thread::sleep(POLL / 2);
+                while start.elapsed() < HOLD {
+                    std::hint::spin_loop();
+                }
+            }
+        });
+        let (go, sends) = std::sync::mpsc::channel::<Instant>();
+        let sender = std::thread::spawn(move || {
+            let mut ws = connect_addr(addr, Duration::from_secs(5)).unwrap();
+            for (n, at) in (0u64..).zip(sends) {
+                spin_until(at);
+                if ws.send(Message::binary(n.to_be_bytes().to_vec())).is_err() {
+                    break;
+                }
+            }
+        });
+        pin(core, false);
+        let mut ws = accept(l.accept().unwrap().0, Duration::from_secs(5)).unwrap();
+        // How long before the core is let go the frame is sent.
+        let mut early = Duration::from_micros(15);
+        let mut n = 0u64;
+        while Instant::now() < end {
+            let start = Instant::now();
+            hold.send(start).unwrap();
+            go.send(start + HOLD - early).unwrap();
+            let mut missed = false;
+            loop {
+                match read(&mut ws) {
+                    Got::Binary(b) => {
+                        assert_eq!(b, n.to_be_bytes(), "a frame was lost");
+                        break;
+                    }
+                    Got::Idle => missed = true,
+                    Got::Failed(e) => panic!("the connection failed at frame {n}: {e}"),
+                    _ => panic!("the connection closed at frame {n}"),
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "frame {n} never came"
+                );
+            }
+            // Uneven steps, so pairs don't settle on one spot.
+            let step = Duration::from_nanos(500 + n * 700 % 3000);
+            early = if missed {
+                early + step
+            } else {
+                early.saturating_sub(step)
+            };
+            n += 1;
+        }
+        drop((hold, go));
+        holder.join().unwrap();
+        sender.join().unwrap();
+    }
+
+    /// Pin this thread to `core`, optionally at a raised priority.
+    #[cfg(windows)]
+    fn pin(core: u32, raise: bool) {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadAffinityMask, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        };
+        // SAFETY: plain calls on the current thread's pseudo handle.
+        unsafe {
+            SetThreadAffinityMask(GetCurrentThread(), 1 << core);
+            if raise {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn pin(_core: u32, _raise: bool) {}
 }
