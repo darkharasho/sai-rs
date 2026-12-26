@@ -1509,15 +1509,15 @@ mod tests {
             "only on titan\n",
             "the peer started from titan's unpushed commit"
         );
-        // Titan shows it as a running job.
+        // Titan shows it as a running job (once it's looked again: it may
+        // have last seen the worktree being made).
         let job = wait(cx, || {
             crate::swarm::watch::jobs()
                 .into_iter()
-                .find(|j| j.watch.chat_id == id && j.state != JobState::Starting)
+                .find(|j| j.watch.chat_id == id && matches!(j.state, JobState::Working(_)))
         });
         assert_eq!(job.watch.asking_chat, "asking-chat");
         assert_eq!(job.watch.task, "add c.txt");
-        assert!(matches!(job.state, JobState::Working(_)), "{:?}", job.state);
         // The peer's agent works, leaves its change uncommitted, and ends.
         std::fs::write(wt.join("c.txt"), "from the peer\n").unwrap();
         let tx = agent.borrow().clone().unwrap();

@@ -441,7 +441,8 @@ fn revoke_drops_live_connection() {
     assert!(srv.revoke(&id.public).unwrap());
     assert!(eventually(|| !c.is_connected()));
     assert!(c.request("echo", json!(1), T).is_err());
-    assert!(srv.peers().is_empty());
+    // The server's side of the connection ends on its own thread.
+    assert!(eventually(|| srv.peers().is_empty()));
     assert!(PairingStore::load(desk.path()).unwrap().list().is_empty());
     // Reconnecting is refused.
     assert!(LinkClient::connect(dev.path().to_path_buf(), p).is_err());
