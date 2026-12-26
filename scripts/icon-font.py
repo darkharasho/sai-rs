@@ -13,6 +13,7 @@ import sys
 
 from fontTools import subset
 from fontTools.ttLib import TTFont
+from fontTools.ttLib.tables._g_l_y_f import Glyph
 
 if len(sys.argv) != 2:
     sys.exit(__doc__)
@@ -37,5 +38,12 @@ subsetter = subset.Subsetter()
 # GPUI skips a font that has no "m" (it measures it).
 subsetter.populate(unicodes=[ord("m")] + [int(code, 16) for _, code, _ in listed])
 subsetter.subset(font)
+# Lucide has no space. On Windows GPUI sizes a line's tab stops from it, and
+# a zero-wide one makes DirectWrite refuse the whole line: no icon is drawn.
+font["glyf"]["space"] = Glyph()
+font["hmtx"]["space"] = (font["head"].unitsPerEm, 0)
+for table in font["cmap"].tables:
+    if table.isUnicode():
+        table.cmap[ord(" ")] = "space"
 font.save(out)
 print(f"{len(listed)} icons, {out.stat().st_size} bytes")

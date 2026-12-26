@@ -149,6 +149,47 @@ mod tests {
         }
     }
 
+    /// Every icon gets a glyph with pixels from the platform's own text
+    /// system (DirectWrite or cosmic-text).
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "GPUI needs the main thread there")]
+    fn every_icon_is_drawn() {
+        // Headless, GPUI has no real text system on Windows.
+        let text = gpui_platform::current_platform(!cfg!(windows)).text_system();
+        text.add_fonts(
+            sai_theme::FONTS
+                .iter()
+                .map(|f| std::borrow::Cow::Borrowed(*f))
+                .collect(),
+        )
+        .unwrap();
+        let font_id = text.font_id(&gpui::font(FONT_ICONS)).unwrap();
+        for i in Icon::ALL {
+            let s = i.glyph().to_string();
+            let run = gpui::FontRun {
+                len: s.len(),
+                font_id,
+            };
+            let line = text.layout_line(&s, px(16.), &[run]);
+            assert_eq!(line.width, px(16.), "{i:?} isn't laid out");
+            assert_eq!(line.runs.len(), 1, "{i:?}");
+            assert_eq!(line.runs[0].font_id, font_id, "{i:?} is from another font");
+            let params = gpui::RenderGlyphParams {
+                font_id,
+                glyph_id: line.runs[0].glyphs.iter().next().unwrap().id,
+                font_size: px(16.),
+                subpixel_variant: Default::default(),
+                scale_factor: 1.,
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation: 0,
+            };
+            let bounds = text.glyph_raster_bounds(&params).unwrap();
+            let (_, pixels) = text.rasterize_glyph(&params, bounds).unwrap();
+            assert!(pixels.iter().any(|p| *p > 0), "{i:?} is blank");
+        }
+    }
+
     #[test]
     fn tools_have_their_icon() {
         assert_eq!(tool_icon("Bash"), Icon::Terminal);

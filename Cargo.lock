@@ -6316,6 +6316,7 @@ name = "sai-ui"
 version = "0.8.6"
 dependencies = [
  "gpui",
+ "gpui_platform",
  "pulldown-cmark",
  "sai-theme",
  "unicode-segmentation",

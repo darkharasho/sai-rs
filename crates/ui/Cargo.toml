@@ -11,3 +11,6 @@ sai-theme.workspace = true
 unicode-segmentation = "1"
 unicode-width = "0.2"
 pulldown-cmark = { version = "0.13", default-features = false }
+
+[dev-dependencies]
+gpui_platform.workspace = true
