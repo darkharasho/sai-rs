@@ -2,7 +2,7 @@ name: sai_rs
 description: "sai-rs on the phone: chats, files and approvals from paired desktops."
 publish_to: 'none'
 # The release build sets both from the v* tag (--build-name, --build-number).
-version: 0.8.2+1
+version: 0.8.3+1
 
 environment:
   sdk: ^3.13.0
