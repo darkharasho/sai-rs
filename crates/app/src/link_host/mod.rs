@@ -39,6 +39,7 @@ mod files;
 mod git;
 mod push;
 mod search;
+mod starts;
 mod term;
 
 use crate::{
@@ -722,6 +723,7 @@ fn start_server(
         agent_prep: HashMap::new(),
     }));
     watch_projects(&st, cx);
+    agents::start_over(&st, cx);
     cx.spawn(async move |cx| {
         while let Ok(call) = rx.recv().await {
             cx.update(|cx| handle(&st, call, cx));
@@ -1052,6 +1054,8 @@ fn chat_header(core: &ChatCore) -> Value {
         project: core.project.clone(),
         created: core.created,
         origin: core.origin.clone(),
+        approvals: None,
+        model: None,
     };
     serde_json::to_value(header).unwrap_or(Value::Null)
 }

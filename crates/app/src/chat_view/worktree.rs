@@ -345,6 +345,8 @@ impl ChatView {
                         project: self.core(cx).project.clone(),
                         created: log::now_secs(),
                         origin: None,
+                        approvals: None,
+                        model: None,
                     },
                 )
             };
@@ -478,6 +480,8 @@ mod tests {
                 project: repo.clone(),
                 created: 1,
                 origin: None,
+                approvals: None,
+                model: None,
             };
             let mut log = ChatLog::create(&base, &header).unwrap();
             log.record(&ChatEvent::Worktree {

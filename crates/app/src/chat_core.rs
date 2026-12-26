@@ -27,6 +27,34 @@ pub(crate) fn approval_mode(s: &str) -> ApprovalMode {
     }
 }
 
+/// An approval mode as [`approval_mode`] reads it.
+pub(crate) fn approval_id(m: ApprovalMode) -> &'static str {
+    match m {
+        ApprovalMode::Ask => "ask",
+        ApprovalMode::AutoEdits => "auto-edits",
+        ApprovalMode::Bypass => "bypass",
+    }
+}
+
+/// What another computer's agent asked for, never looser than this
+/// desktop's default.
+pub(crate) fn capped_mode(asked: Option<ApprovalMode>, default: ApprovalMode) -> ApprovalMode {
+    let rank = |m| match m {
+        ApprovalMode::Ask => 0,
+        ApprovalMode::AutoEdits => 1,
+        ApprovalMode::Bypass => 2,
+    };
+    match asked {
+        Some(a) if rank(a) < rank(default) => a,
+        _ => default,
+    }
+}
+
+/// Whether a chat was started by an agent on a paired computer.
+pub(crate) fn from_agent(origin: Option<&str>) -> bool {
+    origin.is_some_and(|o| o.ends_with(" · agent"))
+}
+
 /// The approval id of a sai-rs tool call, which is allowed without asking:
 /// those tools only draw tabs and write canvases.
 pub(crate) fn auto_allowed(ev: &ChatEvent) -> Option<&str> {

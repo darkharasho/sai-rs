@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     app_settings::AppSettings,
-    chat_core::ChatLease,
+    chat_core::{ChatLease, from_agent},
     project_model::{ProjectEvent, ProjectModel, Projects},
 };
 
@@ -49,11 +49,30 @@ pub struct Entry {
     /// Messages waiting for its turn to end, oldest first.
     #[serde(default)]
     pub queued: Vec<String>,
+    /// A paired computer's agent started it, and waits to hear.
+    #[serde(default)]
+    pub agent: bool,
+    /// It was cut off and won't resume; kept so that agent is told.
+    #[serde(default)]
+    pub stopped: bool,
+}
+
+/// What a restart did to a chat that was working.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cut {
+    /// It carries on in a moment.
+    Resuming,
+    /// It stays where it was cut off.
+    Stopped,
 }
 
 #[derive(Default)]
 struct State {
     path: PathBuf,
+    /// Chats of the last run that haven't resumed yet.
+    pending: Vec<Entry>,
+    /// Agents' chats that were cut off for good, until they work again.
+    stopped: Vec<Entry>,
     /// Quitting: the journal stays as it was.
     frozen: bool,
     watched: HashSet<EntityId>,
@@ -125,6 +144,8 @@ pub fn working(cx: &App) -> Vec<Entry> {
                 project: core.project.clone(),
                 log,
                 queued,
+                agent: from_agent(core.origin.as_deref()),
+                stopped: false,
             });
         }
     }
@@ -151,20 +172,58 @@ pub(crate) fn init_at(path: PathBuf, delay: Duration, cx: &mut App) {
         }
     })
     .detach();
-    // Until they resume, the chats stay in the journal (a crash before
-    // then loses nothing).
-    if left.is_empty() || !enabled(cx) {
-        r.0.borrow_mut().last = Some(left.clone());
-        if !enabled(cx) {
-            write(&r.0.borrow().path, &[]);
-        }
+    let on = enabled(cx);
+    let (go, stay): (Vec<_>, Vec<_>) = left.iter().cloned().partition(|e| on && !e.stopped);
+    {
+        let mut st = r.0.borrow_mut();
+        st.last = Some(left);
+        // Until they resume, the chats stay in the journal (a crash before
+        // then loses nothing).
+        st.pending = go.clone();
+        st.stopped = stay
+            .into_iter()
+            .filter(|e| e.agent && e.log.exists())
+            .map(|e| Entry { stopped: true, ..e })
+            .collect();
+    }
+    save(&r, cx);
+    if go.is_empty() {
         return;
     }
     cx.spawn(async move |cx| {
         cx.background_executor().timer(delay).await;
-        cx.update(|cx| resume_all(left, cx));
+        cx.update(|cx| resume_all(go, cx));
     })
     .detach();
+}
+
+/// What the restart did to chat `id`, if it was working then and nothing
+/// has happened in it since. For the computer waiting on it: until it
+/// works again its last turn looks finished, and isn't.
+pub fn cut(id: &str, cx: &App) -> Option<Cut> {
+    let r = cx.try_global::<Resume>()?;
+    let st = r.0.borrow();
+    let has = |l: &[Entry]| l.iter().any(|e| e.chat_id == id);
+    // While quitting, the journal is what the next start resumes.
+    if has(&st.pending) || (st.frozen && st.last.as_deref().is_some_and(has)) {
+        return Some(Cut::Resuming);
+    }
+    has(&st.stopped).then_some(Cut::Stopped)
+}
+
+/// `e` was dealt with: it works again, or it can't.
+fn settled(r: &Resume, e: &Entry, resumed: bool, cx: &App) {
+    {
+        let mut st = r.0.borrow_mut();
+        st.pending.retain(|p| p.chat_id != e.chat_id);
+        if !resumed && e.agent {
+            st.stopped.push(Entry {
+                stopped: true,
+                ..e.clone()
+            });
+        }
+    }
+    save(r, cx);
 }
 
 fn watch_new(r: &Resume, cx: &mut App) {
@@ -194,8 +253,21 @@ fn save(r: &Resume, cx: &App) {
     if r.0.borrow().frozen {
         return;
     }
-    let now = if enabled(cx) { working(cx) } else { Vec::new() };
+    let on = enabled(cx);
+    let mut now = working(cx);
     let mut st = r.0.borrow_mut();
+    let working: HashSet<String> = now.iter().map(|e| e.chat_id.clone()).collect();
+    // Off, only agents' chats are listed: someone waits to hear of them.
+    now.retain(|e| on || e.agent);
+    st.stopped.retain(|e| !working.contains(&e.chat_id));
+    now.extend(
+        st.pending
+            .iter()
+            .chain(&st.stopped)
+            .filter(|e| !working.contains(&e.chat_id))
+            .cloned(),
+    );
+    now.sort_by(|a, b| a.chat_id.cmp(&b.chat_id));
     if st.last.as_ref() == Some(&now) {
         return;
     }
@@ -354,6 +426,7 @@ fn resume_all(entries: Vec<Entry>, cx: &mut App) {
 
 fn resume_one(r: &Resume, e: Entry, cx: &mut App) {
     if !e.log.exists() || !e.project.is_dir() {
+        settled(r, &e, false, cx);
         return;
     }
     let model = Projects::get_or_create(&e.project, cx);
@@ -363,14 +436,19 @@ fn resume_one(r: &Resume, e: Entry, cx: &mut App) {
     cx.spawn(async move |cx| {
         let id = match open.await {
             Ok(id) if id == e.chat_id => id,
-            Ok(_) | Err(_) => return,
+            Ok(_) | Err(_) => {
+                cx.update(|cx| settled(&r, &e, false, cx));
+                return;
+            }
         };
         cx.update(|cx| {
             // Running again already (a window or a device sent it something).
             if model.read(cx).core(&id).is_some_and(|c| c.live()) {
+                settled(&r, &e, true, cx);
                 return;
             }
             let Some(lease) = model.read(cx).lease(&id) else {
+                settled(&r, &e, false, cx);
                 return;
             };
             r.0.borrow_mut()
@@ -384,11 +462,12 @@ fn resume_one(r: &Resume, e: Entry, cx: &mut App) {
                     .map_or(0, |c| c.transcript.items.len());
                 r.0.borrow_mut().resumed.insert(id.clone(), (at, false));
                 model.update(cx, |m, cx| {
-                    for q in e.queued {
-                        m.queue(&id, q, cx);
+                    for q in &e.queued {
+                        m.queue(&id, q.clone(), cx);
                     }
                 });
             }
+            settled(&r, &e, sent.is_ok(), cx);
             let_go_if_done(&r, &model, &id, cx);
             save(&r, cx);
         });
@@ -416,6 +495,8 @@ mod tests {
             project: "/p".into(),
             log: "/p/c1.jsonl".into(),
             queued: vec!["next".into()],
+            agent: false,
+            stopped: false,
         };
         write(&path, std::slice::from_ref(&e));
         assert_eq!(read(&path), vec![e]);
@@ -513,6 +594,69 @@ mod tests {
         assert_eq!(read(&journal).len(), 1);
     }
 
+    /// A computer waiting on a chat here must not take it for finished
+    /// between the restart and the chat working again, nor when it won't.
+    #[gpui::test]
+    fn a_cut_off_agents_chat_says_so(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(dir.path()).unwrap();
+        let root = base.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        let journal = base.join("resume.json");
+        let settings = base.join("settings.toml");
+        let start = |on: bool, cx: &mut TestAppContext| {
+            std::fs::write(&settings, format!("[chat]\nresume_after_restart = {on}\n")).unwrap();
+            cx.update(|cx| {
+                cx.set_global(AppSettings {
+                    file: sai_settings::SettingsFile::load(settings.clone()),
+                    keymap_errors: Vec::new(),
+                });
+                cx.set_global(Projects::default());
+                init_at(journal.clone(), Duration::from_secs(1), cx);
+            });
+            project(&root, cx).0
+        };
+        let cut = |id: &str, cx: &mut TestAppContext| cx.update(|cx| super::cut(id, cx));
+        let model = start(true, cx);
+        let id = model.update(cx, |m, cx| {
+            let id = m.new_chat(ProviderKind::Claude, Some("titan · agent".into()), cx);
+            m.send(&id, "build it".into(), None, cx).unwrap();
+            id
+        });
+        cx.run_until_parked();
+        assert_eq!(cut(&id, cx), None);
+        cx.update(freeze);
+        assert_eq!(cut(&id, cx), Some(Cut::Resuming), "while quitting");
+
+        let model = start(true, cx);
+        cx.run_until_parked();
+        assert_eq!(cut(&id, cx), Some(Cut::Resuming), "before it works again");
+        assert_eq!(read(&journal).len(), 1);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(cut(&id, cx), None);
+        assert!(model.read_with(cx, |m, _| m.core(&id).unwrap().transcript.busy));
+
+        // Resuming is off: it stays cut off, also after another restart,
+        // until someone sends it something.
+        cx.update(freeze);
+        start(false, cx);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(cut(&id, cx), Some(Cut::Stopped));
+        let model = start(true, cx);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(cut(&id, cx), Some(Cut::Stopped));
+        let log = read(&journal)[0].log.clone();
+        let open = model.update(cx, |m, cx| m.open_chat(&log, cx));
+        cx.run_until_parked();
+        drop(open);
+        model.update(cx, |m, cx| m.send(&id, "go on".into(), None, cx).unwrap());
+        cx.run_until_parked();
+        assert_eq!(cut(&id, cx), None);
+    }
+
     #[gpui::test]
     fn off_means_nothing_resumes(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -527,6 +671,8 @@ mod tests {
                 project: base.clone(),
                 log: base.join("c1.jsonl"),
                 queued: Vec::new(),
+                agent: false,
+                stopped: false,
             }],
         );
         cx.update(|cx| {
@@ -610,6 +756,8 @@ mod tests {
                 project: root.clone(),
                 log,
                 queued: Vec::new(),
+                agent: false,
+                stopped: false,
             }],
         );
         // The next start.

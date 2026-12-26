@@ -38,7 +38,10 @@ use sai_terminal::{TermEvent, Terminal};
 
 use crate::{
     app_settings::AppSettings,
-    chat_core::{ChatCore, ChatLease, Handoff, approval_mode, notification_for, title_of},
+    chat_core::{
+        ChatCore, ChatLease, Handoff, approval_id, approval_mode, capped_mode, from_agent,
+        notification_for, title_of,
+    },
     chat_view::ChatStatus,
     chat_worktree,
     editor_view::DiskStamp,
@@ -562,11 +565,23 @@ impl ProjectModel {
                 .background_executor()
                 .spawn(async move { log::load(&p) })
                 .await?;
-            this.update(cx, |this, _| this.insert_loaded(header, transcript, path))
+            this.update(cx, |this, cx| {
+                let default = cx
+                    .try_global::<AppSettings>()
+                    .map(|s| approval_mode(&s.file.settings.chat.approvals))
+                    .unwrap_or(ApprovalMode::Ask);
+                this.insert_loaded(header, transcript, path, default)
+            })
         })
     }
 
-    fn insert_loaded(&mut self, header: Header, transcript: Transcript, path: PathBuf) -> String {
+    fn insert_loaded(
+        &mut self,
+        header: Header,
+        transcript: Transcript,
+        path: PathBuf,
+        default: ApprovalMode,
+    ) -> String {
         let id = header.chat_id.clone();
         if self.chats.contains_key(&id) {
             return id; // Opened meanwhile.
@@ -581,6 +596,12 @@ impl ProjectModel {
         let mut core = ChatCore::new(id.clone(), provider, project);
         core.cwd = cwd_for(&core.project, &transcript);
         core.transcript = transcript;
+        if from_agent(header.origin.as_deref()) {
+            core.approvals = header
+                .approvals
+                .map(|m| capped_mode(Some(approval_mode(&m)), default));
+            core.model = header.model;
+        }
         core.origin = header.origin;
         core.created = header.created;
         match ChatLog::append_to(&path) {
@@ -754,11 +775,7 @@ impl ProjectModel {
         if settings.style_hint {
             texts.push(sai_chat::style_hint::STYLE_HINT.to_string());
         }
-        if core
-            .origin
-            .as_deref()
-            .is_some_and(|o| o.ends_with(" · agent"))
-        {
+        if from_agent(core.origin.as_deref()) {
             texts.push(crate::swarm::presence::WORKER.to_string());
         } else if let Some(b) = crate::swarm::presence::block(&settings.swarm, &core.project) {
             texts.push(b);
@@ -876,12 +893,17 @@ impl ProjectModel {
         if core.log.is_some() {
             return;
         }
+        let agent = from_agent(core.origin.as_deref());
         let header = Header {
             chat_id: core.chat_id.clone(),
             provider: core.provider.id().into(),
             project: core.project.clone(),
             created: core.created,
             origin: core.origin.clone(),
+            approvals: agent
+                .then(|| core.approvals.map(|m| approval_id(m).to_string()))
+                .flatten(),
+            model: core.model.clone().filter(|_| agent),
         };
         match ChatLog::create(&self.chats_dir, &header) {
             Ok(l) => {

@@ -922,6 +922,10 @@ connect to the other as a device. All need feature `agents`.
   next. `preparing` is what the desktop is doing before the chat starts
   (say `cloning github.com/o/r into /home/u/sai-projects/r`), else `null`;
   `error` why preparing failed, else `null` (then `items` is empty).
+  After a restart `preparing` also covers a chat that was working and hasn't
+  resumed yet. `interrupted` is `true` for one that was cut off by a restart
+  and isn't carrying on: its last turn isn't finished. Absent from older
+  desktops, and while `preparing` or `error` is set.
 - `agent.diff {chat_id}`: everything the chat's worktree changed since it
   forked from the project's `HEAD`, commits, edits and untracked files
   together, as one `git apply`-able patch with binary hunks:

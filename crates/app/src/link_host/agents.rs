@@ -10,19 +10,22 @@
 use std::path::PathBuf;
 
 use gpui::{App, Entity, Task};
-use sai_chat::{ApprovalMode, ChatEvent, ProviderKind};
+use sai_chat::{ChatEvent, ProviderKind};
 use sai_link::{Peer, PeerKind, proto::ops};
 use serde_json::{Value, json};
 
 use super::{
     Reply, Shared, check_work, drop_if_unheld, find_chat, gather, hold_for_work, load_chat,
-    mode_arg, needs_kind, pairings, str_arg,
+    mode_arg, needs_kind, pairings,
+    starts::{self, Start},
+    str_arg,
 };
 use crate::{
     app_settings::AppSettings,
-    chat_core::approval_mode,
+    chat_core::{approval_id, approval_mode, capped_mode},
     chat_worktree,
     project_model::{ProjectModel, Projects},
+    resume::{self, Cut},
     swarm::{self, Effort},
     unattended::{self, Found},
 };
@@ -89,7 +92,12 @@ pub(super) fn request(st: &Shared, peer: &Peer, op: &str, args: Value, reply: Re
         return;
     }
     match op {
-        ops::AGENT_START => agent_start(st, peer, args, reply, cx),
+        ops::AGENT_START => {
+            let answer = Box::new(move |r| {
+                let _ = reply.send(r);
+            });
+            agent_start(st, peer.public, &peer.name, args, None, answer, cx)
+        }
         ops::AGENT_READ => agent_read(st, args, reply, cx),
         ops::AGENT_DIFF => agent_diff(st, args, reply, cx),
         ops::AGENT_BUNDLE => agent_bundle(st, peer, args, reply, cx),
@@ -183,22 +191,6 @@ fn peer_info(st: &Shared, peer: &Peer, reply: Reply, cx: &mut App) {
         .detach();
 }
 
-fn rank(m: ApprovalMode) -> u8 {
-    match m {
-        ApprovalMode::Ask => 0,
-        ApprovalMode::AutoEdits => 1,
-        ApprovalMode::Bypass => 2,
-    }
-}
-
-/// The asking agent's wish, never looser than this desktop's default.
-pub(super) fn capped_mode(asked: Option<ApprovalMode>, default: ApprovalMode) -> ApprovalMode {
-    match asked {
-        Some(a) if rank(a) < rank(default) => a,
-        _ => default,
-    }
-}
-
 /// The project a job names: by repository when it gives one (a folder of
 /// the same name that's another repository isn't it), else by folder name.
 fn find_project(roots: &[PathBuf], repo: Option<&str>, name: Option<&str>) -> Option<PathBuf> {
@@ -282,27 +274,110 @@ fn clone_dest(base: &std::path::Path, repo: &str) -> (PathBuf, bool) {
     )
 }
 
-/// `git clone` `url` into `dest` (made here), non-interactively.
-fn clone_into(url: &str, dest: &std::path::Path) -> Result<(), String> {
+/// `git clone` `url` into `dest` (made here), non-interactively. It's
+/// cloned beside it first (named after job `id`), so a clone cut short is
+/// never taken for the project.
+fn clone_into(url: &str, dest: &std::path::Path, id: &str) -> Result<(), String> {
     let parent = dest.parent().ok_or("bad clone folder")?;
     std::fs::create_dir_all(parent)
         .map_err(|e| format!("couldn't make {}: {e}", parent.display()))?;
+    let prefix = format!(".sai-clone-{id}-");
+    // What a restart cut short.
+    for e in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().starts_with(&prefix) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+    let part = parent.join(format!("{prefix}{}", std::process::id()));
     let mut cmd = sai_git::command(parent);
     // Never wait on a prompt nobody sees (host keys, passwords).
     if std::env::var_os("GIT_SSH_COMMAND").is_none() {
         cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
     }
-    let dest_s = dest.to_str().ok_or("clone folder isn't valid UTF-8")?;
+    let dest_s = part.to_str().ok_or("clone folder isn't valid UTF-8")?;
     let out = cmd
         .args(["clone", "--quiet", "--", url, dest_s])
         .output()
         .map_err(|e| e.to_string())?;
-    if out.status.success() {
-        Ok(())
+    let r = if out.status.success() {
+        std::fs::rename(&part, dest).map_err(|e| format!("couldn't make {}: {e}", dest.display()))
     } else {
-        let _ = std::fs::remove_dir_all(dest);
         Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    };
+    if r.is_err() {
+        let _ = std::fs::remove_dir_all(&part);
     }
+    r
+}
+
+/// [`start_over`] ran.
+struct StartedOver;
+impl gpui::Global for StartedOver {}
+
+/// Start over the jobs a restart cut short while they were being set up.
+/// Once per run: later (link turned off and on) they may be underway here.
+pub(super) fn start_over(st: &Shared, cx: &mut App) {
+    if cx.has_global::<StartedOver>() {
+        return;
+    }
+    cx.set_global(StartedOver);
+    let link = super::link_dir(cx);
+    for mut s in starts::left(&link) {
+        // Its chat was made after all: that resumes like any other.
+        let log = st
+            .borrow()
+            .sources
+            .chats_dir
+            .join(format!("{}.jsonl", s.id));
+        if log.exists() {
+            starts::forget(&link, &s.id);
+            continue;
+        }
+        let id = s.id.clone();
+        s.tries += 1;
+        let peer = pairings(cx)
+            .into_iter()
+            .find(|p| p.public == s.peer && p.may_start_agent_chats);
+        let no = match &peer {
+            None => Some("its agents may no longer start chats here"),
+            _ if s.tries > starts::TRIES => Some("sai-rs kept restarting while setting it up"),
+            _ if !AppSettings::get(cx).chat.resume_after_restart => {
+                Some("sai-rs restarted there while setting it up; send the job again")
+            }
+            _ => None,
+        };
+        if let Some(why) = no {
+            starts::forget(&link, &id);
+            set_prep(st, &id, None, Some(why.into()));
+            continue;
+        }
+        let Some(peer) = peer else { continue };
+        set_prep(st, &id, Some("starting over after a restart".into()), None);
+        let (st2, link2, id2) = (st.clone(), link.clone(), id.clone());
+        let answer = Box::new(move |r: Result<Value, String>| {
+            if let Err(e) = r {
+                starts::forget(&link2, &id2);
+                set_prep(&st2, &id2, None, Some(e));
+            }
+        });
+        let args = s.args.clone();
+        agent_start(st, s.peer, &peer.name, args, Some(s), answer, cx);
+    }
+}
+
+/// Remove the worktree and branch a cut-short setup of chat `id` left in
+/// `repo`. No agent ever worked there: its chat doesn't exist.
+fn clear_worktree(repo: &std::path::Path, id: &str, at: Option<&std::path::Path>) {
+    let path = at.map_or_else(
+        || chat_worktree::worktree_path(repo, id),
+        std::path::Path::to_path_buf,
+    );
+    let _ = sai_git::worktree_unlock(repo, &path);
+    if sai_git::worktree_remove(repo, &path).is_err() && path.exists() {
+        // Not registered yet when it was cut short.
+        let _ = std::fs::remove_dir_all(&path);
+    }
+    let _ = sai_git::branch_delete(repo, &chat_worktree::branch_name(id));
 }
 
 /// What a fresh clone's first message starts with.
@@ -316,11 +391,23 @@ enum Plan {
     Clone(String, PathBuf, bool),
 }
 
-fn agent_start(st: &Shared, peer: &Peer, args: Value, reply: Reply, cx: &mut App) {
+type Answer = Box<dyn FnOnce(Result<Value, String>)>;
+
+/// Set up a job from `peer` and start its chat. `again` is one a restart
+/// cut short. `answer` hears the chat's id, or why there won't be one.
+fn agent_start(
+    st: &Shared,
+    peer: [u8; 32],
+    peer_name: &str,
+    args: Value,
+    again: Option<Start>,
+    answer: Answer,
+    cx: &mut App,
+) {
     let prompt = match str_arg(&args, "prompt") {
         Ok(p) if !p.trim().is_empty() => p,
         _ => {
-            let _ = reply.send(Err("missing or bad argument: prompt".into()));
+            answer(Err("missing or bad argument: prompt".into()));
             return;
         }
     };
@@ -331,7 +418,7 @@ fn agent_start(st: &Shared, peer: &Peer, args: Value, reply: Reply, cx: &mut App
         Some(p) => match ProviderKind::from_id(p) {
             Some(k) => k,
             None => {
-                let _ = reply.send(Err(format!("unknown provider: {p}")));
+                answer(Err(format!("unknown provider: {p}")));
                 return;
             }
         },
@@ -341,7 +428,7 @@ fn agent_start(st: &Shared, peer: &Peer, args: Value, reply: Reply, cx: &mut App
         Some(m) => match mode_arg(m) {
             Ok(m) => Some(m),
             Err(e) => {
-                let _ = reply.send(Err(e));
+                answer(Err(e));
                 return;
             }
         },
@@ -370,29 +457,25 @@ fn agent_start(st: &Shared, peer: &Peer, args: Value, reply: Reply, cx: &mut App
     let base = match Base::from_args(&args) {
         Ok(b) => b,
         Err(e) => {
-            let _ = reply.send(Err(e));
+            answer(Err(e));
             return;
         }
     };
     if repo.is_none() && name.is_none() {
-        let _ = reply.send(Err("say which project: repo or name".into()));
+        answer(Err("say which project: repo or name".into()));
         return;
     }
     if let (Some(u), Some(r)) = (&clone_url, &repo)
         && !clone_url_ok(u, r)
     {
-        let _ = reply.send(Err(format!(
+        answer(Err(format!(
             "won't clone {u}: not an https or ssh URL of {r}"
         )));
         return;
     }
     let roots = known_roots(st, cx);
-    let origin = format!("{} · agent", peer.name);
-    let mode_text = match mode {
-        ApprovalMode::Ask => "ask",
-        ApprovalMode::AutoEdits => "auto-edits",
-        ApprovalMode::Bypass => "bypass",
-    };
+    let origin = format!("{peer_name} · agent");
+    let link = super::link_dir(cx);
     let st = st.clone();
     cx.spawn(async move |cx| {
         let (r, n, u) = (repo.clone(), name.clone(), clone_url.clone());
@@ -409,14 +492,22 @@ fn agent_start(st: &Shared, peer: &Peer, args: Value, reply: Reply, cx: &mut App
             .await;
         let Some(plan) = plan else {
             let what = repo.clone().or(name).unwrap_or_default();
-            let _ = reply.send(Err(format!(
+            answer(Err(format!(
                 "no project here matches {what}, and no clone URL came with it; open it in sai-rs on this computer first"
             )));
             return;
         };
         // The agent hears its chat id now; cloning and the worktree can take
         // longer than a request may (`agent.read` says what's happening).
-        let id = uuid::Uuid::new_v4().to_string();
+        let redo = again.is_some();
+        let mut job = again.unwrap_or_else(|| Start {
+            id: uuid::Uuid::new_v4().to_string(),
+            peer,
+            args,
+            tries: 1,
+            fresh: false,
+        });
+        let id = job.id.clone();
         let (root, cloning) = match &plan {
             Plan::Have(r) => (r.clone(), false),
             Plan::Clone(_, d, there) => (d.clone(), !there),
@@ -427,23 +518,34 @@ fn agent_start(st: &Shared, peer: &Peer, args: Value, reply: Reply, cx: &mut App
             "making its worktree".to_string()
         };
         set_prep(&st, &id, Some(stage), None);
-        let _ = reply.send(Ok(json!({
+        answer(Ok(json!({
             "chat_id": id,
             "project": root,
             "preparing": true,
             "cloning": cloning,
-            "approval_mode": mode_text,
+            "approval_mode": approval_id(mode),
         })));
-        let fail = |e: String| set_prep(&st, &id, Some(String::new()), Some(e));
+        let fail = |e: String| {
+            starts::forget(&link, &id);
+            set_prep(&st, &id, Some(String::new()), Some(e));
+        };
+        let keep = |job: &Start| {
+            let (link, job) = (link.clone(), job.clone());
+            cx.background_executor()
+                .spawn(async move { starts::save(&link, &job) })
+        };
+        keep(&job).await;
         if let Plan::Clone(url, dest, false) = &plan {
-            let (u, d) = (url.clone(), dest.clone());
+            let (u, d, i) = (url.clone(), dest.clone(), id.clone());
             let r = cx
                 .background_executor()
-                .spawn(async move { clone_into(&u, &d) })
+                .spawn(async move { clone_into(&u, &d, &i) })
                 .await;
             if let Err(e) = r {
                 return fail(format!("couldn't clone {url}: {e}"));
             }
+            job.fresh = true;
+            keep(&job).await;
         }
         if let Plan::Clone(_, dest, _) = &plan {
             let remember = st.borrow().sources.remember;
@@ -458,6 +560,9 @@ fn agent_start(st: &Shared, peer: &Peer, args: Value, reply: Reply, cx: &mut App
                 let Some(repo) = sai_git::repo_root(&r) else {
                     return Ok(None);
                 };
+                if redo {
+                    clear_worktree(&repo, &i, at.as_deref());
+                }
                 let from = match &base {
                     Some(b) => Some(b.take(&repo, &i).map_err(std::io::Error::other)?),
                     None => None,
@@ -470,7 +575,7 @@ fn agent_start(st: &Shared, peer: &Peer, args: Value, reply: Reply, cx: &mut App
             // Never fall back to the owner's checkout.
             Err(e) => return fail(format!("couldn't make a worktree for the chat: {e}")),
         };
-        let prompt = if cloning {
+        let prompt = if job.fresh {
             format!("{FRESH_CLONE}{prompt}")
         } else {
             prompt
@@ -526,7 +631,10 @@ fn agent_start(st: &Shared, peer: &Peer, args: Value, reply: Reply, cx: &mut App
             r
         });
         match sent {
-            Ok(()) => set_prep(&st, &id, None, None),
+            Ok(()) => {
+                starts::forget(&link, &id);
+                set_prep(&st, &id, None, None)
+            }
             Err(e) => fail(e),
         }
     })
@@ -792,13 +900,23 @@ fn agent_read(st: &Shared, args: Value, reply: Reply, cx: &mut App) {
         }
     };
     let from = args.get("from").and_then(Value::as_u64).unwrap_or(0) as usize;
-    if let Some(p) = st.borrow().agent_prep.get(&id) {
+    let cut = resume::cut(&id, cx);
+    let preparing = match st.borrow().agent_prep.get(&id) {
+        Some(p) => Some((p.error.is_none().then(|| p.stage.clone()), p.error.clone())),
+        // Its last turn looks finished until it works again.
+        None if cut == Some(Cut::Resuming) => Some((
+            Some("picking up where it left off after a restart".into()),
+            None,
+        )),
+        None => None,
+    };
+    if let Some((stage, error)) = preparing {
         let _ = reply.send(Ok(json!({
             "busy": false,
             "working": false,
             "needs": null,
-            "preparing": p.error.is_none().then_some(p.stage.as_str()),
-            "error": p.error,
+            "preparing": stage,
+            "error": error,
             "items": [],
             "next": from,
             "total": from,
@@ -824,6 +942,7 @@ fn agent_read(st: &Shared, args: Value, reply: Reply, cx: &mut App) {
                                 "needs": t.waiting_on_user().then(|| needs_kind(Some(core))),
                                 "preparing": null,
                                 "error": null,
+                                "interrupted": cut == Some(Cut::Stopped) && !t.busy,
                                 "items": &t.items[start..end],
                                 "next": end,
                                 "total": t.items.len(),
@@ -913,6 +1032,8 @@ mod tests {
     };
     use super::*;
     use crate::{project_model::test_support::ScriptedSession, swarm::watch::JobState};
+    use gpui::AppContext as _;
+    use sai_chat::ApprovalMode;
 
     #[test]
     fn approval_never_looser_than_the_desktops() {
@@ -1114,6 +1235,78 @@ mod tests {
             assert_eq!(got.unwrap(), want);
         }
         fx.stop(cx);
+    }
+
+    /// sai-rs restarted between taking a job and starting its chat: the
+    /// job starts over under the same id, in a clean worktree, with the
+    /// approvals and model it came with.
+    #[gpui::test]
+    fn a_job_cut_short_while_set_up_starts_over(cx: &mut TestAppContext) {
+        let fx = setup(cx);
+        settings(&fx, "bypass", cx);
+        git(&fx.root, &["init", "-q"]);
+        std::fs::write(fx.root.join("a.txt"), "a").unwrap();
+        git(&fx.root, &["add", "."]);
+        git(&fx.root, &["commit", "-qm", "init"]);
+        let wts = fx.desk.with_file_name("worktrees");
+        cx.update(|cx| cx.set_global(WorktreesAt(wts.clone())));
+        desktop_peer(&fx, true, cx).close();
+        let peer = Identity::load_or_create(&fx.desk.with_file_name("dev-titan"))
+            .unwrap()
+            .public;
+        let id = "0f0f0f0f-job";
+        let job = |id: &str, tries| Start {
+            id: id.into(),
+            peer,
+            args: json!({"name": "app", "prompt": "go", "approval_mode": "ask", "model": "opus"}),
+            tries,
+            fresh: true,
+        };
+        // The next run gets a copy of the link folder: the first one's lock
+        // can outlast its server while other tests start processes.
+        let link = fx.desk.with_file_name("desk-again");
+        std::fs::create_dir_all(&link).unwrap();
+        std::fs::copy(fx.desk.join("pairings.json"), link.join("pairings.json")).unwrap();
+        starts::save(&link, &job(id, 1));
+        starts::save(&link, &job("gave-up", starts::TRIES));
+        // What the first try got to.
+        chat_worktree::prepare(&fx.root, id, Some(&wts.join(id))).unwrap();
+        std::fs::write(wts.join(id).join("half.txt"), "x").unwrap();
+
+        fx.client.close();
+        cx.update(|cx| {
+            drop(cx.remove_global::<LinkHandle>());
+            cx.remove_global::<StartedOver>();
+            super::super::start_for_test(cx, link.clone());
+        });
+        let model = fx.model.clone();
+        until(cx, |cx| model.read_with(cx, |m, _| m.core(id).is_some()));
+        cx.run_until_parked();
+        let log = model.read_with(cx, |m, _| {
+            let c = m.core(id).unwrap();
+            assert_eq!(c.approvals, Some(ApprovalMode::Ask));
+            assert_eq!(c.model.as_deref(), Some("opus"));
+            assert_eq!(c.cwd, wts.join(id));
+            assert!(
+                matches!(&c.transcript.items[..], [.., sai_chat::Item::User(t)]
+                if t.starts_with("Note: this computer had no copy") && t.ends_with("go"))
+            );
+            c.log_path.clone().unwrap()
+        });
+        assert!(wts.join(id).join("a.txt").exists());
+        assert!(!wts.join(id).join("half.txt").exists(), "a clean worktree");
+        assert!(starts::left(&link).is_empty(), "nothing left to do");
+
+        // Opened again from its log, it keeps what it was asked for.
+        let again = cx.new(|_| ProjectModel::new(fx.root.clone()));
+        let open = again.update(cx, |m, cx| m.open_chat(&log, cx));
+        cx.run_until_parked();
+        assert_eq!(cx.foreground_executor().block_test(open).unwrap(), id);
+        again.read_with(cx, |m, _| {
+            let c = m.core(id).unwrap();
+            assert_eq!(c.approvals, Some(ApprovalMode::Ask));
+            assert_eq!(c.model.as_deref(), Some("opus"));
+        });
     }
 
     #[gpui::test]

@@ -166,6 +166,8 @@ mod tests {
             project: "/p".into(),
             created: 1,
             origin: None,
+            approvals: None,
+            model: None,
         };
         let mut log = ChatLog::create(dir, &header).unwrap();
         log.record(&ChatEvent::User { text: "hi".into() }).unwrap();

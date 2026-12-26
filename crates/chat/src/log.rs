@@ -27,6 +27,12 @@ pub struct Header {
     /// Device or machine name of a chat started remotely (sai link).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// The approval mode and model a paired computer's agent asked for, so
+    /// the chat keeps them when it's opened again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approvals: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 pub fn chats_dir() -> PathBuf {
@@ -250,6 +256,8 @@ mod tests {
             project: "/p".into(),
             created: 1,
             origin: None,
+            approvals: None,
+            model: None,
         };
         {
             let mut log = ChatLog::create(&dir, &header).unwrap();
@@ -293,6 +301,8 @@ mod tests {
             project: "/p".into(),
             created: 1,
             origin: None,
+            approvals: None,
+            model: None,
         };
         drop(ChatLog::create(&dir, &header).unwrap());
         let path = dir.join("c2.jsonl");
@@ -326,6 +336,8 @@ mod tests {
             project: "/p".into(),
             created: 1,
             origin: None,
+            approvals: None,
+            model: None,
         }
     }
 

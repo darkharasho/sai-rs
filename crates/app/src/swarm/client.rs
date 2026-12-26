@@ -621,6 +621,8 @@ pub(super) struct Snap {
     pub(super) needs: Option<String>,
     pub(super) preparing: Option<String>,
     pub(super) error: Option<String>,
+    /// Its computer restarted mid-turn and it isn't carrying on.
+    pub(super) interrupted: bool,
 }
 
 /// Every item from `start`, page by page. A chat reloaded from its log can
@@ -661,6 +663,10 @@ pub(super) fn fetch(c: &LinkClient, id: &str, start: u64) -> Result<Snap, String
             needs: text("needs"),
             preparing: text("preparing"),
             error: text("error"),
+            interrupted: r
+                .get("interrupted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         });
     }
 }
@@ -722,6 +728,10 @@ fn read(dir: &Path, args: &Value) -> Result<String, String> {
             p.name
         ),
         (None, true) => format!("WORKING: the chat on {} is still running.", p.name),
+        (None, false) if snap.interrupted => format!(
+            "INTERRUPTED: {} restarted while the chat was working, and it isn't carrying on. peer_chat_send it a message to continue.",
+            p.name
+        ),
         (None, false) => format!("DONE: the chat on {} finished its turn.", p.name),
     };
     let text = render(&items);

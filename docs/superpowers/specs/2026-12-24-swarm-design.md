@@ -170,3 +170,15 @@ BACKGROUND  npm run dev                                  shell
   permission and accepted with it, approval capped, `agent.read`,
   `agent.diff` against a real temp repo.
 - Swarm picker unit tests: machine choice from needs.
+
+## Restarts (added 2026-12-26)
+
+- **The asking computer** keeps its watches on disk and picks them up again.
+- **The working computer** resumes the chat (`resume.rs`). Until it works
+  again `agent.read` says `preparing`, so it isn't taken for finished. If it
+  won't resume (turned off, project gone), `interrupted` is set and the asking
+  chat hears the job was cut off.
+- A job still being set up is kept in `<link dir>/agent-starts/` and starts
+  over under the same chat id, at most 3 times. A clone goes to a temporary
+  folder first, so half of one is never used.
+- The approval mode and model a job came with are in its chat's log header.

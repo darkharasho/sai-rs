@@ -383,7 +383,7 @@ fn run(dir: &Path, w: Watch, generation: u64) {
             // Stopped or replaced while its commits came over.
             return;
         }
-        deliver(&w, done_text(&w, &snap.items, &commits));
+        deliver(&w, done_text(&w, &snap.items, &commits, snap.interrupted));
         done(dir, &w, generation);
         return;
     }
@@ -417,7 +417,7 @@ fn waiting_text(w: &Watch, needs: &str, items: &[Item]) -> String {
     )
 }
 
-fn done_text(w: &Watch, items: &[Item], commits: &str) -> String {
+fn done_text(w: &Watch, items: &[Item], commits: &str, interrupted: bool) -> String {
     let report = items
         .iter()
         .rev()
@@ -434,8 +434,16 @@ fn done_text(w: &Watch, items: &[Item], commits: &str) -> String {
             _ => None,
         })
         .collect();
+    let (how, what) = if interrupted {
+        (
+            "was cut off: sai-rs restarted there, and it isn't carrying on. The job isn't finished",
+            "The last it said",
+        )
+    } else {
+        ("finished its turn", "Its report")
+    };
     let mut out = format!(
-        "[sai-rs] The chat on {} (chat_id {}) finished its turn.\n\nIts report:\n\n{report}\n",
+        "[sai-rs] The chat on {} (chat_id {}) {how}.\n\n{what}:\n\n{report}\n",
         w.machine, w.chat_id
     );
     if !errors.is_empty() {
@@ -663,7 +671,10 @@ mod tests {
             Item::Assistant("working".into()),
             Item::Assistant("All done: tests pass.".into()),
         ];
-        let t = done_text(&w, &items, "It made no changes (no commits).");
+        let t = done_text(&w, &items, "It made no changes (no commits).", true);
+        assert!(t.contains("isn't finished"), "{t}");
+        assert!(!t.contains("finished its turn"));
+        let t = done_text(&w, &items, "It made no changes (no commits).", false);
         assert!(t.contains("finished its turn"));
         assert!(t.contains("All done: tests pass."));
         assert!(!t.contains("working\n"));
