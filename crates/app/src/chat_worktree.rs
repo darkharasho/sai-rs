@@ -110,15 +110,83 @@ fn tab_tag_in(root: &Path, canon_root: Option<&Path>, path: &Path) -> Option<Str
     Some(branch_label(&id))
 }
 
-/// Tab tag for a file inside a chat worktree, else `None`.
-pub fn tab_tag(path: &Path) -> Option<String> {
+/// [`worktrees_root`], and what it is with symlinks resolved.
+fn roots() -> &'static (PathBuf, Option<PathBuf>) {
     static ROOT: std::sync::OnceLock<(PathBuf, Option<PathBuf>)> = std::sync::OnceLock::new();
-    let (root, canon) = ROOT.get_or_init(|| {
+    ROOT.get_or_init(|| {
         let r = worktrees_root();
         let c = canonical(&r);
         (r, c)
-    });
+    })
+}
+
+/// Tab tag for a file inside a chat worktree, else `None`.
+pub fn tab_tag(path: &Path) -> Option<String> {
+    let (root, canon) = roots();
     tab_tag_in(root, canon.as_deref(), path)
+}
+
+/// `title` (a shell's, which usually names its folder) with a chat
+/// worktree's long path as its tag: `me@pc:~/…/<id>/src` is
+/// `me@pc:SAI/3F2A/src`.
+pub fn short_title(title: &str) -> String {
+    static SHOWN: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let shown = SHOWN.get_or_init(|| {
+        let (root, canon) = roots();
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from);
+        let canon_home = home.as_deref().and_then(canonical);
+        shown_as(
+            [Some(root), canon.as_ref()].into_iter().flatten(),
+            &[home, canon_home].into_iter().flatten().collect::<Vec<_>>(),
+        )
+    });
+    short_title_in(shown, title)
+}
+
+/// How shells write `roots`: whole, or from `~`.
+fn shown_as<'a>(roots: impl Iterator<Item = &'a PathBuf>, homes: &[PathBuf]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for r in roots {
+        out.push(r.to_string_lossy().into_owned());
+        for h in homes {
+            if let Ok(rel) = r.strip_prefix(h) {
+                out.push(Path::new("~").join(rel).to_string_lossy().into_owned());
+            }
+        }
+    }
+    // `/home/…` is also inside `/var/home/…`: the longer one has to win.
+    out.sort_by_key(|r| std::cmp::Reverse(r.len()));
+    out
+}
+
+fn short_title_in(roots: &[String], title: &str) -> String {
+    let sep = std::path::is_separator;
+    for root in roots {
+        let Some(at) = title.find(root.as_str()) else {
+            continue;
+        };
+        // `/<project key>/<chat id>`, then the rest.
+        let Some(rest) = title[at + root.len()..].strip_prefix(sep) else {
+            continue;
+        };
+        let Some((_, rest)) = rest.split_once(sep) else {
+            continue;
+        };
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+            .unwrap_or(rest.len());
+        if end > 0 {
+            return format!(
+                "{}{}{}",
+                &title[..at],
+                branch_label(&rest[..end]),
+                &rest[end..]
+            );
+        }
+    }
+    title.to_string()
 }
 
 /// `project` mapped into `worktree` (same subfolder of the repo).
@@ -660,6 +728,36 @@ mod tests {
         assert_eq!(tab_tag_in(root, None, &p), Some("SAI/3F2A".to_string()));
         assert_eq!(tab_tag_in(root, None, Path::new("/tmp/x.rs")), None);
         assert_eq!(tab_tag_in(root, None, root), None);
+    }
+
+    #[test]
+    fn shell_titles_name_a_worktree_by_its_tag() {
+        let roots = shown_as(
+            [
+                PathBuf::from("/home/u/data/worktrees"),
+                PathBuf::from("/var/home/u/data/worktrees"),
+            ]
+            .iter(),
+            &["/home/u".into(), "/var/home/u".into()],
+        );
+        let short = |t: &str| short_title_in(&roots, t);
+        let id = "app-12f6/3f2a1b9c-3db2-4279";
+        assert_eq!(
+            short(&format!("/var/home/u/data/worktrees/{id}")),
+            "SAI/3F2A"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            short(&format!("u@pc:~/data/worktrees/{id}/src/x")),
+            "u@pc:SAI/3F2A/src/x"
+        );
+        assert_eq!(
+            short(&format!("vim /home/u/data/worktrees/{id} (2)")),
+            "vim SAI/3F2A (2)"
+        );
+        for same in ["u@pc:~/app", "~/data/worktrees", "~/data/worktrees/app", ""] {
+            assert_eq!(short(same), same);
+        }
     }
 
     /// (real dir, symlink to it) — like `/var/home` and `/home`.

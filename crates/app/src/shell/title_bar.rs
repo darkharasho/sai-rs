@@ -7,7 +7,10 @@ use sai_ui::{keycap, label};
 
 use crate::{actions::*, file_tree, host::WsState, titlebar};
 
-use super::{CommandPalette_, RAIL_W, Shell};
+use super::{CommandPalette_, RAIL_W, Shell, Tab};
+
+/// Widest the open tab's title gets here.
+const TITLE_MAX: f32 = 360.;
 
 impl Shell {
     pub(super) fn title_bar(
@@ -61,6 +64,9 @@ impl Shell {
             )
             .child(
                 div()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
                     .px(px(space::M))
                     .flex()
                     .items_center()
@@ -141,7 +147,14 @@ impl Shell {
                                     .child(div().text_color(t.faint).child("/"))
                             }),
                     )
-                    .children(self.tabs.get(self.active).map(|tab| tab.title(cx))),
+                    .children(self.tabs.get(self.active).map(|tab| {
+                        div()
+                            .min_w(px(0.))
+                            .max_w(px(TITLE_MAX))
+                            .truncate()
+                            .when(matches!(tab, Tab::Terminal(_)), |d| d.text_ellipsis_start())
+                            .child(tab.title(cx))
+                    })),
             )
             .child(div().flex_1())
             .child({

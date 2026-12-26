@@ -1385,7 +1385,7 @@ impl DeviceTerminal {
                     this.term.clear_wakeup();
                     for ev in batch {
                         match ev {
-                            TermEvent::Title(t) => this.title = t,
+                            TermEvent::Title(t) => this.title = chat_worktree::short_title(&t),
                             TermEvent::Exit => this.exited = true,
                             TermEvent::Wakeup | TermEvent::Bell | TermEvent::Copy(_) => {}
                         }

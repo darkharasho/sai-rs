@@ -13,6 +13,10 @@ use super::{Shell, Tab};
 /// in the element's text colour; Lilex comes from the app's asset source.
 const EDIT_LABEL: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="11" height="30" viewBox="0 0 11 30"><text transform="translate(2.5 1.5) rotate(90)" font-family="Lilex" font-size="10" letter-spacing="1">EDIT</text></svg>"#;
 
+/// Widest a tab's title gets; a longer one is cut off (its tooltip has the
+/// rest), so a tab's ✕ is always in reach.
+const TAB_TITLE_MAX: f32 = 200.;
+
 impl Shell {
     fn tab_strip(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         div()
@@ -27,6 +31,7 @@ impl Shell {
             .children(self.tabs.iter().enumerate().map(|(ix, tab)| {
                 let on = ix == self.active;
                 let dirty = tab.dirty(cx);
+                let title = tab.title(cx);
                 div()
                     .id(("tab", ix))
                     .h_full()
@@ -44,12 +49,19 @@ impl Shell {
                     .on_click(cx.listener(move |this, _, window, cx| this.activate(ix, window, cx)))
                     .child(
                         div()
+                            .id(("tab-title", ix))
+                            .max_w(px(TAB_TITLE_MAX))
+                            .truncate()
+                            // A shell's title ends in its folder: keep that.
+                            .when(matches!(tab, Tab::Terminal(_)), |d| d.text_ellipsis_start())
                             .text_color(if on { t.fg } else { t.muted })
-                            .child(tab.title(cx)),
+                            .tooltip(sai_ui::Tooltip::text(title.clone(), None))
+                            .child(title),
                     )
                     .child(
                         div()
                             .id(("tab-close", ix))
+                            .flex_none()
                             .w(px(14.))
                             .flex()
                             .justify_center()

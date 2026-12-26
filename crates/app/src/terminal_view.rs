@@ -161,8 +161,11 @@ impl TerminalView {
                             for ev in batch {
                                 match ev {
                                     TermEvent::Title(t) => {
-                                        this.title =
-                                            if t.is_empty() { "Terminal".into() } else { t }
+                                        this.title = if t.is_empty() {
+                                            "Terminal".into()
+                                        } else {
+                                            crate::chat_worktree::short_title(&t)
+                                        }
                                     }
                                     TermEvent::Exit => this.exited = true,
                                     TermEvent::Copy(text) => {
