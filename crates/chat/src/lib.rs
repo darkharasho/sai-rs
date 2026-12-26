@@ -2,6 +2,7 @@
 //! Claude / Codex / Antigravity CLIs, the transcript model and the
 //! append-only chat log. No UI code.
 
+pub mod archive;
 pub mod attachments;
 pub mod auth;
 pub mod comments;

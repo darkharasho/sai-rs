@@ -43,7 +43,7 @@ impl Shell {
 
     /// An editor tab inside `dir` has unsaved edits (symlinked spellings
     /// of the same folder count).
-    fn dirty_under(&self, dir: &Path, cx: &App) -> bool {
+    pub(super) fn dirty_under(&self, dir: &Path, cx: &App) -> bool {
         let under = crate::chat_worktree::under(dir);
         self.tabs.iter().any(|t| {
             matches!(t, Tab::Editor(e)

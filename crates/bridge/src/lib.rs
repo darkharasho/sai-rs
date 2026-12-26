@@ -110,6 +110,14 @@ fn base_tools() -> Value {
             "inputSchema": s(json!({ "url": { "type": "string" } }), &["url"])
         },
         {
+            "name": "open_file",
+            "description": "Open a file in the sai-rs editor beside the chat, optionally at a line. Use it when the user asks to see or open a file, or when you want them to look at a particular place in one.",
+            "inputSchema": s(json!({
+                "path": { "type": "string", "description": "Absolute, or relative to the folder you work in" },
+                "line": { "type": "integer", "description": "1-based line to show" }
+            }), &["path"])
+        },
+        {
             "name": "canvas_write",
             "description": "Create or replace a canvas: a Markdown page shown live in a sai-rs tab that the user can read and tick. Use for plans, checklists and step-by-step instructions. GFM task lists (- [ ]) become clickable checkboxes. Start with a '# Title'. Read the canvas first if it exists and keep the user's ticks.",
             "inputSchema": s(json!({
@@ -204,7 +212,7 @@ fn respond(
             "protocolVersion": msg.pointer("/params/protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL_VERSION),
             "capabilities": { "tools": {} },
             "serverInfo": { "name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION") },
-            "instructions": "sai-rs editor tools: show HTML, Mermaid diagrams and web pages in editor tabs, and keep live Markdown canvases (plans, checklists) the user can tick, and follow GitHub Actions runs in live chat cards. remote_* tools work on another person's computer with their consent: they run sai-assist, read you a 9-digit code, call remote_connect with it and click Allow; then remote_run (PowerShell on Windows, sh elsewhere), remote_read_file, remote_write_file, remote_list_dir and remote_system_info act as their user while they watch every step. Tell them what you are about to do, keep changes small, and call remote_disconnect when done. peer_* tools hand work to the user's own other computers paired with sai-rs (peer_list, peer_chat_start, peer_chat_read, peer_diff): use them for work that needs another OS or more power, or to run pieces in parallel.",
+            "instructions": "sai-rs editor tools: open files in the editor for the user (open_file), show HTML, Mermaid diagrams and web pages in editor tabs, and keep live Markdown canvases (plans, checklists) the user can tick (write those with canvas_write, not to a .md file), and follow GitHub Actions runs in live chat cards. remote_* tools work on another person's computer with their consent: they run sai-assist, read you a 9-digit code, call remote_connect with it and click Allow; then remote_run (PowerShell on Windows, sh elsewhere), remote_read_file, remote_write_file, remote_list_dir and remote_system_info act as their user while they watch every step. Tell them what you are about to do, keep changes small, and call remote_disconnect when done. peer_* tools hand work to the user's own other computers paired with sai-rs (peer_list, peer_chat_start, peer_chat_read, peer_diff): use them for work that needs another OS or more power, or to run pieces in parallel.",
         }),
         "ping" => json!({}),
         "tools/list" => json!({ "tools": tools() }),
@@ -458,6 +466,8 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
         for n in [
+            "open_file",
+            "canvas_write",
             "remote_connect",
             "remote_run",
             "remote_read_file",

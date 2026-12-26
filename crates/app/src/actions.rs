@@ -48,6 +48,8 @@ actions!(
         AddFolderToWorkspace,
         /// Remove an added folder from this window's workspace.
         RemoveFolderFromWorkspace,
+        /// Bring back a chat deleted in the last 30 days.
+        RestoreDeletedChat,
         /// Switch to another local git branch.
         SwitchBranch,
         NewWindow,

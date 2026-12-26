@@ -70,6 +70,37 @@ impl Shell {
                 self.open_web(WebContent::Url(url.clone()), &title, window, cx);
                 ToolResult::ok(shown(&url))
             }
+            "open_file" => {
+                let Some(path) = arg("path") else {
+                    return ToolResult::err("missing `path`");
+                };
+                let (path, suffix) = sai_ui::markdown::split_line_suffix(&path);
+                let line = call.args.get("line").and_then(|v| v.as_u64()).or(suffix);
+                // Relative to the folder the calling chat works in.
+                let cwd = call.chat.as_deref().and_then(|id| {
+                    let model = self.chat.read(cx).project_model().read(cx);
+                    model.core(id).map(|c| c.cwd.clone())
+                });
+                let cwd = cwd.unwrap_or_else(|| self.active_root.clone());
+                let Some(file) = crate::file_refs::direct(path, &[&cwd, &self.root]) else {
+                    return ToolResult::err(format!(
+                        "no file at `{path}` (looked from {}); give its absolute path",
+                        cwd.display()
+                    ));
+                };
+                // The user may be typing the next message.
+                let composer = self.chat.read(cx).composer_focus(cx);
+                let typing = composer.is_focused(window);
+                self.open_file_at(&file, line, window, cx);
+                if typing {
+                    window.focus(&composer, cx);
+                }
+                ToolResult::ok(format!(
+                    "{} is open in the editor{}.",
+                    file.display(),
+                    line.map(|l| format!(" at line {l}")).unwrap_or_default()
+                ))
+            }
             "canvas_write" => {
                 let (Some(name), Some(content)) = (arg("name"), arg("content")) else {
                     return ToolResult::err("need `name` and `content`");

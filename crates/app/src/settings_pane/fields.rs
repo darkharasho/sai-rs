@@ -340,6 +340,16 @@ pub const SECTIONS: &[Section] = &[
             toggle("chat", "auto_title", "Summarized chat titles", |s| {
                 s.chat.auto_title
             }),
+            hint(
+                int(
+                    "chat",
+                    "auto_archive_days",
+                    "Archive idle chats after (days)",
+                    (0., 365.),
+                    |s| i64::from(s.chat.auto_archive_days),
+                ),
+                "Chats untouched for this long move to the Archived list. 0 = never.",
+            ),
             toggle("chat", "style_hint", "Structured replies", |s| {
                 s.chat.style_hint
             }),

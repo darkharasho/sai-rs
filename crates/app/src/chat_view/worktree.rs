@@ -39,6 +39,56 @@ fn remove_chat_worktree(repo: &Path, dir: &Path, branch: &str) -> std::io::Resul
     sai_git::branch_delete(repo, branch)
 }
 
+/// What deleting a chat does to its worktree.
+#[derive(Debug, PartialEq, Eq)]
+pub enum WorktreeFate {
+    /// It has none on disk.
+    None,
+    /// It holds no work of its own: it goes with the chat.
+    Goes,
+    /// It holds work that isn't merged (or that can't be told).
+    Stays { files: usize, branch: String },
+}
+
+/// The saved chat's worktree, its repository, and what deleting the chat
+/// does to it. Reads the disk and runs git.
+fn worktree_of(log_path: &Path) -> Option<(PathBuf, String, Option<PathBuf>, WorktreeFate)> {
+    let (header, transcript) = log::load(log_path).ok()?;
+    let w = transcript.worktree.filter(|w| w.path.exists())?;
+    let repo = sai_git::repo_root(&header.project);
+    let work = repo
+        .as_ref()
+        .and_then(|r| sai_git::head(r).ok())
+        .and_then(|head| sai_git::work_since(&w.path, &head).ok());
+    let on_its_branch = sai_git::current_branch(&w.path).as_deref() == Some(w.branch.as_str());
+    let fate = match work {
+        Some(work) if work.is_empty() && on_its_branch => WorktreeFate::Goes,
+        work => WorktreeFate::Stays {
+            files: work.map_or(0, |w| w.files.len()),
+            branch: w.branch.clone(),
+        },
+    };
+    Some((w.path, w.branch, repo, fate))
+}
+
+/// What deleting the chat saved at `log_path` does to its worktree.
+pub fn worktree_fate(log_path: &Path) -> WorktreeFate {
+    worktree_of(log_path).map_or(WorktreeFate::None, |(.., fate)| fate)
+}
+
+/// Remove the worktree and branch of the chat saved at `log_path` if they
+/// hold no work. Returns the folder that went.
+pub fn remove_clean_worktree(log_path: &Path) -> Option<PathBuf> {
+    let (dir, branch, repo, fate) = worktree_of(log_path)?;
+    if fate != WorktreeFate::Goes {
+        return None;
+    }
+    if let Err(e) = remove_chat_worktree(&repo?, &dir, &branch) {
+        eprintln!("sai-rs: can't remove {}: {e}", dir.display());
+    }
+    (!dir.exists()).then_some(dir)
+}
+
 /// The card's summary: `SAI/3F2A  4 files  +120 −18`.
 fn card_line(label: &str, w: &WorkSummary) -> String {
     let n = w.files.len();
@@ -396,6 +446,69 @@ impl ChatView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Deleting a chat takes its worktree only when nothing in it would be
+    /// lost: an edit, a commit or another branch keeps it.
+    #[test]
+    fn deleting_keeps_worktrees_with_work() {
+        let d = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(d.path()).unwrap();
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let id = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+            let ok = sai_git::command(dir)
+                .args(id)
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(ok.status.success(), "{args:?}");
+        };
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "init"]);
+        let chat = |id: &str| {
+            let (dir, branch) = (base.join(id), format!("sai/{id}"));
+            sai_git::worktree_add(&repo, &dir, &branch).unwrap();
+            let header = Header {
+                chat_id: id.into(),
+                provider: "claude".into(),
+                project: repo.clone(),
+                created: 1,
+                origin: None,
+            };
+            let mut log = ChatLog::create(&base, &header).unwrap();
+            log.record(&ChatEvent::Worktree {
+                path: dir.clone(),
+                branch,
+            })
+            .unwrap();
+            (base.join(format!("{id}.jsonl")), dir)
+        };
+        let (edited, edited_dir) = chat("edited");
+        std::fs::write(edited_dir.join("new.txt"), "x").unwrap();
+        let (committed, committed_dir) = chat("committed");
+        std::fs::write(committed_dir.join("a.txt"), "b\n").unwrap();
+        git(&committed_dir, &["commit", "-qam", "work"]);
+        let (switched, switched_dir) = chat("switched");
+        git(&switched_dir, &["checkout", "-q", "-b", "other"]);
+        for (log, dir) in [
+            (&edited, &edited_dir),
+            (&committed, &committed_dir),
+            (&switched, &switched_dir),
+        ] {
+            assert!(matches!(worktree_fate(log), WorktreeFate::Stays { .. }));
+            assert_eq!(remove_clean_worktree(log), None);
+            assert!(dir.join("a.txt").exists());
+        }
+        let (clean, clean_dir) = chat("clean");
+        assert_eq!(worktree_fate(&clean), WorktreeFate::Goes);
+        assert_eq!(remove_clean_worktree(&clean), Some(clean_dir));
+        assert_eq!(worktree_fate(&clean), WorktreeFate::None, "gone");
+        assert!(repo.join("a.txt").exists());
+    }
 
     #[test]
     fn card_line_format() {

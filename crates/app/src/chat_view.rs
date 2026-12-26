@@ -30,7 +30,7 @@ use crate::{
     app_settings::AppSettings,
     chat_core::{ChatCore, Handoff, approval_mode, auto_allowed},
     chat_worktree::{self, Plan},
-    notifications,
+    file_refs, notifications,
     project_model::{Answered, ProjectEvent, ProjectModel},
     swarm::jobs,
 };
@@ -41,7 +41,7 @@ use footer::{BackgroundRows, LiveLine, PeerRows};
 use messages::BlockCache;
 use state::{BusySend, ChatState, Held, WITH_INJECTED};
 use watch::{Watch, is_watch};
-pub use worktree::WorktreeAction;
+pub use worktree::{WorktreeAction, WorktreeFate, remove_clean_worktree, worktree_fate};
 
 gpui::actions!(
     chat,
@@ -175,6 +175,13 @@ pub enum ChatViewEvent {
         path: PathBuf,
         line: Option<u64>,
     },
+    /// Let the user choose between the files a reference may mean.
+    PickFile {
+        files: Vec<(PathBuf, String)>,
+        line: Option<u64>,
+    },
+    /// Say something in the status bar.
+    Notice(String),
     /// Show an image full size: a web URL or a local file.
     OpenImage {
         src: String,
@@ -248,19 +255,44 @@ impl ChatView {
             return;
         };
         let (path, line) = markdown::split_line_suffix(&local);
-        let path = path.strip_prefix("./").unwrap_or(path);
-        let path = match path.strip_prefix("~/") {
-            Some(rest) => std::env::home_dir().unwrap_or_default().join(rest),
-            None => self.core(cx).cwd.join(path),
-        };
-        if path.is_file() && is_image_path(&path.to_string_lossy()) {
+        let core = self.core(cx);
+        let found = file_refs::direct(path, &[&core.cwd, &core.project])
+            .or_else(|| file_refs::touched(path, &core.transcript));
+        if let Some(path) = found {
+            self.show_file(path, line, cx);
+            return;
+        }
+        if local.starts_with("www.") {
+            sai_webview::open_url(&format!("https://{local}"), cx);
+            return;
+        }
+        // Not where it says: look for it through the chat's folders.
+        let mut folders = vec![core.cwd.clone(), core.project.clone()];
+        folders.extend(self.project.read(cx).extra_dirs().iter().cloned());
+        folders.dedup();
+        let path = path.to_string();
+        cx.spawn(async move |this, cx| {
+            let want = path.clone();
+            let mut files = cx
+                .background_executor()
+                .spawn(async move { file_refs::search(&want, &folders) })
+                .await;
+            let _ = this.update(cx, |this, cx| match files.len() {
+                0 => cx.emit(ChatViewEvent::Notice(format!("Can't find {path}"))),
+                1 => this.show_file(files.remove(0).0, line, cx),
+                _ => cx.emit(ChatViewEvent::PickFile { files, line }),
+            });
+        })
+        .detach();
+    }
+
+    fn show_file(&mut self, path: PathBuf, line: Option<u64>, cx: &mut Context<Self>) {
+        if is_image_path(&path.to_string_lossy()) {
             cx.emit(ChatViewEvent::OpenImage {
                 src: path.to_string_lossy().into_owned(),
             });
-        } else if path.is_file() {
+        } else {
             cx.emit(ChatViewEvent::OpenFile { path, line });
-        } else if local.starts_with("www.") {
-            sai_webview::open_url(&format!("https://{local}"), cx);
         }
     }
 
@@ -633,6 +665,36 @@ impl ChatView {
         self.switch_to(next, cx);
     }
 
+    /// The chat's worktree is being made, merged or discarded.
+    pub fn settling(&self, chat_id: &str) -> bool {
+        self.held.preparing(chat_id) || self.closing.contains(chat_id)
+    }
+
+    /// The chat is being deleted: drop it, unsent text and all, showing a
+    /// new chat if it was on screen.
+    fn let_go(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self
+            .opening
+            .as_ref()
+            .is_some_and(|p| p.file_stem().is_some_and(|s| s == id))
+        {
+            self.opening = None;
+        }
+        if self.chat.chat_id == id {
+            self.project.update(cx, |m, _| m.take_handoff(id));
+            self.composer.update(cx, |c, cx| c.set_text("", cx));
+            self.chat.comments.clear();
+            self.chat.draft = None;
+            self.new_chat(cx);
+        }
+        if let Some(p) = self.parked.remove(id) {
+            self.drop_state(p, cx);
+        }
+        self.completed.remove(id);
+        self.announce_statuses(cx);
+        cx.notify();
+    }
+
     /// Load a saved chat. The provider session resumes on the next message.
     pub fn open_saved(&mut self, path: &Path, cx: &mut Context<Self>) {
         if self.core(cx).log_path.as_deref() == Some(path) {
@@ -880,6 +942,7 @@ impl ChatView {
                 cx.emit(ChatViewEvent::TitleChanged);
                 cx.notify();
             }
+            ProjectEvent::Deleting { chat_id } => self.let_go(chat_id, cx),
             // The chat changed in place (from another client): redraw.
             ProjectEvent::ChatReset { .. } | ProjectEvent::Queued { .. } => cx.notify(),
             // Posted by the desktop's notification code.
@@ -2088,5 +2151,56 @@ mod tests {
         assert_eq!(announced.get(), 1, "the chat list has nothing new");
         assert_eq!(set(vec![], cx), (false, None));
         assert_eq!(announced.get(), 2);
+    }
+
+    /// Deleting the chat on screen stops its agent, shows a new chat and
+    /// closes its log; a message to an archived chat takes it out of the
+    /// archive.
+    #[gpui::test]
+    fn deleting_the_shown_chat_lets_go_of_it(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let chats = root.join("chats");
+        let (_tx, rx) = async_channel::unbounded();
+        let model = cx.new(|_| {
+            let mut m = ProjectModel::new(root.clone());
+            m.chats_dir = chats.clone();
+            m.start_override = Some(Box::new(move || {
+                let session = Box::new(ScriptedSession::default());
+                (session as Box<dyn sai_chat::Session>, rx.clone())
+            }));
+            m
+        });
+        let settings = root.join("settings.toml");
+        std::fs::write(&settings, "[chat]\nworktrees = false\nauto_title = false\n").unwrap();
+        cx.update(|cx| {
+            cx.set_global(sai_theme::Theme::dark());
+            cx.set_global(AppSettings {
+                file: sai_settings::SettingsFile::load(settings),
+                keymap_errors: Vec::new(),
+            });
+        });
+        let window =
+            cx.add_window(|window, cx| ChatView::new(model.clone(), root.clone(), window, cx));
+        let view = window.root(cx).unwrap();
+        let id = view.read_with(cx, |v, _| v.chat_id().to_string());
+        sai_chat::archive::set(&chats, &id, true).unwrap();
+        model.update(cx, |m, cx| m.send(&id, "go".into(), None, cx).unwrap());
+        assert_eq!(sai_chat::archive::read(&chats, &id), None, "in use again");
+        view.update(cx, |v, cx| {
+            v.composer.update(cx, |c, cx| c.set_text("unsent", cx))
+        });
+        model.update(cx, |m, cx| m.begin_delete(&id, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |v, cx| {
+            assert_ne!(v.chat_id(), id);
+            assert_eq!(v.holds_chat(&id), 0);
+            assert_eq!(v.composer.read(cx).text(), "");
+        });
+        model.update(cx, |m, cx| m.finish_delete(&id, cx));
+        cx.run_until_parked();
+        assert!(model.read_with(cx, |m, _| m.core(&id).is_none()));
+        sai_chat::archive::delete(&chats, &id).unwrap();
+        assert!(sai_chat::log::list(&chats).is_empty());
     }
 }

@@ -930,6 +930,7 @@ fn on_project_event(st: &Shared, model: Entity<ProjectModel>, ev: &ProjectEvent,
             refresh_workspaces(st, cx);
         }
         ProjectEvent::ChatsChanged => refresh_workspaces(st, cx),
+        ProjectEvent::Deleting { .. } => {}
         ProjectEvent::Notify {
             kind,
             chat_id,
@@ -1147,8 +1148,22 @@ fn build_workspaces(
     open: Vec<OpenProject>,
     recent: Vec<PathBuf>,
     chats_dir: &Path,
+    auto_archive_days: u16,
 ) -> Vec<(PathBuf, Value)> {
-    let saved = log::list(chats_dir);
+    let now = std::time::SystemTime::now();
+    let working: HashSet<String> = open
+        .iter()
+        .flat_map(|p| &p.chats)
+        .filter(|c| c.status != "idle")
+        .map(|c| c.id.clone())
+        .collect();
+    // The desktop's archive, hidden here too.
+    let saved: Vec<log::ChatSummary> = log::list(chats_dir);
+    let archived: HashSet<String> = saved
+        .iter()
+        .filter(|c| c.archived(auto_archive_days, now) && !working.contains(&c.header.chat_id))
+        .map(|c| c.header.chat_id.clone())
+        .collect();
     let mut canon: HashMap<PathBuf, PathBuf> = HashMap::new();
     let mut canon_of = |p: &Path| -> PathBuf {
         canon
@@ -1198,7 +1213,10 @@ fn build_workspaces(
                     )
                 })
                 .collect();
-            chats.extend(saved.iter().filter(|(k, _)| *k == key).map(|(_, s)| {
+            let listed = saved
+                .iter()
+                .filter(|(k, s)| *k == key && !archived.contains(&s.header.chat_id));
+            chats.extend(listed.map(|(_, s)| {
                 let id = s.header.chat_id.as_str();
                 chat_entry(
                     id,
@@ -1231,8 +1249,11 @@ fn chat_entry(id: &str, title: &str, status: &str, modified: u64, origin: Option
 fn workspaces_task(st: &Shared, cx: &mut App) -> Task<Vec<(PathBuf, Value)>> {
     let open = gather(cx);
     let sources = st.borrow().sources.clone();
+    let days = cx
+        .try_global::<AppSettings>()
+        .map_or(0, |s| s.file.settings.chat.auto_archive_days);
     cx.background_executor()
-        .spawn(async move { build_workspaces(open, (sources.recent)(), &sources.chats_dir) })
+        .spawn(async move { build_workspaces(open, (sources.recent)(), &sources.chats_dir, days) })
 }
 
 /// Send fresh snapshots to every `workspaces` and `project/<root>`

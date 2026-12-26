@@ -50,10 +50,36 @@ pub fn recent() -> Vec<PathBuf> {
     std::fs::read(recent_path())
         .ok()
         .and_then(|b| serde_json::from_slice::<Vec<PathBuf>>(&b).ok())
+        .map(|l| distinct(l.into_iter().filter(|p| listable(p))))
         .unwrap_or_default()
-        .into_iter()
-        .filter(|p| listable(p))
-        .collect()
+}
+
+/// Each folder once, by its real path: one that was renamed and left as a
+/// link is the folder it points to, not another project.
+fn distinct(dirs: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for d in dirs {
+        let real = dunce::canonicalize(&d).unwrap_or(d);
+        if !out.contains(&real) {
+            out.push(real);
+        }
+    }
+    out
+}
+
+/// Tells whether a folder is the project at `root`, however it's written
+/// (a renamed home folder keeps its old name as a link). Remembers its
+/// answers: chats share few folders.
+pub fn same_project(root: &Path) -> impl FnMut(&Path) -> bool + use<> {
+    let root = root.to_path_buf();
+    let real = dunce::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    let mut seen = std::collections::HashMap::<PathBuf, bool>::new();
+    move |p| {
+        p == root
+            || *seen
+                .entry(p.to_path_buf())
+                .or_insert_with(|| dunce::canonicalize(p).is_ok_and(|p| p == real))
+    }
 }
 
 pub fn remember(root: &Path) {
@@ -242,6 +268,25 @@ pub fn prompt_open_folder(into: Option<WindowHandle<Host>>, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_renamed_folder_is_one_project() {
+        let d = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(d.path()).unwrap();
+        let (new, old) = (base.join("new"), base.join("old"));
+        std::fs::create_dir_all(new.join("app")).unwrap();
+        std::os::unix::fs::symlink("new", &old).unwrap();
+        let list = [old.join("app"), new.join("app"), old.clone()];
+        assert_eq!(
+            distinct(list.into_iter()),
+            [new.join("app"), new.clone()],
+            "in order, each once"
+        );
+        let mut same = same_project(&new.join("app"));
+        assert!(same(&old.join("app")) && same(&new.join("app")));
+        assert!(!same(&new) && !same(&base.join("gone")));
+    }
 
     #[test]
     fn chat_worktrees_are_not_projects() {

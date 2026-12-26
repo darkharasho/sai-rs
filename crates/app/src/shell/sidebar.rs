@@ -1,32 +1,15 @@
-//! The rail and the sidebar beside it: the file list and the chat list.
+//! The rail and the sidebar beside it, with the file list.
 
-use std::{collections::HashMap, path::PathBuf, time::SystemTime};
+use std::path::PathBuf;
 
 use gpui::{Context, Focusable, Window, div, prelude::*, px, relative, uniform_list};
 use sai_theme::{Theme, space};
 use sai_ui::TypeExt;
-use sai_ui::{keycap, label, panel_header};
+use sai_ui::{keycap, panel_header};
 
-use crate::{actions::*, chat_view::ChatStatus};
+use crate::actions::*;
 
 use super::{RAIL_W, Shell, SidebarView, Tab};
-
-/// Where a chat sorts in the chat list. An idle chat sorts by its log's
-/// modified time; a running one keeps the time it had when it was last
-/// idle, since its log changes with every event.
-fn list_time(
-    held: &mut HashMap<String, SystemTime>,
-    chat_id: &str,
-    modified: SystemTime,
-    busy: bool,
-) -> SystemTime {
-    if busy {
-        *held.entry(chat_id.to_string()).or_insert(modified)
-    } else {
-        held.insert(chat_id.to_string(), modified);
-        modified
-    }
-}
 
 impl Shell {
     pub(super) fn rail(
@@ -282,146 +265,5 @@ impl Shell {
             .when(!self.right_visible, |d| d.flex_1().min_w(px(0.)))
             .h_full()
             .child(self.chat.clone())
-    }
-
-    /// Re-read this project's chat list off the UI thread. A newer refresh
-    /// replaces (cancels) one still running.
-    pub(super) fn refresh_chats(&mut self, cx: &mut Context<Self>) {
-        let root = self.root.clone();
-        let task = cx.background_executor().spawn(async move {
-            sai_chat::log::list(&sai_chat::log::chats_dir())
-                .into_iter()
-                .filter(|c| c.header.project == root)
-                .collect::<Vec<_>>()
-        });
-        self._chats_task = Some(cx.spawn(async move |this, cx| {
-            let chats = task.await;
-            let _ = this.update(cx, |this, cx| {
-                this.chats = chats;
-                cx.notify();
-            });
-        }));
-    }
-
-    fn chat_list(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let current = self.chat.read(cx).chat_id().to_string();
-        let mut chats: Vec<&sai_chat::log::ChatSummary> = self.chats.iter().collect();
-        {
-            let chat = self.chat.read(cx);
-            let mut order = self.chat_order.borrow_mut();
-            // Stable sort: `list` is already newest first.
-            chats.sort_by_cached_key(|c| {
-                let busy = matches!(
-                    chat.chat_status(&c.header.chat_id, cx),
-                    Some(ChatStatus::Running | ChatStatus::Background | ChatStatus::NeedsYou)
-                );
-                std::cmp::Reverse(list_time(&mut order, &c.header.chat_id, c.modified, busy))
-            });
-        }
-        chats.truncate(200);
-        div()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .id("new-chat")
-                    .mx(px(10.))
-                    .my(px(8.))
-                    .h(px(t.ty.row()))
-                    .px(px(space::S))
-                    .flex()
-                    .items_center()
-                    .gap(px(space::S))
-                    .border_1()
-                    .border_color(t.line)
-                    .cursor_pointer()
-                    .hover(|d| d.bg(t.highlight))
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.new_chat(&NewChat, window, cx)),
-                    )
-                    .child(label(t, "+ New chat", t.fg)),
-            )
-            .when(chats.is_empty(), |d| {
-                d.child(
-                    div()
-                        .px(px(space::M))
-                        .text_color(t.faint)
-                        .child("No chats in this project yet."),
-                )
-            })
-            .children(chats.into_iter().enumerate().map(|(i, c)| {
-                let on = c.header.chat_id == current;
-                let status = self.chat.read(cx).chat_status(&c.header.chat_id, cx);
-                let path = c.path.clone();
-                let title = c.title.clone();
-                div()
-                    .id(("chat-row", i))
-                    .px(px(space::M))
-                    .py(px(space::XS))
-                    .flex()
-                    .flex_col()
-                    .cursor_pointer()
-                    .when(on, |d| {
-                        d.bg(t.highlight).border_l_2().border_color(t.accent)
-                    })
-                    .hover(|d| d.bg(t.raised))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.chat.update(cx, |chat, cx| chat.open_saved(&path, cx));
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_color(if on { t.fg } else { t.muted })
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(space::XS))
-                            .caption(t)
-                            .text_color(t.faint)
-                            .child(c.header.provider.to_uppercase())
-                            // Started from a paired device (sai link).
-                            .children(c.header.origin.as_ref().map(|o| {
-                                div()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_color(t.faint)
-                                    .child(format!("from {o}"))
-                            }))
-                            .children(status.map(|s| {
-                                let (text, color) = match s {
-                                    ChatStatus::NeedsYou => ("● NEEDS YOU", t.red),
-                                    ChatStatus::Running => ("● RUNNING", t.accent),
-                                    ChatStatus::Background => ("● BACKGROUND", t.muted),
-                                    ChatStatus::Complete => ("● COMPLETE", t.green),
-                                };
-                                div().text_color(color).child(text)
-                            })),
-                    )
-            }))
-    }
-}
-
-#[cfg(test)]
-mod list_order_tests {
-    use super::*;
-    use std::time::Duration;
-
-    #[test]
-    fn running_chat_keeps_its_place_until_the_turn_ends() {
-        let t = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
-        let mut held = HashMap::new();
-        assert_eq!(list_time(&mut held, "a", t(10), false), t(10));
-        // Every logged event bumps the log's time; the place holds.
-        assert_eq!(list_time(&mut held, "a", t(20), true), t(10));
-        assert_eq!(list_time(&mut held, "a", t(30), true), t(10));
-        // Turn over: it moves to its latest time.
-        assert_eq!(list_time(&mut held, "a", t(40), false), t(40));
-        // A chat first seen mid-turn sorts by its time then.
-        assert_eq!(list_time(&mut held, "b", t(50), true), t(50));
-        assert_eq!(list_time(&mut held, "b", t(60), true), t(50));
     }
 }

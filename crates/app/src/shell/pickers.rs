@@ -17,6 +17,10 @@ use super::{CommandPalette_, Shell};
 pub(super) enum PickerKind {
     Commands,
     Files(Vec<PathBuf>),
+    /// Files a reference in the chat may mean, and the line it gave.
+    FilesAt(Vec<PathBuf>, Option<u64>),
+    /// Deleted chats, to restore one.
+    DeletedChats(Vec<String>),
     Projects(Vec<PathBuf>),
     /// Added workspace folders, to remove one.
     Folders(Vec<PathBuf>),
@@ -89,6 +93,16 @@ impl Shell {
                 (Some(PickerKind::Files(files)), Some(ix)) => {
                     if let Some(path) = files.get(ix).cloned() {
                         this.open_file(&path, window, cx);
+                    }
+                }
+                (Some(PickerKind::FilesAt(files, line)), Some(ix)) => {
+                    if let Some(path) = files.get(ix).cloned() {
+                        this.open_file_at(&path, line, window, cx);
+                    }
+                }
+                (Some(PickerKind::DeletedChats(ids)), Some(ix)) => {
+                    if let Some(id) = ids.get(ix).cloned() {
+                        this.restore_chat(&id, cx);
                     }
                 }
                 (Some(PickerKind::Folders(dirs)), Some(ix)) => {
@@ -177,6 +191,24 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    /// Choose between the files a reference in the chat may mean.
+    pub(super) fn pick_file(
+        &mut self,
+        files: &[(PathBuf, String)],
+        line: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (paths, items) = file_items(files);
+        self.open_picker(
+            items,
+            "Which file?",
+            PickerKind::FilesAt(paths, line),
+            window,
+            cx,
+        );
     }
 
     pub(super) fn remove_folder_picker(

@@ -6,6 +6,11 @@ use crate::ProviderKind;
 /// The instruction asking for a lead line and short `##` sections.
 pub const STYLE_HINT: &str = "Format replies for a narrow chat pane: open with a one-sentence answer, keep paragraphs short, and for longer replies put the detail under brief `##` headings of one or two words (for example Cause, Changed, Tests, Left).";
 
+/// What the agent should know about the editor it runs in. Clients list
+/// MCP tools by name only until they look one up, so without this agents
+/// write a checklist to a file the user then has to find.
+pub const EDITOR_HINT: &str = "You are in a chat pane of the sai-rs editor, and its `sai-rs` MCP tools act on the editor beside the chat (look their schemas up if they aren't loaded). When the user should follow, tick or keep a checklist, plan or list of steps, write it with canvas_write, not to a .md file: it opens as a live page they can tick. When they ask to see or open a file, or you want them to look at a place in one, call open_file. In replies write file references as `path/from/project/root.ext:line`; they open in the editor when clicked.";
+
 /// Add [`STYLE_HINT`] to a provider's extra CLI args. Claude gets it
 /// appended to any `--append-system-prompt` the user already set; Codex
 /// gets a `developer_instructions` override unless the user set one;

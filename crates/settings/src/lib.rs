@@ -214,6 +214,8 @@ pub struct Chat {
     /// Name new chats with a short summary (one Claude Haiku call) instead
     /// of their first line.
     pub auto_title: bool,
+    /// Archive chats untouched for this many days; 0 never does.
+    pub auto_archive_days: u16,
     /// Ask the agent for a lead line and short `##` sections. Read when a
     /// session starts, so it affects new sessions only.
     pub style_hint: bool,
@@ -318,6 +320,7 @@ impl Default for Chat {
             codex_model: String::new(),
             antigravity_model: String::new(),
             auto_title: true,
+            auto_archive_days: 0,
             style_hint: true,
             worktrees: true,
             send_while_busy: "inject".into(),
@@ -346,6 +349,7 @@ impl Settings {
         self.editor.line_height = self.editor.line_height.clamp(self.editor.font_size, 96.);
         self.editor.tab_size = self.editor.tab_size.clamp(1, 16);
         self.editor.ruler = self.editor.ruler.min(400);
+        self.chat.auto_archive_days = self.chat.auto_archive_days.min(365);
         self.editor.font_family = self.editor.font_family.trim().to_string();
         if !["dark", "light", "system"].contains(&self.ui.theme.as_str()) {
             self.ui.theme = "dark".into();
@@ -443,6 +447,7 @@ claude_model = ""     # empty = the CLI's default
 codex_model = ""
 antigravity_model = ""
 auto_title = true     # name chats with a short summary (one Claude Haiku call)
+auto_archive_days = 0 # archive chats untouched for this many days, 0 = never
 style_hint = true     # ask the agent for a lead line and short ## sections
 worktrees = true     # run each chat in its own git worktree
 send_while_busy = "inject"  # queue | inject | interrupt: Enter while the agent works (inject = it reads the message at its next step without stopping; queues where the provider can't). ctrl/cmd-enter interrupts, or injects when this is interrupt

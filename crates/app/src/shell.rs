@@ -262,6 +262,8 @@ pub struct Shell {
     /// This project's saved chats, read in the background when a chat's
     /// title or status changes (not on every render).
     chats: Vec<sai_chat::log::ChatSummary>,
+    /// The chat list's menu, rename field and archive.
+    chat_ui: chats::ChatListUi,
     _chats_task: Option<gpui::Task<()>>,
     /// The last quick-open walk: (folders walked, (path, label) per file).
     file_index: Option<FileIndex>,
@@ -345,12 +347,10 @@ impl Shell {
                     }
                 }
                 ChatViewEvent::OpenFile { path, line } => {
-                    this.open_file(path, window, cx);
-                    if let (Some(line), Some(Tab::Editor(e))) = (*line, this.tabs.get(this.active))
-                    {
-                        e.update(cx, |e, cx| e.goto_line(line, cx));
-                    }
+                    this.open_file_at(path, *line, window, cx);
                 }
+                ChatViewEvent::PickFile { files, line } => this.pick_file(files, *line, window, cx),
+                ChatViewEvent::Notice(text) => this.set_notice(text.clone(), cx),
                 ChatViewEvent::OpenImage { src } => this.open_image(src, window, cx),
                 ChatViewEvent::OpenPeer {
                     machine,
@@ -450,6 +450,7 @@ impl Shell {
             chat_share: 0.5,
             chat_order: RefCell::default(),
             chats: Vec::new(),
+            chat_ui: Default::default(),
             _chats_task: None,
             file_index: None,
             right_visible: true,
@@ -903,6 +904,20 @@ impl Shell {
                 self.add_editor(editor, window, cx);
             }
             Err(e) => self.set_notice(format!("Can't open {}: {e}", path.display()), cx),
+        }
+    }
+
+    /// Open a file with the cursor on `line`.
+    pub fn open_file_at(
+        &mut self,
+        path: &Path,
+        line: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_file(path, window, cx);
+        if let (Some(line), Some(Tab::Editor(e))) = (line, self.tabs.get(self.active)) {
+            e.update(cx, |e, cx| e.goto_line(line, cx));
         }
     }
 
@@ -1723,6 +1738,7 @@ impl Render for Shell {
             .on_action(cx.listener(Self::open_recent))
             .on_action(cx.listener(Self::add_folder))
             .on_action(cx.listener(Self::remove_folder_picker))
+            .on_action(cx.listener(Self::restore_deleted_chat))
             .on_action(cx.listener(Self::switch_branch_picker))
             .on_action(cx.listener(Self::open_path))
             .on_action(cx.listener(Self::close_tab))
@@ -1870,6 +1886,7 @@ impl Render for Shell {
 }
 
 mod bridge_tools;
+mod chats;
 mod panes;
 mod pickers;
 mod sidebar;

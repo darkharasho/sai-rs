@@ -59,6 +59,8 @@ pub enum ProjectEvent {
     },
     /// A chat appeared in the list or got its title.
     ChatsChanged,
+    /// The user is deleting the chat: let go of it now.
+    Deleting { chat_id: String },
     /// A chat started or stopped running, needing the user, or working in
     /// the background.
     Status { chat_id: String },
@@ -212,7 +214,11 @@ impl ProjectModel {
             chats: HashMap::new(),
             extra_dirs: Vec::new(),
             windows: Vec::new(),
+            #[cfg(not(test))]
             chats_dir: log::chats_dir(),
+            // Never the user's own chats.
+            #[cfg(test)]
+            chats_dir: std::env::temp_dir().join(format!("sai-test-chats-{}", std::process::id())),
             canvas_ticks: Vec::new(),
             terminals: Vec::new(),
             buffers: HashMap::new(),
@@ -566,8 +572,14 @@ impl ProjectModel {
             return id; // Opened meanwhile.
         }
         let provider = ProviderKind::from_id(&header.provider).unwrap_or(ProviderKind::Claude);
-        let mut core = ChatCore::new(id.clone(), provider, header.project.clone());
-        core.cwd = cwd_for(&header.project, &transcript);
+        // The project under a name it had before: it works in this one.
+        let project = if crate::workspace::same_project(&self.root)(&header.project) {
+            self.root.clone()
+        } else {
+            header.project
+        };
+        let mut core = ChatCore::new(id.clone(), provider, project);
+        core.cwd = cwd_for(&core.project, &transcript);
         core.transcript = transcript;
         core.origin = header.origin;
         core.created = header.created;
@@ -616,6 +628,33 @@ impl ProjectModel {
                 chat_id: id.to_string(),
             });
         }
+    }
+
+    /// The user is deleting the chat: its agent stops, and every pane
+    /// lets go of it. [`Self::finish_delete`] must follow in a later update
+    /// (the panes hear of this one after it).
+    pub fn begin_delete(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.stop_session(id, false, cx);
+        cx.emit(ProjectEvent::Deleting {
+            chat_id: id.to_string(),
+        });
+    }
+
+    /// Forget the chat whoever holds it, closing its log. Returns its
+    /// worktree, if it was in memory and has one.
+    pub fn finish_delete(
+        &mut self,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<sai_chat::WorktreeRef> {
+        let core = self.chats.remove(id);
+        cx.emit(ProjectEvent::Status {
+            chat_id: id.to_string(),
+        });
+        core.and_then(|mut c| {
+            c.stop_session();
+            c.transcript.worktree.take()
+        })
     }
 
     /// What the core did that a view holding the chat must apply.
@@ -711,7 +750,7 @@ impl ProjectModel {
         };
         let mut extra_args = extra.clone();
         // What sai-rs adds to the agent's instructions, in one piece.
-        let mut texts: Vec<String> = Vec::new();
+        let mut texts: Vec<String> = vec![sai_chat::style_hint::EDITOR_HINT.to_string()];
         if settings.style_hint {
             texts.push(sai_chat::style_hint::STYLE_HINT.to_string());
         }
@@ -724,13 +763,8 @@ impl ProjectModel {
         } else if let Some(b) = crate::swarm::presence::block(&settings.swarm, &core.project) {
             texts.push(b);
         }
-        if !texts.is_empty() {
-            extra_args = sai_chat::style_hint::with_system_text(
-                core.provider,
-                extra_args,
-                &texts.join("\n\n"),
-            );
-        }
+        extra_args =
+            sai_chat::style_hint::with_system_text(core.provider, extra_args, &texts.join("\n\n"));
         let (bridge, mut env) = bridge_args(core.provider, window, &core.chat_id, cx);
         extra_args.extend(bridge);
         if core.cwd != core.project {
@@ -872,6 +906,9 @@ impl ProjectModel {
     ) -> Result<(), String> {
         self.ensure_session(id, window, cx)?;
         self.ensure_log(id, cx);
+        if sai_chat::archive::revive(&self.chats_dir, id) {
+            cx.emit(ProjectEvent::ChatsChanged);
+        }
         let before = self.status(id);
         let Some(core) = self.chats.get_mut(id) else {
             return Err("That chat isn't open.".into());
@@ -919,6 +956,12 @@ impl ProjectModel {
                 .background_executor()
                 .spawn(async move {
                     let title = sai_chat::title::generate(&message, &cwd)?;
+                    // Renamed or deleted meanwhile.
+                    if sai_chat::title::read(&dir, &chat_id).is_some()
+                        || !dir.join(format!("{chat_id}.jsonl")).exists()
+                    {
+                        return None;
+                    }
                     sai_chat::title::write(&dir, &chat_id, &title).ok()
                 })
                 .await;

@@ -563,6 +563,11 @@ impl ChatView {
                     ToolStatus::Failed => t.red,
                 };
                 let summary = providers::summarize_input(name, input);
+                // The file it reads or edits opens on click.
+                let file = crate::file_refs::tool_file(name, input).map(|(p, line)| match line {
+                    Some(n) => format!("{p}:{n}"),
+                    None => p.to_string(),
+                });
                 // Output is capped (see `TOOL_OUTPUT_CAP`); take the last
                 // lines from the end instead of splitting all of it.
                 let out = output.trim_end();
@@ -608,7 +613,20 @@ impl ChatView {
                                             .child(
                                                 div().text_color(t.fg).strong().child(name.clone()),
                                             )
-                                            .child(format!("({summary})")),
+                                            .child("(")
+                                            .child(match file {
+                                                Some(f) => div()
+                                                    .id(("tool-file", ix))
+                                                    .hover(|d| d.text_color(t.accent).underline())
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.open_link(&f, cx);
+                                                    }))
+                                                    .child(summary)
+                                                    .into_any_element(),
+                                                None => summary.into_any_element(),
+                                            })
+                                            .child(")"),
                                     ),
                             )
                             .when(in_background, |d| {

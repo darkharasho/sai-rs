@@ -17,6 +17,7 @@ mod crash;
 mod desktop_entry;
 mod diff_view;
 mod editor_view;
+mod file_refs;
 mod file_tree;
 mod follow;
 mod follow_view;
@@ -239,6 +240,14 @@ fn main() {
                 })
                 .detach();
                 swarm::jobs::init(cx);
+                cx.background_executor()
+                    .spawn(async {
+                        sai_chat::archive::purge(
+                            &sai_chat::log::chats_dir(),
+                            sai_chat::log::now_secs(),
+                        )
+                    })
+                    .detach();
                 let dir = link_host::link_dir(cx);
                 swarm::presence::start(dir.clone());
                 std::thread::Builder::new()

@@ -239,15 +239,21 @@ impl Render for PeerRows {
     }
 }
 
+/// `s` on one line, for a one-line row: a script's line breaks would draw
+/// its other lines over the rows around it.
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn task_row(
     t: &Theme,
     task: &sai_chat::BackgroundTask,
     count: Option<(usize, usize)>,
 ) -> gpui::Div {
-    let text = if task.description.is_empty() {
+    let text = if task.description.trim().is_empty() {
         task.id.clone()
     } else {
-        task.description.clone()
+        one_line(&task.description)
     };
     div()
         .px(px(space::M))
@@ -906,6 +912,14 @@ impl ChatView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scripts_fit_a_one_line_row() {
+        assert_eq!(
+            one_line("for n in 1 2; do\n  sleep 20\r\n\tdone\n"),
+            "for n in 1 2; do sleep 20 done"
+        );
+    }
 
     #[test]
     fn job_times_read_short() {

@@ -151,7 +151,9 @@ use gpui::{
     ParentElement, Rgba, SharedString, StrikethroughStyle, Styled, StyledText, TextRun,
     UnderlineStyle, div, font, prelude::*, px, relative,
 };
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd, TextMergeWithOffset,
+};
 use sai_theme::{FONT_MONO, MONO_CELL_EM, MONO_LINE_EM, Theme, mono_has};
 
 #[derive(Clone, Copy, Default)]
@@ -290,13 +292,49 @@ pub fn is_path_like(s: &str) -> bool {
     }
 }
 
-/// Split `path:12`, `path:12:4` or `path#L12` into the path and its line.
+/// The first file path written in running text, e.g. `src/a.rs:12` in "see
+/// src/a.rs:12." Stricter than [`is_path_like`]: a known extension, and a
+/// folder or a line number, so plain words and `v1.2` stay text.
+pub fn find_path(s: &str) -> Option<Range<usize>> {
+    let mut at = 0;
+    for word in s.split_inclusive(char::is_whitespace) {
+        let start = at;
+        at += word.len();
+        let open = |c: char| matches!(c, '(' | '[' | '{' | '"' | '\'' | '<' | ',' | '=');
+        let close = |c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ')' | ']' | '}' | '"' | '\'' | '>' | ',' | '.' | ';' | ':' | '!' | '?'
+                )
+        };
+        let from = word.len() - word.trim_start_matches(open).len();
+        let w = word.trim_start_matches(open).trim_end_matches(close);
+        let (path, line) = split_line_suffix(w);
+        let known = path
+            .rsplit_once('.')
+            .is_some_and(|(_, e)| FILE_EXTS.contains(&e.to_ascii_lowercase().as_str()));
+        if known && (line.is_some() || path.contains(['/', '\\'])) && is_path_like(w) {
+            return Some(start + from..start + from + w.len());
+        }
+    }
+    None
+}
+
+/// Split `path:12`, `path:12-20`, `path:12:4` or `path#L12` into the path and its line.
 pub fn split_line_suffix(s: &str) -> (&str, Option<u64>) {
     if let Some((p, frag)) = s.rsplit_once("#L") {
         let n: String = frag.chars().take_while(|c| c.is_ascii_digit()).collect();
         if let Ok(n) = n.parse() {
             return (p, Some(n));
         }
+    }
+    // A range counts as its first line.
+    if let Some((p, range)) = s.rsplit_once(':')
+        && let Some((a, b)) = range.split_once(['-', '\u{2013}'])
+        && let (Ok(a), Ok(_)) = (a.parse(), b.parse::<u64>())
+    {
+        return (p, Some(a));
     }
     let mut parts = s.rsplitn(3, ':');
     let last = parts.next().unwrap_or("");
@@ -1155,7 +1193,9 @@ fn render_with(
         seq: 0,
     };
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    for (ev, range) in Parser::new_ext(text, opts).into_offset_iter() {
+    // Text comes whole: the parser splits it at every `_` (as in file names).
+    let events = TextMergeWithOffset::new(Parser::new_ext(text, opts).into_offset_iter());
+    for (ev, range) in events {
         if let Some((_, code)) = b.code.as_mut() {
             match ev {
                 Event::Text(s) => {
@@ -1246,15 +1286,28 @@ fn render_with(
                 if style.link {
                     b.para.push(&s, style);
                 } else {
-                    // Bare URLs become links.
+                    // Bare URLs become links, and file paths too when
+                    // something here opens them.
+                    let paths = b.hooks.on_link.is_some();
+                    let plain = |para: &mut Para, mut rest: &str| {
+                        while let Some(r) = find_path(rest).filter(|_| paths) {
+                            para.push(&rest[..r.start], style);
+                            para.push_link(&rest[r.clone()], style, rest[r.clone()].to_string());
+                            rest = &rest[r.end..];
+                        }
+                        para.push(rest, style);
+                    };
                     let mut rest: &str = &s;
+                    let mut urls = Vec::new();
                     while let Some(r) = find_url(rest) {
-                        b.para.push(&rest[..r.start], style);
-                        b.para
-                            .push_link(&rest[r.clone()], style, rest[r.clone()].to_string());
+                        urls.push((&rest[..r.start], &rest[r.clone()]));
                         rest = &rest[r.end..];
                     }
-                    b.para.push(rest, style);
+                    for (before, url) in urls {
+                        plain(&mut b.para, before);
+                        b.para.push_link(url, style, url.to_string());
+                    }
+                    plain(&mut b.para, rest);
                 }
             }
             Event::Code(s) => {
@@ -1419,6 +1472,20 @@ mod tests {
         assert_eq!(split_line_suffix("a.rs:12:4"), ("a.rs", Some(12)));
         assert_eq!(split_line_suffix("a.rs#L7-L9"), ("a.rs", Some(7)));
         assert_eq!(split_line_suffix("a.rs"), ("a.rs", None));
+        assert_eq!(split_line_suffix("a.rs:231-247"), ("a.rs", Some(231)));
+        assert_eq!(split_line_suffix("a-b:x-y"), ("a-b:x-y", None));
+    }
+
+    #[test]
+    fn paths_in_text() {
+        let at = |s: &'static str| find_path(s).map(|r| &s[r]);
+        assert_eq!(at("see src/my_file.rs:12."), Some("src/my_file.rs:12"));
+        assert_eq!(at("(crates/a/b.toml), ok"), Some("crates/a/b.toml"));
+        assert_eq!(at("fails at main.rs:3: oops"), Some("main.rs:3"));
+        assert_eq!(at("/home/u/list.md is ready"), Some("/home/u/list.md"));
+        for s in ["use main.rs", "and/or v1.2", "e.g. t.fg", "a/b", "it's 3:4"] {
+            assert_eq!(find_path(s), None, "{s}");
+        }
     }
 
     #[test]
