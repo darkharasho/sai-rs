@@ -564,6 +564,11 @@ impl ChatView {
         self.focus.is_focused(window)
     }
 
+    #[cfg(test)]
+    pub fn pane_focus(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
     /// The chat has messages saved in the log (worth reopening).
     pub fn has_history(&self, cx: &App) -> bool {
         let core = self.core(cx);

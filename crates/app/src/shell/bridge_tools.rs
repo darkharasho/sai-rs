@@ -21,8 +21,51 @@ impl Shell {
         model.core(id).map(|c| c.cwd.clone())
     }
 
-    /// Run a tool call from an agent (via the MCP bridge).
+    /// Run a tool call from an agent (via the MCP bridge). What it opens
+    /// shows but never takes the keyboard: the user may be typing, or in
+    /// another app and coming back to the chat.
     pub fn handle_tool(
+        &mut self,
+        call: &sai_bridge::ToolCall,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> sai_bridge::ToolResult {
+        let before = window.focused(cx);
+        let tab = |this: &Self| {
+            this.tabs
+                .get(this.active)
+                .and_then(|t| t.view())
+                .map(|v| v.entity_id())
+        };
+        let (old_tab, old_settings) = (tab(self), self.settings_open);
+        let in_tab = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.has_focus(window, cx));
+        let result = self.run_tool(call, window, cx);
+
+        let (new_tab, moved) = (tab(self), window.focused(cx) != before);
+        if !self.shown && (moved || new_tab != old_tab) {
+            self.chat_on_show = true;
+        }
+        // What had the keyboard may be hidden now: a tab behind the new
+        // one, or settings.
+        let hidden =
+            self.shown && ((in_tab && new_tab != old_tab) || (old_settings && !self.settings_open));
+        match before {
+            // The workspace itself holds it when nothing in it does.
+            Some(f) if !hidden && !(self.shown && f == self.focus) => window.focus(&f, cx),
+            None if !self.shown => window.blur(cx),
+            _ if moved || hidden => {
+                let composer = self.chat.read(cx).composer_focus(cx);
+                window.focus(&composer, cx);
+            }
+            _ => {}
+        }
+        result
+    }
+
+    fn run_tool(
         &mut self,
         call: &sai_bridge::ToolCall,
         window: &mut Window,
@@ -93,13 +136,7 @@ impl Shell {
                         cwd.display()
                     ));
                 };
-                // The user may be typing the next message.
-                let composer = self.chat.read(cx).composer_focus(cx);
-                let typing = composer.is_focused(window);
                 self.open_file_at(&file, line, window, cx);
-                if typing {
-                    window.focus(&composer, cx);
-                }
                 ToolResult::ok(format!(
                     "{} is open in the editor{}.",
                     file.display(),
@@ -179,5 +216,103 @@ impl Shell {
             }
             other => ToolResult::err(format!("unknown tool `{other}`")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{FocusHandle, Focusable, TestAppContext, VisualTestContext, WeakEntity};
+
+    use super::*;
+
+    /// What an agent opens never takes the keyboard from where the user had
+    /// it; if the tab they were in is behind the new one, the chat gets it.
+    #[gpui::test]
+    fn agent_opens_leave_the_keyboard_alone(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        for f in ["a.md", "b.md", "c.md"] {
+            std::fs::write(root.join(f), "# hi\n").unwrap();
+        }
+        cx.update(|cx| {
+            cx.set_global(Theme::dark());
+            cx.set_global(crate::app_settings::AppSettings {
+                file: sai_settings::SettingsFile::load(root.join("settings.toml")),
+                keymap_errors: Vec::new(),
+            });
+            cx.set_global(crate::project_model::Projects::default());
+        });
+        let (shell, cx) = {
+            let root = root.clone();
+            cx.add_window_view(move |window, cx| {
+                Shell::new(root, WeakEntity::new_invalid(), window, cx)
+            })
+        };
+        let call = |name: &str, args: serde_json::Value, cx: &mut VisualTestContext| {
+            let call = sai_bridge::ToolCall {
+                window: None,
+                chat: None,
+                name: name.into(),
+                args,
+                reply: async_channel::bounded(1).0,
+            };
+            let r = shell.update_in(cx, |s, window, cx| s.handle_tool(&call, window, cx));
+            assert!(!r.is_error, "{}", r.text);
+            cx.run_until_parked();
+        };
+        let open = |f: &str, cx: &mut VisualTestContext| {
+            call("open_file", serde_json::json!({ "path": f }), cx)
+        };
+        let focus = |h: &FocusHandle, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| window.focus(h, cx));
+        };
+        let focused = |h: &FocusHandle, cx: &mut VisualTestContext| {
+            cx.update(|window, _| h.is_focused(window))
+        };
+        let (composer, pane) = shell.read_with(cx, |s, cx| {
+            let chat = s.chat.read(cx);
+            (chat.composer_focus(cx), chat.pane_focus())
+        });
+        let editor = |cx: &mut VisualTestContext| {
+            shell.read_with(cx, |s, cx| match &s.tabs[s.active] {
+                super::super::Tab::Editor(e) => e.read(cx).focus_handle(cx),
+                _ => panic!("no editor in front"),
+            })
+        };
+
+        // Nothing had it.
+        cx.update(|window, cx| window.blur(cx));
+        open("a.md", cx);
+        assert!(focused(&composer, cx));
+        // The message box, then the transcript.
+        for h in [&composer, &pane] {
+            focus(h, cx);
+            open("b.md", cx);
+            open("a.md", cx);
+            assert!(focused(h, cx));
+        }
+        // The file it opens again.
+        let a = editor(cx);
+        focus(&a, cx);
+        open("a.md", cx);
+        assert!(focused(&a, cx));
+        // A file that's now behind the one it opened.
+        open("c.md", cx);
+        assert!(focused(&composer, cx));
+        let c = editor(cx);
+        focus(&c, cx);
+        let page = serde_json::json!({ "name": "plan", "content": "- [ ] x" });
+        call("canvas_write", page, cx);
+        assert!(focused(&composer, cx));
+
+        // In a workspace behind the shown one: focus stays where it is, and
+        // is in the chat on coming back.
+        let other = cx.update(|_, cx| cx.focus_handle());
+        shell.update_in(cx, |s, window, cx| s.set_shown(false, window, cx));
+        focus(&other, cx);
+        open("a.md", cx);
+        assert!(focused(&other, cx));
+        shell.update_in(cx, |s, window, cx| s.set_shown(true, window, cx));
+        assert!(focused(&composer, cx));
     }
 }

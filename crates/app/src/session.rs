@@ -48,8 +48,13 @@ pub fn project_key(root: &Path) -> String {
 }
 
 fn path_for(root: &Path) -> PathBuf {
-    sai_settings::data_dir()
-        .join("sessions")
+    // Tests that show a workspace mustn't write among the user's.
+    let dir = if cfg!(test) {
+        std::env::temp_dir().join("sai-rs-test")
+    } else {
+        sai_settings::data_dir()
+    };
+    dir.join("sessions")
         .join(format!("{}.json", project_key(root)))
 }
 

@@ -289,6 +289,9 @@ pub struct Shell {
     host: WeakEntity<Host>,
     /// This is the workspace the window shows (others run in the background).
     shown: bool,
+    /// An agent opened a tab here while another workspace showed: coming
+    /// back focuses the chat, not that tab.
+    chat_on_show: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -471,6 +474,7 @@ impl Shell {
             _session_task: None,
             host,
             shown: true,
+            chat_on_show: false,
             _subs: subs,
         };
         this.load_layout(cx);
@@ -794,10 +798,11 @@ impl Shell {
             let h = self.settings.read(cx).focus_handle(cx);
             window.focus(&h, cx);
         } else if shown {
+            let to_chat = std::mem::take(&mut self.chat_on_show);
             let target = self
                 .tabs
                 .get(self.active)
-                .filter(|_| self.right_visible)
+                .filter(|_| self.right_visible && !to_chat)
                 .map(|_| None)
                 .unwrap_or(Some(self.chat.read(cx).composer_focus(cx)));
             match target {
