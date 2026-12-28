@@ -293,44 +293,16 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # One job per architecture, side by side: each is a fat-LTO build, and one
-  # after the other on an Intel runner took 37 minutes. No build cache: one saved
-  # by a tag's run can't be read by the next tag's.
-  macos-build:
+  # Apple silicon only. One job builds, signs and notarizes: each Mac job waits
+  # in GitHub's queue, often longer than it runs. No build cache: one saved by a
+  # tag's run can't be read by the next tag's.
+  macos:
     needs: version
     if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || contains(inputs.platforms, 'macos')
-    name: macos-build (${{ matrix.arch }})
-    strategy:
-      matrix:
-        arch: [x86_64, aarch64]
-    runs-on: macos-15
-    env:
-      MACOSX_DEPLOYMENT_TARGET: "11.0"
-      TARGET: ${{ matrix.arch }}-apple-darwin
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - name: Rust (version from rust-toolchain.toml)
-        run: |
-          rustup toolchain install --profile minimal
-          rustup target add "$TARGET"
-      - name: Build
-        run: |
-          cargo build --release -p sai-app -p sai-assist --locked --target "$TARGET"
-          mkdir out
-          cp "target/$TARGET/release/sai-rs" "target/$TARGET/release/sai-assist" out/
-      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
-        with:
-          name: macos-bin-${{ matrix.arch }}
-          path: out/*
-          if-no-files-found: error
-          retention-days: 7
-
-  # Joins the two builds into universal binaries, signs and notarizes them.
-  macos:
-    needs: [version, macos-build]
     runs-on: macos-15
     env:
       VERSION: ${{ needs.version.outputs.version }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Check the macOS signing secrets are set
@@ -345,16 +317,14 @@ jobs:
           for v in CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID; do
             [ -n "${!v}" ] || { echo "::error::Secret $v is not set (see docs/RELEASING.md)."; exit 1; }
           done
-      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
-        with:
-          path: bin
-          pattern: macos-bin-*
-      - name: Join into universal binaries
+      - name: Rust (version from rust-toolchain.toml)
+        run: rustup toolchain install --profile minimal
+      - name: Build
         run: |
+          cargo build --release -p sai-app -p sai-assist --locked
           for bin in sai-rs sai-assist; do
-            lipo -create -output "$bin" "bin/macos-bin-x86_64/$bin" "bin/macos-bin-aarch64/$bin"
-            lipo "$bin" -verify_arch x86_64 arm64
-            chmod +x "$bin" # artifacts drop the executable bit
+            lipo "target/release/$bin" -verify_arch arm64
+            cp "target/release/$bin" "$bin"
           done
       - name: Assemble sai-rs.app
         run: |
@@ -414,10 +384,11 @@ jobs:
           # Only under a fixed name (releases/latest/download links): see
           # "Checksums" for why it can't end in -macos-universal.zip.
 
-          # The zip is what the in-app updater downloads.
+          # The zip is what the in-app updater downloads. It's arm64 only, but
+          # keeps the name every version's updater looks for.
           ditto -c -k --keepParent sai-rs.app "dist/sai-rs-$VERSION-macos-universal.zip"
 
-          dmg="dist/sai-rs-$VERSION-macos-universal.dmg"
+          dmg="dist/sai-rs-$VERSION-macos-arm64.dmg"
           mkdir dmgroot && cp -R sai-rs.app dmgroot/ && ln -s /Applications dmgroot/Applications
           # Fails with "Resource busy" now and then on GitHub's runners.
           for try in 1 2 3 4 5; do

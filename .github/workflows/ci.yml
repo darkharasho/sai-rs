@@ -60,17 +60,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macos-15 (arm64) kept starving for runners; Intel queues are shorter.
-        # arm64 is tested on pushes to main (macos-arm64 below).
+        # macOS is tested on pushes to main only (macos-arm64 below).
         include:
           # Release binary size limits, in MiB: a build over its limit fails.
           # Raise one deliberately when a change is worth the bytes. Linux was
-          # 41.5 MiB with fat LTO (Dec 2026); macOS and Windows haven't been
-          # measured yet, so theirs are loose: tighten after a run.
+          # 41.5 MiB with fat LTO (Dec 2026); Windows hasn't been measured yet,
+          # so its limit is loose: tighten after a run.
           - os: ubuntu-24.04
             size_limit_mib: 48
-          - os: macos-15-intel
-            size_limit_mib: 64
           - os: windows-2022
             size_limit_mib: 64
     runs-on: ${{ matrix.os }}

@@ -31,7 +31,7 @@ gh workflow run release.yml -f platforms=ios -f store_upload=false
 | Linux x86_64 | `sai-rs-<v>-x86_64.AppImage`, `sai-rs-<v>-linux-x86_64.tar.gz`, debug info `sai-rs-<v>-linux-x86_64-debug.tar.gz` | none |
 | Linux x86_64 (Flatpak) | `sai-rs-<v>-x86_64.flatpak` (single-file bundle, `io.github.darkharasho.SaiRs`; updated by `flatpak update`, not the in-app updater) | none |
 | Windows x86_64 | `sai-rs-<v>-windows-x86_64.zip` (the updater's source), `sai-rs-<v>-windows-x86_64-setup.exe` (per-user Inno Setup installer, `packaging/windows/sai-rs.iss`) | Azure Artifact Signing (`darkharasho-signing` / `public-trust`), exe and installer |
-| macOS universal | `sai-rs-<v>-macos-universal.dmg`, `.zip` | Developer ID, notarized and stapled |
+| macOS (Apple silicon only) | `sai-rs-<v>-macos-arm64.dmg`, `sai-rs-<v>-macos-universal.zip` (the name every updater looks for) | Developer ID, notarized and stapled |
 | sai-assist (helper app) | `sai-assist-windows.exe` (signed like sai-rs.exe; also as `sai-assist-<v>-windows-x86_64.exe`), `sai-assist-linux.AppImage`, `sai-assist-macos.zip` (signed, notarized); fixed names for `releases/latest/download/` links | as above |
 
 The in-app updater only considers assets named `sai-rs-*`, so the sai-assist files never get picked up as sai-rs updates.
