@@ -85,14 +85,17 @@ class ChatItemView extends StatelessWidget {
     final t = SaiTheme.of(context);
     final c = t.colors;
     final item = this.item;
-    final resumed = item is UserItem && item.isRestartNote;
+    final restart = item is UserItem ? item.restartLabel : null;
     // Sent again before the agent did anything: one card stands for all.
-    if (resumed) {
+    if (restart != null) {
       final p = previous;
-      if (p is UserItem && p.isRestartNote) return const SizedBox.shrink();
+      if (p is UserItem && p.restartLabel == restart) {
+        return const SizedBox.shrink();
+      }
     }
     final body = switch (item) {
-      UserItem(:final text) when resumed => _Resumed(
+      UserItem(:final text) when restart != null => _Resumed(
+        label: restart,
         text: text,
         open: chat.expanded.contains('resumed:$index'),
         onTap: () => controller.toggle('resumed:$index'),
@@ -157,7 +160,7 @@ class ChatItemView extends StatelessWidget {
         ),
       ),
     };
-    final band = item is UserItem && !resumed;
+    final band = item is UserItem && restart == null;
     final tight = dense && (item is ToolItem || item is ThinkingItem);
     return Padding(
       padding: EdgeInsets.fromLTRB(
@@ -327,16 +330,18 @@ class _Line extends StatelessWidget {
   }
 }
 
-/// sai-rs restarted and told the agent to carry on: one line, with what it
-/// was told when opened.
+/// What sai-rs told the agent around a restart: one line ([label]), with
+/// the message when opened.
 class _Resumed extends StatelessWidget {
   const _Resumed({
+    required this.label,
     required this.text,
     required this.open,
     required this.onTap,
     this.dense = false,
   });
 
+  final String label;
   final String text;
   final bool open;
   final VoidCallback onTap;
@@ -364,7 +369,7 @@ class _Resumed extends StatelessWidget {
                 const SizedBox(width: SaiSpace.s),
                 Expanded(
                   child: Text(
-                    'Resumed after a restart',
+                    label,
                     style: t.caption.copyWith(color: c.muted),
                   ),
                 ),

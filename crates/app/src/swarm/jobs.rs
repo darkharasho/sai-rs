@@ -185,7 +185,7 @@ impl PeerView {
             return div().into_any_element();
         }
         let body = match item {
-            _ if restart::is_note(item) => line(t.muted, format!("↻ {}", restart::LABEL)),
+            _ if let Some(says) = restart::label(item) => line(t.muted, format!("↻ {says}")),
             Item::User(text) => div()
                 .px(px(space::M))
                 .py(px(space::S))

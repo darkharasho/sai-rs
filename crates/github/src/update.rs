@@ -66,6 +66,16 @@ pub fn current_install() -> io::Result<Install> {
     Ok(Install::Exe(exe))
 }
 
+/// The program that starts this copy again.
+pub fn current_program() -> io::Result<PathBuf> {
+    Ok(match current_install() {
+        Ok(Install::AppImage(p) | Install::Exe(p)) => p,
+        // Not from a bundle (a development build).
+        Err(_) => std::env::current_exe()?,
+        Ok(Install::MacBundle(b)) => b.join("Contents/MacOS/sai-rs"),
+    })
+}
+
 /// The AppImage this process runs from, if any. `$APPIMAGE` alone isn't
 /// proof: it's inherited by everything another AppImage app starts (its
 /// terminals, its child processes), and trusting it would overwrite that

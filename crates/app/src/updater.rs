@@ -15,7 +15,9 @@ actions!(
         /// Download and install the available update.
         InstallUpdate,
         /// Restart into the installed update.
-        RestartToUpdate
+        RestartToUpdate,
+        /// Restart sai-rs; working chats can pause first and carry on after.
+        RestartApp
     ]
 );
 
@@ -85,6 +87,7 @@ pub fn init(cx: &mut App) {
     if sai_host::flatpak() {
         return;
     }
+    cx.on_action(|_: &RestartApp, cx| restart_app(cx));
     update::cleanup();
     cx.on_action(|_: &CheckForUpdates, cx| check(true, cx));
     cx.on_action(|_: &InstallUpdate, cx| install(cx));
@@ -252,9 +255,18 @@ fn restart(cx: &mut App) {
         install(cx);
         return;
     }
-    // Unsaved files and running chats get asked about first.
-    crate::host::quit(cx, |cx| {
-        let _ = restart_now(cx);
+    restart_app(cx);
+}
+
+/// Restart, into the installed update if there's one. Unsaved files get
+/// asked about first, and working chats can pause.
+fn restart_app(cx: &mut App) {
+    crate::host::quit_as("Restart", cx, |cx| {
+        if restart_now(cx).is_err() {
+            // Still here: paused chats go back to work.
+            crate::resume::unfreeze(cx);
+            crate::pause::call_off(cx);
+        }
     });
 }
 
@@ -269,8 +281,16 @@ pub fn restart_unasked(cx: &mut App) -> Result<(), String> {
 pub const REOPEN: &str = "--reopen";
 
 fn restart_now(cx: &mut App) -> Result<(), String> {
-    let Some(program) = cx.global::<UpdateState>().installed.clone() else {
-        return Err("no update is installed".into());
+    let program = match cx.global::<UpdateState>().installed.clone() {
+        Some(p) => p,
+        None => match update::current_program() {
+            Ok(p) => p,
+            Err(e) => {
+                let e = format!("Couldn't restart: {e}");
+                set(cx, |s| s.status = Some(e.clone().into()));
+                return Err(e);
+            }
+        },
     };
     let host = cx
         .active_window()

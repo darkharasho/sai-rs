@@ -868,6 +868,8 @@ impl ProjectModel {
         } else {
             !core.queued.is_empty()
         };
+        // Pausing isn't finishing.
+        let more = more || core.pausing;
         let notify = notification_for(&events, &core.transcript, more)
             .map(|(kind, message)| (kind, message, title_of(id, &core.transcript)));
         if !shown && !core.live() {
@@ -1052,7 +1054,49 @@ impl ProjectModel {
     /// The next queued message, to send now.
     pub fn pop_queued(&mut self, id: &str) -> Option<String> {
         let c = self.chats.get_mut(id)?;
-        (!c.queued.is_empty()).then(|| c.queued.remove(0))
+        (!c.queued.is_empty() && !c.pausing).then(|| c.queued.remove(0))
+    }
+
+    /// Ask a working chat to pause for a restart; its queue waits from here
+    /// on. Whether the agent was told: one that can't take messages mid-turn
+    /// just isn't sent more once its turn ends.
+    pub fn ask_to_pause(&mut self, id: &str, text: &str, cx: &mut Context<Self>) -> bool {
+        let Some(c) = self.chats.get_mut(id) else {
+            return false;
+        };
+        c.pausing = true;
+        if c.transcript.busy {
+            matches!(self.inject(id, text, cx), Some(Ok(Injected::Sent)))
+        } else if !c.transcript.background.is_empty() {
+            // Between turns, with work in the background it may want to stop.
+            self.send(id, text.into(), None, cx).is_ok()
+        } else {
+            false
+        }
+    }
+
+    /// The restart was called off: queued messages go out again, after
+    /// `note` (if the chat was asked to pause). Returns what to send now, if
+    /// no turn is running.
+    pub fn pause_over(
+        &mut self,
+        id: &str,
+        note: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let c = self.chats.get_mut(id)?;
+        c.pausing = false;
+        if let Some(note) = note {
+            c.queued.insert(0, note.into());
+            cx.emit(ProjectEvent::Queued {
+                chat_id: id.to_string(),
+            });
+        }
+        if c.transcript.busy {
+            None
+        } else {
+            self.pop_queued(id)
+        }
     }
 
     /// Stop the running turn; `first` goes out ahead of the queue once it
@@ -1204,10 +1248,11 @@ impl ProjectModel {
     /// (it isn't running): out of the transcript, as sent.
     pub fn take_lost_injected(&mut self, id: &str, cx: &mut Context<Self>) -> Vec<String> {
         let before = self.status(id);
-        let lost = match self.chats.get_mut(id) {
+        let mut lost = match self.chats.get_mut(id) {
             Some(c) if c.session.is_none() => std::mem::take(&mut c.transcript.injected),
             _ => Vec::new(),
         };
+        lost.retain(|t| !sai_chat::restart::is_pause(t));
         if !lost.is_empty() {
             if let Some(c) = self.chats.get_mut(id) {
                 c.reset_due = true;

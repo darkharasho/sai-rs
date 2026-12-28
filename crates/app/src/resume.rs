@@ -25,7 +25,7 @@ use std::{
 };
 
 use gpui::{App, Entity, EntityId, Global, Subscription};
-use sai_chat::restart::NOTE;
+use sai_chat::restart::{CALLED_OFF, NOTE, PLANNED, is_pause};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -54,6 +54,9 @@ pub struct Entry {
     /// It was cut off and won't resume; kept so that agent is told.
     #[serde(default)]
     pub stopped: bool,
+    /// It had paused for the restart (`crate::pause`).
+    #[serde(default)]
+    pub paused: bool,
 }
 
 /// What a restart did to a chat that was working.
@@ -133,11 +136,14 @@ pub fn working(cx: &App) -> Vec<Entry> {
             let Some(log) = core.log_path.clone() else {
                 continue;
             };
-            if !core.live() {
+            let told = crate::pause::told(id, cx);
+            if !core.live() && !told {
                 continue;
             }
             let mut queued = core.transcript.injected.clone();
             queued.extend(core.queued.iter().cloned());
+            // About this restart, or one that didn't happen.
+            queued.retain(|t| !is_pause(t) && t != CALLED_OFF);
             out.push(Entry {
                 chat_id: core.chat_id.clone(),
                 project: core.project.clone(),
@@ -145,6 +151,7 @@ pub fn working(cx: &App) -> Vec<Entry> {
                 queued,
                 agent: from_agent(core.origin.as_deref()),
                 stopped: false,
+                paused: told && !core.transcript.busy,
             });
         }
     }
@@ -204,7 +211,10 @@ pub fn cut(id: &str, cx: &App) -> Option<Cut> {
     let st = r.0.borrow();
     let has = |l: &[Entry]| l.iter().any(|e| e.chat_id == id);
     // While quitting, the journal is what the next start resumes.
-    if has(&st.pending) || (st.frozen && st.last.as_deref().is_some_and(has)) {
+    if crate::pause::told(id, cx)
+        || has(&st.pending)
+        || (st.frozen && st.last.as_deref().is_some_and(has))
+    {
         return Some(Cut::Resuming);
     }
     has(&st.stopped).then_some(Cut::Stopped)
@@ -282,6 +292,24 @@ pub fn freeze(cx: &mut App) {
     };
     save(&r, cx);
     r.0.borrow_mut().frozen = true;
+}
+
+/// Quitting didn't happen after all: keep the journal again.
+pub fn unfreeze(cx: &mut App) {
+    if let Some(r) = cx.try_global::<Resume>().cloned() {
+        r.0.borrow_mut().frozen = false;
+        save(&r, cx);
+    }
+}
+
+/// Send `text` to idle chat `id` of `model`, held until that turn is over.
+pub fn send_now(model: &Entity<ProjectModel>, id: &str, text: String, cx: &mut App) {
+    match cx.try_global::<Resume>().cloned() {
+        Some(r) => send_held(&r, model, id, text, cx),
+        None => {
+            let _ = model.update(cx, |m, cx| m.send(id, text, None, cx));
+        }
+    }
 }
 
 /// Keep every working chat running whatever lets go of it (windows
@@ -453,7 +481,8 @@ fn resume_one(r: &Resume, e: Entry, cx: &mut App) {
             r.0.borrow_mut()
                 .held
                 .insert(id.clone(), (model.clone(), lease));
-            let sent = model.update(cx, |m, cx| m.send(&id, NOTE.to_string(), None, cx));
+            let note = if e.paused { PLANNED } else { NOTE };
+            let sent = model.update(cx, |m, cx| m.send(&id, note.to_string(), None, cx));
             if sent.is_ok() {
                 let at = model
                     .read(cx)
@@ -496,6 +525,7 @@ mod tests {
             queued: vec!["next".into()],
             agent: false,
             stopped: false,
+            paused: false,
         };
         write(&path, std::slice::from_ref(&e));
         assert_eq!(read(&path), vec![e]);
@@ -672,6 +702,7 @@ mod tests {
                 queued: Vec::new(),
                 agent: false,
                 stopped: false,
+                paused: false,
             }],
         );
         cx.update(|cx| {
@@ -757,6 +788,7 @@ mod tests {
                 queued: Vec::new(),
                 agent: false,
                 stopped: false,
+                paused: false,
             }],
         );
         // The next start.

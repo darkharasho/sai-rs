@@ -219,6 +219,8 @@ pub struct ChatCore {
     pub(crate) last_turn: Option<Duration>,
     /// Messages typed while a turn was running; sent in order afterwards.
     pub(crate) queued: Vec<String>,
+    /// Asked to pause for a restart: queued messages wait.
+    pub(crate) pausing: bool,
     /// Background work just ended between turns; Claude reports on it in a
     /// turn of its own, so the agent must live until that turn is done.
     pub(crate) report_due: bool,
@@ -264,6 +266,7 @@ impl ChatCore {
             turn_started: None,
             last_turn: None,
             queued: Vec::new(),
+            pausing: false,
             report_due: false,
             inject_noticed: false,
             origin: None,
@@ -302,6 +305,7 @@ impl ChatCore {
     pub(crate) fn stop_session(&mut self) -> Vec<String> {
         self.reset_due |= !self.transcript.injected.is_empty() || !self.queued.is_empty();
         let mut unsent = std::mem::take(&mut self.transcript.injected);
+        unsent.retain(|t| !sai_chat::restart::is_pause(t));
         unsent.append(&mut self.queued);
         self.session = None;
         self.events = None;
@@ -322,7 +326,8 @@ impl ChatCore {
     /// queued (as typed) ahead of the others, for after the next turn.
     pub(crate) fn stop_keeping_queue(&mut self) {
         self.reset_due |= !self.transcript.injected.is_empty();
-        let injected = std::mem::take(&mut self.transcript.injected);
+        let mut injected = std::mem::take(&mut self.transcript.injected);
+        injected.retain(|t| !sai_chat::restart::is_pause(t));
         let mut queued: Vec<String> = injected.iter().map(|t| self.uninject(t)).collect();
         queued.append(&mut self.queued);
         self.stop_session();
@@ -345,6 +350,8 @@ impl ChatCore {
         let refused: Vec<String> = events
             .iter()
             .filter_map(|e| match e {
+                // The turn it asked to end is over.
+                ChatEvent::InjectFailed { text } if sai_chat::restart::is_pause(text) => None,
                 ChatEvent::InjectFailed { text } => Some(text.clone()),
                 _ => None,
             })
@@ -407,10 +414,11 @@ impl ChatCore {
         }
         if self.session.is_none() && !self.transcript.injected.is_empty() {
             self.reset_due = true;
-            let lost = std::mem::take(&mut self.transcript.injected);
+            let mut lost = std::mem::take(&mut self.transcript.injected);
+            lost.retain(|t| !sai_chat::restart::is_pause(t));
             self.unsent_notice(lost, "injected");
         }
-        if !self.transcript.busy && !self.queued.is_empty() {
+        if !self.transcript.busy && !self.pausing && !self.queued.is_empty() {
             let next = self.queued.remove(0);
             let sent = self.session.as_mut().is_some_and(|s| s.send(&next).is_ok());
             if sent {

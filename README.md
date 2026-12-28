@@ -110,7 +110,7 @@ Download the build for your platform from [**Releases**](https://github.com/dark
 
 The Flatpak pulls the GNOME runtime from Flathub and runs your own tools from the host through `flatpak-spawn --host`: the provider CLIs, git and your login shell. It updates when you install each new bundle; it doesn't update itself.
 
-The other builds update themselves. When a new release is out, the status bar shows `update <version> available`; click it, then click `restart to update`. To turn the check off, set `[update] check = false`. For a computer nobody sits at, turn on **Update automatically when idle** in Settings: it installs a new release once no chat, terminal command or unsaved file would be interrupted and nobody has used it for 10 minutes. See [docs/RELEASING.md](docs/RELEASING.md) for how releases are cut.
+The other builds update themselves. When a new release is out, the status bar shows `update <version> available`; click it, then click `restart to update`. If chats are working, choose **Pause, Then Restart**: each is asked to stop at a safe point, and carries on after the restart. **Restart app** in the command palette does the same without an update. To turn the check off, set `[update] check = false`. For a computer nobody sits at, turn on **Update automatically when idle** in Settings: it installs a new release once no chat, terminal command or unsaved file would be interrupted and nobody has used it for 10 minutes. See [docs/RELEASING.md](docs/RELEASING.md) for how releases are cut.
 
 ## sai-assist: remote help for a friend
 

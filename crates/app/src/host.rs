@@ -179,19 +179,28 @@ fn hosts(cx: &App) -> Vec<WindowHandle<Host>> {
 /// every window, then saving each workspace's session. `then` does the
 /// quitting (or restarts into an update).
 pub fn quit(cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
-    // Actions arrive mid window update, when that window's workspaces
-    // can't be read; look once it's done.
-    cx.defer(move |cx| quit_now(cx, then));
+    quit_as("Quit", cx, then);
 }
 
-fn quit_now(cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
+/// [`quit`], called `verb` ("Restart") in its questions.
+pub fn quit_as(verb: &'static str, cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
+    // Actions arrive mid window update, when that window's workspaces
+    // can't be read; look once it's done.
+    cx.defer(move |cx| quit_now(verb, cx, then));
+}
+
+fn quit_now(verb: &'static str, cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
+    if crate::pause::active(cx) {
+        crate::pause::ask(cx);
+        return;
+    }
     let all = hosts(cx);
     let shells: Vec<Entity<Shell>> = all
         .iter()
         .filter_map(|h| h.read(cx).ok().map(|h| h.shells.clone()))
         .flatten()
         .collect();
-    let loss = Loss::quitting(&shells, cx);
+    let mut loss = Loss::quitting(&shells, cx);
     if loss.is_empty() {
         finish_quit(&all, cx);
         then(cx);
@@ -205,15 +214,47 @@ fn quit_now(cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
         then(cx);
         return;
     };
-    let Ok(answer) = target.update(cx, |_, window, cx| {
-        window.activate_window();
-        ask(&loss, "Quit sai-rs?", "Quit", window, cx)
-    }) else {
-        return;
-    };
+    let title = format!("{verb} sai-rs?");
+    // Chats that resume can pause first; files are asked about before that.
+    let chats = loss.resumes && loss.chats.chats > 0;
+    let chats = chats.then(|| std::mem::take(&mut loss.chats));
     cx.spawn(async move |cx| {
-        if !settle(answer.await, &shells, "Quit", target.into(), cx).await {
-            return;
+        let mut discard = false;
+        if !loss.is_empty() {
+            let Some(d) = ask_files(&loss, &title, verb, &shells, target, cx).await else {
+                return;
+            };
+            discard = d;
+        }
+        if let Some(chats) = chats {
+            let Ok(answer) = target.update(cx, |_, window, cx| {
+                window.activate_window();
+                ask_chats(chats, &title, verb, window, cx)
+            }) else {
+                return;
+            };
+            match answer.await {
+                Some(0) => {
+                    let ready = cx.update(|cx| crate::pause::wait(verb, cx));
+                    if !ready.await {
+                        return;
+                    }
+                    // Edited while the chats paused.
+                    let mut loss = cx.update(|cx| quitting_now(cx));
+                    loss.chats = ChatLoss::default();
+                    if !discard
+                        && !loss.is_empty()
+                        && ask_files(&loss, &title, verb, &shells, target, cx)
+                            .await
+                            .is_none()
+                    {
+                        cx.update(crate::pause::call_off);
+                        return;
+                    }
+                }
+                Some(1) => {}
+                _ => return,
+            }
         }
         cx.update(|cx| {
             finish_quit(&hosts(cx), cx);
@@ -221,6 +262,63 @@ fn quit_now(cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
         });
     })
     .detach();
+}
+
+/// Ask about `loss`, and save or not. `None` to stay; else whether files
+/// were left unsaved on purpose.
+async fn ask_files(
+    loss: &Loss,
+    title: &str,
+    verb: &'static str,
+    shells: &[Entity<Shell>],
+    target: WindowHandle<Host>,
+    cx: &mut AsyncApp,
+) -> Option<bool> {
+    let answer = target
+        .update(cx, |_, window, cx| {
+            window.activate_window();
+            ask(loss, title, verb, window, cx)
+        })
+        .ok()?
+        .await;
+    let discard = answer == Answer::Discard;
+    settle(answer, shells, verb, target.into(), cx)
+        .await
+        .then_some(discard)
+}
+
+/// Whether working chats pause first (0), are cut off (1) or it's off.
+fn ask_chats(
+    chats: ChatLoss,
+    title: &str,
+    verb: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl Future<Output = Option<usize>> + use<> {
+    let n = chats.chats;
+    let detail = format!(
+        "{} working. {} can first be asked to stop at a safe point, which may take a few minutes. Either way {} when sai-rs starts again.",
+        if n == 1 {
+            "A chat is".into()
+        } else {
+            format!("{n} chats are")
+        },
+        if n == 1 { "It" } else { "They" },
+        if n == 1 {
+            "it carries on"
+        } else {
+            "they carry on"
+        },
+    );
+    let (pause, now) = (format!("Pause, Then {verb}"), format!("{verb} Now"));
+    let answer = window.prompt(
+        PromptLevel::Warning,
+        title,
+        Some(&detail),
+        &[&pause, &now, "Cancel"],
+        cx,
+    );
+    async move { answer.await.ok() }
 }
 
 fn quitting_now(cx: &App) -> Loss {
@@ -234,6 +332,9 @@ fn quitting_now(cx: &App) -> Loss {
 
 /// What quitting now would lose or interrupt, in a few words.
 pub fn would_lose(cx: &App) -> Option<String> {
+    if crate::pause::active(cx) {
+        return Some("chats are pausing for a restart".into());
+    }
     let loss = quitting_now(cx);
     match (loss.chats.chats, loss.files.is_empty()) {
         (0, true) => None,

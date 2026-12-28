@@ -31,6 +31,7 @@ mod notifications;
 mod onboarding;
 mod open_files;
 mod palette;
+mod pause;
 mod plugins_panel;
 mod project_model;
 mod prompt;

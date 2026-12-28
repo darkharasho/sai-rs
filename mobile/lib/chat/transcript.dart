@@ -171,11 +171,22 @@ sealed class TextItem extends Item {
 /// was working (`sai_chat::restart` on the desktop).
 const restartNote = 'sai-rs restarted (it was closed, updated or crashed)';
 
+/// How the desktop asks a working chat to pause for a restart, and how it
+/// says there's none after all.
+const restartPause = 'sai-rs is about to restart, and the user wants';
+const restartCalledOff = "sai-rs isn't restarting after all:";
+
 class UserItem extends TextItem {
   UserItem(super.text);
 
-  /// Sent by sai-rs after a restart, not by the user: a small card.
-  bool get isRestartNote => text.startsWith(restartNote);
+  /// What the small card says for a message sai-rs sent around a restart;
+  /// null for what the user wrote.
+  String? get restartLabel {
+    if (text.startsWith(restartNote)) return 'Resumed after a restart';
+    if (text.startsWith(restartPause)) return 'Asked to pause for a restart';
+    if (text.startsWith(restartCalledOff)) return 'Restart called off';
+    return null;
+  }
 
   @override
   String get kind => 'user';

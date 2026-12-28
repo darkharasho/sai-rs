@@ -160,6 +160,21 @@ void main() {
     expect(find.textContaining('Pick up.'), findsOneWidget);
   });
 
+  testWidgets('a_pause_for_a_restart_is_a_card', (tester) async {
+    final desk = ChatDesk(
+      snap([
+        item('user', 'go'),
+        item('user', '$restartPause working chats to pause first.'),
+        item('assistant', 'Stopped after the tests.'),
+        item('user', '$restartCalledOff the user called it off.'),
+      ]),
+    );
+    await openChat(tester, desk);
+    expect(find.text('Asked to pause for a restart'), findsOneWidget);
+    expect(find.text('Restart called off'), findsOneWidget);
+    expect(find.textContaining('chats to pause first'), findsNothing);
+  });
+
   testWidgets('approval_allow_sends_respond', (tester) async {
     final desk = ChatDesk(
       snap([

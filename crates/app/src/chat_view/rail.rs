@@ -101,7 +101,7 @@ impl QuestionRail {
             .enumerate()
             .filter_map(|(ix, item)| match item {
                 // Not a question of the user's.
-                _ if sai_chat::restart::is_note(item) => None,
+                _ if sai_chat::restart::label(item).is_some() => None,
                 Item::User(text) => Some((ix, first_line(text))),
                 _ => None,
             })

@@ -79,6 +79,21 @@ impl Shell {
                     .map(|n| div().px(px(space::M)).text_color(t.accent).child(n)),
             )
             .child(div().flex_1())
+            .children(crate::pause::chip(cx).map(|text| {
+                div()
+                    .id("pause-chip")
+                    .h_full()
+                    .px(px(space::M))
+                    .flex()
+                    .items_center()
+                    .border_l_1()
+                    .border_color(t.line)
+                    .text_color(t.accent)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.raised))
+                    .on_click(|_, _, cx| cx.defer(crate::pause::ask))
+                    .child(text)
+            }))
             .children(
                 cx.try_global::<crate::updater::UpdateState>()
                     .and_then(|u| {

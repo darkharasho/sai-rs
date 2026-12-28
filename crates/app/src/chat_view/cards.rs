@@ -60,6 +60,11 @@ impl ChatView {
                 .children(injected.iter().map(|text| {
                     let (sent, rest) = sai_chat::comments::split(text);
                     let (rest, attached) = sai_chat::attachments::split(rest);
+                    let rest = if restart::is_pause(&rest) {
+                        "Pause for a restart".into()
+                    } else {
+                        rest
+                    };
                     let lines: Vec<&str> = rest.trim().lines().collect();
                     let mut shown = lines
                         .iter()
@@ -194,11 +199,11 @@ impl ChatView {
         let Some(item) = self.core(cx).transcript.items.get(ix) else {
             return div().into_any_element();
         };
-        let resumed = restart::is_note(item);
-        if resumed && restart::is_repeat(&self.core(cx).transcript.items, ix) {
+        let note = restart::label(item);
+        if note.is_some() && restart::is_repeat(&self.core(cx).transcript.items, ix) {
             return div().into_any_element();
         }
-        let user = matches!(item, Item::User(_)) && !resumed;
+        let user = matches!(item, Item::User(_)) && note.is_none();
         let (speaker, body): (Option<(SharedString, gpui::Rgba)>, AnyElement) = if is_activity(item)
         {
             // A run of thinking and tool calls draws once, from its first item.
@@ -214,9 +219,9 @@ impl ChatView {
                     let (id, input) = (id.clone(), input.clone());
                     (None, self.watch_card(ix, &id, &input, &t, cx))
                 }
-                Item::User(text) if resumed => {
+                Item::User(text) if let Some(says) = note => {
                     let text = text.clone();
-                    (None, self.resumed_card(ix, text, &t, cx))
+                    (None, self.restart_card(ix, says, text, &t, cx))
                 }
                 Item::User(_) => (Some(("You".into(), t.fg)), self.item_body(ix, cx)),
                 Item::Assistant(_) => {
@@ -272,11 +277,12 @@ impl ChatView {
         }
     }
 
-    /// sai-rs restarted and told the agent to carry on: one line, with what
-    /// it was told (`text`) when open.
-    fn resumed_card(
+    /// What sai-rs told the agent around a restart: one line (`says`), with
+    /// the message (`text`) when open.
+    fn restart_card(
         &self,
         ix: usize,
+        says: &'static str,
         text: String,
         t: &Theme,
         cx: &mut Context<Self>,
@@ -304,7 +310,7 @@ impl ChatView {
                     .items_center()
                     .gap(px(space::S))
                     .child(icon(t, Icon::Reload).text_color(t.accent))
-                    .child(restart::LABEL)
+                    .child(says)
                     .child(caret(t, open).text_color(t.faint)),
             )
             .when(open, |d| d.child(div().text_color(t.faint).child(text)));
