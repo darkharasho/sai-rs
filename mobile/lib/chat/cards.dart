@@ -368,10 +368,7 @@ class _Resumed extends StatelessWidget {
                 SaiIcon(SaiIcons.retry, color: c.accent),
                 const SizedBox(width: SaiSpace.s),
                 Expanded(
-                  child: Text(
-                    label,
-                    style: t.caption.copyWith(color: c.muted),
-                  ),
+                  child: Text(label, style: t.caption.copyWith(color: c.muted)),
                 ),
                 SaiIcon(
                   open ? SaiIcons.chevronDown : SaiIcons.chevronRight,
