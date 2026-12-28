@@ -765,17 +765,41 @@ impl Shell {
             .collect()
     }
 
-    /// Save every editor with changes. Returns the titles still unsaved
-    /// (a failed write, or a file with no path).
-    pub fn save_all(&mut self, cx: &mut Context<Self>) -> Vec<SharedString> {
+    /// Save every editor with changes. Returns those still unsaved (a
+    /// failed write, a file changed on disk or one with no path), with why.
+    pub fn save_all(&mut self, cx: &mut Context<Self>) -> Vec<(Entity<Editor>, String)> {
+        let mut left = Vec::new();
         for tab in &self.tabs {
             if let Tab::Editor(e) = tab
                 && e.read(cx).is_dirty()
             {
                 e.update(cx, |e, cx| e.save_now(cx));
+                let now = e.read(cx);
+                if now.is_dirty() {
+                    left.push((
+                        e.clone(),
+                        format!("{}: {}", now.title(), now.save_problem()),
+                    ));
+                }
             }
         }
-        self.unsaved(cx)
+        left
+    }
+
+    /// Bring `editor`'s tab to the front.
+    pub fn show_editor(
+        &mut self,
+        editor: &Entity<Editor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ix = self
+            .tabs
+            .iter()
+            .position(|t| matches!(t, Tab::Editor(e) if e == editor));
+        if let Some(ix) = ix {
+            self.activate(ix, window, cx);
+        }
     }
 
     /// Write the session file now, before a quit or close, instead of

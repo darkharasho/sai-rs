@@ -47,14 +47,19 @@ pub fn project_key(root: &Path) -> String {
     format!("{safe}-{:016x}", h.finish())
 }
 
-fn path_for(root: &Path) -> PathBuf {
-    // Tests that show a workspace mustn't write among the user's.
-    let dir = if cfg!(test) {
+/// Where open workspaces, recents and sessions are kept. Tests that show a
+/// window mustn't write over the user's.
+pub fn state_dir() -> PathBuf {
+    if cfg!(test) {
         std::env::temp_dir().join("sai-rs-test")
     } else {
         sai_settings::data_dir()
-    };
-    dir.join("sessions")
+    }
+}
+
+fn path_for(root: &Path) -> PathBuf {
+    state_dir()
+        .join("sessions")
         .join(format!("{}.json", project_key(root)))
 }
 

@@ -6,11 +6,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    AnyWindowHandle, App, AppContext, Context, Entity, EntityId, FocusHandle, Focusable,
+    AnyWindowHandle, App, AppContext, AsyncApp, Context, Entity, EntityId, FocusHandle, Focusable,
     InteractiveElement, IntoElement, ParentElement, PromptLevel, Render, SharedString, Styled,
     Subscription, Window, WindowHandle, div,
 };
 
+use crate::editor_view::Editor;
 use crate::project_model::{ChatLoss, Holding, Projects, chats_lost, unsaved_device_files};
 use crate::shell::Shell;
 
@@ -211,14 +212,10 @@ fn quit_now(cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
         return;
     };
     cx.spawn(async move |cx| {
-        let answer = answer.await;
+        if !settle(answer.await, &shells, "Quit", target.into(), cx).await {
+            return;
+        }
         cx.update(|cx| {
-            if answer == Answer::Cancel {
-                return;
-            }
-            if answer == Answer::Save && !save_all(&shells, cx) {
-                return;
-            }
             finish_quit(&hosts(cx), cx);
             then(cx);
         });
@@ -259,35 +256,104 @@ pub fn quit_unasked(
     then(cx)
 }
 
+/// The files a save couldn't write.
+#[derive(Default)]
+struct Unsaved {
+    /// "notes.md: its folder is gone", one per file.
+    lines: Vec<String>,
+    /// The first one open in a tab.
+    tab: Option<(Entity<Shell>, Entity<Editor>)>,
+}
+
 /// Save every unsaved file in `shells`, and the unsaved edits paired
-/// devices left. On a failure, says which files in their workspace (device
-/// edits: the first one) and returns false.
-fn save_all(shells: &[Entity<Shell>], cx: &mut App) -> bool {
-    let mut ok = true;
-    let failed: Vec<String> = Projects::list(cx)
-        .into_iter()
-        .flat_map(|m| m.update(cx, |m, _| m.save_buffers()))
-        .collect();
-    if !failed.is_empty() {
-        ok = false;
-        if let Some(s) = shells.first() {
-            s.update(cx, |s, cx| {
-                s.set_notice(format!("Couldn't save {}", failed.join(", ")), cx)
-            });
+/// devices left.
+fn save_all(shells: &[Entity<Shell>], cx: &mut App) -> Unsaved {
+    let mut out = Unsaved::default();
+    for s in shells {
+        for (editor, line) in s.update(cx, |s, cx| s.save_all(cx)) {
+            out.lines.push(line);
+            out.tab.get_or_insert_with(|| (s.clone(), editor));
         }
     }
-    for s in shells {
-        let left = s.update(cx, |s, cx| {
-            let left = s.save_all(cx);
-            if !left.is_empty() {
-                let names: Vec<&str> = left.iter().map(|n| n.as_ref()).collect();
-                s.set_notice(format!("Couldn't save {}", names.join(", ")), cx);
-            }
-            left
-        });
-        ok &= left.is_empty();
+    for name in Projects::list(cx)
+        .into_iter()
+        .flat_map(|m| m.update(cx, |m, _| m.save_buffers()))
+        .collect::<Vec<_>>()
+    {
+        out.lines.push(format!(
+            "{name}: edits from a paired device couldn't be saved"
+        ));
     }
-    ok
+    out
+}
+
+/// Carry out the user's `answer`: whether to go ahead. When Save can't
+/// write every file, says which and why in `window`, and asks again.
+async fn settle(
+    answer: Answer,
+    shells: &[Entity<Shell>],
+    go: &str,
+    window: AnyWindowHandle,
+    cx: &mut AsyncApp,
+) -> bool {
+    match answer {
+        Answer::Cancel => return false,
+        Answer::Discard => return true,
+        Answer::Save => {}
+    }
+    let left = cx.update(|cx| save_all(shells, cx));
+    if left.lines.is_empty() {
+        return true;
+    }
+    let mut detail = left.lines.iter().take(5).cloned().collect::<Vec<_>>();
+    if left.lines.len() > 5 {
+        detail.push(format!("and {} more", left.lines.len() - 5));
+    }
+    let title = match left.lines.len() {
+        1 => "Couldn't save a file".to_string(),
+        n => format!("Couldn't save {n} files"),
+    };
+    let anyway = format!("{go} Without Saving");
+    // The first button is Enter's: never the one that loses edits.
+    let buttons: Vec<&str> = match left.tab {
+        Some(_) => vec!["Show File", &anyway, "Cancel"],
+        None => vec!["Cancel", &anyway],
+    };
+    let Ok(answer) = window.update(cx, |_, window, cx| {
+        window.prompt(
+            PromptLevel::Warning,
+            &title,
+            Some(&detail.join("\n")),
+            &buttons,
+            cx,
+        )
+    }) else {
+        return false;
+    };
+    match answer.await {
+        Ok(1) => true,
+        Ok(0) => {
+            if let Some((shell, editor)) = left.tab {
+                cx.update(|cx| show_file(&shell, &editor, cx));
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Bring a file's window, workspace and tab to the front.
+fn show_file(shell: &Entity<Shell>, editor: &Entity<Editor>, cx: &mut App) {
+    for h in hosts(cx) {
+        let _ = h.update(cx, |h, window, cx| {
+            let Some(ix) = h.shells.iter().position(|s| s == shell) else {
+                return;
+            };
+            window.activate_window();
+            h.activate(ix, window, cx);
+            shell.update(cx, |s, cx| s.show_editor(editor, window, cx));
+        });
+    }
 }
 
 fn finish_quit(all: &[WindowHandle<Host>], cx: &mut App) {
@@ -366,7 +432,7 @@ struct Saved {
 }
 
 fn saved_path() -> PathBuf {
-    sai_settings::data_dir().join("open-workspaces.json")
+    crate::session::state_dir().join("open-workspaces.json")
 }
 
 /// Last launch's windows. Read once before the first window opens, because
@@ -437,15 +503,12 @@ impl Host {
             return true;
         }
         let answer = ask(&loss, "Close this window?", "Close", window, cx);
+        let (shells, handle) = (self.shells.clone(), self.window);
         cx.spawn_in(window, async move |this, cx| {
-            let answer = answer.await;
+            if !settle(answer.await, &shells, "Close", handle, cx).await {
+                return;
+            }
             let _ = this.update_in(cx, |this, window, cx| {
-                if answer == Answer::Cancel {
-                    return;
-                }
-                if answer == Answer::Save && !save_all(&this.shells.clone(), cx) {
-                    return;
-                }
                 this.before_close(cx);
                 window.remove_window();
             });
@@ -614,15 +677,12 @@ impl Host {
             window,
             cx,
         );
-        let id = shell.entity_id();
+        let (id, handle) = (shell.entity_id(), self.window);
         cx.spawn_in(window, async move |this, cx| {
-            let answer = answer.await;
+            if !settle(answer.await, &[shell], "Close", handle, cx).await {
+                return;
+            }
             let _ = this.update_in(cx, |this, window, cx| {
-                if answer == Answer::Cancel
-                    || (answer == Answer::Save && !save_all(std::slice::from_ref(&shell), cx))
-                {
-                    return;
-                }
                 if let Some(ix) = this.shells.iter().position(|s| s.entity_id() == id) {
                     if this.shells.len() <= 1 {
                         // The window goes with it; that's agreed to already.
@@ -784,9 +844,95 @@ mod tests {
             )
         );
         // Save and Quit saves them.
-        cx.update(|cx| assert!(save_all(&[], cx)));
+        cx.update(|cx| assert!(save_all(&[], cx).lines.is_empty()));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "one two\n");
         assert_eq!(quit(cx), (true, String::new()));
+    }
+
+    /// Save and Quit with a file that can't be saved says so, and quits
+    /// only when told to go without it.
+    #[gpui::test]
+    fn quitting_with_a_file_that_cant_be_saved_asks(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        for d in ["gone", "kept"] {
+            std::fs::create_dir(root.join(d)).unwrap();
+        }
+        let (gone, kept) = (root.join("gone/plan.md"), root.join("kept/notes.md"));
+        std::fs::write(&gone, "one\n").unwrap();
+        std::fs::write(&kept, "one\n").unwrap();
+        cx.update(|cx| {
+            cx.set_global(sai_theme::Theme::dark());
+            cx.set_global(crate::app_settings::AppSettings {
+                file: sai_settings::SettingsFile::load(root.join("settings.toml")),
+                keymap_errors: Vec::new(),
+            });
+            cx.set_global(Projects::default());
+        });
+        let window = {
+            let root = root.clone();
+            cx.add_window(move |window, cx| Host::new(root, window, cx))
+        };
+        let editors: Vec<Entity<Editor>> = [&gone, &kept]
+            .into_iter()
+            .map(|f| {
+                let e = window
+                    .update(cx, |h, window, cx| {
+                        let e = cx.new(|cx| Editor::open(f.clone(), cx));
+                        h.active_shell()
+                            .clone()
+                            .update(cx, |s, cx| s.add_editor(e.clone(), window, cx));
+                        e
+                    })
+                    .unwrap();
+                cx.run_until_parked();
+                e.update(cx, |e, cx| e.edit_for_test(0..0, "two ", cx));
+                e
+            })
+            .collect();
+        std::fs::remove_dir_all(root.join("gone")).unwrap();
+
+        let ask = |cx: &mut gpui::TestAppContext| {
+            let quit = std::rc::Rc::new(std::cell::Cell::new(false));
+            let q = quit.clone();
+            let shells = window.read_with(cx, |h, _| h.shells.clone()).unwrap();
+            cx.update(|cx| {
+                cx.spawn(async move |cx| {
+                    q.set(settle(Answer::Save, &shells, "Quit", window.into(), cx).await)
+                })
+                .detach()
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                cx.pending_prompt(),
+                Some((
+                    "Couldn't save a file".into(),
+                    "plan.md: its folder is gone".into()
+                ))
+            );
+            quit
+        };
+        let quit = ask(cx);
+        // The other file was saved.
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "two one\n");
+        cx.simulate_prompt_answer("Show File");
+        cx.run_until_parked();
+        assert!(!quit.get());
+        let front = window
+            .update(cx, |_, window, cx| {
+                editors[0].read(cx).focus_handle(cx).is_focused(window)
+            })
+            .unwrap();
+        assert!(front, "the unsaved file is in front");
+
+        let quit = ask(cx);
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert!(!quit.get());
+        let quit = ask(cx);
+        cx.simulate_prompt_answer("Quit Without Saving");
+        cx.run_until_parked();
+        assert!(quit.get());
     }
 
     #[test]

@@ -18,7 +18,7 @@ impl Global for Windows {}
 const MAX_RECENT: usize = 20;
 
 fn recent_path() -> PathBuf {
-    sai_settings::data_dir().join("recent.json")
+    crate::session::state_dir().join("recent.json")
 }
 
 /// Whether we'll treat `dir` as a project. The filesystem root is excluded: it

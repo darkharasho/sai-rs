@@ -646,6 +646,24 @@ impl Editor {
         self.buffer.is_dirty()
     }
 
+    /// Why the unsaved edits couldn't be saved just now (after
+    /// [`Self::save_now`]).
+    pub fn save_problem(&self) -> String {
+        let Some(path) = self.path() else {
+            return "it was never saved to a file".into();
+        };
+        if self.conflict {
+            "it changed on disk after you edited it".into()
+        } else if path.parent().is_some_and(|d| !d.is_dir()) {
+            "its folder is gone".into()
+        } else {
+            match &self.status {
+                Some(s) => s.to_string(),
+                None => "saving failed".into(),
+            }
+        }
+    }
+
     pub fn title(&self) -> String {
         self.path()
             .and_then(|p| p.file_name())
