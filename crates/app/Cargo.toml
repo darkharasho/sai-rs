@@ -48,6 +48,8 @@ ureq = { version = "3", default-features = false, features = ["rustls-no-provide
 # backend (ksni), not GTK's AppIndicator, so it needs no GTK loop and no
 # second GTK beside WebKitGTK's.
 tray-icon = { version = "0.29", default-features = false, features = ["ksni"] }
+# Message times in the local time zone (GPUI has it in already).
+jiff = "0.2"
 # PNG decoding: the X11 window icon and the tray icon.
 image = { version = "0.25", default-features = false, features = ["png"] }
 

@@ -187,6 +187,11 @@ mod tests {
             let bounds = text.glyph_raster_bounds(&params).unwrap();
             let (_, pixels) = text.rasterize_glyph(&params, bounds).unwrap();
             assert!(pixels.iter().any(|p| *p > 0), "{i:?} is blank");
+            if i == &Icon::Plus {
+                // Side bearings of zero drew every icon too far left.
+                let mid = bounds.origin.x.0 as f32 + bounds.size.width.0 as f32 / 2.;
+                assert!((7. ..=9.).contains(&mid), "off center: {bounds:?}");
+            }
         }
     }
 

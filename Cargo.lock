@@ -6085,6 +6085,7 @@ dependencies = [
  "gpui_platform",
  "ignore",
  "image",
+ "jiff",
  "junction",
  "libc",
  "qrcode",

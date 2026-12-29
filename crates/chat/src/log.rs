@@ -46,8 +46,24 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// A log line: the event, and when it happened (Unix seconds; missing in
+/// logs from before 0.8.11). Older versions skip the extra field.
+#[derive(Serialize)]
+struct Line<'a> {
+    #[serde(flatten)]
+    ev: &'a ChatEvent,
+    at: u64,
+}
+
+#[derive(Deserialize)]
+struct At {
+    at: Option<u64>,
+}
+
 pub struct ChatLog {
     file: File,
+    /// When the pending text last grew.
+    pending_at: u64,
     pending_text: String,
     pending_thinking: String,
 }
@@ -68,6 +84,7 @@ impl ChatLog {
         }
         Ok(Self {
             file,
+            pending_at: 0,
             pending_text: String::new(),
             pending_thinking: String::new(),
         })
@@ -78,6 +95,7 @@ impl ChatLog {
         let file = OpenOptions::new().append(true).open(path)?;
         Ok(Self {
             file,
+            pending_at: 0,
             pending_text: String::new(),
             pending_thinking: String::new(),
         })
@@ -87,11 +105,13 @@ impl ChatLog {
         match ev {
             ChatEvent::TextDelta { text } => {
                 self.flush_thinking()?;
+                self.pending_at = now_secs();
                 self.pending_text.push_str(text);
                 Ok(())
             }
             ChatEvent::ThinkingDelta { text } => {
                 self.flush_text()?;
+                self.pending_at = now_secs();
                 self.pending_thinking.push_str(text);
                 Ok(())
             }
@@ -121,7 +141,7 @@ impl ChatLog {
             return Ok(());
         }
         let text = std::mem::take(&mut self.pending_text);
-        self.write(&ChatEvent::Text { text })
+        self.write_at(&ChatEvent::Text { text }, self.pending_at)
     }
 
     fn flush_thinking(&mut self) -> io::Result<()> {
@@ -129,11 +149,15 @@ impl ChatLog {
             return Ok(());
         }
         let text = std::mem::take(&mut self.pending_thinking);
-        self.write(&ChatEvent::Thinking { text })
+        self.write_at(&ChatEvent::Thinking { text }, self.pending_at)
     }
 
     fn write(&mut self, ev: &ChatEvent) -> io::Result<()> {
-        let line = serde_json::to_string(ev).map_err(io::Error::other)?;
+        self.write_at(ev, now_secs())
+    }
+
+    fn write_at(&mut self, ev: &ChatEvent, at: u64) -> io::Result<()> {
+        let line = serde_json::to_string(&Line { ev, at }).map_err(io::Error::other)?;
         writeln!(self.file, "{line}")?;
         self.file.flush()
     }
@@ -165,7 +189,8 @@ pub fn load(path: &Path) -> io::Result<(Header, Transcript)> {
     for line in lines {
         let Ok(line) = line else { break };
         if let Ok(ev) = serde_json::from_str::<ChatEvent>(&line) {
-            t.apply(&ev);
+            let at = serde_json::from_str::<At>(&line).ok().and_then(|a| a.at);
+            t.apply_at(&ev, at);
         }
     }
     // A chat reloaded from disk is never mid-turn or running anything, and
@@ -287,6 +312,14 @@ mod tests {
         assert_eq!(h, header);
         assert_eq!(t.items[1], Item::Assistant("Hi there".into()));
         assert_eq!(t.items[2], Item::Assistant("unfinished".into()));
+        // Each message comes back with its time.
+        let now = now_secs();
+        for ix in 0..3 {
+            assert!(
+                t.sent_at(ix)
+                    .is_some_and(|at| (now - 60..=now).contains(&at))
+            );
+        }
         let chats = list(&dir);
         assert_eq!(chats[0].title, "hello");
         fs::remove_dir_all(dir).unwrap();
@@ -312,6 +345,7 @@ mod tests {
         drop(f);
         let (_, t) = load(&path).unwrap();
         assert_eq!(t.items, vec![Item::User("ok".into())]);
+        assert_eq!(t.sent_at(0), None, "a log from before times");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -386,11 +420,11 @@ mod tests {
             })
             .unwrap();
         }
-        // Same line shape as before attachments existed.
+        // Same line shape as before attachments existed, and the time.
         let raw = fs::read_to_string(dir.join("a1.jsonl")).unwrap();
         let line = raw.lines().nth(1).unwrap();
         let v: serde_json::Value = serde_json::from_str(line).unwrap();
-        assert_eq!(v.as_object().unwrap().len(), 2, "{line}");
+        assert_eq!(v.as_object().unwrap().len(), 3, "{line}");
         let (_, t) = load(&dir.join("a1.jsonl")).unwrap();
         let Item::User(text) = &t.items[0] else {
             panic!("{:?}", t.items)

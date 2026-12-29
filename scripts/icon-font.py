@@ -42,6 +42,11 @@ subsetter.subset(font)
 # a zero-wide one makes DirectWrite refuse the whole line: no icon is drawn.
 font["glyf"]["space"] = Glyph()
 font["hmtx"]["space"] = (font["head"].unitsPerEm, 0)
+# Lucide says every glyph starts at its left edge (a zero side bearing), so
+# FreeType draws each one that much too far left.
+for glyph, (advance, _) in font["hmtx"].metrics.items():
+    font["hmtx"][glyph] = (advance, getattr(font["glyf"][glyph], "xMin", 0))
+font["head"].flags &= ~2  # "every side bearing is zero"
 for table in font["cmap"].tables:
     if table.isUnicode():
         table.cmap[ord(" ")] = "space"

@@ -65,6 +65,8 @@ pub enum Item {
 #[derive(Clone, Debug, Default)]
 pub struct Transcript {
     pub items: Vec<Item>,
+    /// When each item was sent (a reply: finished), in Unix seconds.
+    times: Vec<Option<u64>>,
     pub session_id: Option<String>,
     pub model: Option<String>,
     /// True between a user message and the provider's TurnDone.
@@ -97,6 +99,27 @@ pub struct Transcript {
 
 impl Transcript {
     pub fn apply(&mut self, ev: &ChatEvent) {
+        self.apply_at(ev, Some(crate::log::now_secs()));
+    }
+
+    /// [`Self::apply`] for an event from `at` (`None`: not known, from a log
+    /// older than times).
+    pub fn apply_at(&mut self, ev: &ChatEvent, at: Option<u64>) {
+        self.fold(ev);
+        self.times.resize(self.items.len(), at);
+        if let ChatEvent::TextDelta { .. } | ChatEvent::Text { .. } = ev
+            && let Some(last) = self.times.last_mut()
+        {
+            *last = at;
+        }
+    }
+
+    /// When item `ix` was sent, in Unix seconds, if known.
+    pub fn sent_at(&self, ix: usize) -> Option<u64> {
+        self.times.get(ix).copied().flatten()
+    }
+
+    fn fold(&mut self, ev: &ChatEvent) {
         match ev {
             ChatEvent::Session { id, model } => {
                 self.session_id = Some(id.clone());
@@ -340,6 +363,8 @@ impl Transcript {
         for text in std::mem::take(&mut self.injected) {
             self.items.push(Item::User(text));
         }
+        let last = self.times.last().copied().flatten();
+        self.times.resize(self.items.len(), last);
         self.inject_grace = false;
     }
 

@@ -14,6 +14,25 @@ use super::{ChatView, footer::capitalize, watch::is_watch};
 // Fits the longest speaker label, ANTIGRAVITY, on one line.
 const GUTTER: f32 = 84.;
 
+/// When a message was sent, for its left margin: the time, and the day when
+/// that isn't today.
+fn sent_label(at: u64, now: &jiff::Zoned) -> Option<(String, Option<String>)> {
+    let at = jiff::Timestamp::from_second(at.try_into().ok()?)
+        .ok()?
+        .to_zoned(now.time_zone().clone());
+    let day = if at.date() == now.date() {
+        None
+    } else if at.year() == now.year() {
+        Some("%b %-d")
+    } else {
+        Some("%b %-d %Y")
+    };
+    Some((
+        at.strftime("%-I:%M %p").to_string(),
+        day.map(|f| at.strftime(f).to_string()),
+    ))
+}
+
 pub(super) fn is_activity(item: &Item) -> bool {
     match item {
         // CI cards stand on their own instead of folding into a run.
@@ -239,7 +258,16 @@ impl ChatView {
                 _ => (None, self.item_body(ix, cx)),
             }
         };
+        // Hovering a message shows when it was sent, in place of the name.
+        let sent = self
+            .core(cx)
+            .transcript
+            .sent_at(ix)
+            .and_then(|at| sent_label(at, &jiff::Zoned::now()));
+        let group: SharedString = format!("sent-{ix}").into();
+        let hides = sent.is_some();
         let row = div()
+            .group(group.clone())
             .w_full()
             .px(px(space::XL))
             .when(user, |d| {
@@ -261,7 +289,23 @@ impl ChatView {
                     .w(px(GUTTER))
                     .pt(px(space::XXS))
                     .whitespace_nowrap()
-                    .children(speaker.map(|(name, color)| label(&t, name, color))),
+                    .relative()
+                    .children(speaker.map(|(name, color)| {
+                        label(&t, name, color)
+                            .when(hides, |d| d.group_hover(group.clone(), |s| s.opacity(0.)))
+                    }))
+                    .children(sent.map(|(time, day)| {
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(px(space::XXS))
+                            .caption(&t)
+                            .text_color(t.faint)
+                            .opacity(0.)
+                            .group_hover(group, |s| s.opacity(1.))
+                            .child(time)
+                            .children(day)
+                    })),
             )
             .child(div().flex_1().min_w(px(0.)).child(body));
         // The gap above a band is padding on a wrapper: the list doesn't
@@ -868,5 +912,23 @@ impl ChatView {
                     .into_any_element()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sent_label;
+
+    #[test]
+    fn sent_label_names_the_day_unless_its_today() {
+        let now: jiff::Zoned = "2026-12-29T09:00[America/Los_Angeles]".parse().unwrap();
+        let label = |at: &str| {
+            let at: jiff::Zoned = format!("{at}[America/Los_Angeles]").parse().unwrap();
+            let (time, day) = sent_label(at.timestamp().as_second() as u64, &now).unwrap();
+            format!("{time}/{}", day.unwrap_or_default())
+        };
+        assert_eq!(label("2026-12-29T00:05"), "12:05 AM/");
+        assert_eq!(label("2026-12-28T14:05"), "2:05 PM/Dec 28");
+        assert_eq!(label("2025-12-29T14:05"), "2:05 PM/Dec 29 2025");
     }
 }
