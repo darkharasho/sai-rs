@@ -398,6 +398,25 @@ void main() {
     });
   });
 
+  testWidgets('queued_messages_say_who_they_are_from', (tester) async {
+    final desk = ChatDesk(
+      snap(
+        [item('user', 'go')],
+        working: true,
+        queued: [
+          '$restartCalledOff the user called it off. Carry on.',
+          '[sai-rs] From the agent on titan:\n\nnow run clippy',
+        ],
+      ),
+    );
+    await openChat(tester, desk);
+    expect(find.text('Restart called off'), findsOneWidget);
+    expect(find.text('sai-rs'), findsWidgets);
+    expect(find.text('titan'), findsOneWidget);
+    expect(find.text('now run clippy'), findsOneWidget);
+    expect(find.textContaining('Carry on.'), findsNothing);
+  });
+
   testWidgets('older_desktop_hides_queued_remove', (tester) async {
     final desk = ChatDesk(
       snap([item('user', 'go')], working: true, queued: ['then run clippy']),

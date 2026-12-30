@@ -265,15 +265,18 @@ class UserItem extends TextItem {
 
   /// What the small card says for a message sai-rs sent around a restart;
   /// null for what the user wrote.
-  String? get restartLabel {
-    if (text.startsWith(restartNote)) return 'Resumed after a restart';
-    if (text.startsWith(restartPause)) return 'Asked to pause for a restart';
-    if (text.startsWith(restartCalledOff)) return 'Restart called off';
-    return null;
-  }
+  String? get restartLabel => restartSays(text);
 
   @override
   String get kind => 'user';
+}
+
+/// [UserItem.restartLabel] for a message still waiting to be sent.
+String? restartSays(String text) {
+  if (text.startsWith(restartNote)) return 'Resumed after a restart';
+  if (text.startsWith(restartPause)) return 'Asked to pause for a restart';
+  if (text.startsWith(restartCalledOff)) return 'Restart called off';
+  return null;
 }
 
 class AssistantItem extends TextItem {

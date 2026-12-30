@@ -757,6 +757,15 @@ impl ChatView {
                 d.child(self.bg_rows.clone())
             })
             .children(self.core(cx).queued.iter().enumerate().map(|(i, q)| {
+                // Who it's from, when that isn't the user.
+                let (from, text) = match (sai_chat::restart::says(q), sai_chat::peer::parse(q)) {
+                    (Some(says), _) => (Some((Icon::Reload, "sai-rs".to_string())), says),
+                    (_, Some(m)) => (
+                        Some((Icon::Swap, m.machine.to_string())),
+                        if m.body.is_empty() { m.says } else { m.body },
+                    ),
+                    _ => (None, q.as_str()),
+                };
                 div()
                     .px(px(space::M))
                     .h(px(t.ty.row()))
@@ -767,6 +776,16 @@ impl ChatView {
                     .border_color(t.line)
                     .caption(t)
                     .child(label(t, "Queued", t.accent))
+                    .children(from.map(|(i, name)| {
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::XS))
+                            .text_color(t.blue)
+                            .child(icon(t, i))
+                            .child(name)
+                    }))
                     .child(
                         div()
                             .flex_1()
@@ -774,13 +793,7 @@ impl ChatView {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_color(t.muted)
-                            .child(
-                                sai_chat::peer::body(q)
-                                    .lines()
-                                    .next()
-                                    .unwrap_or("")
-                                    .to_string(),
-                            ),
+                            .child(text.lines().next().unwrap_or("").to_string()),
                     )
                     .child(
                         div()

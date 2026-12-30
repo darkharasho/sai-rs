@@ -716,6 +716,18 @@ class _QueuedRow extends StatelessWidget {
       child: Row(
         children: [
           SaiLabel('queued', color: c.accent),
+          if (_queuedBy(text) case final by when by != 'You') ...[
+            const SizedBox(width: SaiSpace.s),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 120),
+              child: Text(
+                by,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: t.caption.copyWith(color: c.blue),
+              ),
+            ),
+          ],
           const SizedBox(width: SaiSpace.s),
           Expanded(
             child: Text(
@@ -736,9 +748,23 @@ class _QueuedRow extends StatelessWidget {
   }
 }
 
+/// Who a queued message is from.
+String _queuedBy(String sent) => restartSays(sent) != null
+    ? 'sai-rs'
+    : PeerMessage.parse(sent)?.machine ?? 'You';
+
+/// What it says, as people see it.
+String _queuedBody(String sent) {
+  final note = restartSays(sent);
+  if (note != null) return note;
+  final peer = PeerMessage.parse(sent);
+  if (peer == null) return sent;
+  return peer.body.isEmpty ? peer.says : peer.body;
+}
+
 /// A queued message's text for its row: attachments as a count.
 String _queuedText(String sent) {
-  final text = PeerMessage.parse(sent)?.body ?? sent;
+  final text = _queuedBody(sent);
   final (body, atts) = splitAttachments(text);
   if (atts.isEmpty) return text;
   final n = atts.length == 1 ? '1 attachment' : '${atts.length} attachments';
@@ -877,8 +903,8 @@ class _QueuedItem extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => _PendingBand(
-    label: 'You · queued',
-    text: text,
+    label: '${_queuedBy(text)} · queued',
+    text: _queuedBody(text),
     machineId: machineId,
     trailing: onRemove == null
         ? null

@@ -77,13 +77,11 @@ impl ChatView {
                 .flex_none()
                 .pb(px(space::S))
                 .children(injected.iter().map(|text| {
+                    if let Some(says) = restart::says(text) {
+                        return waiting_note(t, says);
+                    }
                     let (sent, rest) = sai_chat::comments::split(peer::body(text));
                     let (rest, attached) = sai_chat::attachments::split(rest);
-                    let rest = if restart::is_pause(&rest) {
-                        "Pause for a restart".into()
-                    } else {
-                        rest
-                    };
                     let lines: Vec<&str> = rest.trim().lines().collect();
                     let mut shown = lines
                         .iter()
@@ -143,6 +141,33 @@ impl ChatView {
                 .into_any_element(),
         )
     }
+}
+
+/// What sai-rs told the agent around a restart, not read yet: the card it
+/// becomes (`restart_card`), with no speaker.
+fn waiting_note(t: &Theme, says: &'static str) -> gpui::Div {
+    div()
+        .w_full()
+        .px(px(space::XL))
+        .pt(px(space::M))
+        .flex()
+        .child(div().flex_none().w(px(GUTTER)))
+        .child(
+            div()
+                .min_w(px(0.))
+                .px(px(space::S))
+                .py(px(space::XS))
+                .flex()
+                .items_center()
+                .gap(px(space::S))
+                .border_1()
+                .border_color(t.line)
+                .caption(t)
+                .text_color(t.muted)
+                .child(icon(t, Icon::Reload).text_color(t.accent))
+                .child(div().min_w(px(0.)).truncate().child(says))
+                .child(div().flex_none().text_color(t.faint).child("not read yet")),
+        )
 }
 
 fn plural(n: usize, what: &str) -> String {
