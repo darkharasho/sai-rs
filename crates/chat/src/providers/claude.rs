@@ -290,6 +290,25 @@ pub struct ClaudeParser {
     /// Tool calls that started a subagent still running (its frames carry
     /// that id as `parent_tool_use_id`).
     agents: HashSet<String>,
+    /// The streaming thinking block only has text when it's written to the
+    /// user (see [`is_update`]).
+    updates: bool,
+}
+
+/// Newer models write their notes between tool calls, answers to injected
+/// messages among them, as thinking blocks. Under this display their real
+/// thinking comes without text, so any text is meant for the user.
+fn shows_updates(frame: &Value) -> bool {
+    frame.get("thinking_display").and_then(Value::as_str) == Some("updates")
+}
+
+/// Whether thinking block `ix` of an assistant frame is written to the user.
+fn is_update(frame: &Value, ix: usize) -> bool {
+    shows_updates(frame)
+        || frame
+            .get("narration_block_indexes")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|i| i.as_u64() == Some(ix as u64)))
 }
 
 fn tool_result_text(content: &Value) -> String {
@@ -497,6 +516,9 @@ impl LineParser for ClaudeParser {
         match ty {
             "stream_event" if top_level => {
                 let ev = &d["event"];
+                if ev.get("type").and_then(Value::as_str) == Some("content_block_start") {
+                    self.updates = shows_updates(&d);
+                }
                 if ev.get("type").and_then(Value::as_str) == Some("content_block_delta") {
                     let delta = &ev["delta"];
                     match delta.get("type").and_then(Value::as_str) {
@@ -509,8 +531,11 @@ impl LineParser for ClaudeParser {
                         }
                         Some("thinking_delta") => {
                             if let Some(t) = delta.get("thinking").and_then(Value::as_str) {
-                                out.push(ChatEvent::ThinkingDelta {
-                                    text: t.to_string(),
+                                let text = t.to_string();
+                                out.push(if self.updates && !t.is_empty() {
+                                    ChatEvent::TextDelta { text }
+                                } else {
+                                    ChatEvent::ThinkingDelta { text }
                                 });
                             }
                         }
@@ -531,7 +556,7 @@ impl LineParser for ClaudeParser {
                 let Some(blocks) = d["message"]["content"].as_array() else {
                     return;
                 };
-                for b in blocks {
+                for (ix, b) in blocks.iter().enumerate() {
                     match b.get("type").and_then(Value::as_str) {
                         Some("text") => {
                             if let Some(t) = b.get("text").and_then(Value::as_str) {
@@ -544,8 +569,14 @@ impl LineParser for ClaudeParser {
                             if let Some(t) = b.get("thinking").and_then(Value::as_str)
                                 && !t.is_empty()
                             {
-                                out.push(ChatEvent::Thinking {
-                                    text: t.to_string(),
+                                out.push(if is_update(&d, ix) {
+                                    ChatEvent::Text {
+                                        text: t.trim_end().to_string(),
+                                    }
+                                } else {
+                                    ChatEvent::Thinking {
+                                        text: t.to_string(),
+                                    }
                                 });
                             }
                         }
@@ -780,6 +811,53 @@ mod tests {
             p.line(l, &mut out, &w);
         }
         out
+    }
+
+    /// Frames as Claude Code 2.1.358 sends them: thinking without text, then
+    /// the answer to an injected message as a thinking block of its own.
+    #[test]
+    fn notes_to_the_user_in_thinking_blocks_are_replies() {
+        let start = r#"{"type":"stream_event","thinking_display":"updates","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}},"parent_tool_use_id":null}"#;
+        let ev = parse(&[
+            start,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}},"parent_tool_use_id":null}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"","signature":"x"}]},"parent_tool_use_id":null,"thinking_display":"updates"}"#,
+            start,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":"Stop the recording now.\n\n"}},"parent_tool_use_id":null}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Stop the recording now.\n\n","signature":"x"}]},"parent_tool_use_id":null,"narration_block_indexes":[0],"thinking_display":"updates"}"#,
+        ]);
+        let mut t = crate::Transcript::default();
+        for e in &ev {
+            t.apply(e);
+        }
+        assert_eq!(
+            t.items,
+            [
+                crate::Item::Thinking(String::new()),
+                crate::Item::Assistant("Stop the recording now.".into()),
+            ]
+        );
+    }
+
+    /// Thinking that is shown as such (older models, summaries) stays so.
+    #[test]
+    fn shown_thinking_stays_thinking() {
+        let ev = parse(&[
+            r#"{"type":"stream_event","thinking_display":"summarized","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}},"parent_tool_use_id":null}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Hmm."}},"parent_tool_use_id":null}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Hmm."}]},"parent_tool_use_id":null}"#,
+        ]);
+        assert_eq!(
+            ev,
+            [
+                ChatEvent::ThinkingDelta {
+                    text: "Hmm.".into()
+                },
+                ChatEvent::Thinking {
+                    text: "Hmm.".into()
+                },
+            ]
+        );
     }
 
     #[test]
