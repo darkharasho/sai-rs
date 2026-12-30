@@ -52,18 +52,25 @@ pub fn revive(dir: &Path, chat_id: &str) -> bool {
 
 impl ChatSummary {
     /// Whether the chat belongs in the archive: put there by the user, or
-    /// untouched for `auto_days` days (0: never).
+    /// untouched for `auto_days` days (0: never) and not pinned.
     pub fn archived(&self, auto_days: u16, now: SystemTime) -> bool {
-        let kept = match self.mark {
-            Some(Mark::Archived) => return true,
-            Some(Mark::Kept(at)) => UNIX_EPOCH + Duration::from_secs(at),
-            None => UNIX_EPOCH,
-        };
+        if self.mark == Some(Mark::Archived) {
+            return true;
+        }
         let limit = Duration::from_secs(u64::from(auto_days) * 24 * 3600);
         auto_days > 0
+            && !self.pinned
             && now
-                .duration_since(self.modified.max(kept))
+                .duration_since(self.active())
                 .is_ok_and(|idle| idle > limit)
+    }
+
+    /// The chat's last activity; coming out of the archive counts.
+    pub fn active(&self) -> SystemTime {
+        match self.mark {
+            Some(Mark::Kept(at)) => self.modified.max(UNIX_EPOCH + Duration::from_secs(at)),
+            _ => self.modified,
+        }
     }
 }
 
@@ -184,6 +191,9 @@ mod tests {
         assert!(!get().archived(0, now + day * 900), "off");
         assert!(!get().archived(7, now + day * 6));
         assert!(get().archived(7, now + day * 8));
+        crate::standing::pin(d.path(), "a", true).unwrap();
+        assert!(!get().archived(7, now + day * 8));
+        crate::standing::pin(d.path(), "a", false).unwrap();
         set(d.path(), "a", true).unwrap();
         assert!(get().archived(0, now));
         // Out of the archive counts as activity, however old the chat is.

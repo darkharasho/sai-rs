@@ -1,14 +1,23 @@
 //! The chat list in the sidebar: the project's chats, the archived ones in
 //! a collapsible list at the bottom, and each chat's right-click menu.
 
-use std::{collections::HashMap, path::PathBuf, time::SystemTime};
+use std::{
+    cmp::Reverse,
+    collections::HashMap,
+    path::PathBuf,
+    time::{Duration, SystemTime},
+};
 
 use gpui::{
     AnyElement, ClipboardItem, Context, Entity, Focusable, KeyDownEvent, MouseButton,
     MouseDownEvent, Pixels, Point, PromptLevel, Subscription, Window, div, prelude::*, px,
     relative,
 };
-use sai_chat::{archive, log::ChatSummary};
+use sai_chat::{
+    archive,
+    log::ChatSummary,
+    standing::{self, Standing},
+};
 use sai_theme::{Theme, space};
 use sai_ui::{Icon, caret, icon};
 use sai_ui::{
@@ -32,20 +41,78 @@ use super::{Shell, pickers::PickerKind};
 /// Rows drawn at most, in each of the two lists.
 const MAX_ROWS: usize = 200;
 
-/// Where a chat sorts in the chat list. An idle chat sorts by its log's
-/// modified time; a running one keeps the time it had when it was last
-/// idle, since its log changes with every event.
-fn list_time(
-    held: &mut HashMap<String, SystemTime>,
-    chat_id: &str,
-    modified: SystemTime,
-    busy: bool,
-) -> SystemTime {
-    if busy {
-        *held.entry(chat_id.to_string()).or_insert(modified)
+/// How often the list is redrawn for time passing.
+const TICK: Duration = Duration::from_secs(60);
+
+/// The chat list's groups, top to bottom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Group {
+    Pinned,
+    Working,
+    /// Its turn is over, and the user is likely to come back to it.
+    YourMove,
+    Earlier,
+}
+
+impl Group {
+    fn name(self) -> &'static str {
+        match self {
+            Group::Pinned => "Pinned",
+            Group::Working => "Working",
+            Group::YourMove => "Your move",
+            Group::Earlier => "Earlier",
+        }
+    }
+}
+
+/// What a chat's log and worktree say about it, read with the list.
+#[derive(Clone, Default)]
+struct ChatInfo {
+    standing: Standing,
+    /// Its worktree holds work that isn't merged.
+    unmerged: bool,
+}
+
+fn group(c: &ChatSummary, info: &ChatInfo, status: Option<ChatStatus>, now: SystemTime) -> Group {
+    if c.pinned {
+        Group::Pinned
+    } else if working(status) {
+        Group::Working
+    } else if status == Some(ChatStatus::Complete)
+        || info.standing.open(c.active(), info.unmerged, now)
+    {
+        Group::YourMove
     } else {
-        held.insert(chat_id.to_string(), modified);
-        modified
+        Group::Earlier
+    }
+}
+
+/// Where a chat sorts in its group: by when the user last wrote in it, so
+/// chats don't trade places as their agents work and finish.
+fn place(c: &ChatSummary, info: &ChatInfo) -> SystemTime {
+    info.standing.last_wrote.unwrap_or(c.modified)
+}
+
+/// Read what the list needs to know about `c`. Runs git for a chat with a
+/// worktree, unless the chat is too old for the answer to matter.
+fn chat_info(c: &ChatSummary) -> ChatInfo {
+    let standing = standing::read(&c.path).unwrap_or_default();
+    let recent = c.active().elapsed().map_or(true, |d| d < standing::HOLD);
+    let unmerged = recent
+        && standing
+            .worktree
+            .as_ref()
+            .is_some_and(|w| chat_view::has_unmerged_work(&c.header.project, &w.path));
+    ChatInfo { standing, unmerged }
+}
+
+/// `now`, `5m`, `2h`, `3d`.
+fn age(t: SystemTime, now: SystemTime) -> String {
+    match now.duration_since(t).map_or(0, |d| d.as_secs()) {
+        0..60 => "now".into(),
+        s @ 60..3600 => format!("{}m", s / 60),
+        s @ 3600..86400 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86400),
     }
 }
 
@@ -57,6 +124,8 @@ pub(super) struct ChatListUi {
     /// The chat being renamed, and its field.
     rename: Option<(String, Entity<TextInput>, [Subscription; 2])>,
     archived_open: bool,
+    /// By chat id.
+    info: HashMap<String, ChatInfo>,
 }
 
 fn working(s: Option<ChatStatus>) -> bool {
@@ -76,49 +145,87 @@ impl Shell {
             sai_chat::log::list(&sai_chat::log::chats_dir())
                 .into_iter()
                 .filter(|c| same(&c.header.project))
+                .map(|c| {
+                    let info = chat_info(&c);
+                    (c, info)
+                })
                 .collect::<Vec<_>>()
         });
         self._chats_task = Some(cx.spawn(async move |this, cx| {
             let chats = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.chats = chats;
+                this.chat_ui.info = chats
+                    .iter()
+                    .map(|(c, i)| (c.header.chat_id.clone(), i.clone()))
+                    .collect();
+                this.chats = chats.into_iter().map(|(c, _)| c).collect();
                 cx.notify();
             });
         }));
     }
 
+    /// Redraw the chat list now and then: chats cool with time alone.
+    pub(super) fn tick_chats(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(TICK).await;
+                let there = this.update(cx, |this, cx| {
+                    if this.sidebar_visible && this.sidebar == super::SidebarView::Chats {
+                        cx.notify();
+                    }
+                });
+                if there.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn chat_list(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut chats: Vec<&ChatSummary> = self.chats.iter().collect();
-        let (mut current, mut archived) = {
+        let now = SystemTime::now();
+        let days = AppSettings::get(cx).chat.auto_archive_days;
+        let none = ChatInfo::default();
+        let (mut current, mut archived) = (Vec::new(), Vec::new());
+        {
             let chat = self.chat.read(cx);
-            let status = |c: &ChatSummary| chat.chat_status(&c.header.chat_id, cx);
-            let mut order = self.chat_order.borrow_mut();
-            // Stable sort: `list` is already newest first.
-            chats.sort_by_cached_key(|c| {
-                let busy = working(status(c));
-                std::cmp::Reverse(list_time(&mut order, &c.header.chat_id, c.modified, busy))
-            });
-            let days = AppSettings::get(cx).chat.auto_archive_days;
-            let now = SystemTime::now();
-            // One at work is never out of sight.
-            let (archived, current): (Vec<_>, Vec<_>) = chats
-                .into_iter()
-                .partition(|c| c.archived(days, now) && !working(status(c)));
-            (current, archived)
-        };
+            for c in &self.chats {
+                let status = chat.chat_status(&c.header.chat_id, cx);
+                let info = self.chat_ui.info.get(&c.header.chat_id).unwrap_or(&none);
+                // One at work is never out of sight.
+                if c.archived(days, now) && !working(status) {
+                    archived.push(c);
+                } else {
+                    current.push((group(c, info, status, now), Reverse(place(c, info)), c));
+                }
+            }
+        }
+        // Stable: `list` is already newest first.
+        current.sort_by_key(|(g, at, _)| (*g, *at));
         let archived_count = archived.len();
         current.truncate(MAX_ROWS);
         archived.truncate(MAX_ROWS);
         let empty = current.is_empty();
-        let rows: Vec<AnyElement> = current
-            .into_iter()
-            .map(|c| self.chat_row(c, false, t, cx))
-            .collect();
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let mut last = None;
+        for (g, _, c) in current {
+            if last.replace(g) != Some(g) {
+                rows.push(
+                    div()
+                        .px(px(space::M))
+                        .pt(px(if rows.is_empty() { 0. } else { space::M }))
+                        .pb(px(space::XXS))
+                        .child(label(t, g.name(), t.faint))
+                        .into_any_element(),
+                );
+            }
+            rows.push(self.chat_row(c, Some(g), t, cx));
+        }
         let open = self.chat_ui.archived_open;
         let archived_rows: Vec<AnyElement> = archived
             .into_iter()
             .filter(|_| open)
-            .map(|c| self.chat_row(c, true, t, cx))
+            .map(|c| self.chat_row(c, None, t, cx))
             .collect();
         div()
             .flex_1()
@@ -204,16 +311,31 @@ impl Shell {
             .children(self.chat_menu(t, cx))
     }
 
+    /// A chat's row in `group`; `None` for an archived one.
     fn chat_row(
         &self,
         c: &ChatSummary,
-        archived: bool,
+        group: Option<Group>,
         t: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = c.header.chat_id.clone();
         let on = id == self.chat.read(cx).chat_id();
         let status = self.chat.read(cx).chat_status(&id, cx);
+        let idle = !working(status);
+        // Why it's still here, for one that isn't at work.
+        let waits = self
+            .chat_ui
+            .info
+            .get(&id)
+            .filter(|_| idle && matches!(group, Some(Group::Pinned | Group::YourMove)))
+            .and_then(|i| {
+                if i.standing.asks {
+                    Some("asked you")
+                } else {
+                    i.unmerged.then_some("not merged")
+                }
+            });
         let path = c.path.clone();
         let renaming = self
             .chat_ui
@@ -261,9 +383,9 @@ impl Shell {
                 None => div()
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .text_color(match (on, archived) {
+                    .text_color(match (on, group) {
                         (true, _) => t.fg,
-                        (_, true) => t.faint,
+                        (_, None) => t.faint,
                         _ => t.muted,
                     })
                     .child(c.title.clone()),
@@ -291,7 +413,16 @@ impl Shell {
                             ChatStatus::Complete => ("● COMPLETE", t.green),
                         };
                         div().text_color(color).child(text)
-                    })),
+                    }))
+                    .children(waits.map(|w| div().flex_none().text_color(t.muted).child(w)))
+                    .when(idle, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .ml_auto()
+                                .child(age(c.active(), SystemTime::now())),
+                        )
+                    }),
             )
             .into_any_element()
     }
@@ -344,6 +475,16 @@ impl Shell {
             })),
         )));
         out.push(Entry::Separator);
+        let pinned = c.pinned;
+        out.push(Entry::Item(Item::new(
+            if pinned { "Unpin" } else { "Pin" },
+            Some({
+                let id = id.clone();
+                cm::on(&this, move |me: &mut Self, _, cx| {
+                    me.pin_chat(&id, !pinned, cx)
+                })
+            }),
+        )));
         out.push(Entry::Item(Item::new(
             if archived { "Unarchive" } else { "Archive" },
             (!working(status)).then(|| {
@@ -376,8 +517,25 @@ impl Shell {
         model.update(cx, |_, cx| cx.emit(ProjectEvent::ChatsChanged));
     }
 
+    /// Pin the chat, taking it out of the archive, or let it go.
+    fn pin_chat(&mut self, id: &str, on: bool, cx: &mut Context<Self>) {
+        let dir = sai_chat::log::chats_dir();
+        if on {
+            archive::revive(&dir, id);
+        }
+        if let Err(e) = standing::pin(&dir, id, on) {
+            self.set_notice(format!("Couldn't change the chat's pin: {e}"), cx);
+        }
+        self.chats_changed(cx);
+    }
+
     fn archive_chat(&mut self, id: &str, archived: bool, cx: &mut Context<Self>) {
-        if let Err(e) = archive::set(&sai_chat::log::chats_dir(), id, archived) {
+        let dir = sai_chat::log::chats_dir();
+        let mut done = archive::set(&dir, id, archived);
+        if archived && done.is_ok() {
+            done = standing::pin(&dir, id, false);
+        }
+        if let Err(e) = done {
             self.set_notice(format!("Couldn't archive the chat: {e}"), cx);
         }
         self.chats_changed(cx);
@@ -613,20 +771,74 @@ impl Shell {
 #[cfg(test)]
 mod list_order_tests {
     use super::*;
-    use std::time::Duration;
+
+    fn chat(modified: SystemTime) -> ChatSummary {
+        ChatSummary {
+            path: "/c/a.jsonl".into(),
+            header: sai_chat::log::Header {
+                chat_id: "a".into(),
+                provider: "claude".into(),
+                project: "/p".into(),
+                created: 1,
+                origin: None,
+                approvals: None,
+                model: None,
+            },
+            title: "a".into(),
+            modified,
+            mark: None,
+            pinned: false,
+        }
+    }
 
     #[test]
-    fn running_chat_keeps_its_place_until_the_turn_ends() {
-        let t = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
-        let mut held = HashMap::new();
-        assert_eq!(list_time(&mut held, "a", t(10), false), t(10));
-        // Every logged event bumps the log's time; the place holds.
-        assert_eq!(list_time(&mut held, "a", t(20), true), t(10));
-        assert_eq!(list_time(&mut held, "a", t(30), true), t(10));
-        // Turn over: it moves to its latest time.
-        assert_eq!(list_time(&mut held, "a", t(40), false), t(40));
-        // A chat first seen mid-turn sorts by its time then.
-        assert_eq!(list_time(&mut held, "b", t(50), true), t(50));
-        assert_eq!(list_time(&mut held, "b", t(60), true), t(50));
+    fn chats_go_where_they_stand() {
+        let now = SystemTime::now();
+        let old = now - Duration::from_secs(3600);
+        let info = |wrote| ChatInfo {
+            standing: Standing {
+                wrote,
+                last_wrote: Some(old),
+                ..Default::default()
+            },
+            unmerged: false,
+        };
+        let c = chat(old);
+        let at = |i: &ChatInfo, s| group(&c, i, s, now);
+        assert_eq!(at(&info(1), None), Group::Earlier);
+        assert_eq!(at(&info(5), None), Group::YourMove);
+        // Finished out of view: there until it's been seen.
+        assert_eq!(at(&info(1), Some(ChatStatus::Complete)), Group::YourMove);
+        for s in [
+            ChatStatus::Running,
+            ChatStatus::Background,
+            ChatStatus::NeedsYou,
+        ] {
+            assert_eq!(at(&info(1), Some(s)), Group::Working);
+        }
+        let merge = ChatInfo {
+            unmerged: true,
+            ..info(1)
+        };
+        assert_eq!(at(&merge, None), Group::YourMove);
+        let pinned = ChatSummary {
+            pinned: true,
+            ..chat(old)
+        };
+        assert_eq!(group(&pinned, &info(1), None, now), Group::Pinned);
+        // Its agent working on doesn't move a chat within its group.
+        assert_eq!(place(&chat(now), &info(1)), old);
+        assert!(Group::Pinned < Group::Working && Group::YourMove < Group::Earlier);
+    }
+
+    #[test]
+    fn ages_are_short() {
+        let now = SystemTime::now();
+        let ago = |s| age(now - Duration::from_secs(s), now);
+        assert_eq!(
+            [ago(5), ago(300), ago(7300), ago(200_000)],
+            ["now", "5m", "2h", "2d"]
+        );
+        assert_eq!(age(now + Duration::from_secs(9), now), "now");
     }
 }

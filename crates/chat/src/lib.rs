@@ -13,6 +13,7 @@ pub mod plugins;
 pub mod process;
 pub mod providers;
 pub mod restart;
+pub mod standing;
 pub mod style_hint;
 pub mod title;
 pub mod transcript;

@@ -1,12 +1,7 @@
 //! The workspace window: title bar, rail, sidebar, chat, right pane, status
 //! bar, plus the command palette overlay and pane resizing.
 
-use std::{
-    cell::RefCell,
-    collections::HashMap,
-    path::{Path, PathBuf},
-    time::SystemTime,
-};
+use std::path::{Path, PathBuf};
 
 use gpui::{
     AnyView, App, BorrowAppContext, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
@@ -259,10 +254,6 @@ pub struct Shell {
     sidebar_visible: bool,
     sidebar_width: f32,
     chat_share: f32,
-    /// Each chat's place in the chat list: its log's modified time as of
-    /// the last time it was idle, so a running chat moves only when its
-    /// turn ends, not on every event it logs.
-    chat_order: RefCell<HashMap<String, SystemTime>>,
     /// This project's saved chats, read in the background when a chat's
     /// title or status changes (not on every render).
     chats: Vec<sai_chat::log::ChatSummary>,
@@ -455,7 +446,6 @@ impl Shell {
             sidebar_visible: true,
             sidebar_width: 220.,
             chat_share: 0.5,
-            chat_order: RefCell::default(),
             chats: Vec::new(),
             chat_ui: Default::default(),
             _chats_task: None,
@@ -480,6 +470,7 @@ impl Shell {
         this.load_layout(cx);
         this.restore_session(window, cx);
         this.refresh_chats(cx);
+        this.tick_chats(cx);
         window.focus(&this.focus, cx);
         this
     }

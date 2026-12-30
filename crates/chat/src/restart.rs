@@ -12,8 +12,11 @@ pub const NOTE: &str = "sai-rs restarted (it was closed, updated or crashed) whi
 /// [`NOTE`] for a chat that had paused for the restart.
 pub const PLANNED: &str = "sai-rs restarted (it was closed, updated or crashed) as planned, after you paused for it. Carry on from where you stopped: start again anything in the background that the restart ended and you still need. If your work was already finished, just say so in a line.";
 
+/// How every version of [`PAUSE`] starts (`restartPause` on the phone).
+const PAUSE_START: &str = "sai-rs is about to restart, and the user wants";
+
 /// Asks a working chat to pause because sai-rs is about to restart.
-pub const PAUSE: &str = "sai-rs is about to restart, and the user wants working chats to pause first. Finish the step you're on, but don't start anything new and don't wait for long-running work: the restart ends background tasks, so stop any that shouldn't be cut off. Leave files and git in a state you can come back to, then end your turn with a line on where you stopped and what's next. You'll get a message to carry on once sai-rs is back.";
+pub const PAUSE: &str = "sai-rs is about to restart, and the user wants working chats to pause first. Stop now: this comes before your task, and the restart is waiting for you. Don't finish the task first, don't take the next step, and don't start builds, tests, searches or agents. Don't wait for anything that's still running: the restart ends background tasks, so stop any that shouldn't be cut off. The only other tool calls to make are the few it takes to leave files and git in a state you can come back to. Then end your turn right away with a line on where you stopped and what's next. You'll get a message to carry on once sai-rs is back.";
 
 /// Tells a chat that got [`PAUSE`] that there's no restart after all.
 pub const CALLED_OFF: &str = "sai-rs isn't restarting after all: the user called it off. Carry on from where you stopped. If your work was already finished, just say so in a line.";
@@ -21,17 +24,22 @@ pub const CALLED_OFF: &str = "sai-rs isn't restarting after all: the user called
 /// What the card for one of these messages says; `None` for any other.
 pub fn label(item: &Item) -> Option<&'static str> {
     let Item::User(t) = item else { return None };
+    says(t)
+}
+
+/// [`label`] for a message still waiting to be read or sent.
+pub fn says(t: &str) -> Option<&'static str> {
     if is_pause(t) {
         Some("Asked to pause for a restart")
     } else if t == CALLED_OFF {
         Some("Restart called off")
     } else {
-        is_note(item).then_some(LABEL)
+        t.starts_with(START).then_some(LABEL)
     }
 }
 
 pub fn is_pause(text: &str) -> bool {
-    text == PAUSE
+    text.starts_with(PAUSE_START)
 }
 
 /// What the card says.
@@ -75,6 +83,7 @@ mod tests {
             assert_eq!(label(&Item::User(text.into())), Some(says));
         }
         assert_eq!(label(&items[0]), None);
+        assert!(PAUSE.starts_with(PAUSE_START));
         // Said by the user, about it: an ordinary message.
         assert!(!is_note(&Item::User(format!(
             "why does it say \"{NOTE}\"?"

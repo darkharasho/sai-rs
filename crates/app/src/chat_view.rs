@@ -41,7 +41,9 @@ use footer::{BackgroundRows, LiveLine, PeerRows};
 use messages::BlockCache;
 use state::{BusySend, ChatState, Held, WITH_INJECTED};
 use watch::{Watch, is_watch};
-pub use worktree::{WorktreeAction, WorktreeFate, remove_clean_worktree, worktree_fate};
+pub use worktree::{
+    WorktreeAction, WorktreeFate, has_unmerged_work, remove_clean_worktree, worktree_fate,
+};
 
 gpui::actions!(
     chat,

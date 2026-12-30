@@ -209,6 +209,8 @@ pub struct ChatSummary {
     pub modified: SystemTime,
     /// Archived, or taken out of the archive (see [`crate::archive`]).
     pub mark: Option<crate::archive::Mark>,
+    /// Kept at the top of the list (see [`crate::standing`]).
+    pub pinned: bool,
 }
 
 /// Saved chats, newest first. Reads only headers and the first user line.
@@ -225,6 +227,7 @@ pub fn list(dir: &Path) -> Vec<ChatSummary> {
             let mut lines = BufReader::new(File::open(&path).ok()?).lines();
             let header: Header = serde_json::from_str(&lines.next()?.ok()?).ok()?;
             let mark = crate::archive::read(dir, &header.chat_id);
+            let pinned = crate::standing::pinned(dir, &header.chat_id);
             if let Some(title) = crate::title::read(dir, &header.chat_id) {
                 return Some(ChatSummary {
                     path,
@@ -232,6 +235,7 @@ pub fn list(dir: &Path) -> Vec<ChatSummary> {
                     title,
                     modified,
                     mark,
+                    pinned,
                 });
             }
             let title = lines
@@ -248,6 +252,7 @@ pub fn list(dir: &Path) -> Vec<ChatSummary> {
                 title,
                 modified,
                 mark,
+                pinned,
             })
         })
         .collect();

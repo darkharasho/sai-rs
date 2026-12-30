@@ -71,6 +71,19 @@ fn worktree_of(log_path: &Path) -> Option<(PathBuf, String, Option<PathBuf>, Wor
     Some((w.path, w.branch, repo, fate))
 }
 
+/// Whether the worktree `dir` of a chat in `project` holds work that is
+/// neither in the main checkout nor on origin's main branch. Runs git.
+pub fn has_unmerged_work(project: &Path, dir: &Path) -> bool {
+    if !dir.exists() {
+        return false;
+    }
+    let main = sai_git::repo_root(project).and_then(|r| sai_git::head(&r).ok());
+    let origin = sai_git::commit_of(dir, "refs/remotes/origin/HEAD");
+    let mut mains = main.into_iter().chain(origin).peekable();
+    mains.peek().is_some()
+        && mains.all(|m| sai_git::work_since(dir, &m).is_ok_and(|w| !w.is_empty()))
+}
+
 /// What deleting the chat saved at `log_path` does to its worktree.
 pub fn worktree_fate(log_path: &Path) -> WorktreeFate {
     worktree_of(log_path).map_or(WorktreeFate::None, |(.., fate)| fate)
