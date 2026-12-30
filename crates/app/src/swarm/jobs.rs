@@ -192,7 +192,7 @@ impl PeerView {
                 .bg(t.surface)
                 .border_l_1()
                 .border_color(t.accent)
-                .child(md(text)),
+                .child(md(sai_chat::peer::body(text))),
             Item::Assistant(text) => md(text),
             Item::Thinking(_) => return div().into_any_element(),
             Item::Tool {

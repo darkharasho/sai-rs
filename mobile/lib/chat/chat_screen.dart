@@ -737,7 +737,8 @@ class _QueuedRow extends StatelessWidget {
 }
 
 /// A queued message's text for its row: attachments as a count.
-String _queuedText(String text) {
+String _queuedText(String sent) {
+  final text = PeerMessage.parse(sent)?.body ?? sent;
   final (body, atts) = splitAttachments(text);
   if (atts.isEmpty) return text;
   final n = atts.length == 1 ? '1 attachment' : '${atts.length} attachments';

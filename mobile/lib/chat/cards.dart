@@ -101,6 +101,13 @@ class ChatItemView extends StatelessWidget {
         onTap: () => controller.toggle('resumed:$index'),
         dense: dense,
       ),
+      UserItem(:final peer?) => _Peer(
+        message: peer,
+        machineId: controller.key.machineId,
+        open: chat.expanded.contains('peer:$index'),
+        onTap: () => controller.toggle('peer:$index'),
+        dense: dense,
+      ),
       UserItem(:final text) => _Message(
         label: 'You',
         labelColor: c.fg,
@@ -160,7 +167,7 @@ class ChatItemView extends StatelessWidget {
         ),
       ),
     };
-    final band = item is UserItem && restart == null;
+    final band = item is UserItem && restart == null && item.peer == null;
     final tight = dense && (item is ToolItem || item is ThinkingItem);
     return Padding(
       padding: EdgeInsets.fromLTRB(
@@ -325,6 +332,77 @@ class _Line extends StatelessWidget {
       builder: (context, pressed) => ColoredBox(
         color: pressed ? c.highlight : const Color(0x00000000),
         child: Row(children: children),
+      ),
+    );
+  }
+}
+
+/// A message from another computer: its name and what it is, then its text
+/// beside a rule. A long one is cut short until opened.
+class _Peer extends StatelessWidget {
+  const _Peer({
+    required this.message,
+    required this.machineId,
+    required this.open,
+    required this.onTap,
+    this.dense = false,
+  });
+
+  final PeerMessage message;
+  final String machineId;
+  final bool open;
+  final VoidCallback onTap;
+  final bool dense;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = SaiTheme.of(context);
+    final c = t.colors;
+    final preview = message.preview;
+    final head = [
+      SaiIcon(SaiIcons.swap, color: c.blue),
+      const SizedBox(width: SaiSpace.s),
+      Flexible(
+        child: Text(
+          message.machine,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: t.caption.copyWith(color: c.blue),
+        ),
+      ),
+      const SizedBox(width: SaiSpace.s),
+      Text(message.says, style: t.caption.copyWith(color: c.faint)),
+      if (preview != null) ...[
+        const SizedBox(width: SaiSpace.s),
+        SaiIcon(
+          open ? SaiIcons.chevronDown : SaiIcons.chevronRight,
+          color: c.faint,
+        ),
+      ],
+    ];
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        border: Border(left: BorderSide(color: c.blue, width: 2)),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.only(left: SaiSpace.s),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (preview != null)
+              _Line(onTap: onTap, dense: dense, children: head)
+            else
+              Row(children: head),
+            if (message.body.isNotEmpty) ...[
+              const SizedBox(height: SaiSpace.xxs),
+              MessageBody(
+                text: open ? message.body : preview ?? message.body,
+                machineId: machineId,
+                dense: dense,
+              ),
+            ],
+          ],
+        ),
       ),
     );
   }

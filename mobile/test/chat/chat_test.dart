@@ -175,6 +175,49 @@ void main() {
     expect(find.textContaining('chats to pause first'), findsNothing);
   });
 
+  testWidgets('messages_from_another_computer_name_it', (tester) async {
+    const news = '[sai-rs] The chat on titan (chat_id c1)';
+    final long = [for (var i = 0; i < 30; i++) 'step $i'].join('\n\n');
+    final desk = ChatDesk(
+      snap([
+        item('user', '[sai-rs] From the agent on venus:\n\nrun the tests'),
+        item(
+          'user',
+          '$news finished its turn.\n\nIts report:\n\nAll green.\n\n'
+              'No commits.\n\nFollow up with peer_chat_send {"machine": "titan"}',
+        ),
+        item('user', '[sai-rs] From the agent on mars:\n\n$long'),
+      ]),
+    );
+    await openChat(tester, desk);
+    expect(find.text('YOU'), findsNothing);
+    expect(find.text('mars'), findsOneWidget);
+    expect(find.textContaining('step 29'), findsNothing);
+    await tester.tap(find.text('mars'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('step 29', skipOffstage: false), findsWidgets);
+    await tester.drag(find.byType(Scrollable).first, const Offset(0, 3000));
+    await tester.pumpAndSettle();
+    expect(find.text('venus'), findsOneWidget);
+    expect(find.textContaining('[sai-rs]'), findsNothing);
+    expect(find.textContaining('peer_chat_send'), findsNothing);
+  });
+
+  test('peer_messages_parse', () {
+    final m = PeerMessage.parse(
+      '[sai-rs] The chat on titan (chat_id c1) finished its turn.\n\n'
+      'Its report:\n\nAll green.\n\nNo commits.\n\n'
+      'Follow up with peer_chat_send {}',
+    )!;
+    expect((m.machine, m.says), ('titan', 'Finished'));
+    expect(m.body, 'All green.\n\nNo commits.');
+    final stopped = PeerMessage.parse(
+      '[sai-rs] The user stopped the chat on titan (chat_id c1). No result.',
+    )!;
+    expect((stopped.says, stopped.body), ('Stopped', ''));
+    expect(PeerMessage.parse('[sai-rs] is neat'), isNull);
+  });
+
   testWidgets('approval_allow_sends_respond', (tester) async {
     final desk = ChatDesk(
       snap([

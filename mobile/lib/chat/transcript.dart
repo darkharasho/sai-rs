@@ -176,8 +176,92 @@ const restartNote = 'sai-rs restarted (it was closed, updated or crashed)';
 const restartPause = 'sai-rs is about to restart, and the user wants';
 const restartCalledOff = "sai-rs isn't restarting after all:";
 
+/// A message another computer sent into a chat, as people see it: the same
+/// texts as `sai_chat::peer` on the desktop.
+class PeerMessage {
+  const PeerMessage(this.machine, this.says, this.body);
+
+  final String machine;
+
+  /// What it is, in a word or two.
+  final String says;
+
+  /// What it carries, without the parts only the agent needs.
+  final String body;
+
+  static final _request = RegExp(
+    r'^\[sai-rs\] From the agent on (.*?):\n\n',
+    dotAll: true,
+  );
+  static final _news = RegExp(
+    r'^\[sai-rs\] (.*?)he chat on (.*?) \(chat_id [^)]*\)\s*',
+    dotAll: true,
+  );
+
+  /// Null when the user wrote [text].
+  static PeerMessage? parse(String text) {
+    if (!text.startsWith('[sai-rs] ')) return null;
+    final r = _request.firstMatch(text);
+    if (r != null) {
+      return PeerMessage(r[1]!, 'Request', text.substring(r.end));
+    }
+    final n = _news.firstMatch(text);
+    if (n == null) return null;
+    final rest = text.substring(n.end);
+    String after(String mark) {
+      final i = rest.indexOf(mark);
+      return i < 0 ? '' : rest.substring(i + mark.length);
+    }
+
+    String before(String s, String mark) {
+      final i = s.lastIndexOf(mark);
+      return i < 0 ? s : s.substring(0, i);
+    }
+
+    final String says;
+    var body = '';
+    if (n[1] != 'T') {
+      says = 'Stopped';
+    } else if (rest.startsWith('finished its turn')) {
+      says = 'Finished';
+      body = after('Its report:\n\n');
+    } else if (rest.startsWith('was cut off')) {
+      says = 'Cut off by a restart';
+      body = after('The last it said:\n\n');
+    } else if (rest.startsWith('is waiting for its owner')) {
+      says = 'Waiting for you there';
+      body = before(after(': '), '. They answer it on');
+    } else if (rest.startsWith("couldn't start")) {
+      says = "Couldn't start";
+      body = after(': ');
+    } else if (rest.startsWith('is gone')) {
+      says = 'Gone';
+      body = after(': ');
+    } else {
+      return null;
+    }
+    // How to follow up is for the agent.
+    body = before(body, '\nFollow up with peer_chat_send {');
+    return PeerMessage(n[2]!, says, body.trim());
+  }
+
+  static const _lines = 12;
+  static const _chars = 1000;
+
+  /// The start of a long message; null when it's short enough to show whole.
+  String? get preview {
+    final lines = body.split('\n');
+    var s = lines.take(_lines).join('\n');
+    if (s.length > _chars) s = String.fromCharCodes(s.runes.take(_chars));
+    return s.length < body.length ? '${s.trimRight()}…' : null;
+  }
+}
+
 class UserItem extends TextItem {
   UserItem(super.text);
+
+  /// Set when another computer sent it, not the user.
+  late final PeerMessage? peer = PeerMessage.parse(text);
 
   /// What the small card says for a message sai-rs sent around a restart;
   /// null for what the user wrote.

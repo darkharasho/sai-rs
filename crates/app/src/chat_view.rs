@@ -1346,7 +1346,8 @@ impl ChatView {
     /// The raw text of a user or assistant message.
     fn message_text(&self, ix: usize, cx: &App) -> Option<String> {
         match self.core(cx).transcript.items.get(ix)? {
-            Item::User(s) | Item::Assistant(s) => Some(s.clone()),
+            Item::User(s) => Some(sai_chat::peer::body(s).to_string()),
+            Item::Assistant(s) => Some(s.clone()),
             _ => None,
         }
     }

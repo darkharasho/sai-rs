@@ -774,7 +774,13 @@ impl ChatView {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_color(t.muted)
-                            .child(q.lines().next().unwrap_or("").to_string()),
+                            .child(
+                                sai_chat::peer::body(q)
+                                    .lines()
+                                    .next()
+                                    .unwrap_or("")
+                                    .to_string(),
+                            ),
                     )
                     .child(
                         div()

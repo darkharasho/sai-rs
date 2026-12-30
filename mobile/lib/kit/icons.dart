@@ -18,6 +18,7 @@ abstract final class SaiIcons {
   static const plus = LucideIcons.plus;
   static const answer = LucideIcons.cornerDownRight;
   static const retry = LucideIcons.rotateCw;
+  static const swap = LucideIcons.arrowLeftRight;
 
   // Task boxes and options.
   static const box = LucideIcons.square;

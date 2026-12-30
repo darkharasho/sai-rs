@@ -679,5 +679,28 @@ mod tests {
         assert!(t.contains("All done: tests pass."));
         assert!(!t.contains("working\n"));
         assert!(t.contains("peer_chat_send"));
+        // As people see it.
+        let m = sai_chat::peer::parse(&t).unwrap();
+        assert_eq!((m.machine, m.says), ("venus", "Finished"));
+        assert_eq!(
+            m.body,
+            "All done: tests pass.\n\nIt made no changes (no commits)."
+        );
+        let t = done_text(&w, &items, "No commits.", true);
+        let m = sai_chat::peer::parse(&t).unwrap();
+        assert_eq!(m.says, "Cut off by a restart");
+        assert_eq!(m.body, "All done: tests pass.\n\nNo commits.");
+        let t = waiting_text(
+            &w,
+            "approval",
+            &[Item::Approval {
+                id: "1".into(),
+                title: "Run: rm x".into(),
+                detail: String::new(),
+                state: sai_chat::ApprovalState::Pending,
+            }],
+        );
+        let m = sai_chat::peer::parse(&t).unwrap();
+        assert_eq!((m.says, m.body), ("Waiting for you there", "Run: rm x"));
     }
 }

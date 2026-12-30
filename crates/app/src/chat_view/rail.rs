@@ -102,6 +102,7 @@ impl QuestionRail {
             .filter_map(|(ix, item)| match item {
                 // Not a question of the user's.
                 _ if sai_chat::restart::label(item).is_some() => None,
+                Item::User(text) if sai_chat::peer::parse(text).is_some() => None,
                 Item::User(text) => Some((ix, first_line(text))),
                 _ => None,
             })

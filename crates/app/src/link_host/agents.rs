@@ -475,6 +475,7 @@ fn agent_start(
     }
     let roots = known_roots(st, cx);
     let origin = format!("{peer_name} · agent");
+    let sender = peer_name.to_string();
     let link = super::link_dir(cx);
     let st = st.clone();
     cx.spawn(async move |cx| {
@@ -580,6 +581,7 @@ fn agent_start(
         } else {
             prompt
         };
+        let prompt = sai_chat::peer::from_agent(&sender, &prompt);
         let sent = cx.update(|cx| {
             let model = Projects::get_or_create(&root, cx);
             // Tests never start a real provider CLI, even in a project
@@ -1293,7 +1295,7 @@ mod tests {
             assert_eq!(c.cwd, wts.join(id));
             assert!(
                 matches!(&c.transcript.items[..], [.., sai_chat::Item::User(t)]
-                if t.starts_with("Note: this computer had no copy") && t.ends_with("go"))
+                if sai_chat::peer::body(t).starts_with("Note: this computer had no copy") && t.ends_with("go"))
             );
             c.log_path.clone().unwrap()
         });
@@ -1391,7 +1393,10 @@ mod tests {
         assert_eq!(read["busy"], json!(false), "{read}");
         assert_eq!(read["needs"], Value::Null);
         let items = read["items"].as_array().unwrap();
-        assert_eq!(items[0], json!({"kind": "user", "value": "add b.txt"}));
+        assert_eq!(
+            items[0],
+            json!({"kind": "user", "value": sai_chat::peer::from_agent("titan", "add b.txt")})
+        );
         assert!(
             items.iter().any(|i| i["value"] == json!("Added b.txt.")),
             "{read}"
@@ -1668,7 +1673,7 @@ mod tests {
             });
             let first = first.expect("the prompt went");
             assert!(
-                first.starts_with("Note: this computer had no copy"),
+                sai_chat::peer::body(&first).starts_with("Note: this computer had no copy"),
                 "{first}"
             );
             assert!(first.ends_with("run the tests"), "{first}");
@@ -1895,6 +1900,19 @@ mod tests {
                 .find(|j| j.watch.chat_id == id && matches!(j.state, JobState::Working(_)))
         });
         assert_eq!(job.watch.task, "now d.txt");
+        // Both messages show there as titan's, not the user's.
+        fx.model.read_with(cx, |m, _| {
+            let items = &m.core(&id).unwrap().transcript.items;
+            let from: Vec<_> = items
+                .iter()
+                .filter_map(|i| match i {
+                    sai_chat::Item::User(t) => sai_chat::peer::parse(t),
+                    _ => None,
+                })
+                .map(|p| (p.machine, p.body))
+                .collect();
+            assert_eq!(from, [("titan", "add c.txt"), ("titan", "now d.txt")]);
+        });
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(crate::swarm::watch::stop(&titan_dir, &job.watch, true));

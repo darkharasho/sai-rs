@@ -108,7 +108,7 @@ fn meta(cx: &mut App) -> &mut LinkMeta {
 }
 
 /// The name this desktop shows paired devices.
-fn meta_name(cx: &App) -> String {
+pub(crate) fn meta_name(cx: &App) -> String {
     cx.try_global::<LinkMeta>()
         .map(|m| m.name.lock().unwrap_or_else(|p| p.into_inner()).clone())
         .filter(|n| !n.is_empty())
@@ -1432,6 +1432,13 @@ fn request(st: &Shared, peer: &Peer, op: &str, args: Value, reply: Reply, cx: &m
                     return;
                 }
             };
+            let mut args = args;
+            if op == ops::CHAT_SEND
+                && args.get("agent").and_then(Value::as_bool) == Some(true)
+                && let Ok(text) = str_arg(&args, "text")
+            {
+                args["text"] = json!(sai_chat::peer::from_agent(&peer.name, &text));
+            }
             let op = op.to_string();
             let st2 = st.clone();
             with_chat(st, id.clone(), cx, reply, move |model, cx| {

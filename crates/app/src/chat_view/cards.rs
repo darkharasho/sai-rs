@@ -2,7 +2,7 @@
 //! errors and notices.
 
 use gpui::{AnyElement, App, Context, SharedString, Window, div, prelude::*, px};
-use sai_chat::{ApprovalState, Item, Question, ToolStatus, providers, restart};
+use sai_chat::{ApprovalState, Item, Question, ToolStatus, peer, providers, restart};
 use sai_theme::{Theme, space};
 use sai_ui::TypeExt;
 use sai_ui::{Icon, caret, icon};
@@ -77,7 +77,7 @@ impl ChatView {
                 .flex_none()
                 .pb(px(space::S))
                 .children(injected.iter().map(|text| {
-                    let (sent, rest) = sai_chat::comments::split(text);
+                    let (sent, rest) = sai_chat::comments::split(peer::body(text));
                     let (rest, attached) = sai_chat::attachments::split(rest);
                     let rest = if restart::is_pause(&rest) {
                         "Pause for a restart".into()
@@ -111,13 +111,12 @@ impl ChatView {
                         .px(px(space::XL))
                         .pt(px(space::M))
                         .flex()
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(px(GUTTER))
-                                .pt(px(space::XXS))
-                                .child(label(t, "You", t.faint)),
-                        )
+                        .child(div().flex_none().w(px(GUTTER)).pt(px(space::XXS)).child(
+                            match peer::parse(text) {
+                                Some(_) => label(t, "Peer", t.blue),
+                                None => label(t, "You", t.faint),
+                            },
+                        ))
                         .child(
                             div()
                                 .flex_1()
@@ -222,7 +221,7 @@ impl ChatView {
         if note.is_some() && restart::is_repeat(&self.core(cx).transcript.items, ix) {
             return div().into_any_element();
         }
-        let user = matches!(item, Item::User(_)) && note.is_none();
+        let user = matches!(item, Item::User(t) if peer::parse(t).is_none()) && note.is_none();
         let (speaker, body): (Option<(SharedString, gpui::Rgba)>, AnyElement) = if is_activity(item)
         {
             // A run of thinking and tool calls draws once, from its first item.
@@ -241,6 +240,13 @@ impl ChatView {
                 Item::User(text) if let Some(says) = note => {
                     let text = text.clone();
                     (None, self.restart_card(ix, says, text, &t, cx))
+                }
+                Item::User(text) if peer::parse(text).is_some() => {
+                    let text = text.clone();
+                    (
+                        Some(("Peer".into(), t.blue)),
+                        self.peer_message(ix, &text, &t, cx),
+                    )
                 }
                 Item::User(_) => (Some(("You".into(), t.fg)), self.item_body(ix, cx)),
                 Item::Assistant(_) => {
@@ -319,6 +325,57 @@ impl ChatView {
         } else {
             row.into_any_element()
         }
+    }
+
+    /// A message from another computer: which way it went and what it is,
+    /// then its text beside a rule. A long one is cut short until opened.
+    fn peer_message(&self, ix: usize, text: &str, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let Some(m) = peer::parse(text) else {
+            return div().into_any_element();
+        };
+        let open = self.chat.expanded.contains(&ix);
+        let preview = peer::preview(m.body);
+        let long = preview.is_some();
+        let shown = match preview {
+            Some(p) if !open => p,
+            _ => m.body.to_string(),
+        };
+        let here = crate::link_host::meta_name(cx);
+        div()
+            .max_w(px(t.ty.measure()))
+            .pl(px(space::M))
+            .border_l_2()
+            .border_color(t.blue)
+            .flex()
+            .flex_col()
+            .gap(px(space::XS))
+            .child(
+                div()
+                    .id(("peer", ix))
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S))
+                    .caption(t)
+                    .text_color(t.muted)
+                    .when(long, |d| {
+                        d.cursor_pointer()
+                            .hover(|d| d.text_color(t.fg))
+                            .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx)))
+                    })
+                    .child(icon(t, Icon::Swap).text_color(t.blue))
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .truncate()
+                            .child(format!("{} → {here}", m.machine)),
+                    )
+                    .child(div().flex_none().text_color(t.faint).child(m.says))
+                    .when(long, |d| d.child(caret(t, open).text_color(t.faint))),
+            )
+            .when(!shown.is_empty(), |d| {
+                d.child(self.user_body(ix, &shown, t, t.ty.sm(), cx))
+            })
+            .into_any_element()
     }
 
     /// What sai-rs told the agent around a restart: one line (`says`), with

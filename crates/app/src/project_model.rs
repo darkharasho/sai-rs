@@ -962,7 +962,7 @@ impl ProjectModel {
             .try_global::<AppSettings>()
             .is_some_and(|s| s.file.settings.chat.auto_title);
         if first && auto_title {
-            self.generate_title(id, &text, cwd, cx);
+            self.generate_title(id, sai_chat::peer::body(&text), cwd, cx);
         }
         Ok(())
     }

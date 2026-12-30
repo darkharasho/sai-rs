@@ -584,7 +584,7 @@ fn render(items: &[Item]) -> String {
     let mut out = String::new();
     for it in items {
         let line = match it {
-            Item::User(t) => format!("> {t}"),
+            Item::User(t) => format!("> {}", sai_chat::peer::body(t)),
             Item::Assistant(t) => t.clone(),
             Item::Thinking(_) => continue,
             Item::Tool {
@@ -770,7 +770,8 @@ fn send(dir: &Path, asking: Option<&Asking>, args: &Value) -> Result<String, Str
         .unwrap_or(0);
     let r = c.request(
         ops::CHAT_SEND,
-        json!({ "chat_id": id, "text": text }),
+        // Shown there as this computer's, not its user's.
+        json!({ "chat_id": id, "text": text, "agent": true }),
         QUICK,
     )?;
     let queued = r.get("queued").and_then(Value::as_bool).unwrap_or(false);
