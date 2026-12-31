@@ -125,6 +125,12 @@ pub trait Session: Send {
         let _ = mode;
         false
     }
+    /// Use `model` from the next turn on. Returns false when the provider
+    /// can't, and the session has to restart to pick it up.
+    fn set_model(&mut self, model: &str) -> bool {
+        let _ = model;
+        false
+    }
     /// Answer a [`ChatEvent::Question`]: one answer per question, or a typed
     /// `reply` instead. Empty answers and no reply skips the question.
     fn answer_questions(

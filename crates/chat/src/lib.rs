@@ -19,7 +19,8 @@ pub mod title;
 pub mod transcript;
 
 pub use event::{
-    BackgroundTask, ChatEvent, Question, QuestionOption, SubagentActivity, Usage, WorktreeRef,
+    BackgroundTask, ChatEvent, ModelChoice, Question, QuestionOption, SubagentActivity, Usage,
+    WorktreeRef,
 };
 pub use providers::{ApprovalMode, Injected, ProviderKind, Session, StartOptions};
 pub use transcript::{ApprovalState, Item, ToolStatus, Transcript};

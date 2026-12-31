@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::event::{BackgroundTask, ChatEvent, Question, Usage, WorktreeRef};
+use crate::event::{BackgroundTask, ChatEvent, ModelChoice, Question, Usage, WorktreeRef};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -69,6 +69,9 @@ pub struct Transcript {
     times: Vec<Option<u64>>,
     pub session_id: Option<String>,
     pub model: Option<String>,
+    /// Models to pick from, while the last turn's error is that the account
+    /// can't use its model.
+    pub model_choices: Vec<ModelChoice>,
     /// True between a user message and the provider's TurnDone.
     pub busy: bool,
     /// Work the agent left running between turns.
@@ -128,6 +131,7 @@ impl Transcript {
                 }
             }
             ChatEvent::User { text } => {
+                self.model_choices.clear();
                 self.items.push(Item::User(text.clone()));
                 self.busy = true;
                 self.exited = false;
@@ -293,6 +297,7 @@ impl Transcript {
             ChatEvent::BackgroundTasks { tasks } => self.background = tasks.clone(),
             // Follow mode only: subagents stay behind their parent's tool card.
             ChatEvent::Subagent { .. } => {}
+            ChatEvent::ModelChoices { models } => self.model_choices = models.clone(),
             ChatEvent::TurnDone { usage, .. } => {
                 self.busy = false;
                 self.block_closed = true;
@@ -866,5 +871,21 @@ mod tests {
         };
         assert!(output.len() <= TOOL_OUTPUT_CAP + CUT.len() + 4);
         assert!(output.contains(CUT));
+    }
+
+    #[test]
+    fn model_choices_last_until_the_next_message() {
+        let mut t = Transcript::default();
+        let models = vec![ModelChoice {
+            id: "m".into(),
+            name: "M".into(),
+            description: String::new(),
+        }];
+        t.apply(&ChatEvent::ModelChoices {
+            models: models.clone(),
+        });
+        assert_eq!(t.model_choices, models);
+        t.apply(&ChatEvent::User { text: "x".into() });
+        assert!(t.model_choices.is_empty());
     }
 }

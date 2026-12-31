@@ -1525,6 +1525,31 @@ impl ChatView {
         }
     }
 
+    /// Pick a model the account can use after its own was refused: save it
+    /// for every chat with this provider and send the last message again.
+    fn use_model(&mut self, model: String, cx: &mut Context<Self>) {
+        let core = self.core(cx);
+        if core.transcript.busy || self.closing.contains(&self.chat.chat_id) {
+            return;
+        }
+        let key = match core.provider {
+            ProviderKind::Claude => "claude_model",
+            ProviderKind::Codex => "codex_model",
+            ProviderKind::Antigravity => "antigravity_model",
+        };
+        let saved =
+            cx.update_global::<AppSettings, _>(|s, _| s.file.set_string("chat", key, &model));
+        match saved {
+            Ok(()) => crate::app_settings::reapply(cx),
+            Err(e) => {
+                let text = format!("Using {model} in this chat only: couldn't save settings ({e})");
+                self.with_model(cx, |m, id, cx| m.push(id, ChatEvent::Notice { text }, cx));
+            }
+        }
+        self.with_model(cx, |m, id, cx| m.set_model(id, model, cx));
+        self.retry(cx);
+    }
+
     /// Send answers (one per question, empty = skipped) or a typed reply.
     fn answer_question(
         &mut self,
@@ -1690,6 +1715,10 @@ impl ChatView {
                     touched.extend(find(
                         &|i| matches!(i, Item::Question { id: t, .. } if t == id),
                     ));
+                }
+                // The error card lists them.
+                ChatEvent::ModelChoices { .. } => {
+                    touched.extend(find(&|i| matches!(i, Item::Error(_))));
                 }
                 // Running tools settle and open cards expire.
                 ChatEvent::TurnDone { .. } | ChatEvent::Exited { .. } => settled = true,
@@ -2191,5 +2220,73 @@ mod tests {
         assert!(model.read_with(cx, |m, _| m.core(&id).is_none()));
         sai_chat::archive::delete(&chats, &id).unwrap();
         assert!(sai_chat::log::list(&chats).is_empty());
+    }
+
+    /// Picking a model after the account's was refused saves it, switches
+    /// the running agent and sends the message again.
+    #[gpui::test]
+    fn picking_a_model_saves_it_and_resends(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let (tx, rx) = async_channel::unbounded();
+        let script = ScriptedSession::default();
+        let session = script.clone();
+        let model = cx.new(|_| {
+            let mut m = ProjectModel::new(root.clone());
+            m.chats_dir = root.join("chats");
+            m.start_override = Some(Box::new(move || {
+                let session = Box::new(session.clone());
+                (session as Box<dyn sai_chat::Session>, rx.clone())
+            }));
+            m
+        });
+        let settings = root.join("settings.toml");
+        std::fs::write(
+            &settings,
+            "[chat]\nprovider = \"codex\"\nworktrees = false\nauto_title = false\n",
+        )
+        .unwrap();
+        cx.update(|cx| {
+            cx.set_global(sai_theme::Theme::dark());
+            cx.set_global(AppSettings {
+                file: sai_settings::SettingsFile::load(settings),
+                keymap_errors: Vec::new(),
+            });
+        });
+        let window =
+            cx.add_window(|window, cx| ChatView::new(model.clone(), root.clone(), window, cx));
+        let view = window.root(cx).unwrap();
+        let id = view.read_with(cx, |v, _| v.chat_id().to_string());
+        model.update(cx, |m, cx| m.send(&id, "go".into(), None, cx).unwrap());
+        for ev in [
+            ChatEvent::TurnDone {
+                usage: None,
+                stop_reason: Some("failed".into()),
+            },
+            ChatEvent::ModelChoices {
+                models: vec![sai_chat::ModelChoice {
+                    id: "gpt-6-sol".into(),
+                    name: "GPT-6-Sol".into(),
+                    description: String::new(),
+                }],
+            },
+        ] {
+            tx.try_send(ev).unwrap();
+        }
+        cx.run_until_parked();
+        let choices = |cx: &mut TestAppContext| {
+            model.read_with(cx, |m, _| {
+                m.core(&id).unwrap().transcript.model_choices.len()
+            })
+        };
+        assert_eq!(choices(cx), 1);
+        view.update(cx, |v, cx| v.use_model("gpt-6-sol".into(), cx));
+        cx.run_until_parked();
+        assert_eq!(
+            script.calls(),
+            ["send go", "set_model gpt-6-sol", "send go"]
+        );
+        assert_eq!(choices(cx), 0, "the list goes once the message is resent");
+        cx.update(|cx| assert_eq!(AppSettings::get(cx).chat.codex_model, "gpt-6-sol"));
     }
 }

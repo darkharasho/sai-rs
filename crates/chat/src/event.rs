@@ -48,6 +48,16 @@ pub struct QuestionOption {
     pub description: String,
 }
 
+/// A model the user's account can use.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModelChoice {
+    /// What the provider calls it, e.g. `gpt-6-sol`.
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+}
+
 /// Work the agent left running in the background (a shell, a subagent…).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BackgroundTask {
@@ -208,6 +218,11 @@ pub enum ChatEvent {
     },
     Error {
         message: String,
+    },
+    /// The turn failed because the account can't use its model; these it
+    /// can, the provider's default first. Not logged: the list goes stale.
+    ModelChoices {
+        models: Vec<ModelChoice>,
     },
     /// The chat's worktree (logged; the latest one wins).
     Worktree {

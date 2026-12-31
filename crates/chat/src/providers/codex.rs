@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use super::{ApprovalMode, Injected, Session, StartOptions};
 use crate::{
     attachments,
-    event::{ChatEvent, SubagentActivity, Usage},
+    event::{ChatEvent, ModelChoice, SubagentActivity, Usage},
     process::{LineParser, Process, Writer},
 };
 
@@ -36,6 +36,8 @@ enum Pending {
     Turn,
     /// A `turn/steer`, by its client message id.
     Steer(String),
+    /// `model/list`, after a turn failed on its model.
+    Models,
     Other,
 }
 
@@ -264,6 +266,12 @@ impl Session for CodexSession {
         }
     }
 
+    fn set_model(&mut self, model: &str) -> bool {
+        // Each turn names its model.
+        self.state.lock().unwrap().opts.model = Some(model.to_string());
+        true
+    }
+
     fn respond(&mut self, approval_id: &str, allow: bool) -> io::Result<()> {
         let Some((raw_id, kind)) = self.state.lock().unwrap().approvals.remove(approval_id) else {
             return Err(io::Error::new(
@@ -315,6 +323,8 @@ pub struct CodexParser {
     last_text_item: Option<String>,
     text_since_tool: bool,
     usage: Option<Usage>,
+    /// The turn's last reported error: a failed turn repeats it as it ends.
+    last_error: Option<String>,
 }
 
 impl Default for State {
@@ -339,6 +349,28 @@ impl Default for State {
             steers: Vec::new(),
         }
     }
+}
+
+/// The models in a `model/list` answer, Codex's default first.
+fn model_choices(result: &Value) -> Vec<ModelChoice> {
+    let mut models: Vec<&Value> = result["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["hidden"] != true)
+        .collect();
+    models.sort_by_key(|m| m["isDefault"] != true);
+    models
+        .into_iter()
+        .filter_map(|m| {
+            let id = s(m, "model").or_else(|| s(m, "id"))?;
+            Some(ModelChoice {
+                name: s(m, "displayName").unwrap_or_else(|| id.clone()),
+                description: s(m, "description").unwrap_or_default(),
+                id,
+            })
+        })
+        .collect()
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -603,6 +635,9 @@ impl CodexParser {
                 }
                 return;
             }
+            if kind == Pending::Models {
+                return; // The turn's own error is already in the chat.
+            }
             let msg = err
                 .get("message")
                 .and_then(Value::as_str)
@@ -668,6 +703,12 @@ impl CodexParser {
             Pending::Steer(id) => {
                 if let Some(s) = st.steers.iter_mut().find(|s| s.id == id) {
                     s.accepted = true;
+                }
+            }
+            Pending::Models => {
+                let models = model_choices(r);
+                if !models.is_empty() {
+                    out.push(ChatEvent::ModelChoices { models });
                 }
             }
             Pending::Other => {}
@@ -769,11 +810,21 @@ impl LineParser for CodexParser {
                                 .pointer("/error/message")
                                 .and_then(Value::as_str)
                                 .unwrap_or("turn failed");
-                            out.push(ChatEvent::Error {
-                                message: msg.to_string(),
-                            });
+                            if self.last_error.as_deref() != Some(msg) {
+                                out.push(ChatEvent::Error {
+                                    message: msg.to_string(),
+                                });
+                            }
                         }
+                        self.last_error = None;
                         let mut st = self.state.lock().unwrap();
+                        if turn
+                            .pointer("/error/codexErrorInfo")
+                            .and_then(Value::as_str)
+                            == Some("modelNotFound")
+                        {
+                            let _ = st.request(w, "model/list", json!({}), Pending::Models);
+                        }
                         st.turn_id = None;
                         // Accepted but never taken in (Codex always reports
                         // it before the turn ends): send it anew.
@@ -801,6 +852,7 @@ impl LineParser for CodexParser {
                             .or(p.get("message"))
                             .and_then(Value::as_str)
                             .unwrap_or("Codex error");
+                        self.last_error = Some(msg.to_string());
                         out.push(ChatEvent::Error {
                             message: msg.to_string(),
                         });
@@ -1108,5 +1160,97 @@ mod tests {
             input_answers(&["q1".into()], &[], Some("because")),
             json!({ "answers": { "q1": { "answers": ["because"] } } })
         );
+    }
+
+    /// Shapes from codex-cli 0.172: the error comes twice, then the turn
+    /// ends; `model/list` says what the account can use.
+    #[test]
+    fn unusable_model_shows_one_error_then_offers_models() {
+        let mut p = parser_in_turn();
+        let (w, buf) = Writer::capture();
+        let mut out = Vec::new();
+        let msg =
+            "The 'gpt-5.6-terra' model is not supported when using Codex with a ChatGPT account.";
+        let error = json!({ "message": msg, "codexErrorInfo": "modelNotFound" });
+        for l in [
+            json!({ "method": "error", "params": {
+                "error": error, "willRetry": false, "threadId": "th", "turnId": "tu" } }),
+            json!({ "method": "turn/completed", "params": { "threadId": "th",
+                "turn": { "id": "tu", "status": "failed", "error": error } } }),
+        ] {
+            p.line(&l.to_string(), &mut out, &w);
+        }
+        assert_eq!(
+            out,
+            [
+                ChatEvent::Error {
+                    message: msg.into()
+                },
+                ChatEvent::TurnDone {
+                    usage: None,
+                    stop_reason: Some("failed".into()),
+                },
+            ]
+        );
+        assert_eq!(
+            lines(&buf),
+            [json!({ "id": 5, "method": "model/list", "params": {} })]
+        );
+        out.clear();
+        let list = json!({ "id": 5, "result": { "nextCursor": null, "data": [
+            { "id": "gpt-6-sol", "model": "gpt-6-sol", "displayName": "GPT-6-Sol",
+              "description": "Everyday work.", "hidden": false, "isDefault": false },
+            { "id": "secret", "model": "secret", "displayName": "Secret",
+              "description": "", "hidden": true, "isDefault": false },
+            { "id": "gpt-6.3-astra", "model": "gpt-6.3-astra", "displayName": "GPT-6.3-Astra",
+              "description": "Most capable.", "hidden": false, "isDefault": true },
+        ] } });
+        p.line(&list.to_string(), &mut out, &w);
+        let choice = |id: &str, name: &str, description: &str| ModelChoice {
+            id: id.into(),
+            name: name.into(),
+            description: description.into(),
+        };
+        assert_eq!(
+            out,
+            [ChatEvent::ModelChoices {
+                models: vec![
+                    choice("gpt-6.3-astra", "GPT-6.3-Astra", "Most capable."),
+                    choice("gpt-6-sol", "GPT-6-Sol", "Everyday work."),
+                ]
+            }]
+        );
+    }
+
+    #[test]
+    fn other_failures_dont_ask_for_models() {
+        let mut p = parser_in_turn();
+        let (w, buf) = Writer::capture();
+        let mut out = Vec::new();
+        p.line(
+            r#"{"method":"turn/completed","params":{"threadId":"th","turn":{"id":"tu","status":"failed","error":{"message":"busy","codexErrorInfo":"serverOverloaded"}}}}"#,
+            &mut out,
+            &w,
+        );
+        assert_eq!(
+            out[0],
+            ChatEvent::Error {
+                message: "busy".into()
+            }
+        );
+        assert!(buf.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_model_list_adds_no_second_error() {
+        let mut p = parser_in_turn();
+        p.state.lock().unwrap().pending.insert(5, Pending::Models);
+        let mut out = Vec::new();
+        p.line(
+            r#"{"id":5,"error":{"code":-32603,"message":"offline"}}"#,
+            &mut out,
+            &Writer::closed(),
+        );
+        assert_eq!(out, []);
     }
 }

@@ -955,6 +955,19 @@ impl ChatView {
                     .iter()
                     .rposition(|i| matches!(i, Item::User(_)));
                 let retry = !self.core(cx).transcript.busy && last_user.is_some_and(|u| u < ix);
+                // Models to use instead, on the error they answer.
+                let last_error = self
+                    .core(cx)
+                    .transcript
+                    .items
+                    .iter()
+                    .rposition(|i| matches!(i, Item::Error(_)));
+                let models = if retry && last_error == Some(ix) {
+                    self.core(cx).transcript.model_choices.clone()
+                } else {
+                    Vec::new()
+                };
+                let provider = self.core(cx).provider.label();
                 let copy = text.clone();
                 let button = |id: &'static str, text: &'static str| {
                     div()
@@ -977,6 +990,39 @@ impl ChatView {
                     .flex_col()
                     .gap(px(space::S))
                     .child(div().text_color(t.red).body(&t).child(text.clone()))
+                    .when(!models.is_empty(), |d| {
+                        d.child(div().caption(&t).text_color(t.muted).child(format!(
+                            "Pick a model your account can use. It's saved as the \
+                             {provider} model in settings, and your message is sent again."
+                        )))
+                        .child(div().flex().flex_col().children(
+                            models.into_iter().enumerate().map(|(i, m)| {
+                                let id = m.id;
+                                div()
+                                    .id(("err-model", i))
+                                    .h(px(t.ty.row()))
+                                    .px(px(space::S))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(space::S))
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(t.highlight))
+                                    .child(div().flex_none().child(label(&t, m.name, t.fg)))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .caption(&t)
+                                            .text_color(t.faint)
+                                            .child(m.description),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.use_model(id.clone(), cx)
+                                    }))
+                            }),
+                        ))
+                    })
                     .child(
                         div()
                             .flex()

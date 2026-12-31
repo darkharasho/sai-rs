@@ -1085,7 +1085,12 @@ fn chat_snapshot(core: &ChatCore) -> Value {
 fn events_data(events: &[ChatEvent], queued: &[String]) -> Value {
     let events: Vec<&ChatEvent> = events
         .iter()
-        .filter(|e| !matches!(e, ChatEvent::Subagent { .. }))
+        .filter(|e| {
+            !matches!(
+                e,
+                ChatEvent::Subagent { .. } | ChatEvent::ModelChoices { .. }
+            )
+        })
         .collect();
     json!({ "events": events, "queued": queued })
 }

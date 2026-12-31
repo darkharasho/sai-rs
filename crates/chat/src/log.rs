@@ -115,8 +115,11 @@ impl ChatLog {
                 self.pending_thinking.push_str(text);
                 Ok(())
             }
-            // Subagent activity is for follow mode only.
-            ChatEvent::ToolOutputDelta { .. } | ChatEvent::Subagent { .. } => Ok(()),
+            // Subagent activity is for follow mode only, and model choices
+            // for the error on screen.
+            ChatEvent::ToolOutputDelta { .. }
+            | ChatEvent::Subagent { .. }
+            | ChatEvent::ModelChoices { .. } => Ok(()),
             ChatEvent::Text { .. } => {
                 // The final text supersedes streamed deltas.
                 self.pending_text.clear();

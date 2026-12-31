@@ -1213,6 +1213,19 @@ impl ProjectModel {
         }
     }
 
+    /// Use `model` from the chat's next message on: live where the provider
+    /// allows it, else by restarting (resumed).
+    pub fn set_model(&mut self, id: &str, model: String, cx: &mut Context<Self>) {
+        let Some(c) = self.chats.get_mut(id) else {
+            return;
+        };
+        let restart = c.session.as_mut().is_some_and(|s| !s.set_model(&model));
+        c.model = Some(model);
+        if restart {
+            self.stop_session(id, true, cx);
+        }
+    }
+
     /// End the chat's agent. Injected messages it hadn't taken in and
     /// queued ones stay queued (`keep_queue`) or go back to the composer.
     pub fn stop_session(&mut self, id: &str, keep_queue: bool, cx: &mut Context<Self>) {
@@ -1630,6 +1643,10 @@ pub(crate) mod test_support {
         }
         fn set_approvals(&mut self, mode: ApprovalMode) -> bool {
             self.note(format!("set_approvals {mode:?}"));
+            true
+        }
+        fn set_model(&mut self, model: &str) -> bool {
+            self.note(format!("set_model {model}"));
             true
         }
         fn answer_questions(
